@@ -121,9 +121,51 @@ fn reset_port(configured: u64) -> u16 {
     }
 }
 
+/// Keep the host partition running and assert only CPU INIT#. Unlike a
+/// hard reset, INIT# can preserve the MTRRs. Clear their enable bits so a
+/// CAR bootblock does not interpret them as a failed reset and issue a
+/// hard reset instead. Cache writeback must precede the reset edge.
+fn reset_cpu_only(port: u16) {
+    const MTRR_DEF_TYPE: u32 = 0x2ff;
+    const MTRR_ENABLE_MASK: u32 = (1 << 10) | (1 << 11);
+    const RST_CPU: u8 = 1 << 2;
+    // SAFETY: the platform requests this mechanism only where INIT# goes to
+    // the reset vector; the OS has stopped the other CPUs for ResetSystem.
+    // Disable caching, drain dirty lines, and disable fixed/variable MTRRs.
+    unsafe {
+        core::arch::asm!(
+            "cli",
+            "mov {cr0}, cr0",
+            "bts {cr0}, 30", // CD = 1
+            "btr {cr0}, 29", // NW = 0
+            "mov cr0, {cr0}",
+            "wbinvd",
+            "rdmsr",
+            "and eax, {mtrr_disable}",
+            "wrmsr",
+            cr0 = out(reg) _,
+            mtrr_disable = const !MTRR_ENABLE_MASK,
+            in("ecx") MTRR_DEF_TYPE,
+            out("eax") _,
+            out("edx") _,
+            options(nostack),
+        );
+        outb(port, 0);
+        outb(port, RST_CPU);
+    }
+}
+
 pub fn reset(config: Option<ResetConfig>, reset_type: efi::ResetType) -> ! {
     if let Some(ResetConfig {
-        mechanism: ResetMechanism::X86Legacy,
+        mechanism: ResetMechanism::X86Cf9Init,
+        base,
+    }) = config
+        && reset_type == efi::RESET_WARM
+    {
+        reset_cpu_only(reset_port(base));
+        // Do not turn a failed retaining reset into a destructive one.
+    } else if let Some(ResetConfig {
+        mechanism: ResetMechanism::X86Legacy | ResetMechanism::X86Cf9Init,
         base,
     }) = config
     {

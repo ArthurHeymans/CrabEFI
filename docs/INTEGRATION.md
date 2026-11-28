@@ -181,3 +181,12 @@ The old `VariableBackend` and `RuntimeRegion` APIs remain removed.
 `DeferredBufferConfig` is the optional, narrowly scoped contract for
 warm-reset replay; runtime survival otherwise comes from the separate image and
 explicit external ranges.
+
+On x86 platforms that can boot after a processor-only CF9 reset without
+reinitializing DRAM, `RuntimeResetConfig.mechanism` may select
+`reset_mechanism::X86_CF9_INIT`. It applies only to `EfiResetWarm`: the runtime
+writes back caches, leaves MTRRs disabled for the firmware's early boot code,
+and signals CPU INIT# without resetting the host partition. If the reset does
+not complete, it does not fall back to a reset that would discard pending
+variables. The platform must verify that its early boot can reuse the live
+memory controller; this mechanism alone is not a retention guarantee.
