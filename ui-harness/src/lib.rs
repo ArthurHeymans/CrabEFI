@@ -4,9 +4,9 @@
 //! key, filesystem or network access is performed.
 
 use crabefi_ui::{
-    Backend, BootCategory, BootEntry, BootEntryKind, BootMenu, DiskEntry, FirmwarePage,
-    FramebufferConfig, KeyCounts, KeyPress, Outcome, PayloadFormat, Screen, SecurityAction,
-    SecurityState, Surface, UiState,
+    Backend, BootCategory, BootEntry, BootEntryKind, BootMenu, DamageRect, DamageTracker,
+    DiskEntry, FirmwarePage, FramebufferConfig, KeyCounts, KeyPress, Outcome, PayloadFormat,
+    Screen, SecurityAction, SecurityState, Surface, UiState,
 };
 mod cfr_fixture;
 
@@ -41,6 +41,7 @@ struct Simulation {
     configured_log_level: LevelFilter,
     firmware: Option<serde_json::Value>,
     text_size: TextSize,
+    dirty: Option<DamageRect>,
 }
 
 impl Simulation {
@@ -52,43 +53,89 @@ impl Simulation {
     }
 }
 
-#[derive(Clone)]
-struct SimBackend(Rc<RefCell<Simulation>>, bool);
+struct SimPresenter {
+    shadow: FramebufferConfig,
+    front: FramebufferConfig,
+    damage: DamageTracker,
+}
+
+struct SimBackend {
+    sim: Rc<RefCell<Simulation>>,
+    yielded: bool,
+    presenter: Option<SimPresenter>,
+}
+
+impl SimBackend {
+    fn geometry(sim: Rc<RefCell<Simulation>>) -> Self {
+        Self {
+            sim,
+            yielded: false,
+            presenter: None,
+        }
+    }
+
+    fn with_presenter(sim: Rc<RefCell<Simulation>>, presenter: SimPresenter) -> Self {
+        Self {
+            sim,
+            yielded: false,
+            presenter: Some(presenter),
+        }
+    }
+}
 
 impl Backend for SimBackend {
     fn poll_pointer(&mut self) -> (i32, i32) {
-        self.0.borrow().pointer
+        self.sim.borrow().pointer
     }
     fn read_key(&mut self) -> Option<KeyPress> {
-        self.0.borrow_mut().input.pop_front()
+        self.sim.borrow_mut().input.pop_front()
     }
     fn now_ms(&self) -> u64 {
-        self.0.borrow().now_ms
+        self.sim.borrow().now_ms
     }
     fn poll_frame(&mut self, _: &mut Context<'_>) -> Poll<()> {
-        self.1 = !self.1;
-        if self.1 {
+        self.yielded = !self.yielded;
+        if self.yielded {
             Poll::Pending
         } else {
             Poll::Ready(())
         }
     }
+    fn present(&mut self) {
+        let Some(presenter) = &mut self.presenter else {
+            return;
+        };
+        // SAFETY: `Playground` drops `task` (and therefore `Surface` and
+        // `SimBackend`) before freeing `shadow` and `pixels`.
+        if let Some(rect) = unsafe { presenter.damage.flush(&presenter.shadow, &presenter.front) } {
+            let mut sim = self.sim.borrow_mut();
+            sim.dirty = Some(match sim.dirty {
+                Some(prev) => prev.union(rect),
+                None => rect,
+            });
+        }
+    }
+    fn invalidate_damage(&mut self) {
+        if let Some(presenter) = &mut self.presenter {
+            presenter.damage.invalidate();
+        }
+    }
     fn firmware_page(&mut self) -> Option<FirmwarePage> {
-        self.0
+        self.sim
             .borrow()
             .cfr_enabled
-            .then(|| FirmwarePage::Cfr(Rc::new(cfr_fixture::Fixture::new(self.0.clone()))))
+            .then(|| FirmwarePage::Cfr(Rc::new(cfr_fixture::Fixture::new(self.sim.clone()))))
     }
     fn observe_firmware(&mut self, state: &crabefi_ui::settings::FirmwareObservation<'_>) {
         let snapshot = cfr_fixture::observe(state);
-        self.0.borrow_mut().firmware = Some(snapshot);
+        self.sim.borrow_mut().firmware = Some(snapshot);
     }
     fn security_state(&self) -> SecurityState {
-        self.0.borrow().security
+        self.sim.borrow().security
     }
 
     fn security_action(&mut self, action: SecurityAction) -> (&'static str, bool) {
-        let mut sim = self.0.borrow_mut();
+        let mut sim = self.sim.borrow_mut();
         if sim.fail_writes {
             sim.log(format!("{action:?}: simulated persistence failure"));
             return ("Simulated variable write failure", false);
@@ -137,20 +184,20 @@ impl Backend for SimBackend {
     }
 
     fn text_size(&self) -> TextSize {
-        self.0.borrow().text_size
+        self.sim.borrow().text_size
     }
     fn set_text_size(&mut self, size: TextSize) {
-        self.0.borrow_mut().text_size = size;
+        self.sim.borrow_mut().text_size = size;
     }
     fn observe(&mut self, state: UiState) {
-        self.0.borrow_mut().state = state;
+        self.sim.borrow_mut().state = state;
     }
     fn observe_dialog(&mut self, title: Option<&str>) {
-        self.0.borrow_mut().dialog = title.map(String::from);
+        self.sim.borrow_mut().dialog = title.map(String::from);
     }
     fn enrolled_keys(&self) -> Vec<crabefi_ui::screens::dialog::ReviewSection> {
         use crabefi_ui::screens::dialog::{LineKind, ReviewSection};
-        self.0
+        self.sim
             .borrow()
             .security
             .keys
@@ -243,12 +290,58 @@ pub const SCENARIOS: [(&str, &str); 8] = [
     ("no-settings", "No platform settings"),
 ];
 
+/// Heap-allocated pixel buffer owned through a raw pointer so moving
+/// `Playground` never invalidates exposed pointers stored in `SimPresenter`.
+struct PixelBuffer {
+    ptr: *mut u32,
+    len: usize,
+}
+
+impl PixelBuffer {
+    fn new(len: usize) -> Self {
+        let boxed = vec![0u32; len].into_boxed_slice();
+        let ptr = Box::into_raw(boxed) as *mut u32;
+        Self { ptr, len }
+    }
+
+    fn as_ptr(&self) -> *const u32 {
+        self.ptr
+    }
+
+    fn as_addr(&self) -> u64 {
+        self.ptr.expose_provenance() as u64
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        // SAFETY: `self.ptr` owns `self.len` initialized `u32` elements and no
+        // mutable alias is active while `Playground` is not polling `task`.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PixelBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` came from `Box::into_raw` with length `self.len`,
+        // and `Playground::task` is dropped before `PixelBuffer`.
+        unsafe {
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                self.ptr, self.len,
+            )));
+        }
+    }
+}
+
 /// A host-owned framebuffer, UI future and simulated firmware services.
 /// Dropping/replacing the future always happens before its framebuffer is freed.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct Playground {
     task: Option<Task>,
-    pixels: Box<[u32]>,
+    shadow: PixelBuffer,
+    pixels: PixelBuffer,
     sim: Rc<RefCell<Simulation>>,
     width: u32,
     height: u32,
@@ -344,10 +437,13 @@ impl Playground {
             configured_log_level: crabefi_ui::cfr::DEFAULT_LEVEL,
             firmware: None,
             text_size: TextSize::Auto,
+            dirty: None,
         }));
+        let len = (width * height) as usize;
         let mut host = Self {
             task: None,
-            pixels: vec![0; (width * height) as usize].into_boxed_slice(),
+            shadow: PixelBuffer::new(len),
+            pixels: PixelBuffer::new(len),
             sim,
             width,
             height,
@@ -477,9 +573,19 @@ impl Playground {
         self.pixels.len()
     }
 
+    /// Bounding rectangle `[x, y, width, height]` of pixels changed since the
+    /// last call, or empty when nothing changed.
+    pub fn take_dirty_rect(&mut self) -> Vec<u32> {
+        match self.sim.borrow_mut().dirty.take() {
+            Some(r) => vec![r.x, r.y, r.width, r.height],
+            None => Vec::new(),
+        }
+    }
+
     /// Copy RGBA8 pixels, useful for screenshots and browser-independent tests.
     pub fn rgba(&self) -> Vec<u8> {
         self.pixels
+            .as_slice()
             .iter()
             .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8, 255])
             .collect()
@@ -489,7 +595,7 @@ impl Playground {
         // Geometry only: tab rectangles and metrics, never painted.
         let geometry = Surface::new(
             self.framebuffer_config(),
-            SimBackend(self.sim.clone(), false),
+            SimBackend::geometry(self.sim.clone()),
         );
         let sim = self.sim.borrow();
         serde_json::to_string(&Snapshot {
@@ -580,13 +686,19 @@ impl Playground {
         // Like firmware, a restart forgets the F8 text size.
         self.task = None;
         self.sim.borrow_mut().text_size = TextSize::Auto;
-        let mut fb = self.framebuffer_config();
-        fb.physical_address = self.pixels.as_mut_ptr() as u64;
-        let backend = SimBackend(self.sim.clone(), false);
+        let mut front = self.framebuffer_config();
+        front.physical_address = self.pixels.as_addr();
+        let shadow = DamageTracker::packed_shadow_config(&front, self.shadow.as_addr());
+        let presenter = SimPresenter {
+            shadow,
+            front,
+            damage: DamageTracker::new(self.width, self.height),
+        };
+        let backend = SimBackend::with_presenter(self.sim.clone(), presenter);
         let simulation = self.sim.clone();
         let mut menu = boot_menu(&self.scenario);
         self.task = Some(Box::pin(async move {
-            let surface = Surface::new(fb, backend);
+            let surface = Surface::new(shadow, backend);
             // A restart keeps the physical pointer; that is not new motion.
             surface.set_pointer(simulation.borrow().pointer);
             let outcome = crabefi_ui::screens::show_graphical_menu(&surface, &mut menu).await;

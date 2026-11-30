@@ -88,6 +88,10 @@ pub trait Backend {
     fn read_key(&mut self) -> Option<KeyPress>;
     fn now_ms(&self) -> u64;
     fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+    /// Flush pending drawing from a shadow framebuffer to the display.
+    fn present(&mut self) {}
+    /// Mark the display contents stale so the next `present` repaints everything.
+    fn invalidate_damage(&mut self) {}
     fn firmware_page(&mut self) -> Option<FirmwarePage> {
         None
     }
@@ -228,7 +232,14 @@ impl Surface {
     pub fn now_ms(&self) -> u64 {
         self.backend.borrow().now_ms()
     }
+    pub fn present(&self) {
+        self.backend.borrow_mut().present();
+    }
+    pub fn invalidate_damage(&self) {
+        self.backend.borrow_mut().invalidate_damage();
+    }
     pub async fn wait_for_frame(&self) {
+        self.present();
         self.security.set(None);
         core::future::poll_fn(|cx| self.backend.borrow_mut().poll_frame(cx)).await
     }
@@ -248,14 +259,17 @@ impl Surface {
         state
     }
     pub fn security_action(&self, action: SecurityAction) -> (&'static str, bool) {
+        self.present();
         let result = self.backend.borrow_mut().security_action(action);
         self.security.set(None);
         result
     }
     pub fn prepare_import(&self, action: SecurityAction) -> Result<ImportReview, &'static str> {
+        self.present();
         self.backend.borrow_mut().prepare_import(action)
     }
     pub fn commit_import(&self, payload: Box<dyn Any>) -> Result<&'static str, &'static str> {
+        self.present();
         let result = self.backend.borrow_mut().commit_import(payload);
         self.security.set(None);
         result
@@ -271,6 +285,12 @@ impl Surface {
     }
     pub fn boot_entries_stale(&self) -> bool {
         self.backend.borrow().boot_entries_stale()
+    }
+}
+
+impl Drop for Surface {
+    fn drop(&mut self) {
+        self.present();
     }
 }
 

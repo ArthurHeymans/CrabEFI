@@ -13,7 +13,7 @@ use core::any::Any;
 use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::{Context, Poll};
 use crabefi_ui::screens::{self as shared, layout::TextSize};
-use crabefi_ui::{Backend, Outcome, Surface};
+use crabefi_ui::{Backend, DamageTracker, Outcome, Surface};
 
 pub use shared::{NavItem, ScreenNav, supports_framebuffer};
 
@@ -34,13 +34,83 @@ pub mod secure_boot {
 /// The F8 text size outlives each page's surface.
 static TEXT_SIZE: AtomicU8 = AtomicU8::new(0);
 
+/// Page-allocated RAM backbuffer with tile-based damage flushing to VRAM.
+struct ShadowBuffer {
+    front: FramebufferConfig,
+    shadow: FramebufferConfig,
+    pages: u64,
+    damage: DamageTracker,
+}
+
+impl ShadowBuffer {
+    fn try_new(front: FramebufferConfig) -> Option<Self> {
+        use crate::efi::allocator::{MemoryType, PAGE_SIZE, Placement, allocate_pages_in_range};
+        let bytes = DamageTracker::shadow_byte_size(&front);
+        if bytes == 0 {
+            return None;
+        }
+        let damage = DamageTracker::try_new(front.width, front.height)?;
+        let pages = bytes.div_ceil(PAGE_SIZE as usize) as u64;
+        let addr = allocate_pages_in_range(
+            MemoryType::LoaderData,
+            pages,
+            PAGE_SIZE..=u64::MAX,
+            PAGE_SIZE,
+            Placement::Highest,
+        )
+        .ok()?;
+        // SAFETY: `allocate_pages_in_range` succeeded and returned a non-null
+        // `pages * PAGE_SIZE >= bytes` writable region at `addr`. Zero through
+        // a raw pointer before exposing the buffer so even an unpainted drop
+        // never reads uninitialized bytes.
+        unsafe {
+            core::ptr::write_bytes(
+                core::ptr::with_exposed_provenance_mut::<u8>(addr as usize),
+                0,
+                bytes,
+            );
+        }
+        let shadow = DamageTracker::packed_shadow_config(&front, addr);
+        Some(Self {
+            front,
+            shadow,
+            pages,
+            damage,
+        })
+    }
+
+    fn present(&mut self) {
+        // SAFETY: `shadow` is our page-allocated RAM buffer and `front` is the
+        // identity-mapped hardware framebuffer of identical dimensions/format.
+        unsafe {
+            self.damage.flush(&self.shadow, &self.front);
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.damage.invalidate();
+    }
+}
+
+impl Drop for ShadowBuffer {
+    fn drop(&mut self) {
+        let _ = crate::efi::allocator::free_pages(self.shadow.physical_address, self.pages);
+    }
+}
+
 struct FirmwareBackend {
     entries_revision: u32,
+    shadow: Option<ShadowBuffer>,
+    #[cfg(feature = "fb-log")]
+    _fb_log_guard: crate::fb_log::SuspendGuard,
 }
 impl FirmwareBackend {
-    fn new() -> Self {
+    fn new(shadow: Option<ShadowBuffer>) -> Self {
         Self {
             entries_revision: crate::drivers::usb::storage_revision(),
+            shadow,
+            #[cfg(feature = "fb-log")]
+            _fb_log_guard: crate::fb_log::suspend(),
         }
     }
 }
@@ -60,6 +130,16 @@ impl Backend for FirmwareBackend {
         crate::exec::poll_background();
         crate::time::delay_ms(8);
         Poll::Ready(())
+    }
+    fn present(&mut self) {
+        if let Some(shadow) = &mut self.shadow {
+            shadow.present();
+        }
+    }
+    fn invalidate_damage(&mut self) {
+        if let Some(shadow) = &mut self.shadow {
+            shadow.invalidate();
+        }
     }
     fn boot_entries_stale(&self) -> bool {
         self.entries_revision != crate::drivers::usb::storage_revision()
@@ -144,7 +224,9 @@ impl Backend for FirmwareBackend {
 }
 
 pub(crate) fn surface(fb: &FramebufferConfig) -> Surface {
-    let surface = Surface::new(*fb, FirmwareBackend::new());
+    let shadow = ShadowBuffer::try_new(*fb);
+    let draw_fb = shadow.as_ref().map_or(*fb, |s| s.shadow);
+    let surface = Surface::new(draw_fb, FirmwareBackend::new(shadow));
     surface.set_pointer(crate::drivers::mouse_cursor::position());
     surface
 }
