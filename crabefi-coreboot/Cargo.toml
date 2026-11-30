@@ -39,9 +39,9 @@ external-boot-setting = ["crabefi/external-boot-setting"]
 # DRAM does not survive a warm reset: accept capsules only as files on the
 # ESP, no runtime UpdateCapsule (PlatformConfig::capsule_on_disk_only).
 capsule-on-disk-only = []
-# Load crabefi-mm into coreboot-owned SMRAM (coreboot PAYLOAD_MM_INTERFACE);
-# needs CRABEFI_MM_ELF at build time.
-payload-mm = []
+# Load the audited MM image into coreboot-owned SMRAM (PAYLOAD_MM_INTERFACE).
+# Requires an unstripped CRABEFI_MM_ELF at build time.
+payload-mm = ["dep:iced-x86", "dep:object"]
 # Test only: emulated A/B slots and selector in the payload MM fixture's
 # spare flash (ab-update-test).
 ab-test-slots = ["payload-mm"]
@@ -99,6 +99,8 @@ fdt = "0.1.5"
 [build-dependencies]
 cc = "1"
 crabefi-runtime-abi = { path = "../crabefi-runtime-abi" }
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"], optional = true }
+object = { workspace = true, optional = true }
 sha2 = { version = "0.11", default-features = false }
 
 # A test-only library exercises the real payload modules without linking its entry point.

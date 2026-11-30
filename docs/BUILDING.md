@@ -175,6 +175,19 @@ Otherwise they use software SHA-256. No build flag is needed. The isolated
 UEFI runtime image keeps software SHA-256 because it runs in an OS-owned CPU
 context after `ExitBootServices()`.
 
+### Coreboot payload MM audit (x86-64)
+
+`CRABEFI_PAYLOAD_MM=1 ./crabefi build` builds the separate management-mode
+(MM) image that runs in coreboot-owned SMRAM. The `crabefi-coreboot` build
+script audits the unstripped ELF before embedding it, including when invoking
+Cargo directly with `--features payload-mm` and `CRABEFI_MM_ELF`. It rejects
+linked Rust panic machinery, undefined symbols, explicit traps in `.text`,
+execution that falls through past `.text`, and load-time fixups that modify
+the audited instructions. Unlike the UEFI runtime image, the MM image must
+not link a panic handler or sink; nothing may reach them. The audit covers
+the linked MM image, not its stack budget, indirect calls, or coreboot's own
+SMM code.
+
 ### Build Configuration
 
 | File | Purpose |

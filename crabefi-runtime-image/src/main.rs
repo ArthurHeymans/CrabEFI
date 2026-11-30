@@ -72,6 +72,10 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
 /// The runtime ELF retains panic support for its freestanding panic lang item,
 /// so the audit examines direct callers and permits this sink only from that
 /// support code. Any service path reaching a panic helper fails the build.
+///
+/// The payload MM image has a stricter contract: no code may reach the panic
+/// handler, so the linker drops it together with this sink. crabefi-coreboot
+/// rejects an MM ELF that still links either one.
 #[cfg(all(not(test), target_os = "none"))]
 #[unsafe(no_mangle)]
 #[inline(never)]
