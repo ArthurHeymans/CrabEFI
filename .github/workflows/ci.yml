@@ -782,7 +782,7 @@ jobs:
           key: boot-assets-x86_64-${{ hashFiles('ci/build-boot-assets.sh') }}
       - name: Set up Go (for u-root)
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "stable"
       - name: Install kernel build dependencies
@@ -816,7 +816,7 @@ jobs:
           key: boot-assets-aarch64-${{ hashFiles('ci/build-boot-assets.sh') }}
       - name: Set up Go (for u-root)
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "stable"
       - name: Install kernel build dependencies
@@ -1160,7 +1160,7 @@ jobs:
           key: boot-assets-riscv64-${{ hashFiles('ci/build-boot-assets.sh') }}
       - name: Set up Go (for u-root)
         if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version: "stable"
       - name: Install kernel build dependencies
