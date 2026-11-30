@@ -916,6 +916,27 @@ impl super::keyboard_common::KeyboardDevice for Ps2Keyboard {
         matches!(kb.init_state, InitState::Ready)
     }
 
+    fn is_pending(&mut self) -> bool {
+        let mut kb = KEYBOARD.lock();
+        for _ in 0..2 {
+            poll_bat_completion(&mut kb);
+        }
+        matches!(kb.init_state, InitState::WaitingForBat { .. })
+    }
+
+    fn wait_until_settled(&mut self) {
+        loop {
+            {
+                let mut kb = KEYBOARD.lock();
+                poll_bat_completion(&mut kb);
+                if !matches!(kb.init_state, InitState::WaitingForBat { .. }) {
+                    return;
+                }
+            }
+            crate::time::delay_ms(1);
+        }
+    }
+
     fn read_key(&mut self) -> Option<crate::platform::Key> {
         try_read_key().map(|(scancode, unicode_char)| crate::platform::Key {
             scancode,
