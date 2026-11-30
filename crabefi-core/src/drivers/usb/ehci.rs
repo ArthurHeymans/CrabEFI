@@ -691,10 +691,12 @@ impl EhciController {
             return Err(UsbError::Timeout);
         }
 
-        // Set Configure Flag - route all ports to EHCI
+        // Set Configure Flag - route all ports to EHCI. Root ports still run
+        // the USB 2.0 100 ms attach debounce before resetting, so a short
+        // settle after CONFIGFLAG is sufficient here.
         self.op().configflag.write(CONFIGFLAG::CF::SET);
 
-        exec::sleep_ms(100).await;
+        exec::sleep_ms(20).await;
 
         log::info!("EHCI controller initialized");
         Ok(())
@@ -1524,6 +1526,7 @@ impl PortController for EhciController {
             connected: status.is_set(PORTSC::CCS),
             changed: status.is_set(PORTSC::CSC),
             enabled: status.is_set(PORTSC::PE),
+            resetting: status.is_set(PORTSC::PR),
             low_speed: status.matches_all(PORTSC::LS::KState),
             ..RootStatus::default()
         }

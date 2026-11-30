@@ -740,7 +740,12 @@ async fn port_task(
                                 wait_for_replug(&port, connection.connected, false).await;
                                 continue 'connect;
                             }
-                            port.sleep(port.interval()).await;
+                            port.sleep(if initial_scans > 0 {
+                                ROOT_POLL_MS
+                            } else {
+                                port.interval()
+                            })
+                            .await;
                             continue;
                         }
                     }
@@ -762,7 +767,12 @@ async fn port_task(
                 initial_scans = 0;
                 drop(initial_scan.take());
             }
-            port.sleep(port.interval()).await;
+            port.sleep(if initial_scans > 0 {
+                ROOT_POLL_MS
+            } else {
+                port.interval()
+            })
+            .await;
         }
 
         let startup = initial_scan.take().unwrap_or_else(|| port.startup());
@@ -1034,7 +1044,7 @@ impl Port {
             )
             .await?;
             note_startup_progress();
-            exec::sleep_ms(60).await;
+            exec::sleep_ms(20).await;
             let deadline = Timeout::from_ms(500);
             loop {
                 let (status, change) = self.hub_status().await?;
@@ -1103,7 +1113,9 @@ impl Port {
                 self.root_command(RootCommand::Reset);
                 exec::sleep_ms(50).await;
                 self.root_command(RootCommand::EndReset);
-                exec::sleep_ms(100).await;
+                // EHCI 1.0 §2.3.9: hardware clears PortReset once the HS
+                // chirp completes (~2 ms) and sets PortEnable simultaneously.
+                exec::wait_for(100, || !self.root_status().resetting).await;
                 exec::wait_for(250, || {
                     let status = self.root_status();
                     status.enabled || !status.connected
@@ -1122,9 +1134,9 @@ impl Port {
                     return Ok(None);
                 }
                 // EHCI's boot path has always acknowledged its changes
-                // here, before the final recovery delay.
+                // here, before the USB 2.0 TRSTRCY (10 ms) recovery delay.
                 self.root_command(RootCommand::ClearChanges);
-                exec::sleep_ms(50).await;
+                exec::sleep_ms(10).await;
                 Ok(Some(PortSpeed::Legacy(UsbSpeed::High)))
             }
             RootKind::Ohci => {
