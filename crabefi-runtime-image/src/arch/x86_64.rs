@@ -121,17 +121,41 @@ fn reset_port(configured: u64) -> u16 {
     }
 }
 
+fn apic_base_is_bsp(apic_base: u32) -> bool {
+    const BSP: u32 = 1 << 8;
+    apic_base & BSP != 0
+}
+
 /// Keep the host partition running and assert only CPU INIT#. Unlike a
-/// hard reset, INIT# can preserve the MTRRs. Clear their enable bits so a
-/// CAR bootblock does not interpret them as a failed reset and issue a
-/// hard reset instead. Cache writeback must precede the reset edge.
+/// hard reset, INIT# can preserve the MTRRs. Clear their enable bits on the
+/// BSP so a CAR bootblock does not interpret them as a failed reset and
+/// issue a hard reset instead. Cache writeback must precede the reset edge.
 fn reset_cpu_only(port: u16) {
+    const IA32_APIC_BASE: u32 = 0x1b;
+    let apic_base_low: u32;
+    // SAFETY: the platform selects this mechanism only on CPUs with the
+    // IA32_APIC_BASE MSR. Reading it does not need a LAPIC MMIO mapping.
+    unsafe {
+        core::arch::asm!(
+            "rdmsr",
+            in("ecx") IA32_APIC_BASE,
+            out("eax") apic_base_low,
+            out("edx") _,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    if !apic_base_is_bsp(apic_base_low) {
+        // An AP cannot clear the BSP's MTRRs. Do not trigger a reset that
+        // could make the bootblock discard the deferred journal.
+        return;
+    }
+
     const MTRR_DEF_TYPE: u32 = 0x2ff;
     const MTRR_ENABLE_MASK: u32 = (1 << 10) | (1 << 11);
     const RST_CPU: u8 = 1 << 2;
-    // SAFETY: the platform requests this mechanism only where INIT# goes to
-    // the reset vector; the OS has stopped the other CPUs for ResetSystem.
-    // Disable caching, drain dirty lines, and disable fixed/variable MTRRs.
+    // SAFETY: this runs on the BSP. The platform must ensure INIT# takes
+    // that CPU to the reset vector, that MTRRs are supported, and that the
+    // caller has quiesced the APs. Drain dirty lines before asserting reset.
     unsafe {
         core::arch::asm!(
             "cli",
@@ -163,7 +187,8 @@ pub fn reset(config: Option<ResetConfig>, reset_type: efi::ResetType) -> ! {
         && reset_type == efi::RESET_WARM
     {
         reset_cpu_only(reset_port(base));
-        // Do not turn a failed retaining reset into a destructive one.
+        // Halt on an AP call or an unsuccessful reset; never fall back to
+        // a reset that would discard the journal.
     } else if let Some(ResetConfig {
         mechanism: ResetMechanism::X86Legacy | ResetMechanism::X86Cf9Init,
         base,
@@ -198,7 +223,17 @@ pub fn reset(config: Option<ResetConfig>, reset_type: efi::ResetType) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::reset_port;
+    use super::{apic_base_is_bsp, reset_port};
+
+    #[test]
+    fn bsp_selection_uses_the_apic_base_bsp_bit() {
+        // xAPIC and x2APIC enable bits do not identify the BSP.
+        for mode in [0, 0x800, 0xc00] {
+            let apic_base = 0xfee0_0000 | mode;
+            assert!(!apic_base_is_bsp(apic_base));
+            assert!(apic_base_is_bsp(apic_base | 0x100));
+        }
+    }
 
     #[test]
     fn reset_port_uses_cf9_for_missing_or_invalid_configuration() {

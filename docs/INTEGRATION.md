@@ -184,9 +184,16 @@ explicit external ranges.
 
 On x86 platforms that can boot after a processor-only CF9 reset without
 reinitializing DRAM, `RuntimeResetConfig.mechanism` may select
-`reset_mechanism::X86_CF9_INIT`. It applies only to `EfiResetWarm`: the runtime
-writes back caches, leaves MTRRs disabled for the firmware's early boot code,
-and signals CPU INIT# without resetting the host partition. If the reset does
-not complete, it does not fall back to a reset that would discard pending
-variables. The platform must verify that its early boot can reuse the live
-memory controller; this mechanism alone is not a retention guarantee.
+`reset_mechanism::X86_CF9_INIT`. It applies only to `EfiResetWarm`. The caller
+must run on the bootstrap processor (BSP) with the other CPUs quiesced. The
+runtime writes back caches, clears the BSP's MTRR enables for early boot, and
+signals CPU INIT# without resetting the host partition. A warm reset requested
+from another CPU halts without asserting reset: that CPU cannot clear the BSP's
+MTRRs, and the bootblock might otherwise escalate to a DRAM-losing reset. If
+CPU INIT# does not complete the reset, the runtime also halts rather than
+falling back to a destructive reset.
+
+Before enabling this mechanism, verify that the OS takes the BSP warm-reset
+path and that CPU INIT# returns that BSP to early firmware, which must reuse
+the live memory controller and preserve the journal range. Neither other
+reset paths nor power loss are covered.

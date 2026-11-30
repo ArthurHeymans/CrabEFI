@@ -26,6 +26,8 @@ pub mod reset_mechanism {
     pub const SBI_SRST: u32 = 4;
     /// Use CF9's processor-only reset for `EfiResetWarm` on a platform
     /// that can boot with its memory controller and DRAM still running.
+    /// The caller must run on the bootstrap processor with other CPUs
+    /// quiesced. A call on any other CPU halts without asserting reset.
     pub const X86_CF9_INIT: u32 = 5;
 }
 
