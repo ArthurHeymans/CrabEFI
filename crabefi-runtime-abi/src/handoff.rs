@@ -24,6 +24,11 @@ pub mod reset_mechanism {
     pub const PSCI_SMC: u32 = 2;
     pub const PSCI_HVC: u32 = 3;
     pub const SBI_SRST: u32 = 4;
+    /// Use CF9's processor-only reset for `EfiResetWarm` on a platform
+    /// that can boot with its memory controller and DRAM still running.
+    /// The caller must run on the bootstrap processor with other CPUs
+    /// quiesced. A call on any other CPU halts without asserting reset.
+    pub const X86_CF9_INIT: u32 = 5;
 }
 
 /// Parsed [`RuntimeTimeConfig::mechanism`].
@@ -64,6 +69,7 @@ impl TryFrom<u32> for TimeMechanism {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetMechanism {
     X86Legacy,
+    X86Cf9Init,
     PsciSmc,
     PsciHvc,
     SbiSrst,
@@ -75,6 +81,7 @@ impl TryFrom<u32> for ResetMechanism {
     fn try_from(value: u32) -> Result<Self, Self::Error> {
         match value {
             reset_mechanism::X86_LEGACY => Ok(Self::X86Legacy),
+            reset_mechanism::X86_CF9_INIT => Ok(Self::X86Cf9Init),
             reset_mechanism::PSCI_SMC => Ok(Self::PsciSmc),
             reset_mechanism::PSCI_HVC => Ok(Self::PsciHvc),
             reset_mechanism::SBI_SRST => Ok(Self::SbiSrst),
@@ -87,6 +94,7 @@ impl From<ResetMechanism> for u32 {
     fn from(mechanism: ResetMechanism) -> Self {
         match mechanism {
             ResetMechanism::X86Legacy => reset_mechanism::X86_LEGACY,
+            ResetMechanism::X86Cf9Init => reset_mechanism::X86_CF9_INIT,
             ResetMechanism::PsciSmc => reset_mechanism::PSCI_SMC,
             ResetMechanism::PsciHvc => reset_mechanism::PSCI_HVC,
             ResetMechanism::SbiSrst => reset_mechanism::SBI_SRST,
@@ -394,7 +402,7 @@ impl RuntimeHandoff {
             self.architecture,
             ResetMechanism::try_from(self.reset.mechanism)?,
         ) {
-            (architecture::X86_64, ResetMechanism::X86Legacy)
+            (architecture::X86_64, ResetMechanism::X86Legacy | ResetMechanism::X86Cf9Init)
             | (architecture::AARCH64, ResetMechanism::PsciSmc | ResetMechanism::PsciHvc)
             | (architecture::RISCV64, ResetMechanism::SbiSrst) => {}
             _ => return Err(HandoffError::Mechanism),

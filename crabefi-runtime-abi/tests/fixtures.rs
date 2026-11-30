@@ -340,6 +340,25 @@ fn handoff_validates_architecture_mechanism_pairs() {
 }
 
 #[test]
+fn processor_only_reset_requires_x86() {
+    for arch in [
+        architecture::X86_64,
+        architecture::AARCH64,
+        architecture::RISCV64,
+    ] {
+        let mut handoff = valid_handoff(arch);
+        handoff.reset.mechanism = reset_mechanism::X86_CF9_INIT;
+        handoff.reset.io_or_mmio_base = 0xcf9;
+        let expected = if arch == architecture::X86_64 {
+            Ok(())
+        } else {
+            Err(HandoffError::Mechanism)
+        };
+        assert_eq!(handoff.validate(), expected);
+    }
+}
+
+#[test]
 fn handoff_requires_complete_pl031_range_containment() {
     let mut handoff = valid_handoff(architecture::AARCH64);
     handoff.time.mechanism = time_mechanism::PL031;
