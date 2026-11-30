@@ -173,9 +173,10 @@ not implied by selecting Secure Boot or a basic feature profile.
 only with writable variable persistence, a successfully prepared/replayed
 retained runtime NV journal (not needed when payload MM serves variables),
 and either a live native bidirectional serial console or a framebuffer with a
-ready keyboard (or a ready pointer with the `ui` feature). USB input is
-enumerated before the capability check. A framebuffer alone and a failed or
-still-initializing PS/2 device are not usable input paths.
+ready keyboard (or a ready pointer with the `ui` feature). Deferred USB
+controllers and an in-flight PS/2 keyboard BAT are settled before a requested
+setup session. A framebuffer alone and a failed PS/2 device are not usable input
+paths.
 The text setup menu is always built; `ui` is not required. An arbitrary platform
 `DebugOutput` alone is not assumed to accept input. Capsule capability bits are
 independent and retain their existing gates.

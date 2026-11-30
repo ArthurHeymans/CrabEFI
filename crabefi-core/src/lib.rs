@@ -418,7 +418,8 @@ fn init_persistence_and_boot(
     #[cfg(all(feature = "platform-entry", target_arch = "x86_64"))]
     log_stack_usage("before_boot_manager");
 
-    if !boot_manager::usb_ready() && os_indications::firmware_ui_request_pending() {
+    let firmware_ui_pending = os_indications::firmware_ui_request_pending();
+    if !boot_manager::usb_ready() && firmware_ui_pending {
         boot_manager::ensure_usb("firmware UI requested");
     }
     #[cfg(feature = "ui")]
@@ -426,13 +427,23 @@ fn init_persistence_and_boot(
         drivers::mouse_cursor::is_initialized() && drivers::pointer::is_available();
     #[cfg(not(feature = "ui"))]
     let graphical_pointer = false;
+    if firmware_ui_pending
+        && handoff::framebuffer().is_some()
+        && !drivers::serial::supports_console_input()
+        && !graphical_pointer
+        && !drivers::keyboard_common::is_available()
+    {
+        drivers::keyboard_common::wait_until_settled();
+    }
     let firmware_ui_supported = os_indications::firmware_ui_supported(
         persistence_writable,
         // Payload MM persists OS runtime writes without the retained journal.
         retained_staging_ready || mm_variables,
         handoff::framebuffer().is_some(),
-        // Deferred USB comes up before a requested setup session.
-        drivers::keyboard_common::is_available() || boot_manager::usb_deferred(),
+        // Deferred USB and pending PS/2 BAT settle before a requested setup session.
+        drivers::keyboard_common::is_available()
+            || drivers::keyboard_common::is_pending()
+            || boot_manager::usb_deferred(),
         graphical_pointer,
         drivers::serial::supports_console_input(),
     );

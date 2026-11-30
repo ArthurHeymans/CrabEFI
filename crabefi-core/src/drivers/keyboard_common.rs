@@ -42,6 +42,15 @@ pub trait KeyboardDevice {
         true
     }
 
+    /// Whether initialization is still in flight (for example, a deferred
+    /// PS/2 keyboard reset/BAT) and could still become available.
+    fn is_pending(&mut self) -> bool {
+        false
+    }
+
+    /// Wait for any in-flight initialization to settle into ready or failed.
+    fn wait_until_settled(&mut self) {}
+
     /// Next key press, or `None` when none is waiting. Must not wait for input.
     fn read_key(&mut self) -> Option<Key>;
 
@@ -103,6 +112,20 @@ fn with_devices<R>(f: impl FnOnce(&mut Vec<Box<dyn KeyboardDevice>>) -> R) -> R 
 /// Whether any registered keyboard is ready, without consuming a key.
 pub fn is_available() -> bool {
     with_devices(|devices| devices.iter_mut().any(|device| device.is_available()))
+}
+
+/// Whether any registered keyboard is still finishing deferred initialization.
+pub fn is_pending() -> bool {
+    with_devices(|devices| devices.iter_mut().any(|device| device.is_pending()))
+}
+
+/// Wait for all registered keyboards with deferred initialization to settle.
+pub fn wait_until_settled() {
+    with_devices(|devices| {
+        devices
+            .iter_mut()
+            .for_each(|device| device.wait_until_settled())
+    });
 }
 
 /// Initialize and register the PS/2 keyboard. USB keyboards register when
@@ -208,5 +231,59 @@ mod tests {
 
         unregister_usb(99, 7);
         assert!(!is_usb_registered(99, 7));
+    }
+
+    struct FakePendingKeyboard {
+        settled: bool,
+        succeeds: bool,
+    }
+
+    impl KeyboardDevice for FakePendingKeyboard {
+        fn is_available(&mut self) -> bool {
+            self.settled && self.succeeds
+        }
+
+        fn is_pending(&mut self) -> bool {
+            !self.settled
+        }
+
+        fn wait_until_settled(&mut self) {
+            self.settled = true;
+        }
+
+        fn read_key(&mut self) -> Option<Key> {
+            None
+        }
+
+        fn usb_identity(&self) -> Option<(usize, u8)> {
+            Some((98, 1))
+        }
+    }
+
+    #[test]
+    fn pending_keyboard_settles_on_wait() {
+        register(Box::new(FakePendingKeyboard {
+            settled: false,
+            succeeds: true,
+        }));
+        assert!(is_pending());
+        assert!(!is_available());
+
+        wait_until_settled();
+        assert!(!is_pending());
+        assert!(is_available());
+
+        unregister_usb(98, 1);
+
+        register(Box::new(FakePendingKeyboard {
+            settled: false,
+            succeeds: false,
+        }));
+        assert!(is_pending());
+        wait_until_settled();
+        assert!(!is_pending());
+        assert!(!is_available());
+
+        unregister_usb(98, 1);
     }
 }
