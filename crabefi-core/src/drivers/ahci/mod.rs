@@ -523,12 +523,24 @@ impl AhciController {
         Ok(controller)
     }
 
+    fn elapsed_ms(start: u64) -> u64 {
+        let freq = crate::time::counter_frequency();
+        if freq == 0 {
+            return 0;
+        }
+        crate::time::read_counter()
+            .saturating_sub(start)
+            .saturating_mul(1000)
+            / freq
+    }
+
     /// Bring up the SATA link of one port.
     ///
     /// Waits for an established link and gives DET=1/slow links one COMRESET.
     /// Only touches this port's registers, so ports can be brought up
     /// concurrently.
     async fn establish_link(&self, port_num: u8, supports_sss: bool) -> bool {
+        let t0 = crate::time::read_counter();
         let port_regs = self.port_regs(port_num);
 
         // If staggered spin-up is supported, spin up the device
@@ -543,17 +555,23 @@ impl AhciController {
         .await;
 
         let mut det = port_regs.ssts.read(PORT_SSTS::DET);
-        if det != 3 && self.comreset_port_async(port_num).await {
-            det = port_regs.ssts.read(PORT_SSTS::DET);
-        }
+        let mut did_comreset = false;
         if det != 3 {
-            log::debug!(
-                "AHCI Port {}: No stable link (DET={}, IPM={})",
-                port_num,
-                det,
-                port_regs.ssts.read(PORT_SSTS::IPM)
-            );
+            did_comreset = true;
+            if self.comreset_port_async(port_num).await {
+                det = port_regs.ssts.read(PORT_SSTS::DET);
+            }
         }
+        let ipm = port_regs.ssts.read(PORT_SSTS::IPM);
+        log::debug!(
+            "AHCI Port {}: link {} in {}ms (DET={}, IPM={}, comreset={})",
+            port_num,
+            if det == 3 { "up" } else { "down" },
+            Self::elapsed_ms(t0),
+            det,
+            ipm,
+            did_comreset
+        );
         det == 3
     }
 
@@ -563,28 +581,54 @@ impl AhciController {
             .filter(|port_num| self.ports_implemented & (1 << port_num) != 0)
             .collect();
 
-        if supports_sss {
+        log::debug!(
+            "AHCI: init {} implemented ports (PI={:#x}, SSS={})",
+            implemented.len(),
+            self.ports_implemented,
+            supports_sss
+        );
+
+        let probed: Vec<(u8, Option<AhciPort>)> = if supports_sss {
             // Staggered spin-up limits inrush current: spin up and bring up
             // one drive at a time.
+            let mut results = Vec::with_capacity(implemented.len());
             for port_num in implemented {
-                if self.establish_link(port_num, true).await {
-                    self.probe_port(port_num).await;
-                }
+                let port = if self.establish_link(port_num, true).await {
+                    self.probe_port(port_num).await
+                } else {
+                    None
+                };
+                results.push((port_num, port));
             }
+            results
         } else {
-            // Link bring-up dominates probe time (an empty port costs a
-            // COMRESET plus debounce), so do it for all ports at once.
-            let links = exec::join_all(
+            // Bring up links and wait for drive readiness across all ports
+            // concurrently so slow drives and empty ports overlap.
+            let this: &Self = self;
+            let ports = exec::join_all(
                 implemented
                     .iter()
                     .map(|&port_num| {
-                        Box::pin(self.establish_link(port_num, false)) as exec::BoxFuture<'_, bool>
+                        Box::pin(async move {
+                            if this.establish_link(port_num, false).await {
+                                this.probe_port(port_num).await
+                            } else {
+                                None
+                            }
+                        }) as exec::BoxFuture<'_, Option<AhciPort>>
                     })
                     .collect(),
             )
             .await;
-            for (port_num, _) in implemented.into_iter().zip(links).filter(|(_, up)| *up) {
-                self.probe_port(port_num).await;
+            implemented.into_iter().zip(ports).collect()
+        };
+
+        for (port_num, port) in probed {
+            if let Some(port) = port
+                && let Err(port) = self.ports.push(port)
+            {
+                log::warn!("AHCI: Failed to add port {} - port list full", port_num);
+                self.discard_port_logged(port);
             }
         }
 
@@ -592,8 +636,8 @@ impl AhciController {
         Ok(())
     }
 
-    /// Initialize a port with an established link and keep it if usable.
-    async fn probe_port(&mut self, port_num: u8) {
+    /// Initialize a port with an established link and return it if usable.
+    async fn probe_port(&self, port_num: u8) -> Option<AhciPort> {
         log::debug!("AHCI: Probing port {}...", port_num);
 
         // Clear error and interrupt status before init
@@ -610,10 +654,7 @@ impl AhciController {
                         port_num,
                         port.sector_count
                     );
-                    if let Err(port) = self.ports.push(port) {
-                        log::warn!("AHCI: Failed to add port {} - port list full", port_num);
-                        self.discard_port_logged(port);
-                    }
+                    Some(port)
                 } else if port.device_type == DeviceType::Satapi {
                     if port.sector_count == 0 {
                         log::info!(
@@ -621,6 +662,7 @@ impl AhciController {
                             port_num
                         );
                         self.discard_port_logged(port);
+                        None
                     } else {
                         log::info!(
                             "AHCI Port {}: SATAPI device, {} sectors (sector_size={})",
@@ -628,10 +670,7 @@ impl AhciController {
                             port.sector_count,
                             port.sector_size
                         );
-                        if let Err(port) = self.ports.push(port) {
-                            log::warn!("AHCI: Failed to add port {} - port list full", port_num);
-                            self.discard_port_logged(port);
-                        }
+                        Some(port)
                     }
                 } else {
                     log::info!(
@@ -640,16 +679,18 @@ impl AhciController {
                         port.device_type
                     );
                     self.discard_port_logged(port);
+                    None
                 }
             }
             Err(e) => {
                 log::error!("Failed to initialize port {}: {:?}", port_num, e);
+                None
             }
         }
     }
 
     /// Initialize a single port
-    async fn init_port(&mut self, port_num: u8) -> Result<AhciPort, AhciError> {
+    async fn init_port(&self, port_num: u8) -> Result<AhciPort, AhciError> {
         // Stop command processing
         self.stop_port(port_num)?;
 
@@ -702,9 +743,11 @@ impl AhciController {
             hot_plug: self.port_regs(port_num).cmd.is_set(PORT_CMD::HPCP),
         };
 
-        // Start command processing. Once the DMA addresses have been programmed,
-        // every failure must quiesce the port or retain its backing allocations.
-        if let Err(error) = self.start_port(port_num) {
+        // AHCI 1.3.1 §10.3.1: enable FIS receive before waiting for the
+        // initial D2H Register FIS / BSY=0, and only set PxCMD.ST once
+        // BSY and DRQ are both clear.
+        let t_ready = crate::time::read_counter();
+        if let Err(error) = self.enable_fis_receive(port_num) {
             self.discard_port_logged(port);
             return Err(error);
         }
@@ -727,10 +770,11 @@ impl AhciController {
                 self.discard_port_logged(port);
                 return Err(AhciError::PortNotReady);
             }
-            if let Err(error) = self.start_port(port_num) {
+            if let Err(error) = self.enable_fis_receive(port_num) {
                 self.discard_port_logged(port);
                 return Err(error);
             }
+            self.port_regs(port_num).cmd.modify(PORT_CMD::ICC::Active);
             if !exec::wait_for(5000, || {
                 let regs = self.port_regs(port_num);
                 !regs.tfd.is_set(PORT_TFD::STS_BSY) && !regs.tfd.is_set(PORT_TFD::STS_DRQ)
@@ -740,6 +784,12 @@ impl AhciController {
                 self.discard_port_logged(port);
                 return Err(AhciError::PortNotReady);
             }
+        }
+        let ready_ms = Self::elapsed_ms(t_ready);
+
+        if let Err(error) = self.start_command_engine(port_num) {
+            self.discard_port_logged(port);
+            return Err(error);
         }
 
         // Read the signature
@@ -759,6 +809,7 @@ impl AhciController {
         port.device_type = device_type;
 
         // Identify the device
+        let t_id = crate::time::read_counter();
         if device_type == DeviceType::Sata {
             if let Err(error) = self.identify_device(&mut port) {
                 self.discard_port_logged(port);
@@ -773,12 +824,19 @@ impl AhciController {
             self.discard_port_logged(port);
             return Err(AhciError::NoDevice);
         }
+        let id_ms = Self::elapsed_ms(t_id);
+        log::debug!(
+            "AHCI Port {}: ready={}ms identify={}ms",
+            port_num,
+            ready_ms,
+            id_ms
+        );
 
         Ok(port)
     }
 
     /// Stop command processing on a port
-    fn discard_port(&mut self, port: AhciPort) -> Result<(), AhciError> {
+    fn discard_port(&self, port: AhciPort) -> Result<(), AhciError> {
         match self.stop_port(port.port_num) {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -790,7 +848,7 @@ impl AhciController {
         }
     }
 
-    fn discard_port_logged(&mut self, port: AhciPort) {
+    fn discard_port_logged(&self, port: AhciPort) {
         let port_num = port.port_num;
         if let Err(error) = self.discard_port(port) {
             log::error!(
@@ -815,7 +873,7 @@ impl AhciController {
         }
     }
 
-    fn stop_port(&mut self, port_num: u8) -> Result<(), AhciError> {
+    fn stop_port(&self, port_num: u8) -> Result<(), AhciError> {
         let port_regs = self.port_regs(port_num);
 
         // Clear ST (Start) bit
@@ -838,21 +896,23 @@ impl AhciController {
         Ok(())
     }
 
-    /// Start command processing on a port
-    fn start_port(&mut self, port_num: u8) -> Result<(), AhciError> {
+    /// Enable FIS receive on a stopped port before waiting for readiness.
+    fn enable_fis_receive(&self, port_num: u8) -> Result<(), AhciError> {
         let port_regs = self.port_regs(port_num);
-
-        // Wait for CR to clear before starting new commands
         if !wait_for(500, || !port_regs.cmd.is_set(PORT_CMD::CR)) {
             return Err(AhciError::RecoveryFailed);
         }
-
-        // Enable FIS receive
         port_regs.cmd.modify(PORT_CMD::FRE::SET);
+        Ok(())
+    }
 
-        // Enable command processing
+    /// Enable the command engine on an idle (`!BSY && !DRQ`) port.
+    fn start_command_engine(&self, port_num: u8) -> Result<(), AhciError> {
+        let port_regs = self.port_regs(port_num);
+        if !wait_for(500, || !port_regs.cmd.is_set(PORT_CMD::CR)) {
+            return Err(AhciError::RecoveryFailed);
+        }
         port_regs.cmd.modify(PORT_CMD::ST::SET);
-
         Ok(())
     }
 
@@ -870,12 +930,12 @@ impl AhciController {
     ///
     /// On error or timeout, performs port recovery per AHCI spec section 6.2.2:
     /// stops the command engine, clears error bits, and restarts.
-    fn issue_command(&mut self, port: &AhciPort, slot: u8) -> Result<(), AhciError> {
+    fn issue_command(&self, port: &AhciPort, slot: u8) -> Result<(), AhciError> {
         self.issue_command_on_port(port.port_num, slot)
     }
 
     /// Identify a SATA device
-    fn identify_device(&mut self, port: &mut AhciPort) -> Result<(), AhciError> {
+    fn identify_device(&self, port: &mut AhciPort) -> Result<(), AhciError> {
         let slot = self
             .find_free_slot(port.port_num)
             .ok_or(AhciError::PortNotReady)?;
@@ -943,7 +1003,7 @@ impl AhciController {
     }
 
     /// Identify a SATAPI device (CD/DVD)
-    fn identify_device_atapi(&mut self, port: &mut AhciPort) -> Result<(), AhciError> {
+    fn identify_device_atapi(&self, port: &mut AhciPort) -> Result<(), AhciError> {
         let slot = self
             .find_free_slot(port.port_num)
             .ok_or(AhciError::PortNotReady)?;
@@ -1002,7 +1062,7 @@ impl AhciController {
     }
 
     /// Read capacity from ATAPI device using SCSI READ CAPACITY(10)
-    fn read_capacity_atapi(&mut self, port: &mut AhciPort) -> Result<(), AhciError> {
+    fn read_capacity_atapi(&self, port: &mut AhciPort) -> Result<(), AhciError> {
         let slot = self
             .find_free_slot(port.port_num)
             .ok_or(AhciError::PortNotReady)?;
@@ -1319,12 +1379,12 @@ impl AhciController {
     /// 1. Stop the command engine (clear PxCMD.ST)
     /// 2. Clear error bits (PxSERR, PxIS)
     /// 3. Restart the command engine (set PxCMD.ST)
-    fn issue_command_on_port(&mut self, port_num: u8, slot: u8) -> Result<(), AhciError> {
+    fn issue_command_on_port(&self, port_num: u8, slot: u8) -> Result<(), AhciError> {
         self.issue_command_on_port_with_timeout(port_num, slot, 30000)
     }
 
     fn issue_command_on_port_with_timeout(
-        &mut self,
+        &self,
         port_num: u8,
         slot: u8,
         timeout_ms: u64,
@@ -1448,7 +1508,7 @@ impl AhciController {
         self.debounce_link(port_num).await
     }
 
-    fn recover_port(&mut self, port_num: u8) -> Result<(), AhciError> {
+    fn recover_port(&self, port_num: u8) -> Result<(), AhciError> {
         let regs = self.port_regs(port_num);
         regs.cmd.modify(PORT_CMD::ST::CLEAR);
         let stopped = wait_for(500, || !regs.cmd.is_set(PORT_CMD::CR));
