@@ -27,17 +27,26 @@ function reset() {
 }
 
 function paint() {
-  // A fresh view every frame: Wasm memory moves when it grows.
-  const source = new Uint32Array(wasm.memory.buffer, host.pixels_ptr(), host.pixels_len());
-  const target = image.data;
-  for (let i = 0, offset = 0; i < source.length; i++, offset += 4) {
-    const pixel = source[i]; // 0x00RRGGBB
-    target[offset] = pixel >>> 16;
-    target[offset + 1] = (pixel >>> 8) & 255;
-    target[offset + 2] = pixel & 255;
-    target[offset + 3] = 255;
+  const dirty = host.take_dirty_rect();
+  if (dirty.length === 4) {
+    const [dx, dy, dw, dh] = dirty;
+    // A fresh view every frame: Wasm memory moves when it grows.
+    const source = new Uint32Array(wasm.memory.buffer, host.pixels_ptr(), host.pixels_len());
+    const target = image.data;
+    const width = canvas.width;
+    for (let y = dy; y < dy + dh; y++) {
+      let row = y * width + dx;
+      let offset = row * 4;
+      for (let x = 0; x < dw; x++, row++, offset += 4) {
+        const pixel = source[row]; // 0x00RRGGBB
+        target[offset] = pixel >>> 16;
+        target[offset + 1] = (pixel >>> 8) & 255;
+        target[offset + 2] = pixel & 255;
+        target[offset + 3] = 255;
+      }
+    }
+    context.putImageData(image, 0, 0, dx, dy, dw, dh);
   }
-  context.putImageData(image, 0, 0);
 
   // The clock and frame counter change every frame; the rest rarely does.
   const { frames, nowMs, ...state } = JSON.parse(host.state_json());

@@ -8,7 +8,11 @@ pub async fn show(fb: &Surface) -> ScreenNav {
         Some(FirmwarePage::Cfr(model)) => {
             super::cfr_settings::show_graphical_firmware_settings(model.as_ref(), fb).await
         }
-        Some(FirmwarePage::Platform(show)) => show(),
+        Some(FirmwarePage::Platform(show)) => {
+            let nav = show();
+            fb.invalidate_damage();
+            nav
+        }
         None => {
             super::empty_screen(
                 fb,

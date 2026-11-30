@@ -13,6 +13,24 @@ use log::Level;
 static LOGGER_FRAMEBUFFER: LocalCell<Option<FramebufferConfig>> = LocalCell::new(None);
 /// Logger cursor position (row, col).
 static LOGGER_CURSOR: LocalCell<(u32, u32)> = LocalCell::new((0, 0));
+/// Nesting depth of active graphical UI surfaces suspending framebuffer logs.
+static SUSPEND_DEPTH: LocalCell<u32> = LocalCell::new(0);
+
+/// Guard that suppresses framebuffer logging while a graphical UI owns the
+/// display, restoring logging when dropped.
+pub struct SuspendGuard(());
+
+impl Drop for SuspendGuard {
+    fn drop(&mut self) {
+        SUSPEND_DEPTH.set(SUSPEND_DEPTH.get().saturating_sub(1));
+    }
+}
+
+/// Suspend framebuffer logging until the returned guard is dropped.
+pub fn suspend() -> SuspendGuard {
+    SUSPEND_DEPTH.set(SUSPEND_DEPTH.get().saturating_add(1));
+    SuspendGuard(())
+}
 
 /// Set the framebuffer for logging output
 ///
@@ -28,6 +46,9 @@ pub fn set_framebuffer(fb: FramebufferConfig) {
 
 /// Log a message to the framebuffer
 pub fn log_to_framebuffer(level: Level, ts: u64, args: &core::fmt::Arguments) {
+    if SUSPEND_DEPTH.get() > 0 {
+        return;
+    }
     let Some(fb_info) = LOGGER_FRAMEBUFFER.get() else {
         return;
     };

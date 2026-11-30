@@ -12,12 +12,14 @@ extern crate std;
 mod boot;
 #[cfg(feature = "cfr")]
 pub mod cfr;
+mod damage;
 mod framebuffer;
 mod input;
 pub mod log_level;
 #[cfg(feature = "cfr")]
 pub mod settings;
 pub use boot::*;
+pub use damage::{DamageRect, DamageTracker};
 pub use framebuffer::FramebufferConfig;
 pub use input::KeyPress;
 

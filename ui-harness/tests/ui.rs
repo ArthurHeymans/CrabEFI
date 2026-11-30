@@ -281,3 +281,34 @@ fn every_listed_scenario_starts() {
         Playground::new(800, 600, &name).unwrap();
     }
 }
+
+#[test]
+fn firmware_selection_flushes_only_changed_tiles() {
+    let mut host = Playground::new(1024, 768, "cfr").unwrap();
+    // Initial frame flushes the entire screen.
+    assert_eq!(host.take_dirty_rect(), vec![0, 0, 1024, 768]);
+    // Idle frame produces no damage.
+    host.advance(16);
+    assert!(host.take_dirty_rect().is_empty());
+    // Open the Processor section (which has multiple options).
+    for k in ["BackTab", "ArrowDown", "Enter"] {
+        host.key(k).unwrap();
+        host.advance(16);
+    }
+    assert!(!host.take_dirty_rect().is_empty());
+    // Moving selection updates only the changed rows and help pane, leaving
+    // the header, sections column, and footer untouched.
+    host.key("ArrowDown").unwrap();
+    host.advance(16);
+    let dirty = host.take_dirty_rect();
+    assert_eq!(dirty.len(), 4);
+    assert!(
+        dirty[0] > 0,
+        "sections pane should not be damaged: {dirty:?}"
+    );
+    assert!(dirty[1] > 0, "header should not be damaged: {dirty:?}");
+    assert!(
+        dirty[2] * dirty[3] < 1024 * 768,
+        "selection move should not flush the entire screen: {dirty:?}"
+    );
+}

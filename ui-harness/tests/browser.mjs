@@ -48,6 +48,17 @@ try {
   await canvas.focus();
   await page.keyboard.press('ArrowDown');
   await until(() => JSON.parse(document.querySelector('#state').textContent).selected === 1);
+  // Partial damage update matches a freshly stepped Rust render pixel-for-pixel.
+  assert.equal(await page.evaluate(async () => {
+    const { Playground } = await import('./pkg/crabefi_ui_harness.js');
+    const expected = new Playground(1024, 768, 'normal');
+    expected.key('ArrowDown');
+    expected.advance(0);
+    const bytes = expected.rgba();
+    expected.free();
+    const shown = document.querySelector('canvas').getContext('2d').getImageData(0, 0, 1024, 768).data;
+    return bytes.length === shown.length && bytes.every((byte, index) => byte === shown[index]);
+  }), true);
   await page.keyboard.press('Shift+Tab');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'screen');
   await page.keyboard.press('F6');
@@ -56,6 +67,18 @@ try {
   // Pointer coordinates follow a framebuffer that CSS has scaled down.
   await page.setViewportSize({ width: 520, height: 900 });
   await page.locator('#resolution').selectOption('800x600');
+  await until(() => {
+    const s = JSON.parse(document.querySelector('#state').textContent);
+    return s.width === 800 && s.height === 600;
+  });
+  assert.equal(await page.evaluate(async () => {
+    const { Playground } = await import('./pkg/crabefi_ui_harness.js');
+    const expected = new Playground(800, 600, 'normal');
+    const bytes = expected.rgba();
+    expected.free();
+    const shown = document.querySelector('canvas').getContext('2d').getImageData(0, 0, 800, 600).data;
+    return bytes.length === shown.length && bytes.every((byte, index) => byte === shown[index]);
+  }), true);
   const [x, y, width, height] = (await state()).navigation.find((tab) => tab.label === 'Security').rect;
   const box = await canvas.boundingBox();
   assert(box.width < 800);
