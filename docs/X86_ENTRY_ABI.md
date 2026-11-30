@@ -81,8 +81,8 @@ not enough to select the right entry contract. u-root still owns ELF loading,
 firmware handoff, filesystem cleanup and kexec execution, without a Multiboot
 adapter, external Rust launcher or kexec-tools dependency.
 
-CI builds and checks both variants with `ci/check-x86-entry.sh`, uploads them
-as separate artifacts, and keeps the normal QEMU tests on the default build.
+CI builds both variants, checks each with `./crabefi check-x86-entry <coreboot|entry64> <elf>`,
+uploads them as separate artifacts, and keeps the normal QEMU tests on the default build.
 
 ## End-to-end validation
 

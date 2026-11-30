@@ -163,7 +163,7 @@ jobs:
           cargo test --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-bundle/Cargo.toml"
           cargo test --manifest-path "$GITHUB_WORKSPACE/xtask/Cargo.toml"
       - name: Check additive capability boundaries
-        run: ci/check-capabilities.sh
+        run: ./crabefi check-capabilities
   # ── x86_64 ────────────────────────────────────────────────────────────
   clippy:
     name: Clippy (x86_64)
@@ -208,8 +208,9 @@ jobs:
       - name: Build and check both x86 entry variants
         run: |
           ./crabefi build --arch x86-64 --entry64
-          ci/check-x86-entry.sh coreboot target/x86_64-unknown-none/release/crabefi
-          ci/check-x86-entry.sh entry64 target/entry64/x86_64-unknown-none/release/crabefi
+          ./crabefi check-x86-entry coreboot target/x86_64-unknown-none/release/crabefi \
+            --stack-summary "$GITHUB_STEP_SUMMARY"
+          ./crabefi check-x86-entry entry64 target/entry64/x86_64-unknown-none/release/crabefi
       - name: Build Cargo-only library consumer
         run: |
           cargo -Z build-std=core,compiler_builtins,alloc \
@@ -217,11 +218,6 @@ jobs:
             build --release \
             --manifest-path ci/fixtures/library-consumer/Cargo.toml \
             --target x86_64-unknown-none
-      - name: Report reserved stack
-        run: |
-          stack_hex=$(readelf -SW target/x86_64-unknown-none/release/crabefi | awk '$3 == ".stack" { print $7 }')
-          test -n "$stack_hex"
-          printf '## x86_64 memory report\n\n- Reserved stack: %d KiB\n' "$((16#$stack_hex / 1024))" >> "$GITHUB_STEP_SUMMARY"
       - name: Upload CrabEFI ELF
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -354,7 +350,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils openssl
       - name: Check the mandatory payload MM ELF audit
-        run: bash ci/check-payload-mm-audit.sh
+        run: cargo test --locked --manifest-path xtask/Cargo.toml --test payload_mm_audit -- --ignored
       - name: Clippy on the payload MM build
         run: |
           cd "$GITHUB_WORKSPACE/crabefi-runtime-image"

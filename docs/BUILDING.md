@@ -186,7 +186,12 @@ execution that falls through past `.text`, and load-time fixups that modify
 the audited instructions. Unlike the UEFI runtime image, the MM image must
 not link a panic handler or sink; nothing may reach them. The audit covers
 the linked MM image, not its stack budget, indirect calls, or coreboot's own
-SMM code.
+SMM code. To exercise the audit with ELF fixtures outside QEMU (on an x86-64
+host with GNU binutils and `x86_64-unknown-none` installed), run:
+
+```bash
+cargo test --locked --manifest-path xtask/Cargo.toml --test payload_mm_audit -- --ignored
+```
 
 ### Build Configuration
 
