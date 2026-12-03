@@ -6,9 +6,9 @@
 pub mod logic;
 
 use crate::barrier;
+use crate::dma::{DmaBuffer, DmaDirection, DmaDomain, DmaMask};
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::{self, BarType, PciAddress, PciBar, PciDevice};
-use crate::dma::{DmaBuffer, DmaDirection, DmaDomain, DmaMask};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
 use core::ptr;

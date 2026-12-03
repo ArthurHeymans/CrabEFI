@@ -29,12 +29,12 @@ rustc --edition=2024 --test \
 "$TMPDIR/pool_free_list_tests"
 
 for test_source in \
-    "$ROOT/crabefi-core/src/drivers/nvme/logic.rs" \
-    "$ROOT/crabefi-core/src/drivers/ahci/logic.rs" \
-    "$ROOT/crabefi-core/src/drivers/sdhci/logic.rs" \
-    "$ROOT/crabefi-core/src/drivers/pci/access_rules.rs" \
-    "$ROOT/crabefi-core/src/drivers/pci/capability.rs" \
-    "$ROOT/crabefi-core/src/drivers/pci/command.rs"
+    "$ROOT/crabefi-drivers/src/drivers/nvme/logic.rs" \
+    "$ROOT/crabefi-drivers/src/drivers/ahci/logic.rs" \
+    "$ROOT/crabefi-drivers/src/drivers/sdhci/logic.rs" \
+    "$ROOT/crabefi-drivers/src/drivers/pci/access_rules.rs" \
+    "$ROOT/crabefi-drivers/src/drivers/pci/capability.rs" \
+    "$ROOT/crabefi-drivers/src/drivers/pci/command.rs"
 do
     test_name="$(basename "${test_source%.rs}")_tests"
     rustc --edition=2024 --test "$test_source" -o "$TMPDIR/$test_name"

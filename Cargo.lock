@@ -103,6 +103,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabefi-boot"
+version = "0.1.0"
+dependencies = [
+ "crabefi-bounds",
+ "crabefi-drivers",
+ "crabefi-memmap",
+ "crabefi-ui",
+ "ext4-view",
+ "heapless",
+ "log",
+ "spin",
+ "zerocopy",
+]
+
+[[package]]
 name = "crabefi-bounds"
 version = "0.1.0"
 
@@ -111,6 +126,7 @@ name = "crabefi-core"
 version = "0.1.0"
 dependencies = [
  "bitflags",
+ "crabefi-boot",
  "crabefi-bounds",
  "crabefi-drivers",
  "crabefi-efi-types",
@@ -121,7 +137,6 @@ dependencies = [
  "crabefi-ui",
  "embassy-futures",
  "embedded-hal",
- "ext4-view",
  "fdt",
  "heapless",
  "hidreport",

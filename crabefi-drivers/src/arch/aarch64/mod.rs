@@ -34,3 +34,17 @@ pub fn halt() {
         core::arch::asm!("wfe", options(nomem, nostack, preserves_flags));
     }
 }
+
+#[inline]
+pub fn dsb_sy() {
+    unsafe {
+        core::arch::asm!("dsb sy", options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[inline]
+pub fn isb() {
+    unsafe {
+        core::arch::asm!("isb", options(nomem, nostack, preserves_flags));
+    }
+}

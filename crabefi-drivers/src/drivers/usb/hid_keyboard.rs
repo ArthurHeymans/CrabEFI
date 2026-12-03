@@ -123,7 +123,7 @@ pub struct UsbHidKeyboard {
 #[derive(Default)]
 pub struct BootKeys {
     /// Previous report (for detecting changes)
-    pub(crate) prev_report: KeyboardReport,
+    pub prev_report: KeyboardReport,
     /// Caps Lock state
     caps_lock: bool,
     /// Num Lock state

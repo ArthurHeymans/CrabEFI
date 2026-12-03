@@ -37,9 +37,55 @@ pub mod params;
 pub use bzimage::{BOOT_PARAMS_ADDR, BzImage, BzImageError, CMDLINE_ADDR};
 pub use params::{BootParams, E820Entry, E820MapError};
 
-use crate::drivers::block::BlockDevice;
-use crate::efi::allocator::{self, AllocateType, MemoryType, PAGE_SIZE, Placement};
-use r_efi::efi::Status;
+use core::ops::RangeInclusive;
+
+use crabefi_drivers::dma::PAGE_SIZE;
+use crabefi_drivers::drivers::block::BlockDevice;
+use spin::Mutex;
+
+/// Which end of a candidate range to allocate Linux boot pages from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    Lowest,
+    Highest,
+}
+
+/// Firmware memory & E820 backend for direct Linux `bzImage` loading.
+///
+/// - **CrabEFI** implements this over `efi::allocator`.
+/// - **crabios** implements this over its E820 table and reserved memory.
+pub trait LinuxMemoryBackend: Sync {
+    /// Populate the E820 memory map inside `params` and return the entry count.
+    fn populate_e820(&self, params: &mut BootParams) -> Result<usize, E820MapError>;
+
+    /// Claim `pages` contiguous 4 KiB pages starting at exact physical `address`.
+    fn claim_address(&self, address: u64, pages: u64) -> bool;
+
+    /// Allocate `pages` contiguous 4 KiB pages inside `range` aligned to `alignment`.
+    fn allocate_in_range(
+        &self,
+        pages: u64,
+        range: RangeInclusive<u64>,
+        alignment: u64,
+        placement: Placement,
+    ) -> Option<u64>;
+
+    /// Release `pages` pages previously claimed or allocated.
+    fn free_pages(&self, address: u64, pages: u64) -> bool;
+}
+
+static MEMORY_BACKEND: Mutex<Option<&'static dyn LinuxMemoryBackend>> = Mutex::new(None);
+
+/// Register the global [`LinuxMemoryBackend`] used by [`load_linux_from_disk`]
+/// and [`load_linux_from_fs`].
+pub fn set_memory_backend(backend: &'static dyn LinuxMemoryBackend) {
+    *MEMORY_BACKEND.lock() = Some(backend);
+}
+
+pub(crate) fn populate_e820(params: &mut BootParams) -> Result<usize, E820MapError> {
+    let backend = (*MEMORY_BACKEND.lock()).ok_or(E820MapError::TooManyEntries)?;
+    backend.populate_e820(params)
+}
 
 /// Maximum kernel size we support (64 MB)
 const MAX_KERNEL_SIZE: usize = 64 * 1024 * 1024;
@@ -129,16 +175,13 @@ struct BootPages {
 }
 
 impl BootPages {
-    fn claim(mut base: u64, size: u64) -> Result<Self, LinuxBootError> {
+    fn claim(base: u64, size: u64) -> Result<Self, LinuxBootError> {
         let count = size.div_ceil(PAGE_SIZE);
-        let status = allocator::allocate_pages(
-            AllocateType::AllocateAddress,
-            MemoryType::BootServicesData,
-            count,
-            &mut base,
-        );
-        if status != Status::SUCCESS {
-            log::error!("Cannot claim Linux boot pages at {base:#x} ({count} pages): {status:?}");
+        let ok = (*MEMORY_BACKEND.lock())
+            .map(|b| b.claim_address(base, count))
+            .unwrap_or(false);
+        if !ok {
+            log::error!("Cannot claim Linux boot pages at {base:#x} ({count} pages)");
             return Err(LinuxBootError::MemoryError);
         }
         Ok(Self { base, count })
@@ -151,15 +194,11 @@ impl BootPages {
         range: core::ops::RangeInclusive<u64>,
         alignment: u64,
         placement: Placement,
-    ) -> Result<Self, Status> {
+    ) -> Result<Self, LinuxBootError> {
         let count = size.div_ceil(PAGE_SIZE);
-        let base = allocator::allocate_pages_in_range(
-            MemoryType::BootServicesData,
-            count,
-            range,
-            alignment,
-            placement,
-        )?;
+        let base = (*MEMORY_BACKEND.lock())
+            .and_then(|b| b.allocate_in_range(count, range, alignment, placement))
+            .ok_or(LinuxBootError::NoKernelMemory)?;
         Ok(Self { base, count })
     }
 
@@ -175,12 +214,11 @@ impl BootPages {
 
 impl Drop for BootPages {
     fn drop(&mut self) {
-        let status = allocator::free_pages(self.base, self.count);
-        if status != Status::SUCCESS {
-            log::warn!(
-                "Could not release Linux boot pages at {:#x}: {status:?}",
-                self.base
-            );
+        let freed = (*MEMORY_BACKEND.lock())
+            .map(|b| b.free_pages(self.base, self.count))
+            .unwrap_or(false);
+        if !freed {
+            log::warn!("Could not release Linux boot pages at {:#x}", self.base);
         }
     }
 }
@@ -214,41 +252,35 @@ pub struct LoadedLinux {
     _pages: LinuxPages,
 }
 
-impl LoadedLinux {
-    /// Signal ReadyToBoot and measure the kernel, initrd and command line.
-    ///
-    /// Call this after the filesystem borrow ends: ReadyToBoot runs image
-    /// callbacks and measurement reads variables through the runtime image,
-    /// and no firmware borrow may be live across either.
-    pub fn measure_start(&self, cmdline: &str) {
-        crate::efi::boot_services::measure_efi_application_start(true);
-        #[cfg(feature = "tpm")]
-        {
-            use crate::efi::tcg::{measured_boot::measure_event_all, types::EV_IPL};
+type MeasureStartHook = fn(&LoadedLinux, &str);
+static MEASURE_START_HOOK: Mutex<Option<MeasureStartHook>> = Mutex::new(None);
 
-            // SAFETY: the loader filled these ranges, and the boot pages it
-            // retains keep them reserved until handoff.
-            let kernel = unsafe {
-                core::slice::from_raw_parts(self.kernel_addr as *const u8, self.kernel_size)
-            };
-            measure_event_all(4, EV_IPL, kernel, b"linux kernel", "linux kernel");
-            if let Some(addr) = self.initrd_addr {
-                // SAFETY: as above.
-                let initrd = unsafe {
-                    core::slice::from_raw_parts(addr as *const u8, self.initrd_size as usize)
-                };
-                measure_event_all(4, EV_IPL, initrd, b"linux initrd", "linux initrd");
-            }
-            measure_event_all(
-                4,
-                EV_IPL,
-                cmdline.as_bytes(),
-                b"linux command line",
-                "linux command line",
-            );
+/// Register an optional hook invoked by [`LoadedLinux::measure_start`]
+/// (used by CrabEFI for ReadyToBoot / TPM PCR measurements).
+pub fn set_measure_start_hook(hook: MeasureStartHook) {
+    *MEASURE_START_HOOK.lock() = Some(hook);
+}
+
+impl LoadedLinux {
+    /// Borrow the loaded protected-mode kernel bytes (valid until drop/handoff).
+    pub fn kernel_bytes(&self) -> &[u8] {
+        // SAFETY: the loader filled this range and `_pages` retains it.
+        unsafe { core::slice::from_raw_parts(self.kernel_addr as *const u8, self.kernel_size) }
+    }
+
+    /// Borrow the loaded initrd bytes, if any (valid until drop/handoff).
+    pub fn initrd_bytes(&self) -> Option<&[u8]> {
+        self.initrd_addr.map(|addr| {
+            // SAFETY: the loader filled this range and `_pages` retains it.
+            unsafe { core::slice::from_raw_parts(addr as *const u8, self.initrd_size as usize) }
+        })
+    }
+
+    /// Invoke the registered firmware measurement/ReadyToBoot hook, if any.
+    pub fn measure_start(&self, cmdline: &str) {
+        if let Some(hook) = *MEASURE_START_HOOK.lock() {
+            hook(self, cmdline);
         }
-        #[cfg(not(feature = "tpm"))]
-        let _ = cmdline;
     }
 
     /// Boot the loaded Linux kernel using direct boot protocol
@@ -291,8 +323,13 @@ impl LoadedLinux {
         // Direct boot bypasses EFI ExitBootServices, so perform the same DMA
         // shutdown before Linux can reclaim firmware-owned buffers. Without
         // this, active USB/storage controllers can corrupt pages after the jump.
-        crate::drivers::quiesce_dma_for_os_handoff();
-        crate::drivers::keyboard_common::cleanup();
+        crabefi_drivers::drivers::pci::shutdown_drivers();
+        // Stop MMIO-bound USB controllers too (no-op if PCI shutdown already ran).
+        if crabefi_drivers::drivers::usb::controller_count() > 0 {
+            crabefi_drivers::drivers::usb::shutdown();
+        }
+        crabefi_drivers::drivers::pci::disable_all_bus_mastering_for_handoff();
+        crabefi_drivers::drivers::keyboard_common::cleanup();
 
         // SAFETY: Disabling interrupts and jumping to kernel entry point.
         // The caller guarantees the kernel is properly loaded and boot params are valid.
@@ -396,7 +433,7 @@ pub fn load_linux_from_disk(
     initrd_paths: &[&str],
     cmdline: &str,
     acpi_rsdp: Option<u64>,
-    framebuffer: Option<&crate::platform::FramebufferConfig>,
+    framebuffer: Option<&crabefi_ui::FramebufferConfig>,
     use_efi_handover: bool,
 ) -> Result<LoadedLinux, LinuxBootError> {
     let mut fs = crate::fs::fat::FatFilesystem::new(disk, partition_start).map_err(|e| {
@@ -415,13 +452,13 @@ pub fn load_linux_from_disk(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn load_linux_from_fs<const NATIVE: bool>(
+pub fn load_linux_from_fs<const NATIVE: bool>(
     fs: &mut dyn crate::fs::boot::BootFilesystem,
     kernel_path: &str,
     initrd_paths: &[&str],
     cmdline: &str,
     acpi_rsdp: Option<u64>,
-    framebuffer: Option<&crate::platform::FramebufferConfig>,
+    framebuffer: Option<&crabefi_ui::FramebufferConfig>,
     use_efi_handover: bool,
 ) -> Result<LoadedLinux, LinuxBootError> {
     log::info!("Loading Linux kernel: {}", kernel_path);
@@ -533,7 +570,7 @@ pub(crate) fn load_linux_from_fs<const NATIVE: bool>(
 
     // The kernel text was just written by DMA/copy; make it visible to
     // instruction fetch before any jump to the entry point.
-    crate::arch::sync_instruction_cache(kernel_addr, pm_kernel_size);
+    crabefi_drivers::arch::sync_instruction_cache(kernel_addr, pm_kernel_size);
 
     log::info!("Kernel loaded directly to {kernel_addr:#x} ({bytes_read} bytes)");
 
@@ -663,68 +700,4 @@ pub(crate) fn load_linux_from_fs<const NATIVE: bool>(
             _initrd: initrd_pages,
         },
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn boot_pages_exclude_other_allocations_and_release_on_error() {
-        allocator::with_host_pages(|| {
-            let (base, size) = allocator::with_descriptors(|map| {
-                let free = map
-                    .iter()
-                    .find(|e| {
-                        e.memory_type == MemoryType::ConventionalMemory as u32
-                            && e.number_of_pages >= 2
-                    })
-                    .unwrap();
-                (free.physical_start, free.number_of_pages * PAGE_SIZE)
-            });
-            let last_page = base + size - PAGE_SIZE;
-            let attempt = || -> Result<(), LinuxBootError> {
-                let _initrd = BootPages::claim(last_page, PAGE_SIZE)?;
-                let dma = allocator::allocate_pages_in_range(
-                    MemoryType::BootServicesData,
-                    1,
-                    base..=base + size - 1,
-                    PAGE_SIZE,
-                    Placement::Highest,
-                );
-                assert_eq!(dma, Ok(last_page - PAGE_SIZE));
-                assert_eq!(
-                    allocator::free_pages(last_page - PAGE_SIZE, 1),
-                    Status::SUCCESS
-                );
-                Err(LinuxBootError::FileRead)
-            };
-            assert!(matches!(attempt(), Err(LinuxBootError::FileRead)));
-            assert_eq!(
-                allocator::get_memory_type_at(last_page),
-                Some(MemoryType::ConventionalMemory)
-            );
-        });
-    }
-
-    #[test]
-    fn initrd_search_skips_aligned_kernel_workspace() {
-        allocator::with_host_pages(|| {
-            let kernel =
-                BootPages::allocate(PAGE_SIZE, 0..=u64::MAX, INITRD_ALIGN, Placement::Lowest)
-                    .unwrap();
-            assert_eq!(kernel.base % INITRD_ALIGN, 0);
-            let only_kernel = kernel.base..=kernel.base + INITRD_ALIGN - 1;
-            assert_eq!(
-                BootPages::allocate(PAGE_SIZE, only_kernel, INITRD_ALIGN, Placement::Highest).err(),
-                Some(Status::OUT_OF_RESOURCES)
-            );
-            let base = kernel.base;
-            drop(kernel);
-            assert_eq!(
-                allocator::get_memory_type_at(base),
-                Some(MemoryType::ConventionalMemory)
-            );
-        });
-    }
 }

@@ -96,6 +96,16 @@ impl<T> ControllerRegistry<T> {
         self.controllers.lock().len()
     }
 
+    /// Drop all registered controllers and release their backing pages.
+    pub fn drain_and_free(&mut self) {
+        let pages = core::mem::size_of::<T>().div_ceil(4096).max(1) as u64;
+        for ControllerPtr(ptr) in self.controllers.get_mut().drain(..) {
+            // SAFETY: each entry uniquely owns an initialized `T` on `pages` pages.
+            unsafe { ptr.as_ptr().drop_in_place() };
+            crate::dma::free_pages_raw(ptr.as_ptr() as u64, pages);
+        }
+    }
+
     /// Log the controller count during shutdown / handoff.
     pub fn shutdown_log(&self) {
         let controllers = self.controllers.lock();

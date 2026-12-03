@@ -7,8 +7,8 @@
 
 use core::mem;
 
-use crate::efi::allocator::{MemoryDescriptor, MemoryType as EfiMemoryType};
-use crate::platform::{MemoryRegion, MemoryType};
+use crabefi_memmap::{MemoryDescriptor, MemoryType as EfiMemoryType};
+use crabefi_memmap::{MemoryRegion, RegionType as MemoryType};
 
 /// E820 memory map entry (20 bytes)
 ///
@@ -530,7 +530,7 @@ impl BootParams {
     /// # Arguments
     ///
     /// * `fb` - Framebuffer configuration
-    pub fn set_framebuffer(&mut self, fb: &crate::platform::FramebufferConfig) {
+    pub fn set_framebuffer(&mut self, fb: &crabefi_ui::FramebufferConfig) {
         // Set video type to EFI framebuffer
         self.screen_info.orig_video_isVGA = ScreenInfo::VIDEO_TYPE_EFI;
 
@@ -599,7 +599,7 @@ const _: () = assert!(mem::size_of::<BootParams>() == 4096);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::FramebufferConfig;
+    use crabefi_ui::FramebufferConfig;
 
     fn descriptor(memory_type: EfiMemoryType, addr: u64) -> MemoryDescriptor {
         MemoryDescriptor::new(memory_type as u32, addr, 1, 0)

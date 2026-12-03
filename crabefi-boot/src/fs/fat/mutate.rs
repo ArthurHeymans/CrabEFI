@@ -143,7 +143,9 @@ impl FatFilesystem<'_> {
             .write_with_progress(self.device, offset, input)
             .map_err(|error| FatWriteError {
                 error: match error.error {
-                    crate::drivers::block::BlockError::WriteProtected => FatError::ReadOnly,
+                    crabefi_drivers::drivers::block::BlockError::WriteProtected => {
+                        FatError::ReadOnly
+                    }
                     _ => FatError::WriteError,
                 },
                 written: error.completed,

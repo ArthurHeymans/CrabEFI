@@ -12,7 +12,7 @@
 
 use alloc::vec::Vec;
 
-use crate::drivers::block::{BlockDevice, BlockRange};
+use crabefi_drivers::drivers::block::{BlockDevice, BlockRange};
 use zerocopy::little_endian::U32;
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned};
 

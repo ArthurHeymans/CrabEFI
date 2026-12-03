@@ -32,7 +32,7 @@ mod tests {
     fn sorts_empty_singleton_and_reversed() {
         let mut empty: [u32; 0] = [];
         sort_by_key(&mut empty, |&x| x);
-        assert_eq!(empty, []);
+        assert_eq!(empty, [0u32; 0]);
 
         let mut single = [42u32];
         sort_by_key(&mut single, |&x| x);

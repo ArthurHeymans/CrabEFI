@@ -8,7 +8,7 @@ use hidreport::{Report, ReportDescriptor};
 /// collection metadata into every field. Bound that work *before* parsing,
 /// including output/feature reports that our input drivers do not consume.
 /// Itemization itself is bounded by the descriptor's byte length.
-pub(super) fn parse(bytes: &[u8]) -> Option<ReportDescriptor> {
+pub fn parse(bytes: &[u8]) -> Option<ReportDescriptor> {
     if !(1..=4096).contains(&bytes.len()) {
         return None;
     }

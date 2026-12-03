@@ -416,6 +416,7 @@ impl PciAccess for EcamAccess {
 }
 
 /// Runtime-selected PCI configuration backend.
+#[allow(clippy::large_enum_variant)]
 pub enum AnyPciAccess {
     /// PCI is not described on this platform.
     Unavailable,

@@ -6,8 +6,8 @@ use heapless::String;
 
 use super::boot::{BootFilesystem, Names, ReadError, check_path};
 use super::gpt::Partition;
-use crate::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError, BlockRange};
-use crate::drivers::storage::{self, StorageId};
+use crabefi_drivers::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError, BlockRange};
+use crabefi_drivers::drivers::storage::{self, StorageId};
 
 pub(super) struct ExtFilesystem(Ext4);
 

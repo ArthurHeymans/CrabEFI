@@ -238,7 +238,7 @@ fn enumeration_is_fallible_and_handoff_needs_no_heap() {
             pci::with_devices(|devices| {
                 assert_eq!(devices.len(), 234);
                 let chipset = rflasher_internal::find_intel_chipset_in_iter(
-                    devices.iter().map(rflasher_internal::PciDevice::from),
+                    devices.iter().map(crabefi::drivers::spi::to_rflasher_pci),
                 )
                 .unwrap()
                 .unwrap();

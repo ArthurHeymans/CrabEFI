@@ -9,5 +9,4 @@ cd "$(dirname "$0")/.."
 
 export MIRIFLAGS="${MIRIFLAGS:-} -Zmiri-ignore-leaks"
 cargo miri test --locked -p crabefi-core --lib -- --skip fs::fat
-cargo miri test --locked -p crabefi-core --lib -- --exact \
-    fs::fat::tests::efi::protocol_round_trip_under_miri
+cargo miri test --locked -p crabefi-drivers --lib

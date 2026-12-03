@@ -3,6 +3,7 @@
 
 [workspace]
 members = [
+  "crabefi-boot",
   "crabefi-bounds",
   "crabefi-core",
   "crabefi-coreboot",

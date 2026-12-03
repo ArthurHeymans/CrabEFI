@@ -1,8 +1,7 @@
 //! Controller registry growth beyond the old fixed per-driver capacity.
 
 use super::{ControllerRegistry, RegisterError};
-use crate::efi::allocator::{self, HOST_TEST_PAGES, with_host_pages};
-use r_efi::efi::Status;
+use crate::efi::allocator::{HOST_TEST_PAGES, with_host_pages};
 
 /// Stand-in controller: big enough to span pages like the real ones.
 struct Controller {
@@ -38,15 +37,7 @@ fn registry_keeps_every_controller() {
 
         // The production registry keeps its controllers for the boot lifetime;
         // return this stand-in registry's pages to the shared test allocator.
-        let pages = core::mem::size_of::<Controller>().div_ceil(allocator::PAGE_SIZE_USIZE);
-        for super::ControllerPtr(ptr) in registry.controllers.get_mut().drain(..) {
-            // SAFETY: these pointers still uniquely own the initialized controllers.
-            unsafe { ptr.as_ptr().drop_in_place() };
-            assert_eq!(
-                allocator::free_pages(ptr.as_ptr() as u64, pages as u64),
-                Status::SUCCESS
-            );
-        }
+        registry.drain_and_free();
     });
 }
 

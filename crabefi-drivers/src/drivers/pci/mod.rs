@@ -716,8 +716,10 @@ pub fn print_devices() {
 // Failure details are logged at the error site; callers only branch on success.
 #[allow(clippy::result_unit_err)]
 pub fn set_ecam_regions(regions: &[crate::platform::PciEcamRegion]) -> Result<(), ()> {
-    let mut validated =
-        heapless::Vec::<crate::platform::PciEcamRegion, { crate::platform::MAX_ECAM_REGIONS }>::new();
+    let mut validated = heapless::Vec::<
+        crate::platform::PciEcamRegion,
+        { crate::platform::MAX_ECAM_REGIONS },
+    >::new();
     for &region in regions {
         let overlaps = validated.iter().any(|current| {
             current.segment == region.segment

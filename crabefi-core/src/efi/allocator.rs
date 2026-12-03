@@ -639,6 +639,7 @@ pub(crate) fn with_host_pages<R>(f: impl FnOnce() -> R) -> R {
             size: HOST_BYTES as u64,
             region_type: crate::platform::MemoryType::Ram,
         }]);
+        crate::efi::dma::register_driver_backend();
     });
     f()
 }

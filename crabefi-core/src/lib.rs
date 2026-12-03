@@ -12,10 +12,9 @@ extern crate alloc;
 extern crate std;
 
 pub mod arch;
+pub(crate) use crabefi_boot::bls;
 #[allow(unused_imports)]
 pub(crate) use crabefi_drivers::barrier;
-#[allow(dead_code, reason = "the menu uses only part of the BLS discovery API")]
-pub(crate) mod bls;
 #[allow(
     dead_code,
     reason = "the boot manager selects an explicit path rather than the ESP fallback"
@@ -49,22 +48,14 @@ pub mod fdt;
     reason = "menus use a subset of the text drawing primitives"
 )]
 pub(crate) mod framebuffer_console;
-pub mod fs;
+pub use crabefi_boot::fs;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
-#[allow(
-    dead_code,
-    reason = "discovery parses grub.cfg directly rather than probing first"
-)]
-pub(crate) mod grub;
+pub(crate) use crabefi_boot::grub;
 pub mod handoff;
 pub mod heap;
 #[cfg(target_arch = "x86_64")]
-#[allow(
-    dead_code,
-    reason = "not all bzImage protocol fields and handover paths are used"
-)]
-pub(crate) mod linux_boot;
+pub(crate) use crabefi_boot::linux_boot;
 pub mod logger;
 pub mod menu;
 #[allow(
@@ -87,7 +78,7 @@ pub mod peripheral;
 pub mod platform;
 #[cfg(feature = "secure-boot")]
 pub(crate) mod secure_boot_menu;
-pub mod sort;
+pub use crabefi_boot::sort;
 #[cfg(test)]
 mod test_allocator;
 pub use crabefi_drivers::time;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::drivers::block::BlockRange;
+use crabefi_drivers::drivers::block::BlockRange;
 use zerocopy::FromZeros;
 use zerocopy::little_endian::U32;
 

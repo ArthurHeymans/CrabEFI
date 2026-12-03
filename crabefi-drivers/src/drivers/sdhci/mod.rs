@@ -8,8 +8,8 @@ mod logic;
 pub mod regs;
 
 use crate::barrier;
-use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::dma::{DmaBuffer, DmaCoherency, DmaDirection, DmaMask};
+use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};

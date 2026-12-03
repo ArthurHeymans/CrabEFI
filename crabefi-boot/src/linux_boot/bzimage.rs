@@ -251,7 +251,7 @@ pub unsafe fn set_cmdline(cmdline: &str, addr: u32) -> Result<(), BzImageError> 
 pub fn prepare_boot_params(
     bzimage: &BzImage,
     acpi_rsdp: Option<u64>,
-    framebuffer: Option<&crate::platform::FramebufferConfig>,
+    framebuffer: Option<&crabefi_ui::FramebufferConfig>,
     cmdline_addr: u32,
 ) -> Result<BootParams, E820MapError> {
     let mut params = BootParams::new();
@@ -259,19 +259,8 @@ pub fn prepare_boot_params(
     // Copy the setup header from the bzImage
     params.hdr = bzimage.header;
 
-    // Direct Linux boot bypasses EFI GetMemoryMap(), so use the allocator's
-    // complete effective map. Coalescing happens after EFI types are converted
-    // to E820 types, avoiding a fixed-size intermediate descriptor buffer.
-    let (descriptor_count, e820_count) = crate::efi::allocator::with_descriptors(|descriptors| {
-        params
-            .set_efi_memory_map(descriptors)
-            .map(|count| (descriptors.len(), count))
-    })?;
-    log::info!(
-        "Direct Linux E820 map built from {} EFI descriptors ({} entries)",
-        descriptor_count,
-        e820_count
-    );
+    let e820_count = super::populate_e820(&mut params)?;
+    log::info!("Direct Linux E820 map built ({} entries)", e820_count);
 
     // Set ACPI RSDP if available
     if let Some(rsdp) = acpi_rsdp {

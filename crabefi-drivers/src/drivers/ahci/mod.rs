@@ -8,8 +8,8 @@ pub mod logic;
 pub mod regs;
 
 use crate::barrier;
-use crate::drivers::pci::{self, PciDevice};
 use crate::dma::{DmaBuffer, DmaDirection, DmaMask};
+use crate::drivers::pci::{self, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
 use alloc::boxed::Box;

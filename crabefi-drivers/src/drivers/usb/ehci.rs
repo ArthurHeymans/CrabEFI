@@ -24,8 +24,8 @@ use super::controller::{
 use super::port::{Control, PortController, RootCommand, RootKind, RootStatus};
 use crate::arch::{flush_cache_range, invalidate_cache_range};
 use crate::barrier;
-use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::dma;
+use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
 use core::{mem, ptr};

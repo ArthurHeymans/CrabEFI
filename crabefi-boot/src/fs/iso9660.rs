@@ -12,7 +12,7 @@
 
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
-use crate::drivers::block::{BlockDevice, BlockError};
+use crabefi_drivers::drivers::block::{BlockDevice, BlockError};
 
 /// ISO9660 sector size (always 2048 bytes)
 pub const ISO_SECTOR_SIZE: usize = 2048;

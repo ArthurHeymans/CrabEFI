@@ -9,12 +9,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
 
 [[package]]
-name = "atomic_refcell"
-version = "0.1.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21e4227379beff4205943696e6c3e0cd809bacdf3f0edd6e3dd153e2269571a4"
-
-[[package]]
 name = "bit_field"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -75,6 +69,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabefi-boot"
+version = "0.1.0"
+dependencies = [
+ "crabefi-bounds",
+ "crabefi-drivers",
+ "crabefi-memmap",
+ "crabefi-ui",
+ "heapless",
+ "log",
+ "spin",
+ "zerocopy",
+]
+
+[[package]]
 name = "crabefi-bounds"
 version = "0.1.0"
 
@@ -82,9 +90,10 @@ version = "0.1.0"
 name = "crabefi-core"
 version = "0.1.0"
 dependencies = [
- "atomic_refcell",
  "bitflags",
+ "crabefi-boot",
  "crabefi-bounds",
+ "crabefi-drivers",
  "crabefi-efi-types",
  "crabefi-memmap",
  "crabefi-pkcs7",
@@ -102,6 +111,25 @@ dependencies = [
  "pci_types",
  "r-efi 7.2.0",
  "sha2",
+ "spin",
+ "tock-registers",
+ "x86_64",
+ "zerocopy",
+]
+
+[[package]]
+name = "crabefi-drivers"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "crabefi-bounds",
+ "embassy-futures",
+ "embedded-hal",
+ "heapless",
+ "hidreport",
+ "log",
+ "mem-barrier",
+ "pci_types",
  "spin",
  "tock-registers",
  "x86_64",

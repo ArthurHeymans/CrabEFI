@@ -39,8 +39,8 @@ pub use mass_storage::UsbMassStorage;
 #[cfg(feature = "xhci")]
 pub use xhci::{XhciController, XhciError};
 
-use crate::drivers::pci;
 use crate::dma;
+use crate::drivers::pci;
 use alloc::boxed::Box;
 use spin::Mutex;
 

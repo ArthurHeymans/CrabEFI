@@ -418,7 +418,7 @@ fn map_core_error(error: rflasher_core::error::Error) -> SpiError {
     }
 }
 
-fn to_rflasher_pci(dev: &pci::PciDevice) -> rflasher_internal::PciDevice {
+pub fn to_rflasher_pci(dev: &pci::PciDevice) -> rflasher_internal::PciDevice {
     let class =
         ((dev.class_code as u32) << 16) | ((dev.subclass as u32) << 8) | (dev.prog_if as u32);
 
@@ -466,9 +466,7 @@ pub fn detect_and_init() -> Option<AnySpiController> {
     // Return only the detection result, releasing the PCI borrow before any
     // controller initialization. Neither matcher needs an owned device list.
     let intel = pci::with_devices(|devices| {
-        rflasher_internal::find_intel_chipset_in_iter(
-            devices.iter().map(to_rflasher_pci),
-        )
+        rflasher_internal::find_intel_chipset_in_iter(devices.iter().map(to_rflasher_pci))
     });
     match intel {
         Ok(Some(chipset)) => {
@@ -498,9 +496,7 @@ pub fn detect_and_init() -> Option<AnySpiController> {
     }
 
     let amd = pci::with_devices(|devices| {
-        rflasher_internal::find_amd_chipset_in_iter(
-            devices.iter().map(to_rflasher_pci),
-        )
+        rflasher_internal::find_amd_chipset_in_iter(devices.iter().map(to_rflasher_pci))
     });
     match amd {
         Ok(Some(chipset)) => {

@@ -1,7 +1,6 @@
 //! FAT read and mutation tests on a sparse in-memory disk.
 
-#[path = "fat_efi_tests.rs"]
-mod efi;
+// EFI SimpleFileSystem integration tests remain in crabefi-core.
 #[path = "fat_metadata_tests.rs"]
 mod metadata;
 #[path = "fat_mutation_tests.rs"]
@@ -15,7 +14,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use super::*;
-use crate::drivers::block::{BlockDeviceInfo, BlockError};
+use crabefi_drivers::drivers::block::{BlockDeviceInfo, BlockError};
 
 /// Clusters in the test volume: just above the FAT32 detection threshold.
 const DATA_CLUSTERS: u32 = 65_600;

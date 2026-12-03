@@ -1,0 +1,24 @@
+[package]
+name = "crabefi-boot"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors = ["CrabEFI Contributors"]
+description = "Shared filesystems (FAT/ext4/GPT/ISO9660), BLS/GRUB parsers, and direct Linux boot"
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+ext4 = ["dep:ext4-view"]
+
+[dependencies]
+crabefi-bounds = { path = "../crabefi-bounds" }
+crabefi-drivers = { path = "../crabefi-drivers" }
+crabefi-memmap = { path = "../crabefi-memmap" }
+crabefi-ui = { path = "../crabefi-ui" }
+ext4-view = { version = "1.0", default-features = false, optional = true }
+heapless = { workspace = true }
+log = { workspace = true }
+spin = "0.12"
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }

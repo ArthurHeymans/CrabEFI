@@ -122,7 +122,7 @@ pub fn discover_entries(fs: &mut dyn BootFilesystem) -> Result<BlsDiscovery, Bls
     discover_entries_at(fs, "")
 }
 
-pub(crate) fn discover_entries_at(
+pub fn discover_entries_at(
     fs: &mut dyn BootFilesystem,
     prefix: &str,
 ) -> Result<BlsDiscovery, BlsError> {

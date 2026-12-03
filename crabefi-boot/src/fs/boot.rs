@@ -4,10 +4,10 @@
 //! handle semantics stay in Simple File System. Paths use `/` and are relative
 //! to the volume root (a leading slash is optional).
 
-use crate::drivers::storage::{self, StorageId};
 use crate::fs::fat::{FatError, FatFilesystem};
 use crate::fs::gpt::Partition;
 use alloc::vec::Vec;
+use crabefi_drivers::drivers::storage::{self, StorageId};
 use heapless::String;
 
 #[derive(Debug)]
@@ -51,7 +51,7 @@ pub trait BootFilesystem {
     }
 }
 
-pub(crate) fn check_path(path: &str) -> Result<(), ReadError> {
+pub fn check_path(path: &str) -> Result<(), ReadError> {
     if path.contains('\0') || path.split(['/', '\\']).any(|part| part == "..") {
         return Err(ReadError::InvalidPath);
     }
@@ -98,17 +98,17 @@ impl BootFilesystem for FatFilesystem<'_> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Kind {
+pub enum Kind {
     Fat,
     #[cfg(all(feature = "ext4", target_arch = "x86_64"))]
     Ext {
-        media: crate::drivers::block::BlockDeviceInfo,
+        media: crabefi_drivers::drivers::block::BlockDeviceInfo,
         discovery: bool,
     },
 }
 
 impl Kind {
-    pub(crate) fn for_boot(self) -> Self {
+    pub fn for_boot(self) -> Self {
         match self {
             Self::Fat => Self::Fat,
             #[cfg(all(feature = "ext4", target_arch = "x86_64"))]
@@ -122,7 +122,7 @@ impl Kind {
 
 /// Temporarily mount one boot volume. FAT borrows the device for the closure;
 /// ext4-view owns its reader and takes a device borrow for each read instead.
-pub(crate) fn with_filesystem<R>(
+pub fn with_filesystem<R>(
     storage: StorageId,
     partition: &Partition,
     kind: Kind,

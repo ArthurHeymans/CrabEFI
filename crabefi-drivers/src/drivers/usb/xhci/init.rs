@@ -3,9 +3,9 @@
 use super::speed::{LinkSpeed, Usb3Protocol};
 use super::{IdentityMapper, TrbRing, XHCI_MMIO_SIZE, XhciError};
 use crate::barrier;
+use crate::dma;
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::{self, PciDevice};
-use crate::dma;
 use crate::exec;
 use crate::time::Timeout;
 use core::ptr;

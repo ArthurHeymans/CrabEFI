@@ -3,13 +3,11 @@
 //! This module provides parsing of GPT partitioned disks to find the EFI
 //! System Partition (ESP).
 
-use crate::drivers::block::{BlockDevice, BlockError};
 use alloc::vec::Vec;
+use crabefi_drivers::drivers::block::{BlockDevice, BlockError};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
-#[cfg(test)]
-#[path = "gpt_tests.rs"]
-mod tests;
+// Allocation-budget GPT tests remain in crabefi-core.
 
 /// Maximum supported block size (4KB - handles most devices including CD-ROMs)
 const MAX_BLOCK_SIZE: usize = 4096;
@@ -83,7 +81,7 @@ impl GptHeader {
 }
 
 fn gpt_entry_array_bounds(
-    info: crate::drivers::block::BlockDeviceInfo,
+    info: crabefi_drivers::drivers::block::BlockDeviceInfo,
     header: &GptHeader,
     block_size: usize,
     is_hybrid: bool,
@@ -346,7 +344,7 @@ pub fn read_gpt_header(device: &mut dyn BlockDevice) -> Result<GptHeader, GptErr
 /// Keep this decision shared by discovery and measured boot. Callers that read
 /// partitions and the measurement event pass the result to the `_with` helpers
 /// so one probe covers the whole boot scan.
-pub(crate) fn read_gpt_layout(device: &mut dyn BlockDevice) -> Result<(GptHeader, bool), GptError> {
+pub fn read_gpt_layout(device: &mut dyn BlockDevice) -> Result<(GptHeader, bool), GptError> {
     let block_size = device.info().block_size as usize;
     if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size) || !block_size.is_power_of_two() {
         return Err(GptError::InvalidHeader);
@@ -374,7 +372,7 @@ pub(crate) fn read_gpt_layout(device: &mut dyn BlockDevice) -> Result<(GptHeader
 /// Validate and translate a partition without rounding away a byte offset.
 /// The block-device partition abstraction can expose only whole native blocks.
 fn partition_lba_range(
-    info: crate::drivers::block::BlockDeviceInfo,
+    info: crabefi_drivers::drivers::block::BlockDeviceInfo,
     entry: &GptPartitionEntry,
     is_hybrid: bool,
 ) -> Result<(u64, u64), GptError> {
@@ -422,7 +420,7 @@ pub fn build_gpt_measurement_event(
 }
 
 /// Build the `EFI_GPT_DATA` payload for an already-detected layout.
-pub(crate) fn build_gpt_measurement_event_with(
+pub fn build_gpt_measurement_event_with(
     device: &mut dyn BlockDevice,
     header: &GptHeader,
     is_hybrid: bool,
@@ -514,7 +512,7 @@ pub fn read_partitions(
 }
 
 /// Read partition entries for an already-detected layout.
-pub(crate) fn read_partitions_with(
+pub fn read_partitions_with(
     device: &mut dyn BlockDevice,
     header: &GptHeader,
     is_hybrid: bool,

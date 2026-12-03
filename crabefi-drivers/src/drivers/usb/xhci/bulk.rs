@@ -5,9 +5,9 @@ use xhci::ring::trb::{command, event, transfer};
 
 use super::{TrbRing, XhciError, slots::SlotPages};
 use crate::barrier;
-use crate::drivers::pci;
 use crate::dma;
 use crate::dma::{DmaBuffer, DmaDirection, DmaMask};
+use crate::drivers::pci;
 
 const TD_MAX_TRANSFER_SIZE: usize = 0x10000;
 

@@ -2,8 +2,8 @@
 
 use super::{TrbRing, XhciError};
 use crate::barrier;
-use crate::drivers::pci;
 use crate::dma::{DmaBuffer, DmaDirection, DmaMask};
+use crate::drivers::pci;
 use xhci::ring::trb::{command, event, transfer};
 
 const TRB_BOUNDARY: usize = 0x10000;

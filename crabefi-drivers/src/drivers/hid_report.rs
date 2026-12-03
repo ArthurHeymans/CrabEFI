@@ -56,7 +56,7 @@ fn variable(report: &impl Report, collection: u32, usage: u32) -> Option<Variabl
 
 /// Mouse fields of one input report, in relative or absolute mode.
 #[cfg(feature = "ui")]
-pub(super) struct Mouse {
+pub struct Mouse {
     pub report_id: Option<u8>,
     pub size: usize,
     x: VariableField,
@@ -149,7 +149,7 @@ fn normalize(field: &VariableField, value: i32) -> u16 {
 }
 
 /// Boot-keyboard-like fields of one input report.
-pub(super) struct Keyboard {
+pub struct Keyboard {
     pub report_id: Option<u8>,
     pub size: usize,
     modifiers: Vec<(u8, VariableField)>,
@@ -229,7 +229,7 @@ impl Keyboard {
 }
 
 /// Whether `report` has the expected ID and complete payload.
-pub(super) fn matches(report: &[u8], id: Option<u8>, size: usize) -> bool {
+pub fn matches(report: &[u8], id: Option<u8>, size: usize) -> bool {
     report.len() >= size.max(1) && id.is_none_or(|id| report[0] == id)
 }
 
