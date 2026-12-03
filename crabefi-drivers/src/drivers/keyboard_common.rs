@@ -204,6 +204,16 @@ impl KeyboardDevice for PlatformKeyboard {
 mod tests {
     use super::*;
 
+    // The test harness runs tests on parallel threads, but the registry is a
+    // single-hart RefCell. Serialize the tests that touch it.
+    static DEVICES_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_devices() -> std::sync::MutexGuard<'static, ()> {
+        DEVICES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     struct FakeUsbKeyboard {
         controller: usize,
         addr: u8,
@@ -221,6 +231,7 @@ mod tests {
 
     #[test]
     fn usb_keyboard_register_and_unregister() {
+        let _devices = lock_devices();
         assert!(!is_usb_registered(99, 7));
         register(Box::new(FakeUsbKeyboard {
             controller: 99,
@@ -262,6 +273,7 @@ mod tests {
 
     #[test]
     fn pending_keyboard_settles_on_wait() {
+        let _devices = lock_devices();
         register(Box::new(FakePendingKeyboard {
             settled: false,
             succeeds: true,
