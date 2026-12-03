@@ -5,7 +5,10 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
-#[cfg(test)]
+#[cfg(any(
+    test,
+    all(debug_assertions, feature = "host-test-tls", any(unix, windows))
+))]
 extern crate std;
 
 pub mod arch;

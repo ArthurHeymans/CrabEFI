@@ -72,11 +72,12 @@ const MAX_IDENTITY_MAPPED_ADDRESS: u64 = 0x0f_ffff_ffff; // Last byte below 64GB
 #[cfg(any(not(target_arch = "x86_64"), test))]
 const MAX_IDENTITY_MAPPED_ADDRESS: u64 = u64::MAX;
 
-/// Initialize the global allocator from a platform-provided memory map.
+/// Initialize the global allocator and its DMA backend from a platform memory map.
 pub fn init_from_platform(regions: &[crate::platform::MemoryRegion]) {
     ALLOCATOR.with_mut(|alloc| {
         alloc.init_from_platform(regions);
     });
+    super::dma::register_page_allocator();
 }
 
 /// Reserve a region of memory
@@ -639,7 +640,6 @@ pub(crate) fn with_host_pages<R>(f: impl FnOnce() -> R) -> R {
             size: HOST_BYTES as u64,
             region_type: crate::platform::MemoryType::Ram,
         }]);
-        crate::efi::dma::register_driver_backend();
     });
     f()
 }

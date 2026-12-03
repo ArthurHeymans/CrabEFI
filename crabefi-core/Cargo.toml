@@ -118,5 +118,8 @@ fdt = "0.1.5"
 name = "crabefi"
 path = "src/lib.rs"
 
+[target.'cfg(any(unix, windows))'.dev-dependencies]
+crabefi-drivers = { path = "../crabefi-drivers", features = ["host-test-tls"] }
+
 [build-dependencies]
 crabefi-pkcs7 = { path = "../crabefi-pkcs7" }

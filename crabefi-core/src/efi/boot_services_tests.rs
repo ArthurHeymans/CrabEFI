@@ -463,6 +463,18 @@ fn foreign_calls_reject_a_live_firmware_borrow() {
 }
 
 #[test]
+#[cfg(debug_assertions)]
+fn foreign_calls_ignore_borrows_on_other_test_threads() {
+    let cell = crate::cell::Local::new(1);
+    let borrow = cell.borrow();
+    // The test thread owns this borrow throughout the foreign call on the
+    // other thread. The other thread does not access the cell.
+    let result = std::thread::spawn(|| with_image_callback(|| 7)).join();
+    assert_eq!(*borrow, 1);
+    assert_eq!(result.unwrap(), 7);
+}
+
+#[test]
 fn foreign_calls_accept_released_borrows() {
     let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
         .lock()

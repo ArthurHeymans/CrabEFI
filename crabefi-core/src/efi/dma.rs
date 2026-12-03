@@ -128,31 +128,35 @@ fn measure_linux_start(loaded: &crabefi_boot::linux_boot::LoadedLinux, cmdline: 
     let _ = (loaded, cmdline);
 }
 
-/// Register the EFI boot-services page allocator and driver/boot hooks with
-/// `crabefi-drivers` and `crabefi-boot`.
-pub(crate) fn register_driver_backend() {
+/// Publish the DMA backend as soon as the platform page allocator is ready.
+pub(super) fn register_page_allocator() {
     static REGISTERED: spin::Once<()> = spin::Once::new();
     REGISTERED.call_once(|| {
         assert!(
             crabefi_drivers::dma::set_page_allocator(&EFI_PAGE_ALLOCATOR),
             "CrabEFI driver page allocator already registered"
         );
-        #[cfg(target_arch = "x86_64")]
-        {
-            crabefi_boot::linux_boot::set_memory_backend(&EFI_LINUX_MEMORY);
-            crabefi_boot::linux_boot::set_measure_start_hook(measure_linux_start);
-        }
-        crabefi_drivers::hooks::set_usb_removed_hook(
-            crate::efi::protocols::block_io::mark_usb_removed,
-        );
-        #[cfg(not(target_arch = "x86_64"))]
-        crabefi_drivers::hooks::set_pci_dma_domain_provider(|segment| {
-            let handoff = crate::handoff::get();
-            handoff
-                .fdt_info
-                .pci_dma_domain(segment)
-                .or_else(|| handoff.acpi_info.pci_dma_domain(segment))
-        });
+    });
+}
+
+/// The Linux loader needs E820 and page reservations in both boot modes.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn register_linux_memory_backend() {
+    crabefi_boot::linux_boot::set_memory_backend(&EFI_LINUX_MEMORY);
+}
+
+/// Install callbacks that require the EFI environment, not just its memory map.
+pub(super) fn register_efi_hooks() {
+    #[cfg(target_arch = "x86_64")]
+    crabefi_boot::linux_boot::set_measure_start_hook(measure_linux_start);
+    crabefi_drivers::hooks::set_usb_removed_hook(crate::efi::protocols::block_io::mark_usb_removed);
+    #[cfg(not(target_arch = "x86_64"))]
+    crabefi_drivers::hooks::set_pci_dma_domain_provider(|segment| {
+        let handoff = crate::handoff::get();
+        handoff
+            .fdt_info
+            .pci_dma_domain(segment)
+            .or_else(|| handoff.acpi_info.pci_dma_domain(segment))
     });
 }
 
@@ -162,7 +166,8 @@ mod tests {
     use crabefi_drivers::dma;
 
     #[test]
-    fn driver_page_registration_is_permanent_and_raw_pages_are_initialized() {
+    fn platform_allocator_init_enables_dma_without_efi_startup() {
+        // This fixture initializes the platform allocator, not EFI boot services.
         allocator::with_host_pages(|| {
             assert!(dma::allocate_pages(0).is_none());
             let page = dma::allocate_pages(1).unwrap();

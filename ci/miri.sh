@@ -10,4 +10,4 @@ cargo miri test --locked -p crabefi-core --lib -- --skip fat_efi_tests::
 cargo miri test --locked -p crabefi-core --lib -- --exact \
     fat_efi_tests::protocol_round_trip_under_miri
 cargo miri test --locked -p crabefi-drivers --lib
-cargo miri test --locked -p crabefi-boot --lib -- linux_boot::tests::
+cargo miri test --locked -p crabefi-boot --lib -- linux_boot::

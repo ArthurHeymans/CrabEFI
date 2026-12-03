@@ -12,6 +12,8 @@ repository.workspace = true
 default = []
 xhci = ["dep:xhci"]
 ui = []
+# Let dependent crates test firmware cells concurrently on std hosts.
+host-test-tls = []
 
 [dependencies]
 crabefi-bounds = { path = "../crabefi-bounds" }

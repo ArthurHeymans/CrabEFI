@@ -27,30 +27,34 @@
 use core::cell::{Cell, Ref, RefCell, RefMut, UnsafeCell};
 use core::ops::{Deref, DerefMut};
 
-// Firmware runs on one hart. Unit tests run on many threads, so each test
-// thread counts only its own borrows. Integration tests link the library as
-// firmware does and share one counter; they must not overlap borrows of
-// unrelated cells with a foreign call on another thread.
-#[cfg(all(debug_assertions, not(test)))]
-static LIVE_BORROWS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-#[cfg(all(debug_assertions, test))]
-std::thread_local! {
-    static LIVE_BORROWS: Cell<usize> = const { Cell::new(0) };
+// Firmware runs on one hart. Host tests use TLS so unrelated tests cannot
+// interfere with one another. This does not make sharing a cell across threads
+// safe; the tests must still keep independent firmware state or serialize it.
+#[cfg(all(
+    debug_assertions,
+    any(test, all(feature = "host-test-tls", any(unix, windows)))
+))]
+fn live_borrows(change: isize) -> usize {
+    std::thread_local! {
+        static LIVE_BORROWS: Cell<usize> = const { Cell::new(0) };
+    }
+    LIVE_BORROWS.with(|live| {
+        let count = live.get().wrapping_add_signed(change);
+        live.set(count);
+        count
+    })
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(
+    debug_assertions,
+    not(any(test, all(feature = "host-test-tls", any(unix, windows))))
+))]
 fn live_borrows(change: isize) -> usize {
-    #[cfg(not(test))]
-    {
-        use core::sync::atomic::Ordering::Relaxed;
-        let old = LIVE_BORROWS.fetch_add(change as usize, Relaxed);
-        old.wrapping_add(change as usize)
-    }
-    #[cfg(test)]
-    LIVE_BORROWS.with(|live| {
-        live.set(live.get().wrapping_add(change as usize));
-        live.get()
-    })
+    use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static LIVE_BORROWS: AtomicUsize = AtomicUsize::new(0);
+    LIVE_BORROWS
+        .fetch_add(change as usize, Relaxed)
+        .wrapping_add_signed(change)
 }
 
 /// Counts one live `Local` borrow in debug builds.
