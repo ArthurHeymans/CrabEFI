@@ -1119,16 +1119,16 @@ impl SdhciController {
             let sectors_per_page = 4096 / SD_BLOCK_SIZE as usize;
             let mut remaining = count;
             let mut current_lba = start_lba;
-            let mut byte_offset = 0;
+            let mut byte_offset = 0usize;
 
             while remaining > 0 {
                 let sectors_this_read = core::cmp::min(remaining, sectors_per_page as u32);
                 let byte_len = sectors_this_read as usize * SD_BLOCK_SIZE as usize;
-                self.read_sectors_internal(
-                    current_lba,
-                    sectors_this_read,
-                    &mut buffer[byte_offset..byte_offset + byte_len],
-                )?;
+                let chunk = byte_offset
+                    .checked_add(byte_len)
+                    .and_then(|end| buffer.get_mut(byte_offset..end))
+                    .ok_or(SdhciError::InvalidParameter)?;
+                self.read_sectors_internal(current_lba, sectors_this_read, chunk)?;
                 remaining -= sectors_this_read;
                 current_lba += sectors_this_read as u64;
                 byte_offset += byte_len;
@@ -1146,7 +1146,12 @@ impl SdhciController {
         count: u32,
         buffer: &mut [u8],
     ) -> Result<(), SdhciError> {
-        let transfer_size = count as usize * SD_BLOCK_SIZE as usize;
+        let transfer_size = (count as usize)
+            .checked_mul(SD_BLOCK_SIZE as usize)
+            .ok_or(SdhciError::InvalidParameter)?;
+        if count == 0 || buffer.len() != transfer_size || transfer_size > self.dma_buffer.len() {
+            return Err(SdhciError::InvalidParameter);
+        }
 
         // Wait for data inhibit to clear
         self.wait_inhibit(true)?;
@@ -1339,7 +1344,12 @@ impl SdhciController {
             .map_err(|_| SdhciError::DmaError)?;
         barrier::dma_read();
 
-        buffer.copy_from_slice(&self.dma_buffer.as_slice()[..transfer_size]);
+        let data = self
+            .dma_buffer
+            .as_slice()
+            .get(..transfer_size)
+            .ok_or(SdhciError::InvalidParameter)?;
+        buffer.copy_from_slice(data);
 
         Ok(())
     }

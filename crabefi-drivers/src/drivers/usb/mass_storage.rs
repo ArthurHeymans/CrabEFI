@@ -478,7 +478,7 @@ impl UsbMassStorage {
 
         log::trace!(
             "USB SCSI: cmd={:#04x} tag={} len={} dir={}",
-            cdb[0],
+            cdb.first().copied().unwrap_or(0),
             cbw_tag,
             data_len,
             if is_read { "IN" } else { "OUT" }
@@ -661,11 +661,17 @@ impl UsbMassStorage {
                 residue: csw_residue,
             }),
             csw_status::FAILED => {
-                log::debug!("USB SCSI: Command {:#04x} failed (CSW status=1)", cdb[0]);
+                log::debug!(
+                    "USB SCSI: Command {:#04x} failed (CSW status=1)",
+                    cdb.first().copied().unwrap_or(0)
+                );
                 Err(MassStorageError::CommandFailed)
             }
             csw_status::PHASE_ERROR => {
-                log::debug!("USB SCSI: Phase error for command {:#04x}", cdb[0]);
+                log::debug!(
+                    "USB SCSI: Phase error for command {:#04x}",
+                    cdb.first().copied().unwrap_or(0)
+                );
                 // Phase error requires Reset Recovery per BOT spec
                 self.bot_reset_recovery_with(transport).await?;
                 Err(MassStorageError::PhaseError)
@@ -909,12 +915,12 @@ impl UsbMassStorage {
 
         while remaining > 0 {
             let chunk = remaining.min(sectors_per_cmd);
-            match self.read_sectors_with_retry(
-                controller,
-                lba,
-                chunk,
-                &mut buffer[offset..offset + chunk as usize * block_size],
-            ) {
+            let chunk_buffer = (chunk as usize)
+                .checked_mul(block_size)
+                .and_then(|len| offset.checked_add(len))
+                .and_then(|end| buffer.get_mut(offset..end))
+                .ok_or(MassStorageError::InvalidParameter)?;
+            match self.read_sectors_with_retry(controller, lba, chunk, chunk_buffer) {
                 Ok(()) => {}
                 // Some bridges cap the data phase below what we asked for. Halve
                 // the request and retry instead of failing the whole read; a
@@ -1025,15 +1031,17 @@ impl UsbMassStorage {
         let transfer_len = (count as usize)
             .checked_mul(self.block_size as usize)
             .ok_or(MassStorageError::InvalidParameter)?;
-        let result =
-            self.scsi_command(controller, cdb, Some(&mut buffer[..transfer_len]), is_read)?;
+        let data = buffer
+            .get_mut(..transfer_len)
+            .ok_or(MassStorageError::InvalidParameter)?;
+        let result = self.scsi_command(controller, cdb, Some(data), is_read)?;
         if result.transferred != transfer_len || result.residue != 0 {
             // Warn, not debug: a short fixed-length transfer means the retry
             // loop is about to fire, and field reports need to identify
             // whether the device or the transport is at fault.
             log::warn!(
                 "USB SCSI {:#04x}: short transfer: got {} bytes with {} residue, expected {}",
-                cdb[0],
+                cdb.first().copied().unwrap_or(0),
                 result.transferred,
                 result.residue,
                 transfer_len
@@ -1078,16 +1086,19 @@ impl UsbMassStorage {
         {
             return Err(MassStorageError::InvalidParameter);
         }
-        let required_len = (num_sectors as usize)
+        let data = (num_sectors as usize)
             .checked_mul(block_size)
-            .filter(|&len| len <= buffer.len())
+            .and_then(|len| buffer.get(..len))
             .ok_or(MassStorageError::InvalidParameter)?;
         let sectors_per_cmd =
             Self::MAX_WRITE_BYTES.min(controller.max_bulk_transfer_size()) / block_size;
         let sectors_per_cmd = sectors_per_cmd.clamp(1, u16::MAX as usize);
+        let chunk_len = sectors_per_cmd
+            .checked_mul(block_size)
+            .filter(|&len| len != 0)
+            .ok_or(MassStorageError::InvalidParameter)?;
 
-        buffer[..required_len]
-            .chunks(sectors_per_cmd * block_size)
+        data.chunks(chunk_len)
             .enumerate()
             .try_for_each(|(index, chunk)| {
                 let lba = start_lba + (index * sectors_per_cmd) as u64;
@@ -1102,7 +1113,10 @@ impl UsbMassStorage {
         lba: u64,
         chunk: &[u8],
     ) -> Result<(), MassStorageError> {
-        let count = (chunk.len() / self.block_size as usize) as u32;
+        let count = chunk
+            .len()
+            .checked_div(self.block_size as usize)
+            .ok_or(MassStorageError::InvalidParameter)? as u32;
         let mut bounce = core::mem::take(&mut self.write_buffer);
         if bounce.capacity() < chunk.len()
             && bounce
@@ -1173,7 +1187,8 @@ impl UsbMassStorage {
         // Cache synchronization is idempotent. A transient timeout can occur
         // while the medium drains earlier writes; retry only after BOT reset
         // recovery succeeds, without treating an exhausted retry as durable.
-        for attempt in 0..=Self::MAX_READ_RETRIES {
+        let mut attempt = 0;
+        loop {
             match self.scsi_command(controller, &SYNCHRONIZE_CACHE, None, false) {
                 Ok(_) => {
                     self.writes_pending = false;
@@ -1187,11 +1202,11 @@ impl UsbMassStorage {
                     self.bot_reset_recovery(controller)?;
                     log::debug!("USB mass storage: cache flush timed out, retrying");
                     time::delay_ms(10);
+                    attempt += 1;
                 }
                 Err(error) => return Err(error),
             }
         }
-        unreachable!("the final attempt returns its result")
     }
 
     /// Get the device address (slot ID for xHCI, device address for others)

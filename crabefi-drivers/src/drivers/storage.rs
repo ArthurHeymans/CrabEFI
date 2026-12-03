@@ -396,8 +396,11 @@ impl<D: Driver> BlockDevice for Disk<D> {
         if count == 0 {
             return Ok(());
         }
-        let len = count as usize * self.info.block_size as usize;
-        self.driver.read(lba, count, &mut buffer[..len])
+        let buffer = (count as usize)
+            .checked_mul(self.info.block_size as usize)
+            .and_then(|len| buffer.get_mut(..len))
+            .ok_or(BlockError::InvalidParameter)?;
+        self.driver.read(lba, count, buffer)
     }
 
     fn write_blocks(&mut self, lba: u64, count: u32, buffer: &[u8]) -> Result<(), BlockError> {
@@ -408,8 +411,11 @@ impl<D: Driver> BlockDevice for Disk<D> {
         if count == 0 {
             return Ok(());
         }
-        let len = count as usize * self.info.block_size as usize;
-        self.driver.write(lba, count, &buffer[..len])
+        let buffer = (count as usize)
+            .checked_mul(self.info.block_size as usize)
+            .and_then(|len| buffer.get(..len))
+            .ok_or(BlockError::InvalidParameter)?;
+        self.driver.write(lba, count, buffer)
     }
 
     fn flush(&mut self) -> Result<(), BlockError> {
