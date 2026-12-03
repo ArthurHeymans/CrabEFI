@@ -200,6 +200,8 @@ pub mod keyboard_common;
 pub mod mmio;
 #[cfg(all(feature = "ui", target_arch = "x86_64"))]
 pub mod mouse;
+#[cfg(feature = "net")]
+pub mod net;
 pub mod nvme;
 pub mod pci;
 #[cfg(feature = "ui")]

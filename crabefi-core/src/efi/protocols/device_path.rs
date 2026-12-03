@@ -168,6 +168,10 @@ pub struct FullUsbDevicePath {
 const TYPE_MESSAGING: u8 = 0x03;
 /// Sub-type for USB device path
 const SUBTYPE_USB: u8 = 0x05;
+/// Sub-type for MAC Address device path (UEFI Spec 10.3.4.11)
+const SUBTYPE_MAC_ADDRESS: u8 = 0x0b;
+/// RFC 3232 interface type for Ethernet
+const IF_TYPE_ETHERNET: u8 = 0x01;
 /// Type for ACPI device paths
 const TYPE_ACPI: u8 = 0x02;
 /// Sub-type for ACPI device path
@@ -224,6 +228,59 @@ impl UsbDevicePathNode {
             interface,
         }
     }
+}
+
+/// MAC Address Device Path Node (UEFI Spec 10.3.4.11).
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct MacAddressDevicePathNode {
+    pub r#type: u8,
+    pub sub_type: u8,
+    pub length: [u8; 2],
+    pub mac_address: [u8; 32],
+    pub if_type: u8,
+}
+
+impl MacAddressDevicePathNode {
+    /// Create an Ethernet MAC Address messaging device path node.
+    #[inline]
+    pub const fn new_ethernet(mac: [u8; 6]) -> Self {
+        let mut mac_address = [0u8; 32];
+        mac_address[0] = mac[0];
+        mac_address[1] = mac[1];
+        mac_address[2] = mac[2];
+        mac_address[3] = mac[3];
+        mac_address[4] = mac[4];
+        mac_address[5] = mac[5];
+        Self {
+            r#type: TYPE_MESSAGING,
+            sub_type: SUBTYPE_MAC_ADDRESS,
+            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
+            mac_address,
+            if_type: IF_TYPE_ETHERNET,
+        }
+    }
+}
+
+/// Full PCI Ethernet device path: ACPI + PCI + MAC + End.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct FullMacDevicePath {
+    pub acpi: AcpiDevicePathNode,
+    pub pci: PciDevicePathNode,
+    pub mac: MacAddressDevicePathNode,
+    pub end: End,
+}
+
+/// Create a full device path for a PCI Ethernet controller (ACPI + PCI + MAC + End).
+pub fn create_mac_device_path(pci_device: u8, pci_function: u8, mac: [u8; 6]) -> *mut Protocol {
+    let dp = FullMacDevicePath {
+        acpi: AcpiDevicePathNode::new(0),
+        pci: PciDevicePathNode::new(pci_device, pci_function),
+        mac: MacAddressDevicePathNode::new_ethernet(mac),
+        end: create_end_node(),
+    };
+    allocate_device_path(dp)
 }
 
 /// Create an End device path node (safe)
@@ -949,9 +1006,21 @@ pub(crate) fn create_loaded_image_device_path(
     let end_size = core::mem::size_of::<End>();
     let dp_nodes_size = dp_size - end_size;
 
-    // File path node: header(4) + UCS-2 path + null terminator
-    let path_ucs2_size = (file_path.len() + 1) * 2;
-    let file_node_size = 4 + path_ucs2_size;
+    // File path node: header(4) + UTF-16LE path + null terminator.
+    // Note: `dp_nodes_size` may be odd (e.g. ACPI + PCI + MAC = 55 bytes), so
+    // write UTF-16 code units as unaligned LE bytes rather than via `*mut u16`.
+    let path_units: usize = file_path
+        .chars()
+        .map(|c| (if c == '/' { '\\' } else { c }).len_utf16())
+        .sum();
+    let path_ucs2_size = match path_units.checked_add(1).and_then(|n| n.checked_mul(2)) {
+        Some(sz) => sz,
+        None => return ptr::null_mut(),
+    };
+    let file_node_size = match path_ucs2_size.checked_add(4) {
+        Some(sz) if sz <= u16::MAX as usize => sz,
+        _ => return ptr::null_mut(),
+    };
 
     let total_size = dp_nodes_size + file_node_size + end_size;
 
@@ -972,12 +1041,19 @@ pub(crate) fn create_loaded_image_device_path(
         *fp.add(2) = len_bytes[0];
         *fp.add(3) = len_bytes[1];
 
-        let path_ptr = fp.add(4) as *mut u16;
-        for (i, c) in file_path.chars().enumerate() {
+        let mut dst = fp.add(4);
+        let mut utf16_buf = [0u16; 2];
+        for c in file_path.chars() {
             let ch = if c == '/' { '\\' } else { c };
-            *path_ptr.add(i) = ch as u16;
+            for unit in ch.encode_utf16(&mut utf16_buf) {
+                let bytes = unit.to_le_bytes();
+                *dst = bytes[0];
+                *dst.add(1) = bytes[1];
+                dst = dst.add(2);
+            }
         }
-        *path_ptr.add(file_path.len()) = 0;
+        *dst = 0;
+        *dst.add(1) = 0;
 
         // Append End node
         let end = fp.add(file_node_size);

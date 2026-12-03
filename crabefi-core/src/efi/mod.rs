@@ -32,6 +32,7 @@ use r_efi::efi::{self, Status};
 /// Call before borrowing the input registries: discovery can add/remove devices.
 fn poll_idle() {
     crate::exec::poll_background();
+    boot_services::poll_signal_timers();
 }
 
 /// Initialize the EFI environment from platform configuration.

@@ -37,7 +37,7 @@ const MAX_DEVICE_PATH_NODES: usize = 64;
 /// A tuple of (file_path_utf16, length_in_u16_chars) or None if no file path found
 fn extract_file_path_from_device_path(
     device_path: *mut DevicePathProtocol,
-) -> Option<(*const u16, usize)> {
+) -> Option<alloc::vec::Vec<u16>> {
     if device_path.is_null() {
         return None;
     }
@@ -62,11 +62,25 @@ fn extract_file_path_from_device_path(
             // Check for file path node
             if node_type == DEVICE_PATH_TYPE_MEDIA && node_subtype == DEVICE_PATH_SUBTYPE_FILE_PATH
             {
-                // File path node: header (4 bytes) + UTF-16 path
+                // File path node: header (4 bytes) + unaligned UTF-16LE path.
+                // Decode byte-by-byte into an aligned, NUL-terminated buffer so
+                // odd-aligned device paths (e.g. MAC-prefixed) never cause UB.
                 if node_length > 4 {
-                    let path_ptr = (current as *const u8).add(4) as *const u16;
-                    let path_len = (node_length - 4) / 2; // Convert bytes to UTF-16 chars
-                    return Some((path_ptr, path_len));
+                    let byte_ptr = (current as *const u8).add(4);
+                    let units = (node_length - 4) / 2;
+                    let mut out = alloc::vec::Vec::new();
+                    out.try_reserve_exact(units + 1).ok()?;
+                    for i in 0..units {
+                        let lo = *byte_ptr.add(i * 2);
+                        let hi = *byte_ptr.add(i * 2 + 1);
+                        let u = u16::from_le_bytes([lo, hi]);
+                        out.push(u);
+                        if u == 0 {
+                            return Some(out);
+                        }
+                    }
+                    out.push(0);
+                    return Some(out);
                 }
             }
 
@@ -129,26 +143,22 @@ fn close_both(file: *mut FileProtocol, root: *mut FileProtocol) {
 fn read_image_file(
     device_path: *mut DevicePathProtocol,
 ) -> Result<(*mut c_void, usize, Handle), Status> {
-    // Extract the file path from the device path
-    let (path_ptr, path_len) =
-        extract_file_path_from_device_path(device_path).ok_or_else(|| {
-            log::error!("BS.LoadImage: No file path found in device path");
-            Status::INVALID_PARAMETER
-        })?;
+    // Extract the file path from the device path into an aligned UTF-16 buffer
+    let mut path_utf16 = extract_file_path_from_device_path(device_path).ok_or_else(|| {
+        log::error!("BS.LoadImage: No file path found in device path");
+        Status::INVALID_PARAMETER
+    })?;
 
     // Log the file path for debugging
     let mut path_str = [0u8; 256];
     let mut str_len = 0;
-    unsafe {
-        for i in 0..path_len {
-            let c = *path_ptr.add(i);
-            if c == 0 {
-                break;
-            }
-            if str_len < path_str.len() - 1 && c < 128 {
-                path_str[str_len] = c as u8;
-                str_len += 1;
-            }
+    for &c in &path_utf16 {
+        if c == 0 {
+            break;
+        }
+        if str_len < path_str.len() - 1 && c < 128 {
+            path_str[str_len] = c as u8;
+            str_len += 1;
         }
     }
     let path_display = core::str::from_utf8(&path_str[..str_len]).unwrap_or("<invalid>");
@@ -191,7 +201,7 @@ fn read_image_file(
         ((*root).open)(
             root,
             &mut file,
-            path_ptr as *mut u16,
+            path_utf16.as_mut_ptr(),
             r_efi::protocols::file::MODE_READ,
             0,
         )
@@ -478,14 +488,10 @@ mod tests {
         );
         node(&mut bytes, DEVICE_PATH_TYPE_END, 0xFF, &[]);
 
-        let (ptr, len) =
+        let found =
             extract_file_path_from_device_path(bytes.as_mut_ptr() as *mut DevicePathProtocol)
                 .expect("file path node must be found");
-        assert_eq!(len, path.len());
-        // SAFETY: the returned pointer addresses the path inside `bytes`,
-        // which outlives this read.
-        let found = unsafe { core::slice::from_raw_parts(ptr, len) };
-        assert_eq!(found, path.as_slice());
+        assert_eq!(found, path);
     }
 
     #[test]
