@@ -590,7 +590,8 @@ fn cmd_build_payload(
             .last()
             .unwrap_or_default()
             .to_string();
-        runtime::audit_mm_image(Path::new(&elf))?;
+        // crabefi-coreboot audits the ELF it actually embeds, including when
+        // CRABEFI_MM_ELF is supplied directly to Cargo.
         cmd.env("CRABEFI_MM_ELF", elf);
         features.push("payload-mm");
     }

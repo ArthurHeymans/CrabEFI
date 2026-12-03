@@ -353,6 +353,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils openssl
+      - name: Check the mandatory payload MM ELF audit
+        run: bash ci/check-payload-mm-audit.sh
       - name: Clippy on the payload MM build
         run: |
           cd "$GITHUB_WORKSPACE/crabefi-runtime-image"
