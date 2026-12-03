@@ -141,6 +141,10 @@ pub fn get_boot_services() -> *mut efi::BootServices {
 // TPL (Task Priority Level) Functions
 // ============================================================================
 
+pub(crate) fn poll_signal_timers() {
+    events::advance_timers();
+}
+
 extern "efiapi" fn raise_tpl(new_tpl: Tpl) -> Tpl {
     log::debug!("BS.RaiseTpl({:?})", new_tpl);
     let previous = CURRENT_TPL.get();
@@ -177,6 +181,7 @@ extern "efiapi" fn stall(microseconds: usize) -> Status {
     log::debug!("BS.Stall({}us)", microseconds);
     // Use TSC-calibrated delay for accurate timing
     crate::time::delay_us(microseconds as u64);
+    events::advance_timers();
     Status::SUCCESS
 }
 
@@ -200,15 +205,36 @@ extern "efiapi" fn set_watchdog_timer(
 
 extern "efiapi" fn connect_controller(
     controller_handle: Handle,
-    _driver_image_handle: *mut Handle,
+    driver_image_handle: *mut Handle,
     _remaining_device_path: *mut DevicePathProtocol,
     _recursive: Boolean,
 ) -> Status {
-    log::debug!("BS.ConnectController(handle={:?})", controller_handle);
-    // CrabEFI doesn't use the UEFI driver model -- all drivers are built-in.
-    // Return SUCCESS so callers (like Windows Boot Manager) don't fail.
+    log::debug!(
+        "BS.ConnectController(handle={:?}, drivers={:?})",
+        controller_handle,
+        driver_image_handle
+    );
     if controller_handle.is_null() {
         return Status::INVALID_PARAMETER;
+    }
+    let handle_exists = tables()
+        .handles
+        .iter()
+        .any(|e| e.handle == controller_handle);
+    if !handle_exists {
+        return Status::INVALID_PARAMETER;
+    }
+    // CrabEFI doesn't implement the UEFI Driver Binding model -- all firmware
+    // drivers are built-in. When a caller passes a non-empty list of explicit
+    // driver image handles (e.g. iPXE's `efi_driver_connect`), return NOT_FOUND
+    // so its direct DriverBinding fallback runs; keep SUCCESS for the NULL or
+    // empty-list case that bootloaders like Windows Boot Manager rely on.
+    if !driver_image_handle.is_null() {
+        // SAFETY: UEFI passes a NULL-terminated array of `Handle` when non-null.
+        let first_driver = unsafe { *driver_image_handle };
+        if !first_driver.is_null() {
+            return Status::NOT_FOUND;
+        }
     }
     Status::SUCCESS
 }
@@ -1038,6 +1064,35 @@ extern "efiapi" fn set_mem(buffer: *mut c_void, size: usize, value: u8) {
     }
 
     unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, size).fill(value) };
+}
+
+/// Create a dynamic `EVT_NOTIFY_WAIT` event for a firmware protocol.
+#[cfg(feature = "net")]
+pub(crate) fn create_wait_event(
+    notify: efi::EventNotify,
+    context: *mut c_void,
+) -> Option<efi::Event> {
+    let mut event: efi::Event = core::ptr::null_mut();
+    let status = events::create_event(
+        efi::EVT_NOTIFY_WAIT,
+        efi::TPL_CALLBACK,
+        Some(notify),
+        context,
+        &mut event,
+    );
+    (status == Status::SUCCESS && !event.is_null()).then_some(event)
+}
+
+/// Signal an internal firmware event.
+#[cfg(feature = "net")]
+pub(crate) fn signal_event_internal(event: efi::Event) {
+    let _ = events::signal_event(event);
+}
+
+/// Close an internal firmware event (e.g., on protocol install rollback).
+#[cfg(feature = "net")]
+pub(crate) fn close_event_internal(event: efi::Event) {
+    let _ = events::close_event(event);
 }
 
 /// Create a new handle and register it

@@ -36,6 +36,7 @@ const ACPI_SUBTYPE_ACPI: u8 = 0x01;
 
 // Messaging subtypes
 const MSG_SUBTYPE_USB: u8 = 0x05;
+const MSG_SUBTYPE_MAC: u8 = 0x0b;
 const MSG_SUBTYPE_SATA: u8 = 0x12;
 const MSG_SUBTYPE_NVME: u8 = 0x17;
 
@@ -168,6 +169,20 @@ fn fmt_usb(node: Node, buf: &mut AsciiBuffer) -> Option<()> {
     let port = node.u8_at(4)?;
     let interface = node.u8_at(5)?;
     let _ = write!(buf, "USB(0x{:X},0x{:X})", port, interface);
+    Some(())
+}
+
+/// `MAC(Address,IfType)`. Layout: header(4) + mac(32) + if_type(1).
+fn fmt_mac(node: Node, buf: &mut AsciiBuffer) -> Option<()> {
+    let mac: [u8; 32] = node.field(4)?;
+    let if_type = node.u8_at(36)?;
+    // UEFI Spec Table 10.7: 6 bytes for Ethernet/if_type 0 or 1, else 32 bytes.
+    let len = if if_type <= 1 { 6 } else { 32 };
+    buf.push_str("MAC(");
+    for &b in &mac[..len] {
+        let _ = write!(buf, "{:02X}", b);
+    }
+    let _ = write!(buf, ",0x{:X})", if_type);
     Some(())
 }
 
@@ -313,6 +328,7 @@ pub(crate) fn format_node(node: Node, display_only: bool, buf: &mut AsciiBuffer)
         (TYPE_HARDWARE, HW_SUBTYPE_PCI) => fmt_pci(node, buf),
         (TYPE_ACPI, ACPI_SUBTYPE_ACPI) => fmt_acpi(node, buf),
         (TYPE_MESSAGING, MSG_SUBTYPE_USB) => fmt_usb(node, buf),
+        (TYPE_MESSAGING, MSG_SUBTYPE_MAC) => fmt_mac(node, buf),
         (TYPE_MESSAGING, MSG_SUBTYPE_SATA) => fmt_sata(node, buf),
         (TYPE_MESSAGING, MSG_SUBTYPE_NVME) => fmt_nvme(node, buf),
         (TYPE_MEDIA, MEDIA_SUBTYPE_HARDDRIVE) => fmt_hard_drive(node, display_only, buf),
@@ -464,5 +480,14 @@ mod tests {
             "USB(0x3,0x0),USB(0x3,0x0)"
         );
         assert_eq!(text(&[&node(0x42, 7, &[])], false), "Path(66,0x7)");
+    }
+
+    #[test]
+    fn mac_address_node_renders_ethernet_text() {
+        let mut payload = [0u8; 33];
+        payload[..6].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        payload[32] = 0x01; // Ethernet
+        let mac = node(TYPE_MESSAGING, MSG_SUBTYPE_MAC, &payload);
+        assert_eq!(text(&[&mac], false), "MAC(525400123456,0x1)");
     }
 }

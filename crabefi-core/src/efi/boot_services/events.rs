@@ -386,7 +386,6 @@ pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
     // Background discovery can register new input devices. It does not
     // publish Block I/O handles for storage added while this app runs.
     crate::efi::poll_idle();
-    advance_timers();
     let ready = match event_id {
         KEYBOARD_EVENT_ID => crate::efi::protocols::console::keyboard_check_ready(),
         #[cfg(feature = "ui")]
