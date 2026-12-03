@@ -1145,10 +1145,13 @@ impl AhciController {
         num_sectors: u32,
         buffer: &mut [u8],
     ) -> Result<(), AhciError> {
-        if port_index >= self.ports.len() || num_sectors == 0 {
+        if num_sectors == 0 {
             return Err(AhciError::InvalidParameter);
         }
-        let port = &self.ports[port_index];
+        let port = self
+            .ports
+            .get(port_index)
+            .ok_or(AhciError::InvalidParameter)?;
         let required_len = usize::try_from(num_sectors)
             .ok()
             .and_then(|count| count.checked_mul(port.sector_size as usize))
@@ -1164,7 +1167,7 @@ impl AhciController {
         }
 
         let device_type = port.device_type;
-        let sector_size = self.ports[port_index].sector_size;
+        let sector_size = port.sector_size;
         let max_chunk = if device_type == DeviceType::Satapi {
             Self::MAX_ATAPI_SECTORS_PER_CMD
         } else {
@@ -1205,7 +1208,8 @@ impl AhciController {
         buffer: *mut u8,
         sector_size: u32,
     ) -> Result<(), AhciError> {
-        for attempt in 0..Self::MAX_RETRIES {
+        let mut attempt = 1;
+        loop {
             let result = if device_type == DeviceType::Satapi {
                 self.read_sectors_atapi(port_index, lba, num_sectors, buffer, sector_size)
             } else {
@@ -1215,24 +1219,21 @@ impl AhciController {
             match result {
                 Ok(()) => return Ok(()),
                 Err(AhciError::RecoveryFailed) => return Err(AhciError::RecoveryFailed),
-                Err(e) if attempt + 1 < Self::MAX_RETRIES => {
+                Err(e) if attempt < Self::MAX_RETRIES => {
                     log::warn!(
                         "AHCI port {}: read LBA {} failed ({:?}), retry {}/{}",
-                        self.ports[port_index].port_num,
+                        self.ports.get(port_index).map_or(0, |port| port.port_num),
                         lba,
                         e,
-                        attempt + 1,
+                        attempt,
                         Self::MAX_RETRIES
                     );
                     crate::time::delay_us(1000);
+                    attempt += 1;
                 }
                 Err(e) => return Err(e),
             }
         }
-        // All code paths return inside the loop: Ok on success, Err on final attempt
-        // (the `Err(e) if attempt + 1 < MAX_RETRIES` guard ensures the last iteration
-        // falls through to the unconditional `Err(e)` arm).
-        unreachable!("MAX_RETRIES must be >= 1")
     }
 
     /// Read sectors from a SATA device using READ DMA EXT
@@ -1243,7 +1244,10 @@ impl AhciController {
         num_sectors: u32,
         buffer: *mut u8,
     ) -> Result<(), AhciError> {
-        let port = &self.ports[port_index];
+        let port = self
+            .ports
+            .get(port_index)
+            .ok_or(AhciError::InvalidParameter)?;
         let port_num = port.port_num;
         let addressing = port.addressing.ok_or(AhciError::UnsupportedAddressing)?;
         if !read_range_valid(addressing, port.sector_count, start_lba, num_sectors) {
@@ -1312,7 +1316,10 @@ impl AhciController {
         buffer: *mut u8,
         sector_size: u32,
     ) -> Result<(), AhciError> {
-        let port = &self.ports[port_index];
+        let port = self
+            .ports
+            .get(port_index)
+            .ok_or(AhciError::InvalidParameter)?;
         if start_lba > u32::MAX as u64
             || num_sectors == 0
             || num_sectors > u16::MAX as u32

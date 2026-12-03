@@ -203,6 +203,11 @@ impl KeyboardDevice for PlatformKeyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    // `DEVICES` is a single-hart `Local` static, so parallel host test threads
+    // must serialize access to it.
+    static DEVICES_LOCK: Mutex<()> = Mutex::new(());
 
     struct FakeUsbKeyboard {
         controller: usize,
@@ -221,6 +226,7 @@ mod tests {
 
     #[test]
     fn usb_keyboard_register_and_unregister() {
+        let _guard = DEVICES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!is_usb_registered(99, 7));
         register(Box::new(FakeUsbKeyboard {
             controller: 99,
@@ -262,6 +268,7 @@ mod tests {
 
     #[test]
     fn pending_keyboard_settles_on_wait() {
+        let _guard = DEVICES_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         register(Box::new(FakePendingKeyboard {
             settled: false,
             succeeds: true,

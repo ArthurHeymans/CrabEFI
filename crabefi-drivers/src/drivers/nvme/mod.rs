@@ -1033,7 +1033,11 @@ impl NvmeController {
             }
             let cid = entry.cid();
             let sq_head = entry.sq_head();
-            if entry.sq_id() != queue_id || !state.accepts_completion(cid, sq_head) {
+            // `retire` validates the CID and SQ head before changing state.
+            let Some(pending) = (entry.sq_id() == queue_id)
+                .then(|| state.retire(cid, sq_head))
+                .flatten()
+            else {
                 log::error!(
                     "NVMe CQ{}: rejecting malformed completion CID {} SQID {} SQHD {}",
                     queue_id,
@@ -1042,10 +1046,7 @@ impl NvmeController {
                     sq_head,
                 );
                 return (requested, drained, true);
-            }
-            let pending = state
-                .retire(cid, sq_head)
-                .expect("validated completion must retire a pending command");
+            };
             if pending.timed_out {
                 log::warn!("NVMe CQ{}: consumed late completion CID {}", queue_id, cid);
             }
@@ -1455,17 +1456,16 @@ impl NvmeController {
             let chunk_len = (chunk as usize)
                 .checked_mul(block_size)
                 .ok_or(NvmeError::InvalidParameter)?;
-            self.read_sectors_internal(
-                nsid,
-                current_lba,
-                chunk,
-                &mut buffer[byte_offset..byte_offset + chunk_len],
-            )?;
+            let end = byte_offset
+                .checked_add(chunk_len)
+                .ok_or(NvmeError::InvalidParameter)?;
+            let chunk_buffer = buffer
+                .get_mut(byte_offset..end)
+                .ok_or(NvmeError::InvalidParameter)?;
+            self.read_sectors_internal(nsid, current_lba, chunk, chunk_buffer)?;
             remaining -= chunk;
             current_lba += u64::from(chunk);
-            byte_offset = byte_offset
-                .checked_add(chunk as usize * block_size)
-                .ok_or(NvmeError::InvalidParameter)?;
+            byte_offset = end;
         }
         Ok(())
     }
@@ -1536,7 +1536,11 @@ impl NvmeController {
         staging
             .sync_for_cpu(0..staging.len(), DmaDirection::FromDevice)
             .map_err(|_| NvmeError::DmaError)?;
-        buffer.copy_from_slice(&staging.as_slice()[..transfer_size]);
+        let data = staging
+            .as_slice()
+            .get(..transfer_size)
+            .ok_or(NvmeError::InvalidParameter)?;
+        buffer.copy_from_slice(data);
         Ok(())
     }
 
