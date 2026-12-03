@@ -12,12 +12,12 @@ use core::fmt::{self, Write};
 
 use crate::cell::Local;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 use tock_registers::interfaces::{Readable, Writeable};
 
 #[cfg(target_arch = "aarch64")]
 use super::serial_regs::pl011::{self, FR};
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use super::serial_regs::uart16550::{self, FCR, LCR, MCR, Uart16550Regs};
 
 /// Maximum iterations to wait for TX ready (prevents infinite loop on missing hardware)
@@ -46,7 +46,7 @@ static SERIAL: Local<SerialState> = Local::new(SerialState {
 #[derive(Clone, Copy)]
 pub(crate) enum Uart16550Backend {
     /// x86 I/O port-based access
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     PortIo { base: u16 },
     /// Memory-mapped register access (16550-compatible).
     ///
@@ -67,9 +67,9 @@ impl Uart16550Backend {
     #[inline]
     fn read(&self, reg: usize) -> u8 {
         match self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => unsafe {
-                crate::arch::x86_64::io::inb(*base + reg as u16)
+                crate::arch::x86::io::inb(*base + reg as u16)
             },
             Uart16550Backend::Mmio { base, reg_stride } => unsafe {
                 let addr = base + reg as u64 * *reg_stride as u64;
@@ -93,9 +93,9 @@ impl Uart16550Backend {
     #[inline]
     fn write(&self, reg: usize, value: u8) {
         match self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => unsafe {
-                crate::arch::x86_64::io::outb(*base + reg as u16, value);
+                crate::arch::x86::io::outb(*base + reg as u16, value);
             },
             Uart16550Backend::Mmio { base, reg_stride } => unsafe {
                 let addr = base + reg as u64 * *reg_stride as u64;
@@ -141,7 +141,7 @@ impl SerialPort {
     /// Uses the scratch register test: write a value, read it back.
     fn detect(&self) -> bool {
         match self.backend {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => {
                 let regs = Uart16550Regs::new(base);
                 // Write and read back test patterns via scratch register
@@ -191,7 +191,7 @@ impl SerialPort {
         };
 
         match self.backend {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => {
                 let regs = Uart16550Regs::new(base);
 
@@ -253,7 +253,7 @@ impl SerialPort {
         }
 
         match self.backend {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => {
                 let regs = Uart16550Regs::new(base);
                 // Wait for transmit buffer to be empty, with timeout
@@ -286,7 +286,7 @@ impl SerialPort {
     /// Try to read a byte from the serial port (non-blocking)
     pub fn try_read_byte(&mut self) -> Option<u8> {
         match self.backend {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => {
                 let regs = Uart16550Regs::new(base);
                 if regs.lsr().is_set(uart16550::LSR::DR) {
@@ -311,7 +311,7 @@ impl SerialPort {
             return false;
         }
         match self.backend {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => {
                 let regs = Uart16550Regs::new(base);
                 regs.lsr().is_set(uart16550::LSR::DR)
@@ -326,7 +326,7 @@ impl SerialPort {
             return false;
         }
         match self.backend {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => {
                 let regs = Uart16550Regs::new(base);
                 regs.lsr().is_set(uart16550::LSR::THRE)
@@ -543,7 +543,7 @@ impl Write for SerialFormatter {
 // ============================================================================
 
 /// Standard COM1 port address (x86)
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub const COM1: u16 = 0x3F8;
 
 /// Serial port configuration supplied by platform code.
@@ -584,6 +584,15 @@ pub fn init_from_config(info: &SerialConfig) {
         // `regwidth` tells us how far apart registers are; default to 1-byte
         // stride when the platform doesn't specify it (regwidth == 0).
         let reg_stride = if info.regwidth > 0 { info.regwidth } else { 1 };
+        #[cfg(target_pointer_width = "32")]
+        if info.baseaddr == 0
+            || info
+                .baseaddr
+                .checked_add(8 * u64::from(reg_stride))
+                .is_none_or(|end| end > 1u64 << 32)
+        {
+            return;
+        }
         let mut serial = SerialPort {
             backend: Uart16550Backend::Mmio {
                 base: info.baseaddr,
@@ -597,7 +606,7 @@ pub fn init_from_config(info: &SerialConfig) {
         }
     } else {
         // I/O port UART (x86 only)
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             let mut serial = SerialPort {
                 backend: Uart16550Backend::PortIo {
@@ -610,7 +619,7 @@ pub fn init_from_config(info: &SerialConfig) {
                 SERIAL.borrow_mut().driver = Some(AnySerial::Uart16550(serial));
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         {
             // I/O port serial not supported on non-x86
             let _ = info;

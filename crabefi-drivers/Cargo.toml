@@ -21,7 +21,6 @@ embedded-hal = "1"
 hidreport = { git = "https://github.com/ArthurHeymans/hidreport", rev = "d25ffa58a92201c5387d564c933180cdd48f4398", default-features = false }
 log = { workspace = true }
 heapless = { workspace = true }
-mem-barrier = { workspace = true }
 pci_types = { workspace = true }
 xhci = { workspace = true, optional = true }
 bitflags = "2"
@@ -30,5 +29,5 @@ spin = "0.12"
 tock-registers = "0.10"
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-x86_64 = "0.15"
+[target.'cfg(not(target_arch = "x86"))'.dependencies]
+mem-barrier = { workspace = true }

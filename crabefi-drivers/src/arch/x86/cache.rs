@@ -58,8 +58,13 @@ pub fn sync_instruction_cache(_addr: u64, _size: usize) {
     #[cfg(miri)]
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     // SAFETY: mfence/lfence take no operands and cannot fault at CPL0.
-    #[cfg(not(miri))]
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
     unsafe {
         core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags));
+    }
+    // CPUID serializes instruction fetch even on pre-SSE2 x86.
+    #[cfg(all(not(miri), target_arch = "x86"))]
+    {
+        let _ = core::arch::x86::__cpuid(0);
     }
 }

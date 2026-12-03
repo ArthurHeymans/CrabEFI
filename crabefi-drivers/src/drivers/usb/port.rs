@@ -28,7 +28,7 @@ const HUB_POLL_MS: u64 = 200;
 pub(super) enum RootKind {
     Ehci,
     Ohci,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Uhci,
     #[cfg(feature = "xhci")]
     Xhci,
@@ -543,7 +543,7 @@ pub(super) async fn buses() {
                     // before declaring an EHCI ownership handoff settled.
                     let companion_scan = match kind {
                         RootKind::Ohci => true,
-                        #[cfg(target_arch = "x86_64")]
+                        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                         RootKind::Uhci => true,
                         _ => false,
                     }
@@ -1153,7 +1153,7 @@ impl Port {
                     status.low_speed,
                 ))))
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             RootKind::Uhci => {
                 *reset_submitted = true;
                 self.root_command(RootCommand::Reset);
@@ -1892,7 +1892,7 @@ mod tests {
         assert_eq!(addressable_hub_ports(RootKind::Ohci, 32), 32);
         assert_eq!(addressable_hub_ports(RootKind::Ehci, 32), 32);
         assert_eq!(addressable_hub_ports(RootKind::Ehci, 255), 127);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         assert_eq!(addressable_hub_ports(RootKind::Uhci, 32), 32);
         #[cfg(feature = "xhci")]
         assert_eq!(addressable_hub_ports(RootKind::Xhci, 32), 15);
@@ -2042,7 +2042,7 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn uhci_bring_up_acknowledges_csc_latched_by_end_reset() {
         let root = Rc::new(TestRoot {

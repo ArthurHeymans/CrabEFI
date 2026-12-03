@@ -148,26 +148,26 @@ pub trait PciAccess: ConfigRegionAccess {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const PCI_CONFIG_ADDRESS: u16 = 0xcf8;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 const PCI_CONFIG_DATA: u16 = 0xcfc;
 
 /// Legacy x86 CF8/CFC configuration mechanism (segment 0, first 256 bytes).
 pub struct IoCamAccess;
 
 impl IoCamAccess {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     fn select(&self, addr: PciAddress, offset: u16, width: u16) -> Result<(), ConfigAccessError> {
-        use x86_64::instructions::port::PortWriteOnly;
+        use crate::arch::x86::io;
         if addr.segment() != 0 || !valid_config_access(255, offset, width) {
             return Err(ConfigAccessError::OutOfRange);
         }
-        let mut port: PortWriteOnly<u32> = PortWriteOnly::new(PCI_CONFIG_ADDRESS);
         // The address selects a dword; data-port lane and transaction width
         // supply byte enables. Local PCI ownership is still single-CPU only.
         unsafe {
-            port.write(
+            io::outl(
+                PCI_CONFIG_ADDRESS,
                 1 << 31
                     | (addr.bus() as u32) << 16
                     | (addr.device() as u32) << 11
@@ -180,45 +180,42 @@ impl IoCamAccess {
 }
 
 impl ConfigRegionAccess for IoCamAccess {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe fn read(&self, addr: PciAddress, offset: u16) -> u32 {
-        use x86_64::instructions::port::Port;
+        use crate::arch::x86::io;
         if self.select(addr, offset, 4).is_err() {
             return u32::MAX;
         }
-        let mut data_port: Port<u32> = Port::new(PCI_CONFIG_DATA);
-        unsafe { data_port.read() }
+        unsafe { io::inl(PCI_CONFIG_DATA) }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     unsafe fn read(&self, _addr: PciAddress, _offset: u16) -> u32 {
         u32::MAX
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     unsafe fn write(&self, addr: PciAddress, offset: u16, value: u32) {
-        use x86_64::instructions::port::Port;
+        use crate::arch::x86::io;
         if self.select(addr, offset, 4).is_err() {
             return;
         }
-        let mut data_port: Port<u32> = Port::new(PCI_CONFIG_DATA);
-        unsafe { data_port.write(value) };
+        unsafe { io::outl(PCI_CONFIG_DATA, value) };
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     unsafe fn write(&self, _addr: PciAddress, _offset: u16, _value: u32) {}
 }
 
 impl PciAccess for IoCamAccess {
     fn try_read8(&self, addr: PciAddress, offset: u16) -> Result<u8, ConfigAccessError> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            use x86_64::instructions::port::Port;
+            use crate::arch::x86::io;
             self.select(addr, offset, 1)?;
-            let mut port: Port<u8> = Port::new(PCI_CONFIG_DATA + (offset & 3));
-            Ok(unsafe { port.read() })
+            Ok(unsafe { io::inb(PCI_CONFIG_DATA + (offset & 3)) })
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         {
             let _ = (addr, offset);
             Err(ConfigAccessError::Unavailable)
@@ -226,14 +223,13 @@ impl PciAccess for IoCamAccess {
     }
 
     fn try_read16(&self, addr: PciAddress, offset: u16) -> Result<u16, ConfigAccessError> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            use x86_64::instructions::port::Port;
+            use crate::arch::x86::io;
             self.select(addr, offset, 2)?;
-            let mut port: Port<u16> = Port::new(PCI_CONFIG_DATA + (offset & 3));
-            Ok(unsafe { port.read() })
+            Ok(unsafe { io::inw(PCI_CONFIG_DATA + (offset & 3)) })
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         {
             let _ = (addr, offset);
             Err(ConfigAccessError::Unavailable)
@@ -246,15 +242,14 @@ impl PciAccess for IoCamAccess {
         offset: u16,
         value: u8,
     ) -> Result<(), ConfigAccessError> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            use x86_64::instructions::port::Port;
+            use crate::arch::x86::io;
             self.select(addr, offset, 1)?;
-            let mut port: Port<u8> = Port::new(PCI_CONFIG_DATA + (offset & 3));
-            unsafe { port.write(value) };
+            unsafe { io::outb(PCI_CONFIG_DATA + (offset & 3), value) };
             Ok(())
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         {
             let _ = (addr, offset, value);
             Err(ConfigAccessError::Unavailable)
@@ -267,15 +262,14 @@ impl PciAccess for IoCamAccess {
         offset: u16,
         value: u16,
     ) -> Result<(), ConfigAccessError> {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            use x86_64::instructions::port::Port;
+            use crate::arch::x86::io;
             self.select(addr, offset, 2)?;
-            let mut port: Port<u16> = Port::new(PCI_CONFIG_DATA + (offset & 3));
-            unsafe { port.write(value) };
+            unsafe { io::outw(PCI_CONFIG_DATA + (offset & 3), value) };
             Ok(())
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         {
             let _ = (addr, offset, value);
             Err(ConfigAccessError::Unavailable)
@@ -291,7 +285,7 @@ impl PciAccess for IoCamAccess {
     }
 
     fn contains_address(&self, addr: PciAddress) -> bool {
-        cfg!(target_arch = "x86_64") && addr.segment() == 0
+        cfg!(any(target_arch = "x86", target_arch = "x86_64")) && addr.segment() == 0
     }
 }
 
@@ -305,6 +299,14 @@ impl EcamAccess {
     pub fn new(regions: &[PciEcamRegion]) -> Option<Self> {
         let mut stored = heapless::Vec::new();
         for &region in regions {
+            #[cfg(target_arch = "x86")]
+            if region
+                .byte_len()
+                .and_then(|len| region.base.checked_add(len))
+                .is_none_or(|end| end > 1u64 << 32)
+            {
+                return None;
+            }
             if !region.is_valid()
                 || stored.iter().any(|current: &PciEcamRegion| {
                     current.segment == region.segment
@@ -531,7 +533,7 @@ pub fn create_access(regions: &[PciEcamRegion], allow_legacy_cam: bool) -> AnyPc
         return AnyPciAccess::Ecam(ecam);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if allow_legacy_cam {
             log::info!("PCI: no ECAM supplied; using legacy segment-0 I/O CAM");
@@ -541,7 +543,7 @@ pub fn create_access(regions: &[PciEcamRegion], allow_legacy_cam: bool) -> AnyPc
             AnyPciAccess::Unavailable
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     {
         let _ = allow_legacy_cam;
         log::warn!("PCI unavailable: no valid ECAM allocation");

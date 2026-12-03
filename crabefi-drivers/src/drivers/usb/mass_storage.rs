@@ -1243,7 +1243,7 @@ impl UsbMassStorage {
         sp_specific: u16,
         buffer: &mut [u8],
     ) -> Result<usize, MassStorageError> {
-        let alloc_len = buffer.len().min(0xFFFFFFFF) as u32;
+        let alloc_len = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
         let alloc_bytes = alloc_len.to_be_bytes();
         let sp_bytes = sp_specific.to_be_bytes();
 
@@ -1294,7 +1294,7 @@ impl UsbMassStorage {
         sp_specific: u16,
         data: &[u8],
     ) -> Result<(), MassStorageError> {
-        let transfer_len = data.len().min(0xFFFFFFFF) as u32;
+        let transfer_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
         let len_bytes = transfer_len.to_be_bytes();
         let sp_bytes = sp_specific.to_be_bytes();
 

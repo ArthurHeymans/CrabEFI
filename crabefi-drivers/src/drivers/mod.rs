@@ -192,13 +192,13 @@ impl<T> ControllerRegistry<T> {
 pub mod block;
 pub mod hid_descriptor;
 pub mod hid_report;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod i8042;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod keyboard;
 pub mod keyboard_common;
 pub mod mmio;
-#[cfg(all(feature = "ui", target_arch = "x86_64"))]
+#[cfg(all(feature = "ui", any(target_arch = "x86", target_arch = "x86_64")))]
 pub mod mouse;
 pub mod nvme;
 pub mod pci;

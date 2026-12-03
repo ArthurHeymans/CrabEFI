@@ -131,7 +131,7 @@ pub fn wait_until_settled() {
 /// Initialize and register the PS/2 keyboard. USB keyboards register when
 /// USB is enumerated.
 pub fn init() {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         crate::drivers::keyboard::init();
         register(Box::new(crate::drivers::keyboard::Ps2Keyboard));

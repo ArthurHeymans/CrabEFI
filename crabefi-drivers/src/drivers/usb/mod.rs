@@ -27,9 +27,9 @@ pub mod mass_storage;
 pub mod ohci;
 pub mod ohci_regs;
 mod port;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod uhci;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod uhci_regs;
 #[cfg(feature = "xhci")]
 pub mod xhci;
@@ -57,7 +57,7 @@ pub enum UsbControllerHandle {
     Xhci(*mut XhciController),
     Ehci(*mut ehci::EhciController),
     Ohci(*mut ohci::OhciController),
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Uhci(*mut uhci::UhciController),
 }
 
@@ -91,7 +91,7 @@ macro_rules! with_usb_controller {
                 let $controller = unsafe { &mut **ptr };
                 $body
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             UsbControllerHandle::Uhci(ptr) => {
                 let $controller = unsafe { &mut **ptr };
                 $body
@@ -114,7 +114,7 @@ macro_rules! with_usb_controller {
                 let $controller = unsafe { &**ptr };
                 $body
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             UsbControllerHandle::Uhci(ptr) => {
                 let $controller = unsafe { &**ptr };
                 $body
@@ -197,7 +197,7 @@ pub enum InitializedController {
     Xhci(Box<XhciController>),
     Ehci(Box<ehci::EhciController>),
     Ohci(Box<ohci::OhciController>),
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     Uhci(Box<uhci::UhciController>),
 }
 
@@ -285,7 +285,7 @@ pub async fn init_controller(dev: &pci::PciDevice) -> Result<InitializedControll
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, ()> {
     log::info!(
         "Initializing UHCI controller at {}: {:04x}:{:04x}",
@@ -299,7 +299,7 @@ async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, ()> {
         .map_err(|e| log::error!("  Failed to init UHCI at {}: {:?}", dev.address, e))
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
 async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, ()> {
     log::debug!("UHCI controller at {} is not supported here", dev.address);
     Err(())
@@ -335,7 +335,7 @@ pub fn register_controller(
             "OHCI",
             address,
         ),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         InitializedController::Uhci(c) => store_controller(
             *c,
             UsbControllerHandle::Uhci,

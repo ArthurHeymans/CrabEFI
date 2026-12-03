@@ -1,4 +1,4 @@
-//! x86_64 hardware primitives for drivers.
+//! x86 / x86_64 hardware primitives for drivers.
 
 pub mod cache;
 pub mod io;
@@ -36,5 +36,6 @@ pub fn rdtsc() -> u64 {
 /// Halt the CPU until the next interrupt.
 #[inline]
 pub fn halt() {
-    x86_64::instructions::hlt();
+    // SAFETY: firmware runs at CPL0.
+    unsafe { core::arch::asm!("hlt", options(nomem, nostack, preserves_flags)) };
 }

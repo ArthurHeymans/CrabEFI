@@ -235,7 +235,8 @@ impl PciDriver for UsbPciDriver {
         }
         // Do not claim a controller whose implementation was not selected.
         matches!(controller_type, super::UsbType::Ohci | super::UsbType::Ehci)
-            || (cfg!(target_arch = "x86_64") && controller_type == super::UsbType::Uhci)
+            || (cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+                && controller_type == super::UsbType::Uhci)
             || (cfg!(feature = "xhci") && controller_type == super::UsbType::Xhci)
     }
 

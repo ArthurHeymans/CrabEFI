@@ -17,7 +17,7 @@
 
 use tock_registers::register_bitfields;
 
-use crate::arch::x86_64::port_regs::{PortReadWrite16, PortReadWrite32};
+use crate::arch::x86::port_regs::{PortReadWrite16, PortReadWrite32};
 
 // ============================================================================
 // Register Offsets
