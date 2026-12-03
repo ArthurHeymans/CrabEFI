@@ -170,10 +170,16 @@ struct MmioDriver {
     bind: fn(MmioPeripheral),
 }
 
-const MMIO_DRIVERS: &[MmioDriver] = &[MmioDriver {
-    ids: crate::drivers::sdhci::EMMC_IDS,
-    bind: crate::drivers::sdhci::bind_emmc,
-}];
+const MMIO_DRIVERS: &[MmioDriver] = &[
+    MmioDriver {
+        ids: crate::drivers::sdhci::EMMC_IDS,
+        bind: crate::drivers::sdhci::bind_emmc,
+    },
+    MmioDriver {
+        ids: crate::drivers::usb::ehci::EHCI_IDS,
+        bind: crate::drivers::usb::ehci::bind_mmio,
+    },
+];
 
 /// A driver table entry, by the identifiers it handles.
 trait Driver {

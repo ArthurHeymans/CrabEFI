@@ -212,6 +212,10 @@ pub fn quiesce_dma_for_os_handoff() {
         hooks.quiesce_dma();
     }
     pci::shutdown_drivers();
+    // Stop MMIO-bound USB controllers too (no-op if PCI shutdown already ran).
+    if usb::controller_count() > 0 {
+        usb::shutdown();
+    }
     pci::disable_all_bus_mastering_for_handoff();
 }
 
