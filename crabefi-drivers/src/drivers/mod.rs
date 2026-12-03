@@ -1,12 +1,42 @@
 //! Shared hardware drivers.
+//!
+//! # Driver Model
+//!
+//! PCI-based drivers implement the `pci::driver::PciDriver` trait with lifecycle
+//! methods (`probe`, `init`, `shutdown`). During PCI enumeration, the driver
+//! registry automatically binds matching drivers to discovered devices.
+//!
+//! Platform drivers (serial, keyboard) are initialized directly from
+//! platform-provided hardware information.
+//!
+//! # Storage Abstraction
+//!
+//! The `block` module defines the `BlockDevice` trait. The `storage` module
+//! identifies every disk by a `StorageId`, enumerates them with
+//! `storage::devices()` and lends one out as `&mut dyn BlockDevice` through
+//! `storage::with_disk()`.
 
 pub mod ahci;
+
+// ---------------------------------------------------------------------------
+// Generic Controller Registry
+// ---------------------------------------------------------------------------
 
 use alloc::vec::Vec;
 use spin::Mutex;
 
+/// Registry-owned handle to one controller allocation.
+///
+/// # Safety
+///
+/// The wrapped pointer must remain valid for the firmware lifetime (or until
+/// [`ControllerRegistry::drain_and_free`] runs after hardware shutdown).
+/// All access must be serialized through the parent `ControllerRegistry` mutex.
+/// Firmware is single-threaded, so this is trivially satisfied.
 struct ControllerPtr<T>(core::ptr::NonNull<T>);
 
+// SAFETY: ownership may cross the mutex boundary only when the controller type
+// itself explicitly satisfies `Send`.
 unsafe impl<T: Send> Send for ControllerPtr<T> {}
 
 /// Why [`ControllerRegistry::register`] could not keep a controller.
@@ -28,6 +58,20 @@ impl core::fmt::Display for RegisterError {
 }
 
 /// Generic registry for PCI-based hardware controllers.
+///
+/// Encapsulates the common pattern of:
+/// 1. Allocating controller structs via the registered page allocator
+/// 2. Storing owned allocation handles in a `Mutex<Vec>`
+/// 3. Providing lock-scoped controller access by index
+///
+/// The list grows from the boot-time heap, so a board has as many
+/// controllers as it has memory for; there is no per-driver cap. Controllers
+/// are indexed by registration order and never removed during boot, so an
+/// index stays valid for the boot phase.
+///
+/// Both the list and the controller pages are boot-time memory: only boot-time
+/// code and OS-handoff DMA quiesce (which runs before the OS owns that memory)
+/// may touch them. Runtime services never do.
 pub struct ControllerRegistry<T> {
     controllers: Mutex<Vec<ControllerPtr<T>>>,
     name: &'static str,
@@ -43,7 +87,18 @@ impl<T> ControllerRegistry<T> {
     }
 
     /// Register a newly-initialized controller.
+    ///
+    /// Allocates pages for the controller struct, moves it there, and stores
+    /// the pointer.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when memory runs out: [`RegisterError::OutOfPages`] for the
+    /// controller pages, [`RegisterError::OutOfHeap`] for the list entry. On
+    /// either failure, `discard` takes ownership outside the registry lock and
+    /// must stop further DMA before releasing any controller-owned buffers.
     pub fn register(&self, controller: T, discard: impl FnOnce(T)) -> Result<(), RegisterError> {
+        // Grow the list first, so a full heap never strands controller pages.
         let mut controllers = self.controllers.lock();
         if controllers.try_reserve(1).is_err() {
             drop(controllers);
@@ -66,12 +121,16 @@ impl<T> ControllerRegistry<T> {
             discard(controller);
             return Err(RegisterError::OutOfPages);
         };
+        // SAFETY: the page allocator returned a nonempty mutable slice.
         let controller_box =
             unsafe { core::ptr::NonNull::new_unchecked(mem.as_mut_ptr().cast::<T>()) };
+        // SAFETY: we just allocated `pages` pages (>= size_of::<T>() bytes),
+        // so `controller_box` is valid, page-aligned, and non-overlapping.
         unsafe {
             controller_box.as_ptr().write(controller);
         }
 
+        // Capacity was reserved above, so this cannot reallocate or fail.
         controllers.push(ControllerPtr(controller_box));
         Ok(())
     }
@@ -80,6 +139,8 @@ impl<T> ControllerRegistry<T> {
     pub fn with_mut<R>(&self, index: usize, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         let mut controllers = self.controllers.lock();
         let controller = controllers.get_mut(index)?;
+        // SAFETY: registration creates one allocation per entry and the mutex
+        // retains exclusive access for the complete closure invocation.
         Some(f(unsafe { controller.0.as_mut() }))
     }
 
@@ -87,6 +148,7 @@ impl<T> ControllerRegistry<T> {
     pub fn for_each_mut(&self, mut f: impl FnMut(&mut T)) {
         let mut controllers = self.controllers.lock();
         for controller in controllers.iter_mut() {
+            // SAFETY: each entry owns a distinct allocation and the mutex is held.
             f(unsafe { controller.0.as_mut() });
         }
     }
@@ -147,3 +209,22 @@ pub mod serial;
 pub mod serial_regs;
 pub mod storage;
 pub mod usb;
+
+/// Stop DMA from shared firmware drivers before transferring control to an
+/// operating system.
+///
+/// Driver shutdown handles controller-specific teardown (including MMIO-bound
+/// USB controllers). Clearing PCI bus mastering afterwards is the final safety
+/// net for devices without complete shutdown coverage or for controllers that
+/// failed to quiesce cleanly.
+///
+/// Embedding firmware with platform-owned DMA engines should quiesce those
+/// before calling this function.
+pub fn quiesce_dma_for_os_handoff() {
+    pci::shutdown_drivers();
+    // Stop MMIO-bound USB controllers too (no-op if PCI shutdown already ran).
+    if usb::controller_count() > 0 {
+        usb::shutdown();
+    }
+    pci::disable_all_bus_mastering_for_handoff();
+}

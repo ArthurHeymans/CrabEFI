@@ -890,6 +890,7 @@ fn boot_linux_entry<const NATIVE: bool>(
         crate::fs::boot::with_filesystem(entry.storage, &entry.partition, entry.filesystem, |fs| {
             crate::linux_boot::load_linux_from_fs::<NATIVE>(
                 fs,
+                crate::efi::dma::linux_memory_backend(),
                 linux_path,
                 &paths,
                 cmdline,
@@ -907,7 +908,7 @@ fn boot_linux_entry<const NATIVE: bool>(
             // After the filesystem borrow: ReadyToBoot and measurement call
             // foreign code.
             if !NATIVE {
-                loaded.measure_start(cmdline.as_str());
+                crate::efi::dma::measure_linux_start(&loaded, cmdline.as_str());
             }
             // The kernel gets no EFI runtime services and never calls
             // ExitBootServices, but it can still reach payload MM through

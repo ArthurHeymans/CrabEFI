@@ -1,6 +1,7 @@
 use super::*;
-use crabefi_memmap::{MemoryMap, MemoryRegion, MemoryType, Placement as MapPlacement, RegionType};
+use crabefi_memmap::{MemoryMap, MemoryRegion, MemoryType, RegionType};
 use std::alloc::{Layout, alloc, dealloc};
+use std::sync::Mutex;
 
 struct TestMemory {
     base: u64,
@@ -35,7 +36,7 @@ impl TestMemory {
 
 impl Drop for TestMemory {
     fn drop(&mut self) {
-        assert!(self.map.get_mut().allocations().is_empty());
+        assert!(self.map.get_mut().unwrap().allocations().is_empty());
         // SAFETY: no reservations survive this arena, and this is its original layout.
         unsafe { dealloc(self.base as *mut u8, self.layout) };
     }
@@ -46,7 +47,7 @@ impl Drop for TestMemory {
 // a borrow that outlives every access to its reservation.
 unsafe impl LinuxMemoryBackend for TestMemory {
     fn populate_e820(&self, params: &mut BootParams) -> Result<usize, E820MapError> {
-        params.set_efi_memory_map(self.map.lock().descriptors())
+        params.set_efi_memory_map(self.map.lock().unwrap().descriptors())
     }
 
     fn claim_address(&self, address: u64, pages: u64) -> bool {
@@ -67,12 +68,9 @@ unsafe impl LinuxMemoryBackend for TestMemory {
         alignment: u64,
         placement: Placement,
     ) -> Option<u64> {
-        let placement = match placement {
-            Placement::Lowest => MapPlacement::Lowest,
-            Placement::Highest => MapPlacement::Highest,
-        };
         self.map
             .lock()
+            .unwrap()
             .allocate_pages_in_range(
                 MemoryType::BootServicesData,
                 pages,
@@ -84,7 +82,12 @@ unsafe impl LinuxMemoryBackend for TestMemory {
     }
 
     unsafe fn free_pages(&self, address: u64, pages: u64) -> bool {
-        !self.map.lock().free_pages(address, pages).is_error()
+        !self
+            .map
+            .lock()
+            .unwrap()
+            .free_pages(address, pages)
+            .is_error()
     }
 }
 
@@ -108,7 +111,7 @@ fn boot_pages_exclude_other_allocations_and_release_on_error() {
         Err(LinuxBootError::FileRead)
     };
     assert!(matches!(attempt(), Err(LinuxBootError::FileRead)));
-    assert!(memory.map.lock().allocations().is_empty());
+    assert!(memory.map.lock().unwrap().allocations().is_empty());
 }
 
 #[test]
@@ -145,46 +148,4 @@ fn initrd_search_skips_aligned_kernel_workspace() {
     )
     .unwrap();
     assert_eq!(initrd.base, base);
-}
-
-#[test]
-fn measurement_hook_runs_unlocked() {
-    fn check_unlocked(_: &LoadedLinux, _: &str) {
-        let mut slot = MEASURE_START_HOOK
-            .try_lock()
-            .expect("hook ran under its lock");
-        *slot = None;
-    }
-
-    static MEMORY: std::sync::LazyLock<TestMemory> = std::sync::LazyLock::new(TestMemory::new);
-    let memory = &*MEMORY;
-    let reserve = || {
-        BootPages::allocate(
-            memory,
-            PAGE_SIZE,
-            memory.range(),
-            PAGE_SIZE,
-            Placement::Lowest,
-        )
-        .unwrap()
-    };
-    let kernel = reserve();
-    let loaded = LoadedLinux {
-        boot_params: BootParams::new(),
-        kernel_addr: kernel.base,
-        entry_point: 0,
-        efi_handover_entry: None,
-        initrd_addr: None,
-        initrd_size: 0,
-        kernel_size: 0,
-        _pages: LinuxPages {
-            _params: reserve(),
-            _cmdline: reserve(),
-            _kernel: kernel,
-            _initrd: None,
-        },
-    };
-    set_measure_start_hook(check_unlocked);
-    loaded.measure_start("");
-    assert!(MEASURE_START_HOOK.lock().is_none());
 }

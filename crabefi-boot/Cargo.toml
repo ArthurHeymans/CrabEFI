@@ -20,5 +20,4 @@ crabefi-ui = { path = "../crabefi-ui" }
 ext4-view = { version = "1.0", default-features = false, optional = true }
 heapless = { workspace = true }
 log = { workspace = true }
-spin = "0.12"
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }

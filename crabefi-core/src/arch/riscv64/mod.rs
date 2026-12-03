@@ -7,29 +7,11 @@
 //! privileged operations (timer, IPI, reset, console) go through
 //! the SBI ecall interface to OpenSBI in M-mode.
 
-pub use crabefi_drivers::arch::riscv64::cache;
+pub use crabefi_drivers::arch::riscv64::{cache, halt, read_counter};
 pub mod reset;
 pub mod rng;
 pub mod sbi;
 pub mod trap;
-
-/// Read the monotonic time counter (`rdtime` / `time` CSR).
-///
-/// In S-mode the `time` CSR is a read-only shadow of `mtime`.
-/// The frequency is reported in the FDT at `/cpus/timebase-frequency`
-/// (typically 10 MHz on QEMU virt).
-#[inline]
-pub fn read_counter() -> u64 {
-    let value: u64;
-    unsafe {
-        core::arch::asm!(
-            "rdtime {}",
-            out(reg) value,
-            options(nomem, nostack, preserves_flags)
-        );
-    }
-    value
-}
 
 /// Read the current hart ID.
 ///
@@ -61,14 +43,6 @@ pub fn uart_direct_write(s: &[u8]) {
             while core::ptr::read_volatile(UART_LSR) & LSR_TX_EMPTY == 0 {}
             core::ptr::write_volatile(UART_BASE, byte);
         }
-    }
-}
-
-/// Halt the CPU until the next interrupt (low-power wait).
-#[inline]
-pub fn halt() {
-    unsafe {
-        core::arch::asm!("wfi", options(nomem, nostack, preserves_flags));
     }
 }
 

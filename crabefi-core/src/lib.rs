@@ -547,8 +547,6 @@ pub fn prepare_native_memory(config: &mut PlatformConfig<'_>) {
 
 fn prepare_native_memory_inner(config: &mut PlatformConfig<'_>) {
     efi::allocator::init_from_platform(config.memory_map);
-    #[cfg(target_arch = "x86_64")]
-    efi::dma::register_linux_memory_backend();
     crabefi_drivers::hooks::set_internal_hot_plug_sata(config.boot_policy.internal_hot_plug_sata);
     if let Some(rsdp) = config.acpi_rsdp {
         efi::system_table::reserve_native_acpi_ram(rsdp);

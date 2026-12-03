@@ -40,8 +40,6 @@ pub fn init_from_platform(config: &mut crate::platform::PlatformConfig) {
 
     // Initialize the memory allocator from the platform memory map
     allocator::init_from_platform(config.memory_map);
-    #[cfg(target_arch = "x86_64")]
-    dma::register_linux_memory_backend();
     dma::register_efi_hooks();
     crabefi_drivers::hooks::set_internal_hot_plug_sata(config.boot_policy.internal_hot_plug_sata);
 

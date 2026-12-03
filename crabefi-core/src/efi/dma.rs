@@ -76,18 +76,14 @@ unsafe impl crabefi_boot::linux_boot::LinuxMemoryBackend for EfiLinuxMemoryBacke
         pages: u64,
         range: RangeInclusive<u64>,
         alignment: u64,
-        placement: crabefi_boot::linux_boot::Placement,
+        placement: Placement,
     ) -> Option<u64> {
-        let efi_placement = match placement {
-            crabefi_boot::linux_boot::Placement::Lowest => Placement::Lowest,
-            crabefi_boot::linux_boot::Placement::Highest => Placement::Highest,
-        };
         allocator::allocate_pages_in_range(
             MemoryType::BootServicesData,
             pages,
             (*range.start()).max(PAGE_SIZE)..=*range.end(),
             alignment,
-            efi_placement,
+            placement,
         )
         .ok()
     }
@@ -101,7 +97,15 @@ unsafe impl crabefi_boot::linux_boot::LinuxMemoryBackend for EfiLinuxMemoryBacke
 static EFI_LINUX_MEMORY: EfiLinuxMemoryBackend = EfiLinuxMemoryBackend;
 
 #[cfg(target_arch = "x86_64")]
-fn measure_linux_start(loaded: &crabefi_boot::linux_boot::LoadedLinux, cmdline: &str) {
+pub(crate) fn linux_memory_backend() -> &'static dyn crabefi_boot::linux_boot::LinuxMemoryBackend {
+    &EFI_LINUX_MEMORY
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn measure_linux_start(
+    loaded: &crabefi_boot::linux_boot::LoadedLinux<'_>,
+    cmdline: &str,
+) {
     crate::efi::boot_services::measure_efi_application_start(true);
     #[cfg(feature = "tpm")]
     {
@@ -139,16 +143,8 @@ pub(super) fn register_page_allocator() {
     });
 }
 
-/// The Linux loader needs E820 and page reservations in both boot modes.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn register_linux_memory_backend() {
-    crabefi_boot::linux_boot::set_memory_backend(&EFI_LINUX_MEMORY);
-}
-
 /// Install callbacks that require the EFI environment, not just its memory map.
 pub(super) fn register_efi_hooks() {
-    #[cfg(target_arch = "x86_64")]
-    crabefi_boot::linux_boot::set_measure_start_hook(measure_linux_start);
     crabefi_drivers::hooks::set_usb_removed_hook(crate::efi::protocols::block_io::mark_usb_removed);
     #[cfg(not(target_arch = "x86_64"))]
     crabefi_drivers::hooks::set_pci_dma_domain_provider(|segment| {

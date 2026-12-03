@@ -37,20 +37,13 @@ pub mod params;
 mod tests;
 
 pub use bzimage::{BOOT_PARAMS_ADDR, BzImage, BzImageError, CMDLINE_ADDR};
+pub use crabefi_memmap::Placement;
 pub use params::{BootParams, E820Entry, E820MapError};
 
 use core::ops::RangeInclusive;
 
 use crabefi_drivers::dma::PAGE_SIZE;
 use crabefi_drivers::drivers::block::BlockDevice;
-use spin::Mutex;
-
-/// Which end of a candidate range to allocate Linux boot pages from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Placement {
-    Lowest,
-    Highest,
-}
 
 /// Firmware memory & E820 backend for direct Linux `bzImage` loading.
 ///
@@ -87,15 +80,6 @@ pub unsafe trait LinuxMemoryBackend: Sync {
     /// The caller must own this exact live reservation and end all access to
     /// it before releasing it.
     unsafe fn free_pages(&self, address: u64, pages: u64) -> bool;
-}
-
-static MEMORY_BACKEND: Mutex<Option<&'static dyn LinuxMemoryBackend>> = Mutex::new(None);
-
-/// Register the global [`LinuxMemoryBackend`] used by [`load_linux_from_disk`]
-/// and [`load_linux_from_fs`]. Each load uses a single backend for its E820
-/// map and page reservations, even if a different backend is later registered.
-pub fn set_memory_backend(backend: &'static dyn LinuxMemoryBackend) {
-    *MEMORY_BACKEND.lock() = Some(backend);
 }
 
 /// Maximum kernel size we support (64 MB)
@@ -263,15 +247,15 @@ impl Drop for BootPages<'_> {
 }
 
 /// Memory reserved for Linux until handoff.
-struct LinuxPages {
-    _params: BootPages<'static>,
-    _cmdline: BootPages<'static>,
-    _kernel: BootPages<'static>,
-    _initrd: Option<BootPages<'static>>,
+struct LinuxPages<'a> {
+    _params: BootPages<'a>,
+    _cmdline: BootPages<'a>,
+    _kernel: BootPages<'a>,
+    _initrd: Option<BootPages<'a>>,
 }
 
 /// Loaded Linux kernel ready for boot
-pub struct LoadedLinux {
+pub struct LoadedLinux<'a> {
     /// Boot parameters (zero page)
     pub boot_params: BootParams,
     /// Address where kernel is loaded
@@ -285,22 +269,13 @@ pub struct LoadedLinux {
     /// Initrd size
     initrd_size: u32,
     /// Bytes of protected-mode kernel loaded at `kernel_addr`. Private like
-    /// the address fields: [`Self::measure_start`] reads memory through them.
+    /// the address fields: [`Self::kernel_bytes`] reads memory through them.
     kernel_size: usize,
     // Retain the reservations across the filesystem borrow and DMA shutdown.
-    _pages: LinuxPages,
+    _pages: LinuxPages<'a>,
 }
 
-type MeasureStartHook = fn(&LoadedLinux, &str);
-static MEASURE_START_HOOK: Mutex<Option<MeasureStartHook>> = Mutex::new(None);
-
-/// Register an optional hook invoked by [`LoadedLinux::measure_start`]
-/// (used by CrabEFI for ReadyToBoot / TPM PCR measurements).
-pub fn set_measure_start_hook(hook: MeasureStartHook) {
-    *MEASURE_START_HOOK.lock() = Some(hook);
-}
-
-impl LoadedLinux {
+impl LoadedLinux<'_> {
     /// Borrow the loaded protected-mode kernel bytes (valid until drop/handoff).
     pub fn kernel_bytes(&self) -> &[u8] {
         // SAFETY: the loader filled this range and `_pages` retains it.
@@ -313,14 +288,6 @@ impl LoadedLinux {
             // SAFETY: the loader filled this range and `_pages` retains it.
             unsafe { core::slice::from_raw_parts(addr as *const u8, self.initrd_size as usize) }
         })
-    }
-
-    /// Invoke the registered firmware measurement/ReadyToBoot hook, if any.
-    pub fn measure_start(&self, cmdline: &str) {
-        let hook = *MEASURE_START_HOOK.lock();
-        if let Some(hook) = hook {
-            hook(self, cmdline);
-        }
     }
 
     /// Boot the loaded Linux kernel using direct boot protocol
@@ -380,12 +347,7 @@ impl LoadedLinux {
         // shutdown before Linux can reclaim firmware-owned buffers. Without
         // this, active USB/storage controllers can corrupt pages after the jump.
         quiesce_platform_dma();
-        crabefi_drivers::drivers::pci::shutdown_drivers();
-        // Stop MMIO-bound USB controllers too (no-op if PCI shutdown already ran).
-        if crabefi_drivers::drivers::usb::controller_count() > 0 {
-            crabefi_drivers::drivers::usb::shutdown();
-        }
-        crabefi_drivers::drivers::pci::disable_all_bus_mastering_for_handoff();
+        crabefi_drivers::drivers::quiesce_dma_for_os_handoff();
         crabefi_drivers::drivers::keyboard_common::cleanup();
 
         // SAFETY: Disabling interrupts and jumping to kernel entry point.
@@ -469,6 +431,7 @@ impl LoadedLinux {
 ///
 /// * `disk` - Block device to read from
 /// * `partition_start` - Starting LBA of the partition containing the kernel
+/// * `memory` - Firmware memory and E820 backend for page reservations
 /// * `kernel_path` - Path to the kernel file (FAT path format)
 /// * `initrd_paths` - The initrd files, loaded back to back in order
 /// * `cmdline` - Kernel command line
@@ -478,27 +441,28 @@ impl LoadedLinux {
 ///
 /// # Returns
 ///
-/// `LoadedLinux` ready to boot. Call [`LoadedLinux::measure_start`] after
-/// releasing the disk.
+/// `LoadedLinux` ready to boot.
 // Boot inputs span disk, kernel, and platform concerns; callers pass them
 // straight through from handoff data, so a parameter struct adds no clarity.
 #[allow(clippy::too_many_arguments)]
-pub fn load_linux_from_disk(
+pub fn load_linux_from_disk<'a>(
     disk: &mut dyn BlockDevice,
     partition_start: u64,
+    memory: &'a dyn LinuxMemoryBackend,
     kernel_path: &str,
     initrd_paths: &[&str],
     cmdline: &str,
     acpi_rsdp: Option<u64>,
     framebuffer: Option<&crabefi_ui::FramebufferConfig>,
     use_efi_handover: bool,
-) -> Result<LoadedLinux, LinuxBootError> {
+) -> Result<LoadedLinux<'a>, LinuxBootError> {
     let mut fs = crate::fs::fat::FatFilesystem::new(disk, partition_start).map_err(|e| {
         log::error!("Failed to mount FAT filesystem: {:?}", e);
         LinuxBootError::FileRead
     })?;
     load_linux_from_fs::<false>(
         &mut fs,
+        memory,
         kernel_path,
         initrd_paths,
         cmdline,
@@ -509,15 +473,16 @@ pub fn load_linux_from_disk(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn load_linux_from_fs<const NATIVE: bool>(
+pub fn load_linux_from_fs<'a, const NATIVE: bool>(
     fs: &mut dyn crate::fs::boot::BootFilesystem,
+    memory: &'a dyn LinuxMemoryBackend,
     kernel_path: &str,
     initrd_paths: &[&str],
     cmdline: &str,
     acpi_rsdp: Option<u64>,
     framebuffer: Option<&crabefi_ui::FramebufferConfig>,
     use_efi_handover: bool,
-) -> Result<LoadedLinux, LinuxBootError> {
+) -> Result<LoadedLinux<'a>, LinuxBootError> {
     log::info!("Loading Linux kernel: {}", kernel_path);
 
     // Get kernel file size
@@ -568,16 +533,15 @@ pub fn load_linux_from_fs<const NATIVE: bool>(
 
     // Snapshot E820 before claiming Linux-owned buffers. They must appear as
     // usable RAM to Linux, unlike the firmware's own heap and DMA allocations.
-    let backend = (*MEMORY_BACKEND.lock()).ok_or(LinuxBootError::MemoryError)?;
     let mut boot_params =
-        bzimage::prepare_boot_params(backend, &bzimage, acpi_rsdp, framebuffer, CMDLINE_ADDR)?;
+        bzimage::prepare_boot_params(memory, &bzimage, acpi_rsdp, framebuffer, CMDLINE_ADDR)?;
 
     let cmdline_size = cmdline.len() as u64 + 1; // +1 for null terminator
     let params_size = core::mem::size_of::<BootParams>() as u64;
     let kernel_span = (pm_kernel_size as u64).max(u64::from(bzimage.header.init_size));
-    let params_pages = BootPages::claim_ram(backend, &boot_params, BOOT_PARAMS_ADDR, params_size)?;
+    let params_pages = BootPages::claim_ram(memory, &boot_params, BOOT_PARAMS_ADDR, params_size)?;
     let cmdline_pages =
-        BootPages::claim_ram(backend, &boot_params, CMDLINE_ADDR.into(), cmdline_size)?;
+        BootPages::claim_ram(memory, &boot_params, CMDLINE_ADDR.into(), cmdline_size)?;
 
     // Linux decompresses in place from its load address rounded up to
     // kernel_alignment, but first moves up to pref_address if loaded below it.
@@ -586,7 +550,7 @@ pub fn load_linux_from_fs<const NATIVE: bool>(
     let preferred = bzimage.header.pref_address;
     let alignment = u64::from(bzimage.header.kernel_alignment);
     let mut kernel_pages = BootPages::allocate(
-        backend,
+        memory,
         kernel_span,
         preferred..=u64::from(u32::MAX),
         alignment,
@@ -682,7 +646,7 @@ pub fn load_linux_from_fs<const NATIVE: bool>(
             max => u64::from(max),
         };
         let mut pages = BootPages::allocate(
-            backend,
+            memory,
             total as u64,
             LOW_MEMORY_END..=initrd_addr_max,
             INITRD_ALIGN,

@@ -33,14 +33,13 @@ pub(crate) fn quiesce_platform_dma() {
 }
 
 /// Stop firmware-owned DMA before transferring control to an operating system.
+///
+/// The platform first stops the devices it owns ([`crate::PlatformHooks::quiesce_dma`]).
+/// Shared driver shutdown handles controller-specific teardown and clears PCI
+/// bus mastering as a final safety net.
 pub fn quiesce_dma_for_os_handoff() {
     quiesce_platform_dma();
-    pci::shutdown_drivers();
-    // Stop MMIO-bound USB controllers too (no-op if PCI shutdown already ran).
-    if usb::controller_count() > 0 {
-        usb::shutdown();
-    }
-    pci::disable_all_bus_mastering_for_handoff();
+    crabefi_drivers::drivers::quiesce_dma_for_os_handoff();
 }
 
 #[cfg(test)]

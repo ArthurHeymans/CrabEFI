@@ -5,6 +5,9 @@ pub mod io;
 pub mod port_regs;
 
 /// Read the Time Stamp Counter (TSC).
+///
+/// Returns the current value of the processor's time-stamp counter,
+/// which increments at a constant rate (typically the processor's base frequency).
 #[cfg(not(miri))]
 #[inline]
 pub fn rdtsc() -> u64 {
@@ -21,6 +24,8 @@ pub fn rdtsc() -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+/// Miri cannot run inline assembly. Host tests under Miri get a counter that
+/// advances on every read, like a running TSC.
 #[cfg(miri)]
 pub fn rdtsc() -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};

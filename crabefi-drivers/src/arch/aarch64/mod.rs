@@ -2,6 +2,10 @@
 
 pub mod cache;
 
+/// Read the current counter value from the ARM Generic Timer.
+///
+/// Returns the value of `CNTPCT_EL0` (physical counter), which increments
+/// at the frequency reported by `CNTFRQ_EL0`.
 #[inline]
 pub fn read_counter() -> u64 {
     let value: u64;
@@ -15,6 +19,10 @@ pub fn read_counter() -> u64 {
     value
 }
 
+/// Read the ARM Generic Timer frequency in Hz.
+///
+/// Returns the value of `CNTFRQ_EL0`, which is set by firmware (TF-A)
+/// at boot. Typically 62.5 MHz on QEMU SBSA.
 #[inline]
 pub fn read_counter_freq() -> u64 {
     let value: u64;
@@ -28,6 +36,7 @@ pub fn read_counter_freq() -> u64 {
     value
 }
 
+/// Halt the CPU until the next event (low-power wait).
 #[inline]
 pub fn halt() {
     unsafe {
@@ -35,6 +44,7 @@ pub fn halt() {
     }
 }
 
+/// Data synchronization barrier (full system).
 #[inline]
 pub fn dsb_sy() {
     unsafe {
@@ -42,6 +52,7 @@ pub fn dsb_sy() {
     }
 }
 
+/// Instruction synchronization barrier.
 #[inline]
 pub fn isb() {
     unsafe {
