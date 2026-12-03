@@ -14,6 +14,7 @@
 //! On `ExitBootServices`, [`shutdown`] stops every registered controller and
 //! quiesces its RX/TX DMA rings before PCI bus mastering is cleared.
 
+pub mod i40e;
 pub mod intel;
 
 use core::fmt;
@@ -190,93 +191,110 @@ pub trait NetDevice {
 }
 
 /// Concrete network controller variants held in the global registry.
+#[allow(clippy::large_enum_variant)]
 pub enum NetController {
     /// Intel 1G PCIe Ethernet controller (`e1000`/`e1000e`/`igb`).
     Intel(intel::IntelNic),
+    /// Intel 700-series 10/25/40GbE PCIe Ethernet controller (`i40e`).
+    I40e(i40e::I40eNic),
 }
 
 impl NetDevice for NetController {
     fn mac_address(&self) -> MacAddress {
         match self {
             Self::Intel(nic) => nic.mac_address(),
+            Self::I40e(nic) => nic.mac_address(),
         }
     }
 
     fn pci_address(&self) -> PciAddress {
         match self {
             Self::Intel(nic) => nic.pci_address(),
+            Self::I40e(nic) => nic.pci_address(),
         }
     }
 
     fn model_name(&self) -> &'static str {
         match self {
             Self::Intel(nic) => nic.model_name(),
+            Self::I40e(nic) => nic.model_name(),
         }
     }
 
     fn is_link_up(&self) -> bool {
         match self {
             Self::Intel(nic) => nic.is_link_up(),
+            Self::I40e(nic) => nic.is_link_up(),
         }
     }
 
     fn start(&mut self) -> Result<(), NetError> {
         match self {
             Self::Intel(nic) => nic.start(),
+            Self::I40e(nic) => nic.start(),
         }
     }
 
     fn stop(&mut self) -> Result<(), NetError> {
         match self {
             Self::Intel(nic) => nic.stop(),
+            Self::I40e(nic) => nic.stop(),
         }
     }
 
     fn reset(&mut self) -> Result<(), NetError> {
         match self {
             Self::Intel(nic) => nic.reset(),
+            Self::I40e(nic) => nic.reset(),
         }
     }
 
     fn set_receive_filters(&mut self, filters: ReceiveFilters) -> Result<(), NetError> {
         match self {
             Self::Intel(nic) => nic.set_receive_filters(filters),
+            Self::I40e(nic) => nic.set_receive_filters(filters),
         }
     }
 
     fn transmit(&mut self, frame: &[u8], tag: usize) -> Result<(), NetError> {
         match self {
             Self::Intel(nic) => nic.transmit(frame, tag),
+            Self::I40e(nic) => nic.transmit(frame, tag),
         }
     }
 
     fn reap_tx(&mut self) -> Option<usize> {
         match self {
             Self::Intel(nic) => nic.reap_tx(),
+            Self::I40e(nic) => nic.reap_tx(),
         }
     }
 
     fn has_completed_tx(&self) -> bool {
         match self {
             Self::Intel(nic) => nic.has_completed_tx(),
+            Self::I40e(nic) => nic.has_completed_tx(),
         }
     }
 
     fn receive(&mut self, buf: &mut [MaybeUninit<u8>]) -> Result<usize, NetError> {
         match self {
             Self::Intel(nic) => nic.receive(buf),
+            Self::I40e(nic) => nic.receive(buf),
         }
     }
 
     fn has_rx_packet(&mut self) -> bool {
         match self {
             Self::Intel(nic) => nic.has_rx_packet(),
+            Self::I40e(nic) => nic.has_rx_packet(),
         }
     }
 
     fn shutdown(&mut self) {
         match self {
             Self::Intel(nic) => nic.shutdown(),
+            Self::I40e(nic) => nic.shutdown(),
         }
     }
 }
