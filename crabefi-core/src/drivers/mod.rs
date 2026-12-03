@@ -25,11 +25,16 @@ pub mod mouse_cursor;
 #[cfg(feature = "spi-flash")]
 pub mod spi;
 
-/// Stop firmware-owned DMA before transferring control to an operating system.
-pub fn quiesce_dma_for_os_handoff() {
+/// Stop DMA from devices owned by the embedding platform, not the shared drivers.
+pub(crate) fn quiesce_platform_dma() {
     if let Some(hooks) = crate::handoff::callbacks().hooks {
         hooks.quiesce_dma();
     }
+}
+
+/// Stop firmware-owned DMA before transferring control to an operating system.
+pub fn quiesce_dma_for_os_handoff() {
+    quiesce_platform_dma();
     pci::shutdown_drivers();
     // Stop MMIO-bound USB controllers too (no-op if PCI shutdown already ran).
     if usb::controller_count() > 0 {

@@ -1538,6 +1538,7 @@ impl PortController for EhciController {
         )
     }
 
+    #[cfg_attr(not(feature = "xhci"), allow(clippy::needless_update))]
     fn root_status(&self, port: u8) -> RootStatus {
         let status = self.port(port).portsc.extract();
         if status.is_set(PORTSC::PO) {

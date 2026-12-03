@@ -236,6 +236,7 @@ pub unsafe fn set_cmdline(cmdline: &str, addr: u32) -> Result<(), BzImageError> 
 ///
 /// # Arguments
 ///
+/// * `backend` - Firmware backend supplying the E820 memory map
 /// * `bzimage` - Parsed bzImage information
 /// * `acpi_rsdp` - ACPI RSDP address (optional)
 /// * `framebuffer` - Framebuffer info (optional)
@@ -249,6 +250,7 @@ pub unsafe fn set_cmdline(cmdline: &str, addr: u32) -> Result<(), BzImageError> 
 /// Returns [`E820MapError::TooManyEntries`] when the complete effective EFI map
 /// cannot be represented by the Linux boot protocol's E820 table.
 pub fn prepare_boot_params(
+    backend: &dyn super::LinuxMemoryBackend,
     bzimage: &BzImage,
     acpi_rsdp: Option<u64>,
     framebuffer: Option<&crabefi_ui::FramebufferConfig>,
@@ -259,7 +261,7 @@ pub fn prepare_boot_params(
     // Copy the setup header from the bzImage
     params.hdr = bzimage.header;
 
-    let e820_count = super::populate_e820(&mut params)?;
+    let e820_count = backend.populate_e820(&mut params)?;
     log::info!("Direct Linux E820 map built ({} entries)", e820_count);
 
     // Set ACPI RSDP if available

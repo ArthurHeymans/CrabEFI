@@ -23,7 +23,15 @@ pub const PAGE_SIZE_USIZE: usize = 4096;
 ///   `ExitBootServices`).
 /// - **crabios** backs this with E820-reserved memory (kept alive across
 ///   `INT 19h` so real-mode BIOS callers can keep using the drivers).
-pub trait PageAllocator: Sync {
+///
+/// # Safety
+///
+/// Every successful allocation must return nonzero, identity-mapped, writable
+/// RAM in a single allocation, meeting the requested size, alignment and
+/// address bounds. The pages need not be initialized. They must be exclusive
+/// to the caller and remain mapped and reserved until released or until the
+/// firmware hands ownership to the OS (after all CPU accesses and DMA stop).
+pub unsafe trait PageAllocator: Sync {
     /// Allocate `pages` contiguous 4 KiB-aligned pages with every byte at or
     /// below `max_address`.
     fn allocate_pages(&self, pages: u64, max_address: u64) -> Option<u64>;
@@ -37,19 +45,28 @@ pub trait PageAllocator: Sync {
     ) -> Option<u64>;
 
     /// Release `pages` pages previously returned by this allocator.
-    fn free_pages(&self, address: u64, pages: u64) -> bool;
+    ///
+    /// # Safety
+    ///
+    /// The caller must own this exact live allocation and have ended all CPU
+    /// accesses and DMA to it before releasing it.
+    unsafe fn free_pages(&self, address: u64, pages: u64) -> bool;
 }
 
 static PAGE_ALLOCATOR: Mutex<Option<&'static dyn PageAllocator>> = Mutex::new(None);
 
 /// Register the global [`PageAllocator`] used by [`DmaBuffer`] and drivers.
-pub fn set_page_allocator(allocator: &'static dyn PageAllocator) {
-    *PAGE_ALLOCATOR.lock() = Some(allocator);
-}
-
-/// Clear the global [`PageAllocator`] (primarily for host unit tests).
-pub fn clear_page_allocator() {
-    *PAGE_ALLOCATOR.lock() = None;
+///
+/// Returns `false` if an allocator is already registered. Registration is
+/// permanent because controllers retain raw DMA addresses, not allocator handles.
+#[must_use]
+pub fn set_page_allocator(allocator: &'static dyn PageAllocator) -> bool {
+    let mut slot = PAGE_ALLOCATOR.lock();
+    if slot.is_some() {
+        return false;
+    }
+    *slot = Some(allocator);
+    true
 }
 
 fn with_allocator<R>(f: impl FnOnce(&'static dyn PageAllocator) -> R) -> Option<R> {
@@ -69,21 +86,32 @@ pub fn allocate_pages_below_4g(num_pages: u64) -> Option<&'static mut [u8]> {
 
 /// Allocate `num_pages` contiguous 4 KiB pages at or below `max_address`.
 pub fn allocate_pages_max(num_pages: u64, max_address: u64) -> Option<&'static mut [u8]> {
-    let size = usize::try_from(num_pages.checked_mul(PAGE_SIZE)?).ok()?;
+    let size = allocation_len(num_pages)?;
     let addr = with_allocator(|a| a.allocate_pages(num_pages, max_address))??;
-    // SAFETY: the registered PageAllocator returned exclusive identity-mapped
-    // memory covering `size` bytes until freed.
-    Some(unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, size) })
-}
-
-/// Free a slice previously returned by [`allocate_pages`] or [`allocate_pages_below_4g`].
-pub fn free_pages(memory: &mut [u8], num_pages: u64) {
-    free_pages_raw(memory.as_ptr() as u64, num_pages);
+    let ptr = addr as *mut u8;
+    // SAFETY: the allocator returned exclusive, writable memory. Initialize it
+    // before lending it as a byte slice.
+    Some(unsafe {
+        ptr.write_bytes(0, size);
+        core::slice::from_raw_parts_mut(ptr, size)
+    })
 }
 
 /// Free `num_pages` pages at `address` previously returned by the page allocator.
-pub fn free_pages_raw(address: u64, num_pages: u64) -> bool {
-    with_allocator(|a| a.free_pages(address, num_pages)).unwrap_or(false)
+///
+/// # Safety
+///
+/// The caller must own the exact live allocation from this allocator. No Rust
+/// references to the pages may remain in use, and CPU and DMA access must stop
+/// before the call. The pages must not be used afterwards.
+pub unsafe fn free_pages_raw(address: u64, num_pages: u64) -> bool {
+    // SAFETY: the caller guarantees ownership and that all access has ended.
+    with_allocator(|a| unsafe { a.free_pages(address, num_pages) }).unwrap_or(false)
+}
+
+fn allocation_len(pages: u64) -> Option<usize> {
+    let len = usize::try_from(pages.checked_mul(PAGE_SIZE)?).ok()?;
+    (len != 0 && len <= isize::MAX as usize).then_some(len)
 }
 
 /// Inclusive highest address visible to a DMA-capable device.
@@ -203,10 +231,7 @@ impl DmaBuffer {
         coherency: DmaCoherency,
     ) -> Result<Self, DmaError> {
         let pages = pages_for_len(byte_len, PAGE_SIZE).ok_or(DmaError::InvalidRange)?;
-        let allocation_len = pages
-            .checked_mul(PAGE_SIZE)
-            .and_then(|len| usize::try_from(len).ok())
-            .ok_or(DmaError::InvalidRange)?;
+        let allocation_len = allocation_len(pages).ok_or(DmaError::InvalidRange)?;
         let address = with_allocator(|a| a.allocate_pages(pages, mask.max_address()))
             .flatten()
             .ok_or(DmaError::OutOfResources)?;
@@ -234,9 +259,7 @@ impl DmaBuffer {
         domain: DmaDomain,
     ) -> Result<Self, DmaError> {
         let pages = pages_for_len(byte_len, PAGE_SIZE).ok_or(DmaError::InvalidRange)?;
-        let allocation_len = pages.checked_mul(PAGE_SIZE).ok_or(DmaError::InvalidRange)?;
-        let allocation_len_usize =
-            usize::try_from(allocation_len).map_err(|_| DmaError::InvalidRange)?;
+        let allocation_len = allocation_len(pages).ok_or(DmaError::InvalidRange)?;
         let cpu_end = domain.cpu_end().ok_or(DmaError::InvalidRange)?;
         let device_mask_offset = mask
             .max_address()
@@ -257,7 +280,7 @@ impl DmaBuffer {
             coherency: domain.coherency,
         };
         let device_address = domain
-            .device_address(address, allocation_len)
+            .device_address(address, allocation_len as u64)
             .ok_or(DmaError::OutOfResources)?;
         if !allocation_fits_mask(device_address, pages, PAGE_SIZE, mask.max_address()) {
             return Err(DmaError::OutOfResources);
@@ -265,7 +288,7 @@ impl DmaBuffer {
         buffer.device_address = device_address;
         // SAFETY: the allocator returned an exclusive CPU mapping covering the
         // complete page-rounded allocation retained by `buffer` until Drop.
-        unsafe { core::ptr::write_bytes(address as *mut u8, 0, allocation_len_usize) };
+        unsafe { core::ptr::write_bytes(address as *mut u8, 0, allocation_len) };
         Ok(buffer)
     }
 
@@ -363,7 +386,9 @@ impl DmaBuffer {
 
 impl Drop for DmaBuffer {
     fn drop(&mut self) {
-        let freed = with_allocator(|a| a.free_pages(self.address, self.pages)).unwrap_or(false);
+        // SAFETY: this buffer owns the exact allocation. Its users must stop
+        // device accesses before relinquishing ownership of the buffer.
+        let freed = unsafe { free_pages_raw(self.address, self.pages) };
         if !freed {
             log::warn!(
                 "Failed to free DMA allocation at {:#x} ({} pages)",

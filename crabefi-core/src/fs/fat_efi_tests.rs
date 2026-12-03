@@ -1,6 +1,13 @@
-use super::*;
+#[path = "../../../crabefi-boot/src/fs/fat_test_disk.rs"]
+mod disk;
+
+use alloc::vec::Vec;
+use disk::{DATA_CLUSTERS, LAYOUTS, PARTITION_START, RamDisk, format};
+
+use crate::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
 use crate::drivers::storage::{self, StorageId};
 use crate::efi::protocols::simple_file_system;
+use crate::fs::fat::{FatError, FatFilesystem};
 use r_efi::efi::Status;
 use r_efi::protocols::file as ef;
 
@@ -715,7 +722,8 @@ fn existing_read_only_file_cannot_be_overwritten() {
     }
     let spf = (DATA_CLUSTERS + 2).div_ceil(128);
     let root = PARTITION_START * 512 + (32 + 2 * spf as u64) * 512;
-    disk.poke(root + 11, &[ATTR_READ_ONLY]);
+    let attr = disk.peek(root + 11, 1)[0] | ef::READ_ONLY as u8;
+    disk.poke(root + 11, &[attr]);
     let root = mount_disk(disk);
     let mut name16: Vec<u16> = "A.BIN".encode_utf16().chain([0]).collect();
     let mut handle = core::ptr::null_mut();

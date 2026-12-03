@@ -79,7 +79,8 @@ pub(super) struct SlotPages(pub [u64; 3]);
 impl Drop for SlotPages {
     fn drop(&mut self) {
         for address in self.0.into_iter().filter(|address| *address != 0) {
-            let _ = dma::free_pages_raw(address, 1);
+            // SAFETY: this guard uniquely owns these unpublished one-page allocations.
+            let _ = unsafe { dma::free_pages_raw(address, 1) };
         }
     }
 }
@@ -493,15 +494,16 @@ impl super::XhciController {
             && let Some(slot) = entry.take()
         {
             if disabled {
-                // SAFETY: slot_id is within the DCBAA allocated for `self.slots`.
+                // SAFETY: slot_id is within the DCBAA. The slot owns these
+                // one-page allocations, and Disable Slot stopped DMA to them.
                 unsafe {
                     core::ptr::write_volatile((self.dcbaa as *mut u64).add(slot_id as usize), 0);
-                }
-                let _ = dma::free_pages_raw(slot.device_context as u64, 1);
-                let _ = dma::free_pages_raw(slot.input_context as u64, 1);
-                for ring in slot.transfer_rings.iter().flatten() {
-                    if ring.base != 0 {
-                        let _ = dma::free_pages_raw(ring.base, 1);
+                    let _ = dma::free_pages_raw(slot.device_context as u64, 1);
+                    let _ = dma::free_pages_raw(slot.input_context as u64, 1);
+                    for ring in slot.transfer_rings.iter().flatten() {
+                        if ring.base != 0 {
+                            let _ = dma::free_pages_raw(ring.base, 1);
+                        }
                     }
                 }
             } else {

@@ -4,7 +4,7 @@ use core::ops::RangeInclusive;
 
 use r_efi::efi::Status;
 
-use crate::efi::allocator::{self, AllocateType, MemoryType, Placement};
+use crate::efi::allocator::{self, MemoryType, PAGE_SIZE, Placement};
 
 pub use crabefi_drivers::dma::{
     DmaBuffer, DmaCoherency, DmaDirection, DmaDomain, DmaError, DmaMask, PageAllocator,
@@ -12,16 +12,11 @@ pub use crabefi_drivers::dma::{
 
 struct EfiPageAllocator;
 
-impl PageAllocator for EfiPageAllocator {
+// SAFETY: range allocations reserve exclusive, identity-mapped conventional
+// RAM as BootServicesData. ExitBootServices quiesces DMA before reclaiming it.
+unsafe impl PageAllocator for EfiPageAllocator {
     fn allocate_pages(&self, pages: u64, max_address: u64) -> Option<u64> {
-        let (alloc_type, mut addr) = if max_address == u64::MAX {
-            (AllocateType::AllocateAnyPages, 0)
-        } else {
-            (AllocateType::AllocateMaxAddress, max_address)
-        };
-        let status =
-            allocator::allocate_pages(alloc_type, MemoryType::BootServicesData, pages, &mut addr);
-        (status == Status::SUCCESS).then_some(addr)
+        self.allocate_pages_in_range(pages, PAGE_SIZE..=max_address, PAGE_SIZE)
     }
 
     fn allocate_pages_in_range(
@@ -33,14 +28,14 @@ impl PageAllocator for EfiPageAllocator {
         allocator::allocate_pages_in_range(
             MemoryType::BootServicesData,
             pages,
-            range,
+            (*range.start()).max(PAGE_SIZE)..=*range.end(),
             align,
             Placement::Highest,
         )
         .ok()
     }
 
-    fn free_pages(&self, address: u64, pages: u64) -> bool {
+    unsafe fn free_pages(&self, address: u64, pages: u64) -> bool {
         allocator::release_boot_services_pages(address, pages) == Status::SUCCESS
     }
 }
@@ -50,8 +45,10 @@ static EFI_PAGE_ALLOCATOR: EfiPageAllocator = EfiPageAllocator;
 #[cfg(target_arch = "x86_64")]
 struct EfiLinuxMemoryBackend;
 
+// SAFETY: the allocator reserves nonzero, exclusive, identity-mapped RAM as
+// BootServicesData. Direct boot does not reclaim the reservations before handoff.
 #[cfg(target_arch = "x86_64")]
-impl crabefi_boot::linux_boot::LinuxMemoryBackend for EfiLinuxMemoryBackend {
+unsafe impl crabefi_boot::linux_boot::LinuxMemoryBackend for EfiLinuxMemoryBackend {
     fn populate_e820(
         &self,
         params: &mut crabefi_boot::linux_boot::BootParams,
@@ -59,13 +56,19 @@ impl crabefi_boot::linux_boot::LinuxMemoryBackend for EfiLinuxMemoryBackend {
         allocator::with_descriptors(|descriptors| params.set_efi_memory_map(descriptors))
     }
 
-    fn claim_address(&self, mut address: u64, pages: u64) -> bool {
-        allocator::allocate_pages(
-            AllocateType::AllocateAddress,
-            MemoryType::BootServicesData,
-            pages,
-            &mut address,
-        ) == Status::SUCCESS
+    fn claim_address(&self, address: u64, pages: u64) -> bool {
+        let last = pages
+            .checked_mul(PAGE_SIZE)
+            .and_then(|bytes| bytes.checked_sub(1))
+            .and_then(|offset| address.checked_add(offset));
+        last.is_some_and(|last| {
+            self.allocate_in_range(
+                pages,
+                address..=last,
+                PAGE_SIZE,
+                crabefi_boot::linux_boot::Placement::Lowest,
+            ) == Some(address)
+        })
     }
 
     fn allocate_in_range(
@@ -82,14 +85,14 @@ impl crabefi_boot::linux_boot::LinuxMemoryBackend for EfiLinuxMemoryBackend {
         allocator::allocate_pages_in_range(
             MemoryType::BootServicesData,
             pages,
-            range,
+            (*range.start()).max(PAGE_SIZE)..=*range.end(),
             alignment,
             efi_placement,
         )
         .ok()
     }
 
-    fn free_pages(&self, address: u64, pages: u64) -> bool {
+    unsafe fn free_pages(&self, address: u64, pages: u64) -> bool {
         allocator::free_pages(address, pages) == Status::SUCCESS
     }
 }
@@ -127,20 +130,57 @@ fn measure_linux_start(loaded: &crabefi_boot::linux_boot::LoadedLinux, cmdline: 
 
 /// Register the EFI boot-services page allocator and driver/boot hooks with
 /// `crabefi-drivers` and `crabefi-boot`.
-pub fn register_driver_backend() {
-    crabefi_drivers::dma::set_page_allocator(&EFI_PAGE_ALLOCATOR);
-    #[cfg(target_arch = "x86_64")]
-    {
-        crabefi_boot::linux_boot::set_memory_backend(&EFI_LINUX_MEMORY);
-        crabefi_boot::linux_boot::set_measure_start_hook(measure_linux_start);
-    }
-    crabefi_drivers::hooks::set_usb_removed_hook(crate::efi::protocols::block_io::mark_usb_removed);
-    #[cfg(not(target_arch = "x86_64"))]
-    crabefi_drivers::hooks::set_pci_dma_domain_provider(|segment| {
-        let handoff = crate::handoff::get();
-        handoff
-            .fdt_info
-            .pci_dma_domain(segment)
-            .or_else(|| handoff.acpi_info.pci_dma_domain(segment))
+pub(crate) fn register_driver_backend() {
+    static REGISTERED: spin::Once<()> = spin::Once::new();
+    REGISTERED.call_once(|| {
+        assert!(
+            crabefi_drivers::dma::set_page_allocator(&EFI_PAGE_ALLOCATOR),
+            "CrabEFI driver page allocator already registered"
+        );
+        #[cfg(target_arch = "x86_64")]
+        {
+            crabefi_boot::linux_boot::set_memory_backend(&EFI_LINUX_MEMORY);
+            crabefi_boot::linux_boot::set_measure_start_hook(measure_linux_start);
+        }
+        crabefi_drivers::hooks::set_usb_removed_hook(
+            crate::efi::protocols::block_io::mark_usb_removed,
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        crabefi_drivers::hooks::set_pci_dma_domain_provider(|segment| {
+            let handoff = crate::handoff::get();
+            handoff
+                .fdt_info
+                .pci_dma_domain(segment)
+                .or_else(|| handoff.acpi_info.pci_dma_domain(segment))
+        });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crabefi_drivers::dma;
+
+    #[test]
+    fn driver_page_registration_is_permanent_and_raw_pages_are_initialized() {
+        allocator::with_host_pages(|| {
+            assert!(dma::allocate_pages(0).is_none());
+            let page = dma::allocate_pages(1).unwrap();
+            assert!(page.iter().all(|&byte| byte == 0));
+            page.fill(0x5a);
+            let address = page.as_mut_ptr() as u64;
+            assert!(!dma::set_page_allocator(&EFI_PAGE_ALLOCATOR));
+            // SAFETY: this test owns the allocation; its last slice use was above.
+            assert!(unsafe { dma::free_pages_raw(address, 1) });
+            let buffer =
+                DmaBuffer::allocate(16, DmaMask::bits64(), DmaCoherency::Coherent).unwrap();
+            assert_eq!(buffer.cpu_address(), address);
+            assert_eq!(buffer.as_slice(), &[0; 16]);
+            drop(buffer);
+            assert_eq!(
+                allocator::get_memory_type_at(address),
+                Some(MemoryType::ConventionalMemory)
+            );
+        });
+    }
 }

@@ -97,12 +97,20 @@ impl<T> ControllerRegistry<T> {
     }
 
     /// Drop all registered controllers and release their backing pages.
-    pub fn drain_and_free(&mut self) {
+    ///
+    /// # Safety
+    ///
+    /// All controllers must have been shut down. Neither hardware nor firmware
+    /// may continue accessing a controller or its buffers after it is dropped.
+    pub unsafe fn drain_and_free(&mut self) {
         let pages = core::mem::size_of::<T>().div_ceil(4096).max(1) as u64;
         for ControllerPtr(ptr) in self.controllers.get_mut().drain(..) {
-            // SAFETY: each entry uniquely owns an initialized `T` on `pages` pages.
-            unsafe { ptr.as_ptr().drop_in_place() };
-            crate::dma::free_pages_raw(ptr.as_ptr() as u64, pages);
+            // SAFETY: each entry uniquely owns an initialized `T` on `pages`
+            // pages, and the caller guarantees that the hardware is stopped.
+            unsafe {
+                ptr.as_ptr().drop_in_place();
+                crate::dma::free_pages_raw(ptr.as_ptr() as u64, pages);
+            }
         }
     }
 

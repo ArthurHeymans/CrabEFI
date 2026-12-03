@@ -49,8 +49,14 @@ pub mod fdt;
 )]
 pub(crate) mod framebuffer_console;
 pub use crabefi_boot::fs;
+#[cfg(test)]
+#[path = "fs/fat_efi_tests.rs"]
+mod fat_efi_tests;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
+#[cfg(test)]
+#[path = "fs/gpt_tests.rs"]
+mod gpt_tests;
 pub(crate) use crabefi_boot::grub;
 pub mod handoff;
 pub mod heap;

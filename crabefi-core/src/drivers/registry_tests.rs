@@ -37,7 +37,8 @@ fn registry_keeps_every_controller() {
 
         // The production registry keeps its controllers for the boot lifetime;
         // return this stand-in registry's pages to the shared test allocator.
-        registry.drain_and_free();
+        // SAFETY: stand-in controllers have no hardware or outstanding users.
+        unsafe { registry.drain_and_free() };
     });
 }
 

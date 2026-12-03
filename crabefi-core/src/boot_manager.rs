@@ -917,7 +917,7 @@ fn boot_linux_entry<const NATIVE: bool>(
                 crate::efi::payload_mm::enter_runtime();
             }
             unsafe {
-                loaded.boot_direct();
+                loaded.boot_direct_with_platform_quiesce(crate::drivers::quiesce_platform_dma);
             }
         }
         Some(Err(e)) => log::error!("Failed to load Linux: {:?}", e),
