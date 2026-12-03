@@ -2,7 +2,9 @@
 
 ## Crates
 
-- `crabefi-core`: boot-time UEFI implementation and hardware drivers
+- `crabefi-core`: boot-time UEFI implementation, boot manager, and platform glue
+- `crabefi-drivers`: shared hardware drivers (PCI, NVMe, AHCI, SDHCI, USB, PS/2, serial), DMA/page-allocator interface, cooperative executor, and `Local`/`LocalCell` state primitives
+- `crabefi-boot`: shared boot filesystems (FAT, ext4, GPT, ISO9660), BLS/GRUB parsers, and direct Linux boot loader
 - `crabefi-coreboot`: coreboot payload and platform discovery
 - `crabefi-efi-types`: shared, allocation-free EFI time, signature-list, and Secure Boot definitions
 - `crabefi-runtime-abi`: excluded, host-testable pointer-free format/handoff ABI
@@ -30,7 +32,7 @@ not an unbounded or post-seal general-purpose heap.
 
 ## Cooperative firmware tasks
 
-`crabefi-core/src/exec.rs` implements cooperative polling without interrupts
+`crabefi-drivers/src/exec.rs` implements cooperative polling without interrupts
 or wakers. Idle menu loops and EFI event/input polls give background tasks a
 turn. A hardware wait yields between polls; controller borrows never cross
 an await. The same USB port tasks drive boot discovery and hotplug, including

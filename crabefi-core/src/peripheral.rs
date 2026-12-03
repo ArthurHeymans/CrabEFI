@@ -124,15 +124,7 @@ pub struct I2cPeripheral {
     pub hid_descriptor_register: Option<u16>,
 }
 
-/// A memory-mapped device, such as an ACPI-enumerated SoC controller.
-pub struct MmioPeripheral {
-    /// Identifiers in order of preference, such as an ACPI `_HID` followed by
-    /// its `_CID`s.
-    pub ids: Vec<String>,
-    /// Register window, identity mapped and owned by no other driver.
-    pub base: u64,
-    pub size: u64,
-}
+pub use crabefi_drivers::platform::MmioPeripheral;
 
 /// A platform-described device that CrabEFI drives.
 pub enum Peripheral {

@@ -3,9 +3,11 @@
 
 [workspace]
 members = [
+  "crabefi-boot",
   "crabefi-bounds",
   "crabefi-core",
   "crabefi-coreboot",
+  "crabefi-drivers",
   "crabefi-efi-types",
   "crabefi-hw",
   "crabefi-memmap",

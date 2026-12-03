@@ -1,5 +1,7 @@
-use super::*;
-use crate::drivers::block::BlockDeviceInfo;
+use alloc::vec::Vec;
+
+use crate::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
+use crate::fs::gpt::*;
 
 /// Sparse fixture: a 4 TB disk must not require a 4 TB test allocation.
 struct Disk {

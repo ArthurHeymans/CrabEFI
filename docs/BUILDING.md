@@ -31,7 +31,7 @@ checked-in image from `crabefi-runtime-bundle`. Editing `crabefi-runtime-image`
 will not change that payload. Use `./crabefi build` to test your edits with a
 fresh image (`external-runtime-image`), or [regenerate the bundle](#updating-the-cargo-runtime-bundle).
 
-**Borrowing firmware state.** [`Local<T>` and `LocalCell<T>`](../crabefi-core/src/cell.rs)
+**Borrowing firmware state.** [`Local<T>` and `LocalCell<T>`](../crabefi-drivers/src/cell.rs)
 assume a single hart and no access from interrupt context. `LocalCell<T>` copies
 values; `Local<T>` checks borrows at runtime. Copy out what you need and drop
 the borrow **before** calling foreign EFI code, an event callback or a platform

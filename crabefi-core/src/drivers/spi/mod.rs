@@ -100,34 +100,36 @@ impl PciConfigAccess for CrabEfiPciAccess {
     }
 }
 
-impl MmioAccess for MmioRegion {
+pub struct SpiMmioRegion(MmioRegion);
+
+impl MmioAccess for SpiMmioRegion {
     fn read8(&self, offset: usize) -> u8 {
-        MmioRegion::read8(self, offset as u64)
+        MmioRegion::read8(&self.0, offset as u64)
     }
 
     fn read16(&self, offset: usize) -> u16 {
-        MmioRegion::read16(self, offset as u64)
+        MmioRegion::read16(&self.0, offset as u64)
     }
 
     fn read32(&self, offset: usize) -> u32 {
-        MmioRegion::read32(self, offset as u64)
+        MmioRegion::read32(&self.0, offset as u64)
     }
 
     fn write8(&self, offset: usize, value: u8) {
-        MmioRegion::write8(self, offset as u64, value);
+        MmioRegion::write8(&self.0, offset as u64, value);
     }
 
     fn write16(&self, offset: usize, value: u16) {
-        MmioRegion::write16(self, offset as u64, value);
+        MmioRegion::write16(&self.0, offset as u64, value);
     }
 
     fn write32(&self, offset: usize, value: u32) {
-        MmioRegion::write32(self, offset as u64, value);
+        MmioRegion::write32(&self.0, offset as u64, value);
     }
 }
 
 impl HostAccess for CrabEfiPciAccess {
-    type MmioRegion = MmioRegion;
+    type MmioRegion = SpiMmioRegion;
 
     unsafe fn map_mmio(
         &self,
@@ -136,7 +138,7 @@ impl HostAccess for CrabEfiPciAccess {
     ) -> rflasher_internal::Result<Self::MmioRegion> {
         // SAFETY: rflasher only requests controller register windows discovered
         // from chipset PCI configuration. CrabEFI runs with identity-mapped MMIO.
-        Ok(unsafe { MmioRegion::new(phys_addr, size) })
+        Ok(SpiMmioRegion(unsafe { MmioRegion::new(phys_addr, size) }))
     }
 
     fn delay_us(&self, us: u32) {
@@ -416,24 +418,21 @@ fn map_core_error(error: rflasher_core::error::Error) -> SpiError {
     }
 }
 
-impl From<&pci::PciDevice> for rflasher_internal::PciDevice {
-    /// Preserve the full PCI address when adapting a borrowed inventory entry.
-    fn from(dev: &pci::PciDevice) -> Self {
-        let class =
-            ((dev.class_code as u32) << 16) | ((dev.subclass as u32) << 8) | (dev.prog_if as u32);
+pub fn to_rflasher_pci(dev: &pci::PciDevice) -> rflasher_internal::PciDevice {
+    let class =
+        ((dev.class_code as u32) << 16) | ((dev.subclass as u32) << 8) | (dev.prog_if as u32);
 
-        Self {
-            address: RflasherPciAddress::new(
-                dev.address.segment(),
-                dev.address.bus(),
-                dev.address.device(),
-                dev.address.function(),
-            ),
-            vendor_id: dev.vendor_id,
-            device_id: dev.device_id,
-            revision_id: dev.revision,
-            class,
-        }
+    rflasher_internal::PciDevice {
+        address: RflasherPciAddress::new(
+            dev.address.segment(),
+            dev.address.bus(),
+            dev.address.device(),
+            dev.address.function(),
+        ),
+        vendor_id: dev.vendor_id,
+        device_id: dev.device_id,
+        revision_id: dev.revision,
+        class,
     }
 }
 
@@ -467,9 +466,7 @@ pub fn detect_and_init() -> Option<AnySpiController> {
     // Return only the detection result, releasing the PCI borrow before any
     // controller initialization. Neither matcher needs an owned device list.
     let intel = pci::with_devices(|devices| {
-        rflasher_internal::find_intel_chipset_in_iter(
-            devices.iter().map(rflasher_internal::PciDevice::from),
-        )
+        rflasher_internal::find_intel_chipset_in_iter(devices.iter().map(to_rflasher_pci))
     });
     match intel {
         Ok(Some(chipset)) => {
@@ -499,9 +496,7 @@ pub fn detect_and_init() -> Option<AnySpiController> {
     }
 
     let amd = pci::with_devices(|devices| {
-        rflasher_internal::find_amd_chipset_in_iter(
-            devices.iter().map(rflasher_internal::PciDevice::from),
-        )
+        rflasher_internal::find_amd_chipset_in_iter(devices.iter().map(to_rflasher_pci))
     });
     match amd {
         Ok(Some(chipset)) => {

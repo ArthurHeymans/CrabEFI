@@ -597,39 +597,7 @@ pub trait PlatformHooks {
 /// - `stall()` must busy-wait for at least the requested duration.
 /// - The timer does not need to survive `ExitBootServices` (UEFI timer events
 ///   are boot-services-only).
-pub trait Timer {
-    /// Read the current monotonic counter value.
-    fn current_ticks(&self) -> u64;
-
-    /// Counter frequency in Hz.
-    ///
-    /// For x86 TSC at 2 GHz, return `2_000_000_000`.
-    /// For ARM Generic Timer at 62.5 MHz, return `62_500_000`.
-    fn ticks_per_second(&self) -> u64;
-
-    /// Busy-wait for at least the given number of microseconds.
-    ///
-    /// Works correctly for any timer frequency >= 1 Hz. For timers
-    /// below 1 MHz, the computation avoids integer truncation by
-    /// scaling in the opposite order.
-    fn stall(&self, microseconds: u64) {
-        let start = self.current_ticks();
-        let freq = self.ticks_per_second();
-        if freq == 0 {
-            return;
-        }
-        // Compute target ticks = microseconds * freq / 1_000_000.
-        // Use u128 intermediate to avoid overflow for large stall durations
-        // at high frequencies (e.g., 2 GHz * 10_000_000 us overflows u64).
-        let target = ((microseconds as u128 * freq as u128) / 1_000_000) as u64;
-        if target == 0 {
-            return;
-        }
-        while self.current_ticks().wrapping_sub(start) < target {
-            core::hint::spin_loop();
-        }
-    }
-}
+pub use crabefi_drivers::platform::Timer;
 
 // ============================================================================
 // Boot Timestamp Recording
@@ -710,83 +678,7 @@ pub trait Rng {
 ///
 /// For the coreboot target, the implementation typically multiplexes output
 /// to a UART and the CBMEM console.
-pub trait DebugOutput: core::fmt::Write + Send {
-    /// Write a single byte. Must not block indefinitely.
-    fn write_byte(&mut self, byte: u8);
-
-    /// Try to read a byte (for serial console input on the debug channel).
-    /// Returns `None` if no data is available.
-    fn try_read_byte(&self) -> Option<u8> {
-        None
-    }
-
-    /// Check if input data is available on the debug channel.
-    fn has_input(&self) -> bool {
-        false
-    }
-}
-
-// ============================================================================
-// Console Input
-// ============================================================================
-
-/// Key event from a console input device.
-///
-/// Maps to `EFI_INPUT_KEY` from the UEFI specification.
-#[derive(Debug, Clone, Copy)]
-pub struct Key {
-    /// EFI scan code (0 = no scan code, use `unicode_char`).
-    /// Non-zero for special keys: Up=0x01, Down=0x02, Right=0x03, Left=0x04,
-    /// Home=0x05, End=0x06, Insert=0x07, Delete=0x08, PgUp=0x09, PgDn=0x0A,
-    /// F1..F10=0x0B..0x14, Esc=0x17.
-    pub scancode: u16,
-    /// Unicode character (0 = no character, use `scancode`).
-    pub unicode_char: u16,
-}
-
-/// Key state for extended keyboard protocols.
-///
-/// Maps to `EFI_KEY_STATE` from `EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct KeyState {
-    /// Shift key state flags (`EFI_SHIFT_STATE_VALID | LEFT_SHIFT_PRESSED | ...`).
-    pub shift_state: u32,
-    /// Toggle state flags (`TOGGLE_STATE_VALID | NUM_LOCK_ACTIVE | ...`).
-    pub toggle_state: u8,
-}
-
-/// Console input device (keyboard or equivalent).
-///
-/// The platform provides this to handle keyboard input for the UEFI console
-/// protocols (`SimpleTextInput`, `SimpleTextInputEx`) and the boot menu.
-///
-/// A typical implementation polls all available input sources (PS/2, USB HID,
-/// serial console) and returns the first available key.
-pub trait ConsoleInput {
-    /// Try to read a key press. Returns `None` if no key is available.
-    fn read_key(&mut self) -> Option<Key>;
-
-    /// A key with its modifier snapshot. Buffered providers should override
-    /// this; providers using the default must implement `key_state` for
-    /// Shift+Tab navigation. Existing unmodified input remains supported.
-    fn read_key_with_state(&mut self) -> Option<(Key, KeyState)> {
-        let key = self.read_key()?;
-        Some((key, self.key_state()))
-    }
-
-    /// Check if a key press is available without consuming it.
-    fn has_key(&self) -> bool;
-
-    /// Get the current key state (modifier keys, toggle state).
-    /// Returns default (all zeros) if not supported.
-    fn key_state(&self) -> KeyState {
-        KeyState::default()
-    }
-
-    /// Perform any necessary polling (e.g., USB controller polling).
-    /// Called periodically by the boot manager and console protocols.
-    fn poll(&mut self) {}
-}
+pub use crabefi_drivers::platform::{ConsoleInput, DebugOutput, Key, KeyState};
 
 // ============================================================================
 // Framebuffer
@@ -1140,36 +1032,7 @@ pub enum BootResult {
 /// At minimum, provide `memory_map`, `timer`, `reset`, `runtime_image`, and
 /// `runtime`. Everything else is optional (with reduced functionality).
 /// One standards-compliant PCIe ECAM allocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PciEcamRegion {
-    /// Physical base corresponding to `bus_start`.
-    pub base: u64,
-    /// PCI segment group number.
-    pub segment: u16,
-    /// First bus represented by this allocation.
-    pub bus_start: u8,
-    /// Last bus represented by this allocation (inclusive).
-    pub bus_end: u8,
-}
-
-impl PciEcamRegion {
-    /// Return the required ECAM window size.
-    pub const fn byte_len(self) -> Option<u64> {
-        if self.base == 0 || self.bus_start > self.bus_end || !self.base.is_multiple_of(1 << 20) {
-            return None;
-        }
-        let buses = self.bus_end as u64 - self.bus_start as u64 + 1;
-        buses.checked_mul(1 << 20)
-    }
-
-    /// Return whether the allocation is aligned, ordered, and non-wrapping.
-    pub const fn is_valid(self) -> bool {
-        match self.byte_len() {
-            Some(size) => self.base.checked_add(size).is_some(),
-            None => false,
-        }
-    }
-}
+pub use crabefi_drivers::platform::PciEcamRegion;
 
 pub struct PlatformConfig<'a> {
     // ---- Required ----

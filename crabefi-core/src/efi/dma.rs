@@ -1,324 +1,187 @@
-//! Mask-aware DMA buffers with explicit translation and ownership synchronization.
-//!
-//! PCI callers provide a firmware-described DMA domain. Buffers retain both
-//! the CPU physical allocation and translated device address, and page backing
-//! keeps non-coherent cache-line maintenance exclusive to the allocation.
+//! EFI page-allocator backend for [`crabefi_drivers::dma`].
 
-use core::ops::Range;
+use core::ops::RangeInclusive;
 
 use r_efi::efi::Status;
 
-use crate::arch::{DmaCacheOperation, DmaSyncError};
-use crate::efi::allocator::{
-    self, AllocateType, MemoryType, PAGE_SIZE, PAGE_SIZE_USIZE, Placement,
-};
-use crabefi_bounds::dma::{
-    allocation_fits_mask, checked_subrange, pages_for_len, translate_dma_range,
+use crate::efi::allocator::{self, MemoryType, PAGE_SIZE, Placement};
+
+pub use crabefi_drivers::dma::{
+    DmaBuffer, DmaCoherency, DmaDirection, DmaDomain, DmaError, DmaMask, PageAllocator,
 };
 
-/// Inclusive highest address visible to a DMA-capable device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DmaMask(u64);
+struct EfiPageAllocator;
 
-impl DmaMask {
-    /// A 32-bit DMA address mask.
-    pub const fn bits32() -> Self {
-        Self(u32::MAX as u64)
+// SAFETY: range allocations reserve exclusive, identity-mapped conventional
+// RAM as BootServicesData. ExitBootServices quiesces DMA before reclaiming it.
+unsafe impl PageAllocator for EfiPageAllocator {
+    fn allocate_pages(&self, pages: u64, max_address: u64) -> Option<u64> {
+        self.allocate_pages_in_range(pages, PAGE_SIZE..=max_address, PAGE_SIZE)
     }
 
-    /// A 48-bit DMA address mask.
-    pub const fn bits48() -> Self {
-        Self((1u64 << 48) - 1)
-    }
-
-    /// A full 64-bit DMA address mask.
-    pub const fn bits64() -> Self {
-        Self(u64::MAX)
-    }
-
-    /// Construct a mask from its inclusive highest visible address.
-    pub const fn from_max_address(max_address: u64) -> Self {
-        Self(max_address)
-    }
-
-    /// Return the inclusive highest visible address.
-    pub const fn max_address(self) -> u64 {
-        self.0
-    }
-}
-
-/// Whether CPU caches are coherent with a DMA-capable device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DmaCoherency {
-    /// Hardware maintains CPU/device cache coherency.
-    Coherent,
-    /// Software cache maintenance is required at ownership transitions.
-    NonCoherent,
-}
-
-/// One contiguous CPU-to-device DMA translation window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DmaDomain {
-    /// First CPU physical address in the window.
-    pub cpu_base: u64,
-    /// Device-visible address corresponding to `cpu_base`.
-    pub device_base: u64,
-    /// Window size in bytes.
-    pub size: u64,
-    /// Cache ownership model for devices in this domain.
-    pub coherency: DmaCoherency,
-}
-
-impl DmaDomain {
-    fn cpu_end(self) -> Option<u64> {
-        self.cpu_base.checked_add(self.size)
-    }
-
-    fn device_address(self, cpu_address: u64, byte_len: u64) -> Option<u64> {
-        translate_dma_range(
-            cpu_address,
-            byte_len,
-            self.cpu_base,
-            self.device_base,
-            self.size,
-        )
-    }
-}
-
-/// Direction of data movement relative to the CPU.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DmaDirection {
-    /// The device reads data produced by the CPU.
-    ToDevice,
-    /// The device writes data consumed by the CPU.
-    FromDevice,
-    /// Both CPU and device may produce data.
-    Bidirectional,
-}
-
-/// DMA buffer allocation or synchronization failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DmaError {
-    /// A zero-sized, overflowing, or out-of-bounds request was supplied.
-    InvalidRange,
-    /// No allocation fitting the device mask was available.
-    OutOfResources,
-    /// Non-coherent cache maintenance is unavailable on this architecture.
-    UnsupportedCoherency,
-}
-
-impl From<DmaSyncError> for DmaError {
-    fn from(error: DmaSyncError) -> Self {
-        match error {
-            DmaSyncError::Unsupported => Self::UnsupportedCoherency,
-            DmaSyncError::InvalidRange => Self::InvalidRange,
-        }
-    }
-}
-
-/// Exclusively owned, page-backed identity-DMA allocation.
-pub struct DmaBuffer {
-    address: u64,
-    device_address: u64,
-    byte_len: usize,
-    pages: u64,
-    coherency: DmaCoherency,
-}
-
-impl DmaBuffer {
-    /// Allocate a zeroed DMA buffer whose entire page allocation fits `mask`.
-    pub fn allocate(
-        byte_len: usize,
-        mask: DmaMask,
-        coherency: DmaCoherency,
-    ) -> Result<Self, DmaError> {
-        let pages = pages_for_len(byte_len, PAGE_SIZE).ok_or(DmaError::InvalidRange)?;
-        let allocation_len = pages
-            .checked_mul(PAGE_SIZE)
-            .and_then(|len| usize::try_from(len).ok())
-            .ok_or(DmaError::InvalidRange)?;
-        let mut address = mask.max_address();
-        let status = allocator::allocate_pages(
-            AllocateType::AllocateMaxAddress,
+    fn allocate_pages_in_range(
+        &self,
+        pages: u64,
+        range: RangeInclusive<u64>,
+        align: u64,
+    ) -> Option<u64> {
+        allocator::allocate_pages_in_range(
             MemoryType::BootServicesData,
             pages,
-            &mut address,
-        );
-        if status != Status::SUCCESS {
-            return Err(DmaError::OutOfResources);
-        }
-        let buffer = Self {
-            address,
-            device_address: address,
-            byte_len,
-            pages,
-            coherency,
-        };
-        if !allocation_fits_mask(address, pages, PAGE_SIZE, mask.max_address()) {
-            return Err(DmaError::OutOfResources);
-        }
-
-        // SAFETY: the page allocator returned exclusive identity-mapped memory
-        // covering `allocation_len` bytes, retained by `buffer` until Drop.
-        unsafe { core::ptr::write_bytes(address as *mut u8, 0, allocation_len) };
-        Ok(buffer)
-    }
-
-    /// Allocate inside an explicitly described DMA translation window.
-    pub fn allocate_in_domain(
-        byte_len: usize,
-        mask: DmaMask,
-        domain: DmaDomain,
-    ) -> Result<Self, DmaError> {
-        let pages = pages_for_len(byte_len, PAGE_SIZE).ok_or(DmaError::InvalidRange)?;
-        let allocation_len = pages.checked_mul(PAGE_SIZE).ok_or(DmaError::InvalidRange)?;
-        let allocation_len_usize =
-            usize::try_from(allocation_len).map_err(|_| DmaError::InvalidRange)?;
-        let cpu_end = domain.cpu_end().ok_or(DmaError::InvalidRange)?;
-        let device_mask_offset = mask
-            .max_address()
-            .checked_sub(domain.device_base)
-            .ok_or(DmaError::OutOfResources)?;
-        let device_limited_cpu_last = domain.cpu_base.saturating_add(device_mask_offset);
-        let max_address = cpu_end.saturating_sub(1).min(device_limited_cpu_last);
-        let address = allocator::allocate_pages_in_range(
-            MemoryType::BootServicesData,
-            pages,
-            domain.cpu_base..=max_address,
-            PAGE_SIZE,
+            (*range.start()).max(PAGE_SIZE)..=*range.end(),
+            align,
             Placement::Highest,
         )
-        .map_err(|_| DmaError::OutOfResources)?;
-        let mut buffer = Self {
-            address,
-            device_address: 0,
-            byte_len,
+        .ok()
+    }
+
+    unsafe fn free_pages(&self, address: u64, pages: u64) -> bool {
+        allocator::release_boot_services_pages(address, pages) == Status::SUCCESS
+    }
+}
+
+static EFI_PAGE_ALLOCATOR: EfiPageAllocator = EfiPageAllocator;
+
+#[cfg(target_arch = "x86_64")]
+struct EfiLinuxMemoryBackend;
+
+// SAFETY: the allocator reserves nonzero, exclusive, identity-mapped RAM as
+// BootServicesData. Direct boot does not reclaim the reservations before handoff.
+#[cfg(target_arch = "x86_64")]
+unsafe impl crabefi_boot::linux_boot::LinuxMemoryBackend for EfiLinuxMemoryBackend {
+    fn populate_e820(
+        &self,
+        params: &mut crabefi_boot::linux_boot::BootParams,
+    ) -> Result<usize, crabefi_boot::linux_boot::E820MapError> {
+        allocator::with_descriptors(|descriptors| params.set_efi_memory_map(descriptors))
+    }
+
+    fn claim_address(&self, address: u64, pages: u64) -> bool {
+        let last = pages
+            .checked_mul(PAGE_SIZE)
+            .and_then(|bytes| bytes.checked_sub(1))
+            .and_then(|offset| address.checked_add(offset));
+        last.is_some_and(|last| {
+            self.allocate_in_range(
+                pages,
+                address..=last,
+                PAGE_SIZE,
+                crabefi_boot::linux_boot::Placement::Lowest,
+            ) == Some(address)
+        })
+    }
+
+    fn allocate_in_range(
+        &self,
+        pages: u64,
+        range: RangeInclusive<u64>,
+        alignment: u64,
+        placement: Placement,
+    ) -> Option<u64> {
+        allocator::allocate_pages_in_range(
+            MemoryType::BootServicesData,
             pages,
-            coherency: domain.coherency,
-        };
-        let device_address = domain
-            .device_address(address, allocation_len)
-            .ok_or(DmaError::OutOfResources)?;
-        if !allocation_fits_mask(device_address, pages, PAGE_SIZE, mask.max_address()) {
-            return Err(DmaError::OutOfResources);
-        }
-        buffer.device_address = device_address;
-        // SAFETY: the allocator returned an exclusive CPU mapping covering the
-        // complete page-rounded allocation retained by `buffer` until Drop.
-        unsafe { core::ptr::write_bytes(address as *mut u8, 0, allocation_len_usize) };
-        Ok(buffer)
+            (*range.start()).max(PAGE_SIZE)..=*range.end(),
+            alignment,
+            placement,
+        )
+        .ok()
     }
 
-    /// Return the CPU physical address of the owned allocation.
-    pub const fn cpu_address(&self) -> u64 {
-        self.address
-    }
-
-    /// Return the device-visible address after domain translation.
-    pub const fn dma_address(&self) -> u64 {
-        self.device_address
-    }
-
-    /// Return the requested byte length (excluding page-rounding padding).
-    pub const fn len(&self) -> usize {
-        self.byte_len
-    }
-
-    /// Return whether the requested length is zero (always false for a buffer).
-    pub const fn is_empty(&self) -> bool {
-        self.byte_len == 0
-    }
-
-    /// Borrow the requested DMA bytes.
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: DmaBuffer uniquely owns at least `byte_len` bytes at address.
-        unsafe { core::slice::from_raw_parts(self.address as *const u8, self.byte_len) }
-    }
-
-    /// Mutably borrow the requested DMA bytes.
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `&mut self` guarantees exclusive CPU access to the allocation.
-        unsafe { core::slice::from_raw_parts_mut(self.address as *mut u8, self.byte_len) }
-    }
-
-    /// Mutably borrow a checked half-open subrange.
-    pub fn range_mut(&mut self, range: Range<usize>) -> Result<&mut [u8], DmaError> {
-        let (start, len) = checked_subrange(&range, self.byte_len).ok_or(DmaError::InvalidRange)?;
-        Ok(&mut self.as_mut_slice()[start..start + len])
-    }
-
-    fn sync_range(&self, range: Range<usize>) -> Result<(u64, usize), DmaError> {
-        let (start, len) = checked_subrange(&range, self.byte_len).ok_or(DmaError::InvalidRange)?;
-        if self.coherency == DmaCoherency::NonCoherent && (start != 0 || len != self.byte_len) {
-            // Cache maintenance rounds to cache-line boundaries. Until the API
-            // tracks cache-line ownership, only the whole exclusively-owned
-            // buffer is safe to synchronize on non-coherent systems.
-            return Err(DmaError::InvalidRange);
-        }
-        let address = self
-            .address
-            .checked_add(start as u64)
-            .ok_or(DmaError::InvalidRange)?;
-        Ok((address, len))
-    }
-
-    /// Synchronize a checked range before device ownership.
-    pub fn sync_for_device(
-        &self,
-        range: Range<usize>,
-        direction: DmaDirection,
-    ) -> Result<(), DmaError> {
-        let (address, len) = self.sync_range(range)?;
-        if self.coherency == DmaCoherency::Coherent {
-            crate::barrier::publish_to_device();
-            return Ok(());
-        }
-        let operation = match direction {
-            DmaDirection::ToDevice => DmaCacheOperation::Clean,
-            DmaDirection::FromDevice => DmaCacheOperation::Invalidate,
-            DmaDirection::Bidirectional => DmaCacheOperation::CleanInvalidate,
-        };
-        crate::arch::dma_cache_for_device(address, len, operation).map_err(Into::into)
-    }
-
-    /// Synchronize a checked range after CPU ownership resumes.
-    pub fn sync_for_cpu(
-        &self,
-        range: Range<usize>,
-        direction: DmaDirection,
-    ) -> Result<(), DmaError> {
-        let (address, len) = self.sync_range(range)?;
-        if self.coherency == DmaCoherency::Coherent {
-            crate::barrier::consume_from_device();
-            return Ok(());
-        }
-        if direction == DmaDirection::ToDevice {
-            crate::barrier::consume_from_device();
-            return Ok(());
-        }
-        let operation = match direction {
-            // CPU acquisition must never clean stale CPU data over bytes the
-            // device may have written.
-            DmaDirection::FromDevice | DmaDirection::Bidirectional => DmaCacheOperation::Invalidate,
-            DmaDirection::ToDevice => unreachable!(),
-        };
-        crate::arch::dma_cache_for_cpu(address, len, operation).map_err(Into::into)
+    unsafe fn free_pages(&self, address: u64, pages: u64) -> bool {
+        allocator::free_pages(address, pages) == Status::SUCCESS
     }
 }
 
-impl Drop for DmaBuffer {
-    fn drop(&mut self) {
-        let status = allocator::release_boot_services_pages(self.address, self.pages);
-        if status != Status::SUCCESS {
-            log::warn!(
-                "Failed to free DMA allocation at {:#x} ({} pages): {:?}",
-                self.address,
-                self.pages,
-                status
+#[cfg(target_arch = "x86_64")]
+static EFI_LINUX_MEMORY: EfiLinuxMemoryBackend = EfiLinuxMemoryBackend;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn linux_memory_backend() -> &'static dyn crabefi_boot::linux_boot::LinuxMemoryBackend {
+    &EFI_LINUX_MEMORY
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn measure_linux_start(
+    loaded: &crabefi_boot::linux_boot::LoadedLinux<'_>,
+    cmdline: &str,
+) {
+    crate::efi::boot_services::measure_efi_application_start(true);
+    #[cfg(feature = "tpm")]
+    {
+        use crate::efi::tcg::{measured_boot::measure_event_all, types::EV_IPL};
+        measure_event_all(
+            4,
+            EV_IPL,
+            loaded.kernel_bytes(),
+            b"linux kernel",
+            "linux kernel",
+        );
+        if let Some(initrd) = loaded.initrd_bytes() {
+            measure_event_all(4, EV_IPL, initrd, b"linux initrd", "linux initrd");
+        }
+        measure_event_all(
+            4,
+            EV_IPL,
+            cmdline.as_bytes(),
+            b"linux command line",
+            "linux command line",
+        );
+    }
+    #[cfg(not(feature = "tpm"))]
+    let _ = (loaded, cmdline);
+}
+
+/// Publish the DMA backend as soon as the platform page allocator is ready.
+pub(super) fn register_page_allocator() {
+    static REGISTERED: spin::Once<()> = spin::Once::new();
+    REGISTERED.call_once(|| {
+        assert!(
+            crabefi_drivers::dma::set_page_allocator(&EFI_PAGE_ALLOCATOR),
+            "CrabEFI driver page allocator already registered"
+        );
+    });
+}
+
+/// Install callbacks that require the EFI environment, not just its memory map.
+pub(super) fn register_efi_hooks() {
+    crabefi_drivers::hooks::set_usb_removed_hook(crate::efi::protocols::block_io::mark_usb_removed);
+    #[cfg(not(target_arch = "x86_64"))]
+    crabefi_drivers::hooks::set_pci_dma_domain_provider(|segment| {
+        let handoff = crate::handoff::get();
+        handoff
+            .fdt_info
+            .pci_dma_domain(segment)
+            .or_else(|| handoff.acpi_info.pci_dma_domain(segment))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crabefi_drivers::dma;
+
+    #[test]
+    fn platform_allocator_init_enables_dma_without_efi_startup() {
+        // This fixture initializes the platform allocator, not EFI boot services.
+        allocator::with_host_pages(|| {
+            assert!(dma::allocate_pages(0).is_none());
+            let page = dma::allocate_pages(1).unwrap();
+            assert!(page.iter().all(|&byte| byte == 0));
+            page.fill(0x5a);
+            let address = page.as_mut_ptr() as u64;
+            assert!(!dma::set_page_allocator(&EFI_PAGE_ALLOCATOR));
+            // SAFETY: this test owns the allocation; its last slice use was above.
+            assert!(unsafe { dma::free_pages_raw(address, 1) });
+            let buffer =
+                DmaBuffer::allocate(16, DmaMask::bits64(), DmaCoherency::Coherent).unwrap();
+            assert_eq!(buffer.cpu_address(), address);
+            assert_eq!(buffer.as_slice(), &[0; 16]);
+            drop(buffer);
+            assert_eq!(
+                allocator::get_memory_type_at(address),
+                Some(MemoryType::ConventionalMemory)
             );
-        }
+        });
     }
 }
-
-// Keep the page-size conversion tied to the allocator's public constants.
-const _: () = assert!(PAGE_SIZE_USIZE as u64 == PAGE_SIZE);
