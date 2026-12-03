@@ -56,6 +56,8 @@ default-log-level-error = ["crabefi/default-log-level-error"]
 boot-event-log = ["crabefi/boot-event-log"]
 # Polled Ethernet NIC drivers and EFI Simple Network Protocol (SNP).
 net = ["crabefi/net"]
+# Native DHCPv4 + TFTP + HTTP/1.1 UEFI network boot client.
+net-boot = ["crabefi/net-boot"]
 
 [dependencies]
 crabefi = { package = "crabefi-core", path = "../crabefi-core", features = [

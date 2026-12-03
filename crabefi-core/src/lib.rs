@@ -69,6 +69,8 @@ pub mod menu;
     reason = "dialog and line helpers depend on the enabled settings menus"
 )]
 pub(crate) mod menu_common;
+#[cfg(feature = "net-boot")]
+pub mod net_boot;
 mod os_indications;
 #[allow(
     dead_code,

@@ -378,6 +378,18 @@ fn show_boot_menu_once<const NATIVE: bool>(
         || countdown.is_none()
         || (usb_ready() && drivers::usb::controller_count() != 0);
 
+    if boot_menu.entry_count() == 0 {
+        #[cfg(feature = "net-boot")]
+        if !NATIVE
+            && !firmware_ui_requested
+            && countdown.is_some()
+            && boot_policy::automatic_external_allowed()
+            && crate::net_boot::try_net_boot_all()
+        {
+            return MenuOutcome::Done;
+        }
+    }
+
     if boot_menu.entry_count() == 0 && !keep_menu {
         log::warn!("No bootable media found!");
 

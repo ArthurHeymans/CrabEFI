@@ -159,6 +159,9 @@ jobs:
           cargo -Z build-std=core,compiler_builtins,alloc \
             -Z build-std-features=compiler-builtins-mem \
             clippy --workspace --release --target x86_64-unknown-none -- -D warnings
+          cargo -Z build-std=core,compiler_builtins,alloc \
+            -Z build-std-features=compiler-builtins-mem \
+            clippy -p crabefi-core --release --target x86_64-unknown-none --features net-boot -- -D warnings
           cd "$HOME"
           cargo clippy --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-abi/Cargo.toml" -- -D warnings
           cd "$GITHUB_WORKSPACE/crabefi-runtime-image"

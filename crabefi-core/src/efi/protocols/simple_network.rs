@@ -39,6 +39,7 @@ const IF_TYPE_ETHERNET: u8 = 0x01;
 /// for the lifetime of boot services.
 struct SnpState {
     controller_index: usize,
+    handle: r_efi::efi::Handle,
     mode: snp::Mode,
     stats: snp::Statistics,
 }
@@ -725,11 +726,16 @@ unsafe extern "efiapi" fn snp_receive(
 /// Allocate and register a new `EFI_SIMPLE_NETWORK_PROTOCOL` instance for
 /// `controller_index`. Requires a valid `WaitForPacket` event and cleans up
 /// the event and state on any allocation failure.
-fn create_protocol(controller_index: usize, mac: MacAddress) -> *mut snp::Protocol {
+fn create_protocol(
+    controller_index: usize,
+    handle: r_efi::efi::Handle,
+    mac: MacAddress,
+) -> *mut snp::Protocol {
     let state_ptr = allocate_protocol_value_with_log(
         "SimpleNetworkState",
         SnpState {
             controller_index,
+            handle,
             mode: initial_mode(mac),
             stats: zero_stats(),
         },
@@ -789,6 +795,22 @@ fn discard_unpublished(proto: *mut snp::Protocol) {
     });
 }
 
+/// Return the EFI handle on which `EFI_SIMPLE_NETWORK_PROTOCOL` was published
+/// for `controller_index`, if any.
+pub fn handle_for_controller(controller_index: usize) -> Option<r_efi::efi::Handle> {
+    let mut found = None;
+    INSTANCES.for_each(|_, state_ptr| {
+        if found.is_none() && !state_ptr.is_null() {
+            // SAFETY: registered `SnpState` allocations remain live for boot services.
+            let state = unsafe { &**state_ptr };
+            if state.controller_index == controller_index {
+                found = Some(state.handle);
+            }
+        }
+    });
+    found
+}
+
 /// Install `EFI_SIMPLE_NETWORK_PROTOCOL` and `EFI_DEVICE_PATH_PROTOCOL` handles
 /// for every registered network controller.
 pub fn init() {
@@ -814,7 +836,7 @@ pub fn init() {
             continue;
         };
 
-        let proto = create_protocol(index, mac);
+        let proto = create_protocol(index, handle, mac);
         if proto.is_null() {
             continue;
         }
