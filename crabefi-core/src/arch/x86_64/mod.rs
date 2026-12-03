@@ -2,10 +2,8 @@
 //!
 //! This module contains code specific to the x86_64 architecture.
 
-pub mod cache;
+pub use crabefi_drivers::arch::x86_64::{cache, io, port_regs};
 pub mod idt;
-pub mod io;
-pub mod port_regs;
 pub mod reset;
 pub mod rng;
 

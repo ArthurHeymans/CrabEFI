@@ -3,7 +3,7 @@
 //! This module contains code specific to the AArch64 (ARM64) architecture,
 //! including exception handling and hardware primitives.
 
-pub mod cache;
+pub use crabefi_drivers::arch::aarch64::cache;
 // Exception vectors are always available — even when CrabEFI is a library,
 // it needs to install exception handlers before running UEFI applications.
 // Without VBAR_EL1 set, any exception during shim/GRUB execution would

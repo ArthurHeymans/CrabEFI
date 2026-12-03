@@ -7,7 +7,7 @@
 //! privileged operations (timer, IPI, reset, console) go through
 //! the SBI ecall interface to OpenSBI in M-mode.
 
-pub mod cache;
+pub use crabefi_drivers::arch::riscv64::cache;
 pub mod reset;
 pub mod rng;
 pub mod sbi;

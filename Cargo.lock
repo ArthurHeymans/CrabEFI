@@ -22,12 +22,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atomic_refcell"
-version = "0.1.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21e4227379beff4205943696e6c3e0cd809bacdf3f0edd6e3dd153e2269571a4"
-
-[[package]]
 name = "autocfg"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -116,9 +110,9 @@ version = "0.1.0"
 name = "crabefi-core"
 version = "0.1.0"
 dependencies = [
- "atomic_refcell",
  "bitflags",
  "crabefi-bounds",
+ "crabefi-drivers",
  "crabefi-efi-types",
  "crabefi-memmap",
  "crabefi-pkcs7",
@@ -144,7 +138,6 @@ dependencies = [
  "spin",
  "tock-registers",
  "x86_64",
- "xhci",
  "zerocopy",
 ]
 
@@ -165,6 +158,26 @@ dependencies = [
  "r-efi 7.2.0",
  "sha2",
  "x86_64",
+ "zerocopy",
+]
+
+[[package]]
+name = "crabefi-drivers"
+version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "crabefi-bounds",
+ "embassy-futures",
+ "embedded-hal",
+ "heapless",
+ "hidreport",
+ "log",
+ "mem-barrier",
+ "pci_types",
+ "spin",
+ "tock-registers",
+ "x86_64",
+ "xhci",
  "zerocopy",
 ]
 

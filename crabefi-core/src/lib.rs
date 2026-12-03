@@ -12,7 +12,8 @@ extern crate alloc;
 extern crate std;
 
 pub mod arch;
-pub(crate) mod barrier;
+#[allow(unused_imports)]
+pub(crate) use crabefi_drivers::barrier;
 #[allow(dead_code, reason = "the menu uses only part of the BLS discovery API")]
 pub(crate) mod bls;
 #[allow(
@@ -30,7 +31,7 @@ pub mod boot_policy;
 pub(crate) mod boot_vars;
 #[cfg(feature = "bundled-runtime-image")]
 mod bundled_runtime;
-pub mod cell;
+pub use crabefi_drivers::cell;
 #[cfg(feature = "cfr")]
 pub mod cfr;
 #[cfg(feature = "cfr")]
@@ -39,7 +40,7 @@ pub mod cfr_menu;
 pub(crate) mod cursor;
 pub mod drivers;
 pub mod efi;
-pub mod exec;
+pub use crabefi_drivers::exec;
 #[cfg(feature = "fb-log")]
 pub(crate) mod fb_log;
 pub mod fdt;
@@ -89,7 +90,8 @@ pub(crate) mod secure_boot_menu;
 pub mod sort;
 #[cfg(test)]
 mod test_allocator;
-pub mod time;
+pub use crabefi_drivers::time;
+pub use crabefi_drivers::{serial_print, serial_println};
 pub mod timestamp;
 #[cfg(feature = "ui")]
 pub mod ui;
@@ -548,6 +550,8 @@ pub fn prepare_native_memory(config: &mut PlatformConfig<'_>) {
 
 fn prepare_native_memory_inner(config: &mut PlatformConfig<'_>) {
     efi::allocator::init_from_platform(config.memory_map);
+    efi::dma::register_driver_backend();
+    crabefi_drivers::hooks::set_internal_hot_plug_sata(config.boot_policy.internal_hot_plug_sata);
     if let Some(rsdp) = config.acpi_rsdp {
         efi::system_table::reserve_native_acpi_ram(rsdp);
     }

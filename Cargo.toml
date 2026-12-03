@@ -6,6 +6,7 @@ members = [
   "crabefi-bounds",
   "crabefi-core",
   "crabefi-coreboot",
+  "crabefi-drivers",
   "crabefi-efi-types",
   "crabefi-hw",
   "crabefi-memmap",
