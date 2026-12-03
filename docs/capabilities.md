@@ -76,7 +76,7 @@ not need a hidden path patch or a local generated file:
 These commands build, normalize and audit the actual runtime executable. Full
 standalone payload builds continue to request the authenticated image explicitly.
 After changing runtime/ABI sources, regenerate both profiles for all three
-architectures and run `ci/check-capabilities.sh`.
+architectures and run `./crabefi check-capabilities`.
 
 The variable cache and transaction arrays are runtime RAM, not persistent media.
 Their zero-initialized `user_mode` polarity allows the linker to place them in

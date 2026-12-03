@@ -16,6 +16,7 @@
 //! ./crabefi list-test-apps           # List available test apps
 //! ```
 
+mod checks;
 mod disk;
 mod qemu;
 mod rom;
@@ -51,6 +52,15 @@ fn pinned_toolchain() -> Result<String> {
         })
         .filter(|channel| !channel.is_empty())
         .with_context(|| format!("no channel pinned in {}", path.display()))
+}
+
+fn parse_rustc_host(verbose_version: &str) -> Option<&str> {
+    let mut hosts = verbose_version.lines().filter_map(|line| {
+        let host = line.strip_prefix("host:")?.trim();
+        (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some(host)
+    });
+    let host = hosts.next()?;
+    hosts.next().is_none().then_some(host)
 }
 
 /// Target architecture for CrabEFI
@@ -145,6 +155,20 @@ enum Commands {
         #[arg(long)]
         rebuild: bool,
     },
+
+    /// Check the x86 entry ABI advertised by a linked coreboot payload
+    CheckX86Entry {
+        #[arg(value_enum)]
+        mode: checks::X86Entry,
+        /// ELF path (relative to the repository root or absolute)
+        elf: PathBuf,
+        /// Append the reserved .stack size to a Markdown report
+        #[arg(long)]
+        stack_summary: Option<PathBuf>,
+    },
+
+    /// Check additive firmware capability dependency, build, and test boundaries
+    CheckCapabilities,
 
     /// Run CrabEFI in QEMU
     Run {
@@ -356,6 +380,16 @@ fn main() -> Result<()> {
         }
         Commands::BundleRuntime { secure_boot } => runtime::bundle(arch, secure_boot),
         Commands::CheckRuntimeBundle { rebuild } => runtime::check_bundle(rebuild),
+        Commands::CheckX86Entry {
+            mode,
+            elf,
+            stack_summary,
+        } => {
+            let root = project_root();
+            let summary = stack_summary.map(|path| root.join(path));
+            checks::check_x86_entry(mode, &root.join(elf), summary.as_deref())
+        }
+        Commands::CheckCapabilities => checks::capabilities::check(project_root()),
         Commands::Run {
             coreboot_rom,
             ahci,

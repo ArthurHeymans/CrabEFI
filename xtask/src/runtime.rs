@@ -21,7 +21,7 @@ use crabefi_runtime_abi::format::{
     SECTION_SIZE, ValidatedImage, architecture, section_flags as abi_section_flags,
 };
 
-use crate::{Arch, project_root};
+use crate::{Arch, parse_rustc_host, project_root};
 
 mod stack;
 
@@ -1035,15 +1035,6 @@ fn disassembly_body<'a>(text: &'a str, symbol: &str) -> Option<&'a str> {
     Some(body.split_once("\n\n").map_or(body, |(body, _)| body))
 }
 
-fn parse_rustc_host(verbose_version: &str) -> Option<&str> {
-    let mut hosts = verbose_version.lines().filter_map(|line| {
-        let host = line.strip_prefix("host:")?.trim();
-        (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some(host)
-    });
-    let host = hosts.next()?;
-    hosts.next().is_none().then_some(host)
-}
-
 fn llvm_tool(name: &str) -> Result<PathBuf> {
     if Command::new(name)
         .arg("--version")
@@ -1291,7 +1282,7 @@ mod tests {
             "100c: b 0x20 <core::panicking::panic_fmt>",
             "1010: j 0x20 <core::panicking::panic_bounds_check>",
         ] {
-            let text = concat!("1000 <runtime_image_init>:\n").to_string() + line + "\n";
+            let text = format!("1000 <runtime_image_init>:\n{line}\n");
             let violations = audit_reachable_panic_calls(&text);
             assert_eq!(violations.len(), 1, "missed tail call: {line}");
         }
