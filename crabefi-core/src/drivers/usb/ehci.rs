@@ -471,6 +471,19 @@ impl EhciController {
         // Enable the device (bus master + memory space)
         pci::enable_device(pci_dev);
 
+        Self::init_at_mmio(mmio_base, pci_dev.address, true).await
+    }
+
+    /// Create a new EHCI controller from a platform-owned MMIO base address.
+    pub async fn new_mmio(mmio_base: u64) -> Result<Self, UsbError> {
+        Self::init_at_mmio(mmio_base, PciAddress::new(0, 0, 0, 0), false).await
+    }
+
+    async fn init_at_mmio(
+        mmio_base: u64,
+        pci_address: PciAddress,
+        is_pci: bool,
+    ) -> Result<Self, UsbError> {
         log::info!("EHCI controller at MMIO base {:#x}", mmio_base);
 
         // Read capability registers using typed register access
@@ -533,7 +546,7 @@ impl EhciController {
         let bulk_qtd = qtd_pool + 512;
 
         let mut controller = Self {
-            pci_address: pci_dev.address,
+            pci_address,
             cap_regs,
             op_regs,
             port_regs_base,
@@ -551,8 +564,10 @@ impl EhciController {
             bulk_qh_linked: false,
         };
 
-        // Take ownership from BIOS
-        controller.take_ownership(pci_dev.address, eecp)?;
+        // Take ownership from BIOS (PCI controllers only)
+        if is_pci {
+            controller.take_ownership(pci_address, eecp)?;
+        }
 
         // Initialize the controller
         controller.init().await?;
@@ -1091,6 +1106,7 @@ impl EhciController {
 
         // Unlink QH before stopping the schedule through MMIO.
         async_qh.qh_link = old_link;
+        flush_cache_range(self.async_qh, 64);
         barrier::mmio_write();
 
         // Stop the async schedule after the one-shot transfer. This avoids
@@ -1246,13 +1262,15 @@ impl EhciController {
             | ((data.len() as u32) << Qtd::TOKEN_BYTES_SHIFT);
         qtd.set_buffers(data_addr, data.len())?;
 
+        flush_cache_range(qtd_addr, 64);
         barrier::dma_write();
 
         // Configure QH - always update for correct device/endpoint
         let qh = unsafe { &mut *(qh_addr as *mut Qh) };
 
         // Link QH into async schedule if not already linked
-        if !self.bulk_qh_linked {
+        let newly_linked = !self.bulk_qh_linked;
+        if newly_linked {
             *qh = Qh::new();
 
             // Link QH into async schedule (keep it linked)
@@ -1260,8 +1278,6 @@ impl EhciController {
             qh.qh_link = async_qh.qh_link;
             async_qh.qh_link = (qh_addr as u32) | Qh::TYPE_QH;
             self.bulk_qh_linked = true;
-
-            barrier::dma_write();
         }
 
         // Always reconfigure QH for current device/endpoint (ep_chars changes per transfer)
@@ -1281,6 +1297,11 @@ impl EhciController {
         qh.overlay.alt_next_qtd = Qtd::TERMINATE;
         qh.overlay.token = 0; // Clear ACTIVE to let HC fetch new qTD
 
+        // Flush QH first so the HC sees valid fields before following async_qh.qh_link
+        flush_cache_range(qh_addr, 96);
+        if newly_linked {
+            flush_cache_range(self.async_qh, 64);
+        }
         barrier::mmio_write();
 
         // Enable async schedule if not already running in hardware.
@@ -1544,5 +1565,28 @@ impl PortController for EhciController {
             _ => unreachable!(),
         };
         reg.set(command.modify(reg.get() & !w1c.value));
+    }
+}
+
+/// Identifiers handled by the MMIO EHCI peripheral driver.
+pub(crate) const EHCI_IDS: &[&str] = &["generic-ehci", "allwinner,sun8i-h3-ehci"];
+
+/// Bind a platform-provided MMIO EHCI controller and register it with the USB stack.
+pub(crate) fn bind_mmio(device: crate::peripheral::MmioPeripheral) {
+    log::info!(
+        "Binding MMIO EHCI controller {:?} at {:#x}",
+        device.ids,
+        device.base
+    );
+    match crate::exec::block_on(EhciController::new_mmio(device.base)) {
+        Ok(controller) => {
+            let _ = super::register_controller(
+                PciAddress::new(0, 0, 0, 0),
+                super::InitializedController::Ehci(alloc::boxed::Box::new(controller)),
+            );
+        }
+        Err(e) => {
+            log::error!("Failed to init MMIO EHCI at {:#x}: {:?}", device.base, e);
+        }
     }
 }

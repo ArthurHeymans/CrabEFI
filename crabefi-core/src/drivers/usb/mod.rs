@@ -396,6 +396,9 @@ pub fn settle_buses() {
 /// USB drivers can properly initialize the controllers. Following
 /// libpayload's shutdown patterns for each controller type.
 pub fn cleanup() {
+    if STOPPED.get() {
+        return;
+    }
     crate::exec::stop_background();
     log::info!("USB cleanup: stopping all controllers for OS handoff");
 
