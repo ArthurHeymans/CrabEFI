@@ -260,6 +260,8 @@ pub(super) extern "efiapi" fn wait_for_event(
 
     // Poll for events (keyboard input, timers, signaled events)
     loop {
+        dispatch_expired_signal_timers(super::current_tpl());
+
         // Check each event
         for (i, &evt) in events_to_wait.iter().enumerate() {
             match check_event(evt) {
@@ -297,13 +299,15 @@ fn signal_event_entry(
     let Some(event_id) = event_id_for_handle(events, event) else {
         return Err(Status::INVALID_PARAMETER);
     };
-    events[event_id].signaled = true;
-    let entry = &events[event_id];
+    let entry = &mut events[event_id];
     let notify_fn = if entry.event_type & EVT_NOTIFY_SIGNAL != 0 {
         entry.notify_function.map(|f| (f, entry.notify_context))
     } else {
         None
     };
+    // Clear `signaled` when we are about to invoke a timer's notify callback
+    // directly so `dispatch_expired_signal_timers` does not deliver it twice.
+    entry.signaled = !(notify_fn.is_some() && (entry.event_type & EVT_TIMER) != 0);
     Ok((event_id, notify_fn))
 }
 
@@ -363,6 +367,11 @@ pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
     // Background discovery can register new input devices. It does not
     // publish Block I/O handles for storage added while this app runs.
     crate::efi::poll_idle();
+    // Revalidate the event handle after foreign callbacks in `poll_idle()`.
+    let Some(event_id) = with_tables_mut(|efi_state| event_id_for_handle(&efi_state.events, event))
+    else {
+        return Status::INVALID_PARAMETER;
+    };
     let ready = match event_id {
         KEYBOARD_EVENT_ID => crate::efi::protocols::console::keyboard_check_ready(),
         #[cfg(feature = "ui")]
@@ -419,6 +428,62 @@ fn check_timer_event(entry: &mut EventEntry) {
                 entry.timer_deadline_tsc = 0;
             }
             TimerType::Cancel => {}
+        }
+    }
+}
+
+/// Dispatch expired `EVT_TIMER | EVT_NOTIFY_SIGNAL` events whose `notify_tpl`
+/// exceeds `current_tpl`.
+///
+/// Because CrabEFI is polled (no timer interrupt), callers such as `RestoreTpl`
+/// and `Stall` invoke this so periodic UEFI timer callbacks (e.g. iPXE's
+/// `efi_tick` jiffies timer) advance normally. Callbacks always run after
+/// releasing the EFI table borrow and at their registered `notify_tpl` to
+/// prevent reentrant recursion.
+pub(super) fn dispatch_expired_signal_timers(current_tpl: Tpl) {
+    let mut ready: heapless::Vec<(efi::Event, Tpl), MAX_EVENTS> = heapless::Vec::new();
+
+    with_tables_mut(|efi_state| {
+        for (i, entry) in efi_state.events.iter_mut().enumerate() {
+            if !entry.in_use
+                || (entry.event_type & (EVT_TIMER | EVT_NOTIFY_SIGNAL))
+                    != (EVT_TIMER | EVT_NOTIFY_SIGNAL)
+                || entry.timer_type == TimerType::Cancel
+                || entry.notify_tpl <= current_tpl
+            {
+                continue;
+            }
+            check_timer_event(entry);
+            if entry.signaled && entry.notify_function.is_some() {
+                let handle = event_handle(i, entry.generation);
+                let _ = ready.push((handle, entry.notify_tpl));
+            }
+        }
+    });
+
+    // UEFI spec: dispatch pending notifications in descending TPL order.
+    ready.sort_unstable_by_key(|a| core::cmp::Reverse(a.1));
+
+    for (handle, _) in ready {
+        // Revalidate handle + generation before each callback: an earlier
+        // callback may have closed this event or released its context.
+        let live = with_tables_mut(|efi_state| {
+            let id = event_id_for_handle(&efi_state.events, handle)?;
+            let entry = &mut efi_state.events[id];
+            if !entry.signaled || entry.notify_tpl <= current_tpl {
+                return None;
+            }
+            let notify_fn = entry.notify_function?;
+            entry.signaled = false;
+            Some((notify_fn, entry.notify_context, entry.notify_tpl))
+        });
+
+        if let Some((notify_fn, notify_context, notify_tpl)) = live {
+            let prev = super::set_current_tpl(notify_tpl);
+            // SAFETY: `handle` was revalidated against its generation right above,
+            // so `notify_fn` and `notify_context` belong to a still-live event.
+            super::with_image_callback(|| unsafe { notify_fn(handle, notify_context) });
+            let _ = super::set_current_tpl(prev);
         }
     }
 }
