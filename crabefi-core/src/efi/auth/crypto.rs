@@ -268,7 +268,11 @@ pub fn verify_pkcs7_signature_chain_parts(
             continue;
         };
         let signer_cert = parse_cert_view(signer_der)?;
-        let signer_rsa_key = rsa_public_key(&signer_cert)?;
+        // A signer with a key this verifier does not support may sit next to
+        // one it does.
+        let Ok(signer_rsa_key) = rsa_public_key(&signer_cert) else {
+            continue;
+        };
 
         // The signature covers the signed attributes when present, otherwise
         // the content digest directly.
@@ -605,9 +609,11 @@ fn verify_chain_link(
         return Ok(false);
     }
 
-    // Verify the signature
+    // An issuer with an unsupported key does not verify; another candidate may.
+    let Ok(issuer_rsa_key) = rsa_public_key(&issuer) else {
+        return Ok(false);
+    };
     let tbs_hash = sha256(cert.tbs);
-    let issuer_rsa_key = rsa_public_key(&issuer)?;
     Ok(verify_rsa_signature(
         &issuer_rsa_key,
         cert.signature,
@@ -942,6 +948,13 @@ mod fixture_tests {
     /// Self-signed under a different key, but with CA's exact subject and
     /// serial: must never be accepted when CA is the trust anchor.
     const FORGED_CA: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/forged_ca.der");
+    // From testdata/gen_ecdsa.sh.
+    const ECDSA: &[u8] = include_bytes!("testdata/ecdsa-p384.der");
+    const CMS_ECDSA_RSA: &[u8] = include_bytes!("testdata/cms-ecdsa-rsa.der");
+    const DB_CA: &[u8] = include_bytes!("testdata/authenticode-db-ca.der");
+    const DB_CA_CROSS: &[u8] = include_bytes!("testdata/db-ca-cross.der");
+    const DB_SIGNER: &[u8] = include_bytes!("testdata/authenticode-db-signer.der");
+    const PK: &[u8] = include_bytes!("testdata/pk.der");
 
     #[test]
     fn pkcs7_variants_verify() {
@@ -963,6 +976,44 @@ mod fixture_tests {
             .unwrap()
             .expect("fixture signature must chain to the CA");
         assert_eq!(chain.certificates, [LEAF.to_vec(), CA.to_vec()]);
+    }
+
+    #[test]
+    fn an_ecdsa_signer_does_not_hide_a_valid_rsa_signer() {
+        let signed = SignedData::parse(CMS_ECDSA_RSA).unwrap();
+        let first = signed.signers().next().unwrap().unwrap();
+        assert_eq!(
+            find_signer_certificate(first.identifier, &[ECDSA, DB_SIGNER]),
+            Some(ECDSA)
+        );
+        let chain = verify_pkcs7_signature_chain(CMS_ECDSA_RSA, DATA, DB_CA, true)
+            .unwrap()
+            .expect("the db-signer SignerInfo verifies");
+        assert_eq!(chain.certificates, [DB_SIGNER.to_vec(), DB_CA.to_vec()]);
+    }
+
+    #[test]
+    fn an_ecdsa_issuer_candidate_does_not_stop_chain_building() {
+        // ECDSA carries db-ca's subject, so it is tried as the signer's issuer
+        // before the cross certificate that chains to PK.
+        assert_eq!(
+            parse_cert_view(ECDSA).unwrap().subject,
+            parse_cert_view(DB_CA).unwrap().subject
+        );
+        let config = ChainBuildingConfig {
+            check_validity_period: false,
+            ..ChainBuildingConfig::default()
+        };
+        let chain = build_and_verify_chain(DB_SIGNER, PK, &[ECDSA, DB_CA_CROSS], &config).unwrap();
+        assert_eq!(
+            chain.certificates,
+            [DB_SIGNER.to_vec(), DB_CA_CROSS.to_vec(), PK.to_vec()]
+        );
+        // An ECDSA trust anchor verifies nothing, but is no error either.
+        assert_eq!(
+            verify_pkcs7_signature_chain(CMS_ECDSA_RSA, DATA, ECDSA, true).map(|c| c.is_some()),
+            Ok(false)
+        );
     }
 
     #[test]
