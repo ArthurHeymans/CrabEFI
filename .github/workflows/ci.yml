@@ -154,7 +154,7 @@ jobs:
         # Auth, graphical repaint, touchpad and network tests are feature-gated and
         # not built by the plain workspace test run above.
         run: |
-          cargo test -p crabefi-core --features secure-boot,ui,elan-i2c,hid-i2c,net
+          cargo test -p crabefi-core --features secure-boot,ui,elan-i2c,hid-i2c,net-boot
           cargo test -p crabefi-drivers --lib --features ui,net
       - name: Run runtime host tests
         run: |
@@ -185,6 +185,9 @@ jobs:
           cargo -Z build-std=core,compiler_builtins,alloc \
             -Z build-std-features=compiler-builtins-mem \
             clippy --workspace --release --target x86_64-unknown-none -- -D warnings
+          cargo -Z build-std=core,compiler_builtins,alloc \
+            -Z build-std-features=compiler-builtins-mem \
+            clippy -p crabefi-core --release --target x86_64-unknown-none --features net-boot -- -D warnings
           cd "$HOME"
           cargo clippy --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-abi/Cargo.toml" -- -D warnings
           cd "$GITHUB_WORKSPACE/crabefi-runtime-image"

@@ -72,6 +72,8 @@ elan-i2c = ["ui"]
 hid-i2c = ["ui"]
 # Polled Ethernet NIC drivers and EFI Simple Network Protocol (SNP).
 net = ["crabefi-drivers/net"]
+# Native DHCPv4 + TFTP + HTTP/1.1 UEFI network boot client over `smoltcp`.
+net-boot = ["net", "dep:smoltcp"]
 
 [dependencies]
 crabefi-ui = { path = "../crabefi-ui" }
@@ -104,6 +106,15 @@ rflasher-internal = { optional = true, git = "https://github.com/ArthurHeymans/r
 # RustCrypto hashes for Authenticode, measured boot and variable digests
 sha1 = { optional = true, version = "0.11", default-features = false }
 sha2 = { version = "0.11", default-features = false }
+
+# Optional no_std TCP/IP stack for native DHCP/TFTP/HTTP UEFI network boot
+smoltcp = { optional = true, version = "0.13", default-features = false, features = [
+  "alloc",
+  "medium-ethernet",
+  "proto-ipv4",
+  "socket-udp",
+  "socket-tcp",
+] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 # ext4-view now lives in crabefi-boot

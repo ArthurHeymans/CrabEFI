@@ -359,6 +359,31 @@ pub(crate) fn try_boot_path_from_esp(
     }
 }
 
+/// Load, verify (Secure Boot), measure (TPM), and execute an in-memory UEFI
+/// image downloaded into a `LoaderData` pool buffer (zero-copy handoff).
+#[cfg(feature = "net-boot")]
+pub(crate) fn boot_efi_image_buffer(
+    buf: crate::net_boot::DownloadBuffer,
+    boot_path: &str,
+    device_handle: r_efi::efi::Handle,
+) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    let (buffer, len) = buf.into_pool_ptr();
+    if buffer.is_null() {
+        return false;
+    }
+    let image = BootloaderImage { buffer, len };
+    match execute_bootloader(image, boot_path, device_handle) {
+        Ok(()) => true,
+        Err(e) => {
+            log::error!("net-boot: failed to execute {}: {:?}", boot_path, e);
+            false
+        }
+    }
+}
+
 /// A bootloader image read into a `LoaderData` pool buffer.
 struct BootloaderImage {
     buffer: *mut u8,
