@@ -236,6 +236,17 @@ impl KeyDatabase {
             .map(|e| e.data.as_slice())
     }
 
+    /// Whether an X.509 entry holds a certificate with this TBSCertificate.
+    /// The rest is not compared: one certificate has several encodings that
+    /// verify (RSA signature one octet short, outer signatureAlgorithm with or
+    /// without NULL parameters).
+    pub fn contains_x509_tbs(&self, tbs: &[u8]) -> bool {
+        self.x509_certificates().any(|certificate| {
+            crabefi_pkcs7::x509::Certificate::parse(certificate)
+                .is_ok_and(|parsed| parsed.tbs == tbs)
+        })
+    }
+
     /// Get all X.509 certificates in the database
     pub fn x509_certificates(&self) -> impl Iterator<Item = &[u8]> {
         let x509_guid = EFI_CERT_X509_GUID;

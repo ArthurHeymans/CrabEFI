@@ -385,11 +385,12 @@ pub fn build_and_verify_chain(
     let end_entity = parse_cert_view(end_entity_der)?;
     let trust_anchor = parse_cert_view(trust_anchor_der)?;
 
-    // Quick check: is the end-entity byte-for-byte the trust anchor? The db
-    // is a flat allow-list, so exact identity is trusted as-is. Only exact
-    // identity counts: a forged self-signed certificate carrying the
-    // anchor's subject and serial must never be verified against itself.
-    if end_entity_der == trust_anchor_der {
+    // Quick check: is the end-entity the trust anchor? The db is a flat
+    // allow-list, so identity is trusted as-is. Identity is the whole
+    // TBSCertificate: a forged certificate carrying the anchor's subject and
+    // serial differs in its key, while the signature around it has several
+    // valid encodings that a dbx anchor must still match.
+    if end_entity.tbs == trust_anchor.tbs {
         if config.check_validity_period
             && let Err(e) = validate_certificate_time(end_entity_der, config.current_time)
         {

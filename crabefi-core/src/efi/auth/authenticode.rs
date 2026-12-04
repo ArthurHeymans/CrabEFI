@@ -678,6 +678,53 @@ mod tests {
             }
         }
 
+        /// The certificate with the NULL parameters of its outer
+        /// signatureAlgorithm dropped: other DER, same TBSCertificate and
+        /// signature, still verifies under its issuer.
+        fn re_encoded(certificate: &[u8]) -> Vec<u8> {
+            fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+                let mut out = alloc::vec![tag];
+                let len = value.len();
+                match len {
+                    0..0x80 => out.push(len as u8),
+                    0x80..0x100 => out.extend_from_slice(&[0x81, len as u8]),
+                    _ => out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]),
+                }
+                out.extend_from_slice(value);
+                out
+            }
+            let parsed = crabefi_pkcs7::x509::Certificate::parse(certificate).unwrap();
+            let algorithm = parsed.signature_algorithm.value;
+            let oid = algorithm.strip_suffix(&[0x05, 0x00]).unwrap();
+            let mut bits = alloc::vec![0];
+            bits.extend_from_slice(parsed.signature);
+            let mut body = parsed.tbs.to_vec();
+            body.extend(tlv(0x30, oid));
+            body.extend(tlv(0x03, &bits));
+            tlv(0x30, &body)
+        }
+
+        #[test]
+        fn a_re_encoded_dbx_certificate_still_revokes() {
+            for certificate in [DB_SIGNER, DB_CA] {
+                let other = re_encoded(certificate);
+                assert_ne!(other, certificate);
+                assert_eq!(
+                    crabefi_pkcs7::x509::Certificate::parse(&other).unwrap().tbs,
+                    crabefi_pkcs7::x509::Certificate::parse(certificate)
+                        .unwrap()
+                        .tbs
+                );
+                let dbx = database(&[(EFI_CERT_X509_GUID, &other)]);
+                for trusted in [DB_CA, DB_SIGNER] {
+                    let db = database(&[(EFI_CERT_X509_GUID, trusted)]);
+                    for image in [DUAL, REVERSED] {
+                        assert_eq!(verify_pe_image(image, &db, &dbx), Ok(false));
+                    }
+                }
+            }
+        }
+
         #[test]
         fn a_revoked_signature_rejects_the_image_whatever_the_others_say() {
             let db = database(&[(EFI_CERT_X509_GUID, DB_CA)]);
