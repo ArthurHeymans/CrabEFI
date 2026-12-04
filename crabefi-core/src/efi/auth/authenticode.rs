@@ -393,12 +393,17 @@ pub fn verify_pe_image_secure_boot(pe_data: &[u8]) -> Result<bool, AuthError> {
 /// UEFI 2.10 chapter 32 image verification, over every signature as in
 /// EDK2's DxeImageVerificationHandler:
 ///
-/// 1. Reject if the image hash is in dbx, or if any signature is revoked by
-///    dbx (see [`signature_forbidden`]), whatever the other signatures say.
+/// 1. Reject if dbx could not be loaded completely, if the image hash is in
+///    dbx, or if any signature is revoked by dbx (see
+///    [`signature_forbidden`]), whatever the other signatures say.
 /// 2. Otherwise accept if any signature verifies against a certificate in db,
 ///    or if the image hash is in db.
 #[cfg(feature = "secure-boot")]
 fn verify_pe_image(pe_data: &[u8], db: &KeyDatabase, dbx: &KeyDatabase) -> Result<bool, AuthError> {
+    if !dbx.is_complete() {
+        log::error!("Secure Boot: dbx is incomplete; refusing every image");
+        return Ok(false);
+    }
     let image_hash = compute_authenticode_hash(pe_data)?;
     log::debug!("PE Authenticode hash: {:02x?}", &image_hash[..8]);
     if dbx.contains_sha256_hash(&image_hash) {
@@ -698,6 +703,37 @@ mod tests {
             let dbx = database(&[(EFI_CERT_X509_GUID, ROGUE)]);
             assert_eq!(verify_pe_image(DUAL, &hash_db, &dbx), Ok(false));
             assert_eq!(verify_pe_image(DUAL, &db, &hash_db), Ok(false));
+        }
+
+        #[test]
+        fn an_incomplete_dbx_rejects_every_image() {
+            let db = database(&[(EFI_CERT_X509_GUID, DB_CA)]);
+            // One SHA-256 entry more than the 64 KiB cache holds, none of
+            // them for this image.
+            let count = 64 * 1024 / 32 + 1;
+            let mut oversized = Vec::new();
+            oversized.extend_from_slice(&EFI_CERT_SHA256_GUID);
+            oversized.extend_from_slice(&(28 + count as u32 * 48).to_le_bytes());
+            oversized.extend_from_slice(&0u32.to_le_bytes());
+            oversized.extend_from_slice(&48u32.to_le_bytes());
+            for index in 0..count as u32 {
+                oversized.extend_from_slice(&[0; 16]);
+                oversized.extend_from_slice(&[0xee; 28]);
+                oversized.extend_from_slice(&index.to_le_bytes());
+            }
+            let mut truncated = empty();
+            assert_eq!(
+                truncated.load_from_signature_lists(&oversized),
+                Err(AuthError::BufferTooSmall)
+            );
+            assert!(!truncated.is_empty());
+            let mut malformed = empty();
+            assert!(malformed.load_from_signature_lists(&[1, 2, 3]).is_err());
+            for mut dbx in [truncated, malformed] {
+                assert_eq!(verify_pe_image(DUAL, &db, &dbx), Ok(false));
+                dbx.clear();
+                assert_eq!(verify_pe_image(DUAL, &db, &dbx), Ok(true));
+            }
         }
 
         fn read_u32(image: &[u8], offset: usize) -> u32 {
