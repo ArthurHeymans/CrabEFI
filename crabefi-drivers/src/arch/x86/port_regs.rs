@@ -7,7 +7,7 @@
 //!
 //! ```ignore
 //! use tock_registers::register_bitfields;
-//! use crate::arch::x86_64::port_regs::PortReadOnly;
+//! use crate::arch::x86::port_regs::PortReadOnly;
 //!
 //! register_bitfields![u8,
 //!     Status [

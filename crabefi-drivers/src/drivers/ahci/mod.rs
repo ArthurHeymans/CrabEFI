@@ -458,11 +458,7 @@ impl AhciController {
         // (e.g. Intel's BAR0/BAR1) decode unrelated register blocks, so the
         // generic "first memory BAR" helper must not be used here.
         let abar = &pci_dev.bars[5];
-        if !matches!(
-            abar.bar_type,
-            pci::BarType::Memory32 | pci::BarType::Memory64
-        ) || abar.address == 0
-        {
+        if !abar.is_addressable_memory() {
             return Err(AhciError::NoDevice);
         }
         let mmio_base = abar.address;

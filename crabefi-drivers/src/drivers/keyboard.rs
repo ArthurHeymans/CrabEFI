@@ -18,7 +18,7 @@ use tock_registers::interfaces::{Readable, Writeable};
 use tock_registers::register_bitfields;
 
 use super::i8042::Controller;
-use crate::arch::x86_64::port_regs::{PortAliased8, PortReadWrite8};
+use crate::arch::x86::port_regs::{PortAliased8, PortReadWrite8};
 use crate::time::Timeout;
 
 // ============================================================================

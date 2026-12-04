@@ -54,9 +54,9 @@ impl PciState {
             devices: alloc::vec::Vec::new(),
             ecam_regions: heapless::Vec::new(),
             ecam_configured: false,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             access: AnyPciAccess::IoCam(access::IoCamAccess),
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
             access: AnyPciAccess::Unavailable,
         }
     }
@@ -129,6 +129,27 @@ pub struct PciBar {
     pub prefetchable: bool,
 }
 
+impl PciBar {
+    /// Check whether this is a non-zero memory BAR reachable in the CPU's flat
+    /// address space.
+    pub fn is_addressable_memory(&self) -> bool {
+        let is_mem =
+            matches!(self.bar_type, BarType::Memory32 | BarType::Memory64) && self.address != 0;
+        #[cfg(target_pointer_width = "32")]
+        {
+            is_mem
+                && self
+                    .address
+                    .checked_add(self.size.max(1))
+                    .is_some_and(|end| end <= 1u64 << 32)
+        }
+        #[cfg(not(target_pointer_width = "32"))]
+        {
+            is_mem
+        }
+    }
+}
+
 /// PCI device information
 #[derive(Debug, Clone)]
 pub struct PciDevice {
@@ -184,7 +205,7 @@ impl PciDevice {
     pub fn mmio_base(&self) -> Option<u64> {
         for bar in &self.bars {
             if matches!(bar.bar_type, BarType::Memory32 | BarType::Memory64) {
-                return Some(bar.address);
+                return bar.is_addressable_memory().then_some(bar.address);
             }
         }
         None
@@ -376,7 +397,7 @@ pub fn write_config16(addr: PciAddress, offset: u16, value: u16) {
 
 /// Return the explicitly described DMA domain for a PCI device.
 pub fn dma_domain(address: PciAddress) -> Option<DmaDomain> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         let _ = address;
         Some(DmaDomain {
@@ -386,7 +407,7 @@ pub fn dma_domain(address: PciAddress) -> Option<DmaDomain> {
             coherency: crate::dma::DmaCoherency::Coherent,
         })
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     {
         crate::hooks::pci_dma_domain(address.segment())
     }

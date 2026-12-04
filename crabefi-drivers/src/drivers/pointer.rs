@@ -141,7 +141,7 @@ pub fn is_available() -> bool {
 
 /// Register the PS/2 mouse. USB mice register when USB is enumerated.
 pub fn init() {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     register(Box::new(super::mouse::Ps2Mouse));
 }
 

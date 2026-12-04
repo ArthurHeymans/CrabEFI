@@ -4,10 +4,10 @@
 //! - **x86_64**: TSC (Time Stamp Counter) calibrated against the ACPI PM timer
 //! - **aarch64**: ARM Generic Timer (`CNTPCT_EL0` / `CNTFRQ_EL0`)
 
-#[cfg(target_arch = "x86_64")]
-use crate::arch::x86_64::io;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use crate::arch::x86::io;
 use crate::cell::LocalCell;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
 /// Timing calibration state.
@@ -71,9 +71,9 @@ pub fn set_boot_counter(counter: u64) {
 /// Returns a raw counter value whose frequency is reported by `counter_frequency()`.
 #[inline]
 pub fn read_counter() -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        crate::arch::x86_64::rdtsc()
+        crate::arch::x86::rdtsc()
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -91,8 +91,8 @@ pub fn counter_frequency() -> u64 {
 }
 
 // Re-export read_counter as rdtsc on x86 for backwards compat with existing callers
-#[cfg(target_arch = "x86_64")]
-pub use crate::arch::x86_64::rdtsc;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub use crate::arch::x86::rdtsc;
 
 // On aarch64, provide rdtsc as an alias for read_counter for source compat
 #[cfg(target_arch = "aarch64")]
@@ -117,24 +117,24 @@ pub fn tsc_frequency() -> u64 {
 // x86_64: ACPI PM Timer calibration
 // ============================================================================
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86_calibration {
     use super::*;
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
     /// ACPI PM timer frequency: 3.579545 MHz
     const PM_TIMER_FREQ: u64 = 3_579_545;
 
     /// PM timer I/O port (set during calibration)
-    static PM_TIMER_PORT: AtomicU64 = AtomicU64::new(0);
+    static PM_TIMER_PORT: AtomicU16 = AtomicU16::new(0);
 
     /// PM timer is 32-bit (vs 24-bit)
-    static PM_TIMER_32BIT: AtomicU64 = AtomicU64::new(0);
+    static PM_TIMER_32BIT: AtomicBool = AtomicBool::new(false);
 
     /// Read the ACPI PM timer value
     #[inline]
     fn read_pm_timer() -> u32 {
-        let port = PM_TIMER_PORT.load(Ordering::Relaxed) as u16;
+        let port = PM_TIMER_PORT.load(Ordering::Relaxed);
         if port == 0 {
             return 0;
         }
@@ -217,8 +217,17 @@ mod x86_calibration {
         flags: u32, // Bit 8: TMR_VAL_EXT (1 = 32-bit timer)
     }
 
+    #[cfg(target_arch = "x86")]
+    fn fits_address_space<T>(address: u64) -> bool {
+        (1..=(1u64 << 32) - core::mem::size_of::<T>() as u64).contains(&address)
+    }
+
     /// Find FADT in ACPI tables and extract PM timer port
     unsafe fn find_pm_timer_port(rsdp_addr: u64) -> Option<(u16, bool)> {
+        #[cfg(target_arch = "x86")]
+        if !fits_address_space::<AcpiRsdp>(rsdp_addr) {
+            return None;
+        }
         // Safety: caller guarantees rsdp_addr points to a valid ACPI RSDP structure
         // and all ACPI table pointers within are valid mapped memory.
         unsafe {
@@ -231,7 +240,10 @@ mod x86_calibration {
             }
 
             // Get RSDT or XSDT address
-            let (table_addr, is_xsdt) = if rsdp.revision >= 2 && rsdp.xsdt_address != 0 {
+            let use_xsdt = rsdp.revision >= 2 && rsdp.xsdt_address != 0;
+            #[cfg(target_arch = "x86")]
+            let use_xsdt = use_xsdt && fits_address_space::<AcpiSdtHeader>(rsdp.xsdt_address);
+            let (table_addr, is_xsdt) = if use_xsdt {
                 (rsdp.xsdt_address, true)
             } else {
                 (rsdp.rsdt_address as u64, false)
@@ -242,8 +254,16 @@ mod x86_calibration {
                 return None;
             }
 
+            #[cfg(target_arch = "x86")]
+            if !fits_address_space::<AcpiSdtHeader>(table_addr) {
+                return None;
+            }
             let header = &*(table_addr as *const AcpiSdtHeader);
             let table_len = header.length as usize;
+            #[cfg(target_arch = "x86")]
+            if table_addr + table_len as u64 > 1u64 << 32 {
+                return None;
+            }
             let header_size = core::mem::size_of::<AcpiSdtHeader>();
 
             // Calculate number of entries; the length comes from the table
@@ -275,6 +295,10 @@ mod x86_calibration {
                     continue;
                 }
 
+                #[cfg(target_arch = "x86")]
+                if !fits_address_space::<AcpiFadt>(entry_addr) {
+                    continue;
+                }
                 let entry_header = &*(entry_addr as *const AcpiSdtHeader);
                 if &entry_header.signature == b"FACP" {
                     let fadt = &*(entry_addr as *const AcpiFadt);
@@ -300,12 +324,12 @@ mod x86_calibration {
 
     /// Calibrate TSC using ACPI PM timer
     fn calibrate_tsc_with_pm_timer() -> Option<u64> {
-        let port = PM_TIMER_PORT.load(Ordering::Relaxed) as u16;
+        let port = PM_TIMER_PORT.load(Ordering::Relaxed);
         if port == 0 {
             return None;
         }
 
-        let is_32bit = PM_TIMER_32BIT.load(Ordering::Relaxed) != 0;
+        let is_32bit = PM_TIMER_32BIT.load(Ordering::Relaxed);
         let timer_mask: u32 = if is_32bit { 0xFFFFFFFF } else { 0x00FFFFFF };
 
         // Wait for PM timer to tick (synchronize)
@@ -345,13 +369,13 @@ mod x86_calibration {
 
     /// Initialize x86 timing (calibrate TSC via ACPI PM timer)
     pub fn init(acpi_rsdp: Option<u64>) {
-        log::debug!("Initializing timing subsystem (x86_64 TSC)...");
+        log::debug!("Initializing timing subsystem (x86 TSC)...");
 
         if let Some(rsdp_addr) = acpi_rsdp
             && let Some((port, is_32bit)) = unsafe { find_pm_timer_port(rsdp_addr) }
         {
-            PM_TIMER_PORT.store(port as u64, Ordering::Relaxed);
-            PM_TIMER_32BIT.store(if is_32bit { 1 } else { 0 }, Ordering::Relaxed);
+            PM_TIMER_PORT.store(port, Ordering::Relaxed);
+            PM_TIMER_32BIT.store(is_32bit, Ordering::Relaxed);
 
             if let Some(freq) = calibrate_tsc_with_pm_timer() {
                 let cycles_per_us = freq / 1_000_000;
@@ -435,7 +459,7 @@ mod riscv64_timer {
 ///
 /// * `acpi_rsdp` - Optional ACPI RSDP physical address from coreboot
 pub fn init(acpi_rsdp: Option<u64>) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     x86_calibration::init(acpi_rsdp);
     #[cfg(target_arch = "aarch64")]
     aarch64_timer::init(acpi_rsdp);

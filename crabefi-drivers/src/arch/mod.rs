@@ -1,7 +1,9 @@
 //! Architecture-specific hardware primitives (cache maintenance, port I/O, counters).
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub mod x86;
 #[cfg(target_arch = "x86_64")]
-pub mod x86_64;
+pub use x86 as x86_64;
 
 #[cfg(target_arch = "aarch64")]
 pub mod aarch64;
@@ -13,8 +15,8 @@ pub mod riscv64;
 pub use aarch64::halt;
 #[cfg(target_arch = "riscv64")]
 pub use riscv64::halt;
-#[cfg(target_arch = "x86_64")]
-pub use x86_64::halt;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+pub use x86::halt;
 
 /// Cache operation required for a non-coherent DMA ownership transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,8 +41,8 @@ pub enum DmaSyncError {
 /// Compatibility cache synchronization before existing DMA submission paths.
 #[inline]
 pub fn flush_cache_range(addr: u64, size: usize) {
-    #[cfg(target_arch = "x86_64")]
-    x86_64::cache::flush_cache_range(addr, size);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    x86::cache::flush_cache_range(addr, size);
     #[cfg(target_arch = "aarch64")]
     aarch64::cache::flush_cache_range(addr, size);
     #[cfg(target_arch = "riscv64")]
@@ -50,8 +52,8 @@ pub fn flush_cache_range(addr: u64, size: usize) {
 /// Compatibility cache synchronization after existing DMA completion paths.
 #[inline]
 pub fn invalidate_cache_range(addr: u64, size: usize) {
-    #[cfg(target_arch = "x86_64")]
-    x86_64::cache::invalidate_cache_range(addr, size);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    x86::cache::invalidate_cache_range(addr, size);
     #[cfg(target_arch = "aarch64")]
     aarch64::cache::invalidate_cache_range(addr, size);
     #[cfg(target_arch = "riscv64")]
@@ -65,8 +67,8 @@ pub fn dma_cache_for_device(
     size: usize,
     operation: DmaCacheOperation,
 ) -> Result<(), DmaSyncError> {
-    #[cfg(target_arch = "x86_64")]
-    return x86_64::cache::sync_for_device(addr, size, operation);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    return x86::cache::sync_for_device(addr, size, operation);
     #[cfg(target_arch = "aarch64")]
     return aarch64::cache::sync_for_device(addr, size, operation);
     #[cfg(target_arch = "riscv64")]
@@ -76,8 +78,8 @@ pub fn dma_cache_for_device(
 /// Make freshly written code executable.
 #[inline]
 pub fn sync_instruction_cache(addr: u64, size: usize) {
-    #[cfg(target_arch = "x86_64")]
-    x86_64::cache::sync_instruction_cache(addr, size);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    x86::cache::sync_instruction_cache(addr, size);
     #[cfg(target_arch = "aarch64")]
     aarch64::cache::sync_instruction_cache(addr, size);
     #[cfg(target_arch = "riscv64")]
@@ -91,8 +93,8 @@ pub fn dma_cache_for_cpu(
     size: usize,
     operation: DmaCacheOperation,
 ) -> Result<(), DmaSyncError> {
-    #[cfg(target_arch = "x86_64")]
-    return x86_64::cache::sync_for_cpu(addr, size, operation);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    return x86::cache::sync_for_cpu(addr, size, operation);
     #[cfg(target_arch = "aarch64")]
     return aarch64::cache::sync_for_cpu(addr, size, operation);
     #[cfg(target_arch = "riscv64")]

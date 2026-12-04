@@ -288,6 +288,7 @@ fn answered(transport: &mut dyn Transport, smis: u32, polls: u32) -> Outcome {
 
 /// The communication buffer in RAM, accessed with volatile operations,
 /// minus the SMI and the wait that only the caller knows how to do.
+#[cfg(target_has_atomic = "64")]
 pub struct SharedBuffer<'a> {
     base: u64,
     size: u64,
@@ -295,6 +296,7 @@ pub struct SharedBuffer<'a> {
     pause: &'a mut dyn FnMut(),
 }
 
+#[cfg(target_has_atomic = "64")]
 impl<'a> SharedBuffer<'a> {
     /// # Safety
     /// `base..base + size` must be the communication buffer, mapped,
@@ -324,6 +326,7 @@ impl<'a> SharedBuffer<'a> {
     }
 }
 
+#[cfg(target_has_atomic = "64")]
 #[allow(unsafe_code)]
 impl Transport for SharedBuffer<'_> {
     fn write(&mut self, offset: u64, bytes: &[u8]) {

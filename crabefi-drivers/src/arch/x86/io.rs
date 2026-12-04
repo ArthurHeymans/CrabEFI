@@ -1,9 +1,6 @@
-//! x86_64 I/O Port Access
-//!
-//! This module preserves CrabEFI's port-I/O interface while delegating the
-//! instructions to the rust-osdev `x86_64` crate.
+//! I/O port access shared by 32- and 64-bit x86.
 
-use x86_64::instructions::port::{PortReadOnly, PortWriteOnly};
+use core::arch::asm;
 
 /// Read a byte from an I/O port
 ///
@@ -14,7 +11,11 @@ use x86_64::instructions::port::{PortReadOnly, PortWriteOnly};
 #[inline]
 pub unsafe fn inb(port: u16) -> u8 {
     // SAFETY: The caller guarantees that reading this port is valid.
-    unsafe { PortReadOnly::<u8>::new(port).read() }
+    let value;
+    unsafe {
+        asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags))
+    };
+    value
 }
 
 /// Write a byte to an I/O port
@@ -26,7 +27,9 @@ pub unsafe fn inb(port: u16) -> u8 {
 #[inline]
 pub unsafe fn outb(port: u16, value: u8) {
     // SAFETY: The caller guarantees that writing this port is valid.
-    unsafe { PortWriteOnly::<u8>::new(port).write(value) }
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags))
+    };
 }
 
 /// Read a word (16-bit) from an I/O port
@@ -38,7 +41,11 @@ pub unsafe fn outb(port: u16, value: u8) {
 #[inline]
 pub unsafe fn inw(port: u16) -> u16 {
     // SAFETY: The caller guarantees that reading this port is valid.
-    unsafe { PortReadOnly::<u16>::new(port).read() }
+    let value;
+    unsafe {
+        asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags))
+    };
+    value
 }
 
 /// Write a word (16-bit) to an I/O port
@@ -50,7 +57,9 @@ pub unsafe fn inw(port: u16) -> u16 {
 #[inline]
 pub unsafe fn outw(port: u16, value: u16) {
     // SAFETY: The caller guarantees that writing this port is valid.
-    unsafe { PortWriteOnly::<u16>::new(port).write(value) }
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags))
+    };
 }
 
 /// Read a dword (32-bit) from an I/O port
@@ -62,7 +71,11 @@ pub unsafe fn outw(port: u16, value: u16) {
 #[inline]
 pub unsafe fn inl(port: u16) -> u32 {
     // SAFETY: The caller guarantees that reading this port is valid.
-    unsafe { PortReadOnly::<u32>::new(port).read() }
+    let value;
+    unsafe {
+        asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags))
+    };
+    value
 }
 
 /// Write a dword (32-bit) to an I/O port
@@ -74,5 +87,7 @@ pub unsafe fn inl(port: u16) -> u32 {
 #[inline]
 pub unsafe fn outl(port: u16, value: u32) {
     // SAFETY: The caller guarantees that writing this port is valid.
-    unsafe { PortWriteOnly::<u32>::new(port).write(value) }
+    unsafe {
+        asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags))
+    };
 }

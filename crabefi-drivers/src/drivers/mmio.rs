@@ -99,6 +99,13 @@ impl MmioRegion {
     /// wraps the address space. Use this from fallible init paths instead of
     /// the panicking [`MmioRegion::new`].
     pub unsafe fn try_new(base: u64, size: usize) -> Result<Self, MmioError> {
+        #[cfg(target_pointer_width = "32")]
+        if base
+            .checked_add(size as u64)
+            .is_none_or(|end| end > 1u64 << 32)
+        {
+            return Err(MmioError::EmptyOrWrapping { base, size });
+        }
         let Some(ptr) = NonNull::new(base as *mut u8) else {
             return Err(MmioError::NullBase);
         };

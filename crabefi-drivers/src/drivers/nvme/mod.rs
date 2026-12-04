@@ -601,12 +601,11 @@ fn validate_register_bar(bar: &PciBar) -> Result<(), NvmeError> {
     // Even the minimum doorbell stride needs four doorbells for our admin
     // and I/O queue pairs; reject an unusable window before reading CAP.
     let register_size = DOORBELL_BASE + 4 * core::mem::size_of::<u32>() as u64;
-    if !matches!(bar.bar_type, BarType::Memory32 | BarType::Memory64)
-        || bar.address == 0
+    if !bar.is_addressable_memory()
         || !bar.address.is_multiple_of(CONTROLLER_PAGE_SIZE as u64)
         || bar.address.checked_add(register_size).is_none()
         || (bar.size != 0 && bar.size < register_size)
-        || (bar.bar_type == BarType::Memory32
+        || ((bar.bar_type == BarType::Memory32 || cfg!(target_pointer_width = "32"))
             && bar
                 .address
                 .checked_add(register_size)

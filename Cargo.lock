@@ -192,7 +192,6 @@ dependencies = [
  "pci_types",
  "spin",
  "tock-registers",
- "x86_64",
  "xhci",
  "zerocopy",
 ]

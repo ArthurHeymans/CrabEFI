@@ -12,11 +12,11 @@
 // 16550 UART Register Definitions (x86 port I/O)
 // ============================================================================
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod uart16550 {
     use tock_registers::register_bitfields;
 
-    use crate::arch::x86_64::port_regs::{PortAliased8, PortReadOnly8, PortReadWrite8};
+    use crate::arch::x86::port_regs::{PortAliased8, PortReadOnly8, PortReadWrite8};
 
     // Register offsets from the base I/O port address
     const DATA_OFFSET: u16 = 0; // THR (write) / RBR (read), DLL when DLAB=1

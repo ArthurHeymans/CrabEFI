@@ -193,6 +193,27 @@ jobs:
             clippy --release --target x86_64-unknown-none -- -D warnings
       - name: Run clippy on xtask
         run: cargo clippy --manifest-path xtask/Cargo.toml -- -D warnings
+  # ── i686 (shared crates used by 32-bit consumers such as crabios) ─────
+  clippy-i686:
+    name: Clippy (i686 shared crates)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+      - name: Run clippy on 32-bit x86 shared crates
+        run: |
+          cargo clippy -Z build-std=core,compiler_builtins,alloc \
+            -Z build-std-features=compiler-builtins-mem \
+            -p crabefi-drivers --features xhci,ui \
+            --target i686-unknown-none -- -D warnings
+          cargo clippy -Z build-std=core,compiler_builtins,alloc \
+            -Z build-std-features=compiler-builtins-mem \
+            -p crabefi-memmap -p crabefi-ui \
+            --target i686-unknown-none -- -D warnings
   build:
     name: Build (x86_64)
     runs-on: ubuntu-latest

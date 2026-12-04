@@ -90,7 +90,7 @@ impl Drop for EcamRam {
 
 // These requests must be rejected before touching privileged I/O ports, so
 // they are safe to exercise in a host test (through the runtime enum too).
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[test]
 fn legacy_subwords_reject_invalid_requests_before_port_io() {
     let access = AnyPciAccess::IoCam(IoCamAccess);
