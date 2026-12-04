@@ -377,6 +377,54 @@ mod tests {
     }
 
     #[test]
+    fn certificates_without_a_supported_rsa_key_are_skipped() {
+        let mut store = VariableStore::new();
+        let mut transaction = VariableTransaction::new();
+        let global = EFI_GLOBAL_VARIABLE_GUID;
+        let database = EFI_IMAGE_SECURITY_DATABASE_GUID;
+        store
+            .import(
+                &mut transaction,
+                global,
+                PK_NAME,
+                STORE_ATTRIBUTES,
+                include_bytes!("../../tests/fixtures/pk.esl"),
+                None,
+            )
+            .unwrap();
+        // Signed by db-signer, chained to PK through db-ca-cross; an ECDSA
+        // certificate with db-ca's subject comes first in the envelope.
+        verify_authenticated_variable(
+            &store,
+            KEK_NAME,
+            &global,
+            ATTRIBUTES,
+            include_bytes!("../../tests/fixtures/kek-update-ecdsa-chain.bin"),
+        )
+        .unwrap();
+
+        // KEK holds an ECDSA certificate ahead of the RSA signer of the update.
+        store
+            .import(
+                &mut transaction,
+                global,
+                KEK_NAME,
+                STORE_ATTRIBUTES,
+                include_bytes!("../../tests/fixtures/kek-ecdsa-pk.esl"),
+                None,
+            )
+            .unwrap();
+        verify_authenticated_variable(
+            &store,
+            DB_NAME,
+            &database,
+            ATTRIBUTES,
+            include_bytes!("../../tests/fixtures/db-update.bin"),
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn maximum_sized_tampered_envelope_reaches_signature_verification() {
         let mut store = VariableStore::new();
         let mut transaction = VariableTransaction::new();
