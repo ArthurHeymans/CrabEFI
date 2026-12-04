@@ -10,9 +10,36 @@ use r_efi::efi::Guid;
 use r_efi::protocols::device_path::{
     self, End, HardDriveMedia, Media, Protocol, TYPE_END, TYPE_MEDIA,
 };
+use zerocopy::little_endian::{U16, U32, U64};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::efi::allocator::{MemoryType, allocate_pool};
 pub use crate::fs::gpt::PartitionSignature;
+
+/// On-wire `EFI_DEVICE_PATH_PROTOCOL` node header (4 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub(crate) struct RawDevicePathHeader {
+    pub r#type: u8,
+    pub sub_type: u8,
+    pub length: U16,
+}
+
+/// On-wire `HARDDRIVE_DEVICE_PATH` media node (42 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub(crate) struct RawHardDriveMedia {
+    pub header: RawDevicePathHeader,
+    pub partition_number: U32,
+    pub partition_start: U64,
+    pub partition_size: U64,
+    pub partition_signature: [u8; 16],
+    pub partition_format: u8,
+    pub signature_type: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<RawDevicePathHeader>() == 4);
+const _: () = assert!(core::mem::size_of::<RawHardDriveMedia>() == 42);
 
 /// Allocate a device path on the EFI heap and write a stack-built value into it.
 ///
@@ -748,17 +775,28 @@ pub fn create_sata_cdrom_device_path(
 // File Path Device Paths
 // ============================================================================
 
+/// Compute the on-wire byte length of a Media/FilePath node for `path`.
+///
+/// Returns `None` if the encoded length would overflow `u16`.
+fn file_path_node_size(path: &str) -> Option<u16> {
+    let utf16_bytes = path.encode_utf16().count().checked_add(1)?.checked_mul(2)?;
+    let node_size = core::mem::size_of::<RawDevicePathHeader>().checked_add(utf16_bytes)?;
+    u16::try_from(node_size).ok()
+}
+
 /// Create a file path device path for a bootloader path like "\EFI\BOOT\BOOTX64.EFI"
 ///
 /// # Arguments
-/// * `path` - The file path (ASCII, will be converted to UCS-2)
+/// * `path` - The file path (UTF-8, encoded to UTF-16LE with `/` normalized to `\`)
 ///
 /// # Returns
-/// A pointer to the device path, or null on failure
+/// A pointer to the device path protocol, or null on failure
 pub fn create_file_path_device_path(path: &str) -> *mut Protocol {
-    // Calculate size: header + path in UCS-2 (2 bytes per char) + null terminator + end node
-    let path_size = (path.len() + 1) * 2; // UCS-2 with null terminator
-    let file_node_size = 4 + path_size; // header (4 bytes) + path
+    let Some(file_node_size_u16) = file_path_node_size(path) else {
+        log::error!("File path device path exceeds maximum node length");
+        return core::ptr::null_mut();
+    };
+    let file_node_size = usize::from(file_node_size_u16);
     let end_size = core::mem::size_of::<End>();
     let total_size = file_node_size + end_size;
 
@@ -771,30 +809,8 @@ pub fn create_file_path_device_path(path: &str) -> *mut Protocol {
     };
 
     unsafe {
-        // File path node header
-        *ptr.add(0) = TYPE_MEDIA;
-        *ptr.add(1) = Media::SUBTYPE_FILE_PATH;
-        let len_bytes = (file_node_size as u16).to_le_bytes();
-        *ptr.add(2) = len_bytes[0];
-        *ptr.add(3) = len_bytes[1];
-
-        // Path in UCS-2 (simple ASCII to UCS-2 conversion)
-        let path_ptr = ptr.add(4) as *mut u16;
-        for (i, c) in path.chars().enumerate() {
-            // Convert backslashes and handle ASCII chars
-            let ch = if c == '/' { '\\' } else { c };
-            *path_ptr.add(i) = ch as u16;
-        }
-        // Null terminator
-        *path_ptr.add(path.len()) = 0;
-
-        // End node
-        let end_ptr = ptr.add(file_node_size);
-        *end_ptr.add(0) = TYPE_END;
-        *end_ptr.add(1) = End::SUBTYPE_ENTIRE;
-        let end_len = (end_size as u16).to_le_bytes();
-        *end_ptr.add(2) = end_len[0];
-        *end_ptr.add(3) = end_len[1];
+        write_file_path_node(ptr, path, file_node_size_u16);
+        write_end_node(ptr.add(file_node_size));
     }
 
     log::debug!("Created file path device path: {}", path);
@@ -871,9 +887,10 @@ pub(crate) unsafe fn device_path_size_bounded(dp: *const Protocol, max_size: usi
                 return 0;
             }
 
-            let node_type = *p;
-            let node_sub = *p.add(1);
-            let node_len = u16::from_le_bytes([*p.add(2), *p.add(3)]) as usize;
+            let raw = ptr::read_unaligned(p.cast::<RawDevicePathHeader>());
+            let node_type = raw.r#type;
+            let node_sub = raw.sub_type;
+            let node_len = raw.length.get() as usize;
             if node_len < MIN_NODE_LENGTH as usize {
                 return 0;
             }
@@ -900,17 +917,49 @@ pub(crate) unsafe fn device_path_size_bounded(dp: *const Protocol, max_size: usi
     }
 }
 
+/// Write a Media/FilePath device path node (header + NUL-terminated UTF-16LE path)
+/// at `dest`.
+///
+/// # Safety
+/// `dest` must point to at least `file_node_size` bytes of writable memory,
+/// where `file_node_size == file_path_node_size(path).unwrap()`.
+unsafe fn write_file_path_node(dest: *mut u8, path: &str, file_node_size: u16) {
+    debug_assert_eq!(Some(file_node_size), file_path_node_size(path));
+    let hdr = RawDevicePathHeader {
+        r#type: TYPE_MEDIA,
+        sub_type: Media::SUBTYPE_FILE_PATH,
+        length: U16::new(file_node_size),
+    };
+    let hdr_size = core::mem::size_of_val(&hdr);
+    unsafe {
+        ptr::copy_nonoverlapping(hdr.as_bytes().as_ptr(), dest, hdr_size);
+        let path_ptr = dest.add(hdr_size) as *mut U16;
+        let mut i = 0usize;
+        for unit in path.encode_utf16() {
+            let unit = if unit == u16::from(b'/') {
+                u16::from(b'\\')
+            } else {
+                unit
+            };
+            ptr::write_unaligned(path_ptr.add(i), U16::new(unit));
+            i += 1;
+        }
+        ptr::write_unaligned(path_ptr.add(i), U16::new(0));
+    }
+}
+
 /// Write an End-Entire device path node at the given pointer.
 ///
 /// # Safety
 /// `p` must point to at least 4 bytes of writable memory.
 pub(crate) unsafe fn write_end_node(p: *mut u8) {
+    let end = RawDevicePathHeader {
+        r#type: TYPE_END,
+        sub_type: SUBTYPE_END_ENTIRE,
+        length: U16::new(MIN_NODE_LENGTH),
+    };
     unsafe {
-        *p = TYPE_END;
-        *p.add(1) = SUBTYPE_END_ENTIRE;
-        let len_bytes = MIN_NODE_LENGTH.to_le_bytes();
-        *p.add(2) = len_bytes[0];
-        *p.add(3) = len_bytes[1];
+        ptr::copy_nonoverlapping(end.as_bytes().as_ptr(), p, core::mem::size_of_val(&end));
     }
 }
 
@@ -950,10 +999,18 @@ pub(crate) fn create_loaded_image_device_path(
     let dp_nodes_size = dp_size - end_size;
 
     // File path node: header(4) + UCS-2 path + null terminator
-    let path_ucs2_size = (file_path.len() + 1) * 2;
-    let file_node_size = 4 + path_ucs2_size;
+    let Some(file_node_size_u16) = file_path_node_size(file_path) else {
+        log::error!("Loaded image file path exceeds maximum node length");
+        return ptr::null_mut();
+    };
+    let file_node_size = usize::from(file_node_size_u16);
 
-    let total_size = dp_nodes_size + file_node_size + end_size;
+    let Some(total_size) = dp_nodes_size
+        .checked_add(file_node_size)
+        .and_then(|n| n.checked_add(end_size))
+    else {
+        return ptr::null_mut();
+    };
 
     let ptr = match allocate_pool(MemoryType::BootServicesData, total_size) {
         Ok(p) => p,
@@ -964,28 +1021,10 @@ pub(crate) fn create_loaded_image_device_path(
         // Copy device path nodes (without End)
         ptr::copy_nonoverlapping(device_dp as *const u8, ptr, dp_nodes_size);
 
-        // Append file path node
+        // Append file path node and End node
         let fp = ptr.add(dp_nodes_size);
-        *fp.add(0) = TYPE_MEDIA;
-        *fp.add(1) = Media::SUBTYPE_FILE_PATH;
-        let len_bytes = (file_node_size as u16).to_le_bytes();
-        *fp.add(2) = len_bytes[0];
-        *fp.add(3) = len_bytes[1];
-
-        let path_ptr = fp.add(4) as *mut u16;
-        for (i, c) in file_path.chars().enumerate() {
-            let ch = if c == '/' { '\\' } else { c };
-            *path_ptr.add(i) = ch as u16;
-        }
-        *path_ptr.add(file_path.len()) = 0;
-
-        // Append End node
-        let end = fp.add(file_node_size);
-        *end.add(0) = TYPE_END;
-        *end.add(1) = End::SUBTYPE_ENTIRE;
-        let end_len = (end_size as u16).to_le_bytes();
-        *end.add(2) = end_len[0];
-        *end.add(3) = end_len[1];
+        write_file_path_node(fp, file_path, file_node_size_u16);
+        write_end_node(fp.add(file_node_size));
     }
 
     ptr as *mut Protocol
@@ -1284,5 +1323,56 @@ mod platform_tests {
             core::mem::size_of::<PlatformBlockPartitionDevicePath>(),
             24 + core::mem::size_of::<HardDriveMedia>() + core::mem::size_of::<End>()
         );
+    }
+
+    #[test]
+    fn file_path_node_encodes_utf16_and_checks_u16_bounds() {
+        // Non-ASCII UTF-8: "é" is 2 UTF-8 bytes but 1 UTF-16 code unit -> 4 + (1 + 1) * 2 = 8 bytes.
+        let size = file_path_node_size("é").unwrap();
+        assert_eq!(size, 8);
+        let mut buf = alloc::vec![0xAAu8; usize::from(size)];
+        unsafe { write_file_path_node(buf.as_mut_ptr(), "é", size) };
+        assert_eq!(
+            buf,
+            [
+                TYPE_MEDIA,
+                Media::SUBTYPE_FILE_PATH,
+                8,
+                0,
+                0xe9,
+                0x00,
+                0x00,
+                0x00,
+            ]
+        );
+
+        // '/' is normalized to '\'.
+        let slash_size = file_path_node_size("a/b").unwrap();
+        assert_eq!(slash_size, 12);
+        let mut slash_buf = alloc::vec![0xAAu8; usize::from(slash_size)];
+        unsafe { write_file_path_node(slash_buf.as_mut_ptr(), "a/b", slash_size) };
+        assert_eq!(
+            slash_buf,
+            [
+                TYPE_MEDIA,
+                Media::SUBTYPE_FILE_PATH,
+                12,
+                0,
+                b'a',
+                0,
+                b'\\',
+                0,
+                b'b',
+                0,
+                0,
+                0,
+            ]
+        );
+
+        // Max length boundary: 4 + (32764 + 1) * 2 = 65534 fits in u16; 32765 overflows.
+        let max_ok = "a".repeat(32764);
+        assert_eq!(file_path_node_size(&max_ok), Some(65534));
+        let too_long = "a".repeat(32765);
+        assert_eq!(file_path_node_size(&too_long), None);
     }
 }
