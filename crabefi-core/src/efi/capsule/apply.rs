@@ -229,8 +229,24 @@ fn apply_fmp_payload_item(
     // Authenticate the version metadata together with the firmware bytes before
     // using it for rollback policy. It is still useful for failure reporting if
     // signature verification fails.
-    let trust_store = backend.capsule_trust_store();
-    if let Err(e) = auth::verify_capsule_signature(&auth_hdr, signed_firmware_image, trust_store) {
+    // Standard PKCS#7 always uses CrabEFI's built-in verifier; vendor CertType
+    // GUIDs are authenticated exclusively by the backend.
+    let auth_result = if auth_hdr.cert_type.as_bytes() == fmp::EFI_CERT_TYPE_PKCS7_GUID.as_bytes() {
+        let trust_store = backend.capsule_trust_store();
+        auth::verify_capsule_signature(&auth_hdr, signed_firmware_image, trust_store)
+    } else {
+        if backend.verify_vendor_capsule_auth(
+            auth_hdr.cert_type.as_bytes(),
+            auth_hdr.cert_data,
+            auth_hdr.monotonic_count,
+            signed_firmware_image,
+        ) {
+            Ok(())
+        } else {
+            Err(header::CapsuleError::AuthenticationFailed)
+        }
+    };
+    if let Err(e) = auth_result {
         log::error!("Capsule signature verification failed: {:?}", e);
         return CapsuleResult::failure(CapsuleResultStatus::ErrorAuthFailed, attempted_version);
     }
@@ -786,5 +802,259 @@ mod tests {
         assert_eq!(failure.capsule_version, 0x0001_0001);
         assert!(version_failure(0x0002_0000, 0x0002_0000).is_none());
         assert!(version_failure(0x0002_0001, 0x0002_0000).is_none());
+    }
+
+    #[derive(
+        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
+    )]
+    #[repr(C)]
+    struct EfiCapsuleHeaderWire {
+        capsule_guid: [u8; 16],
+        header_size: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+        flags: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+        capsule_image_size: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+    }
+
+    #[derive(
+        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
+    )]
+    #[repr(C)]
+    struct FmpCapsuleHeaderWire {
+        version: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+        embedded_driver_count: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
+        payload_item_count: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
+        item_offset_0: zerocopy::byteorder::U64<zerocopy::byteorder::LE>,
+    }
+
+    #[derive(
+        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
+    )]
+    #[repr(C)]
+    struct FmpImageHeaderV3Wire {
+        version: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+        update_image_type_id: [u8; 16],
+        update_image_index: u8,
+        reserved: [u8; 3],
+        update_image_size: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+        update_vendor_code_size: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+        update_hardware_instance: zerocopy::byteorder::U64<zerocopy::byteorder::LE>,
+        image_capsule_support: zerocopy::byteorder::U64<zerocopy::byteorder::LE>,
+    }
+
+    #[derive(
+        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
+    )]
+    #[repr(C)]
+    struct FmpAuthHeaderWire {
+        monotonic_count: zerocopy::byteorder::U64<zerocopy::byteorder::LE>,
+        dw_length: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+        w_revision: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
+        w_certificate_type: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
+        cert_type: [u8; 16],
+    }
+
+    #[derive(
+        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
+    )]
+    #[repr(C)]
+    struct FmpPayloadHeaderWire {
+        signature: [u8; 4],
+        header_size: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+        fw_version: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+        lowest_supported_version: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+    }
+
+    fn fmp_capsule_with_auth(
+        fw_guid: &[u8; 16],
+        cert_type: &[u8; 16],
+        cert_data: &[u8],
+        monotonic_count: u64,
+        fw_version: u32,
+        region_name: &str,
+        image_bytes: &[u8],
+    ) -> (Vec<u8>, Vec<u8>) {
+        use zerocopy::IntoBytes as _;
+        use zerocopy::byteorder::{LE, U16, U32, U64};
+
+        let payload_hdr = FmpPayloadHeaderWire {
+            signature: *b"MSS1",
+            header_size: U32::new(core::mem::size_of::<FmpPayloadHeaderWire>() as u32),
+            fw_version: U32::new(fw_version),
+            lowest_supported_version: U32::new(1),
+        };
+        let mut signed_payload = Vec::new();
+        signed_payload.extend_from_slice(payload_hdr.as_bytes());
+        signed_payload.extend_from_slice(image_bytes);
+        signed_payload.extend_from_slice(region_name.as_bytes());
+        signed_payload.extend_from_slice(U32::<LE>::new(region_name.len() as u32).as_bytes());
+
+        let auth_hdr = FmpAuthHeaderWire {
+            monotonic_count: U64::new(monotonic_count),
+            dw_length: U32::new((8 + 16 + cert_data.len()) as u32),
+            w_revision: U16::new(0x0200),
+            w_certificate_type: U16::new(0x0EF1),
+            cert_type: *cert_type,
+        };
+        let update_image_size =
+            (core::mem::size_of_val(&auth_hdr) + cert_data.len() + signed_payload.len()) as u32;
+        let img_hdr = FmpImageHeaderV3Wire {
+            version: U32::new(3),
+            update_image_type_id: *fw_guid,
+            update_image_index: 1,
+            reserved: [0; 3],
+            update_image_size: U32::new(update_image_size),
+            update_vendor_code_size: U32::new(0),
+            update_hardware_instance: U64::new(0),
+            image_capsule_support: U64::new(1),
+        };
+        let fmp_hdr = FmpCapsuleHeaderWire {
+            version: U32::new(1),
+            embedded_driver_count: U16::new(0),
+            payload_item_count: U16::new(1),
+            item_offset_0: U64::new(core::mem::size_of::<FmpCapsuleHeaderWire>() as u64),
+        };
+        let cap_hdr_size = core::mem::size_of::<EfiCapsuleHeaderWire>() as u32;
+        let total = cap_hdr_size
+            + core::mem::size_of_val(&fmp_hdr) as u32
+            + core::mem::size_of_val(&img_hdr) as u32
+            + update_image_size;
+        let cap_hdr = EfiCapsuleHeaderWire {
+            capsule_guid: *header::EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID.as_bytes(),
+            header_size: U32::new(cap_hdr_size),
+            flags: U32::new(0),
+            capsule_image_size: U32::new(total),
+        };
+
+        let mut cap = Vec::with_capacity(total as usize);
+        cap.extend_from_slice(cap_hdr.as_bytes());
+        cap.extend_from_slice(fmp_hdr.as_bytes());
+        cap.extend_from_slice(img_hdr.as_bytes());
+        cap.extend_from_slice(auth_hdr.as_bytes());
+        cap.extend_from_slice(cert_data);
+        cap.extend_from_slice(&signed_payload);
+
+        (cap, signed_payload)
+    }
+
+    struct VendorAuthBackend {
+        info: FirmwareInfo,
+        regions: Vec<FmapRegion>,
+        expected_cert_type: [u8; 16],
+        expected_cert_data: Vec<u8>,
+        expected_monotonic: u64,
+        expected_payload: Vec<u8>,
+        vendor_auth_enabled: bool,
+        vendor_auth_calls: core::cell::Cell<usize>,
+        written: Vec<u8>,
+    }
+
+    impl CapsuleBackend for VendorAuthBackend {
+        fn firmware_info(&self) -> Option<&FirmwareInfo> {
+            Some(&self.info)
+        }
+
+        fn verify_vendor_capsule_auth(
+            &self,
+            cert_type: &[u8; 16],
+            cert_data: &[u8],
+            monotonic_count: u64,
+            signed_image: &[u8],
+        ) -> bool {
+            self.vendor_auth_calls.set(self.vendor_auth_calls.get() + 1);
+            self.vendor_auth_enabled
+                && cert_type == &self.expected_cert_type
+                && cert_data == self.expected_cert_data.as_slice()
+                && monotonic_count == self.expected_monotonic
+                && signed_image == self.expected_payload.as_slice()
+        }
+
+        fn write_firmware_region(
+            &mut self,
+            _region_name: &str,
+            _offset: u32,
+            data: &[u8],
+        ) -> Result<(), StorageError> {
+            self.written = data.to_vec();
+            Ok(())
+        }
+
+        fn fmap_regions(&mut self) -> &[FmapRegion] {
+            &self.regions
+        }
+    }
+
+    #[test]
+    fn backend_capsule_auth_accepts_and_rejects_vendor_cert_type() {
+        let fw_guid = [0x42u8; 16];
+        // Asymmetric on-wire EFI_GUID bytes so any endianness mixup fails.
+        let vendor_cert_type: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe,
+        ];
+        let sig = alloc::vec![0xABu8; 64];
+        let image = alloc::vec![0x5Au8; 256];
+        let (cap, expected_payload) =
+            fmp_capsule_with_auth(&fw_guid, &vendor_cert_type, &sig, 7, 2, "RW_SLOT", &image);
+
+        let make_backend =
+            |vendor_auth_enabled: bool, expected_sig: Vec<u8>, monotonic: u64| VendorAuthBackend {
+                info: FirmwareInfo {
+                    guid: fw_guid,
+                    version: 1,
+                    lowest_supported_version: 1,
+                    fw_size: 256,
+                },
+                regions: alloc::vec![fmap("RW_SLOT", 0x1000, 256)],
+                expected_cert_type: vendor_cert_type,
+                expected_cert_data: expected_sig,
+                expected_monotonic: monotonic,
+                expected_payload: expected_payload.clone(),
+                vendor_auth_enabled,
+                vendor_auth_calls: core::cell::Cell::new(0),
+                written: Vec::new(),
+            };
+
+        // Backend accepts vendor CertType with empty PKCS#7 trust store.
+        let mut ok_backend = make_backend(true, sig.clone(), 7);
+        let res = apply_capsule(&cap, &mut ok_backend);
+        assert_eq!(res.status, CapsuleResultStatus::Success);
+        assert_eq!(ok_backend.vendor_auth_calls.get(), 1);
+        assert_eq!(ok_backend.written, image);
+
+        // Backend rejects bad signature without writing flash.
+        let mut bad_sig_backend = make_backend(true, alloc::vec![0xCDu8; 64], 7);
+        let res = apply_capsule(&cap, &mut bad_sig_backend);
+        assert_eq!(res.status, CapsuleResultStatus::ErrorAuthFailed);
+        assert_eq!(bad_sig_backend.vendor_auth_calls.get(), 1);
+        assert!(bad_sig_backend.written.is_empty());
+
+        // MonotonicCount is passed through and bound.
+        let mut bad_mono_backend = make_backend(true, sig.clone(), 8);
+        let res = apply_capsule(&cap, &mut bad_mono_backend);
+        assert_eq!(res.status, CapsuleResultStatus::ErrorAuthFailed);
+        assert_eq!(bad_mono_backend.vendor_auth_calls.get(), 1);
+        assert!(bad_mono_backend.written.is_empty());
+
+        // Default vendor auth rejects non-PKCS#7 CertType GUID.
+        let mut default_backend = make_backend(false, sig.clone(), 7);
+        let res = apply_capsule(&cap, &mut default_backend);
+        assert_eq!(res.status, CapsuleResultStatus::ErrorAuthFailed);
+        assert!(default_backend.written.is_empty());
+
+        // Standard PKCS#7 CertType must never invoke verify_vendor_capsule_auth.
+        let (pkcs7_cap, _) = fmp_capsule_with_auth(
+            &fw_guid,
+            fmp::EFI_CERT_TYPE_PKCS7_GUID.as_bytes(),
+            &sig,
+            7,
+            2,
+            "RW_SLOT",
+            &image,
+        );
+        let mut pkcs7_backend = make_backend(true, sig, 7);
+        let res = apply_capsule(&pkcs7_cap, &mut pkcs7_backend);
+        assert_eq!(res.status, CapsuleResultStatus::ErrorAuthFailed);
+        assert_eq!(pkcs7_backend.vendor_auth_calls.get(), 0);
+        assert!(pkcs7_backend.written.is_empty());
     }
 }
