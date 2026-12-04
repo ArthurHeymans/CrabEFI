@@ -14,6 +14,28 @@
 
 use crabefi_runtime_abi::capsule::ESRT_LAST_ATTEMPT_VARIABLE_NAME;
 use r_efi::efi::Guid;
+use zerocopy::little_endian::U32;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
+/// On-wire `EFI_CAPSULE_RESULT_VARIABLE_HEADER` layout (44 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct RawCapsuleResultVariableHeader {
+    variable_total_size: U32,
+    reserved: U32,
+    capsule_guid: [u8; 16],
+    capsule_processed: [u8; 16],
+    capsule_status: U32,
+}
+
+/// On-wire ESRT last-attempt persistence record (12 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct RawLastAttemptRecord {
+    record_version: U32,
+    capsule_version: U32,
+    status: U32,
+}
 
 /// EFI Capsule Report GUID (vendor GUID for Capsule#### variables).
 pub const EFI_CAPSULE_REPORT_GUID: Guid = Guid::from_fields(
@@ -105,29 +127,24 @@ pub fn record_capsule_result(index: usize, result: &CapsuleResult) {
     let mut name_u16: alloc::vec::Vec<u16> = name_str.encode_utf16().collect();
     name_u16.push(0); // null terminator
 
-    // Build the result variable data
-    // EFI_CAPSULE_RESULT_VARIABLE_HEADER:
-    //   VariableTotalSize: u32
-    //   Reserved: u32
-    //   CapsuleGuid: [u8; 16]
-    //   CapsuleProcessed: EFI_TIME (unused, zeroed)
-    //   CapsuleStatus: u32
-    let total_size: u32 = 4 + 4 + 16 + 16 + 4; // 44 bytes
-    let mut data = alloc::vec![0u8; total_size as usize];
-
-    // VariableTotalSize
-    data[0..4].copy_from_slice(&total_size.to_le_bytes());
-    // Reserved = 0 (already zeroed)
-    // CapsuleGuid = zeroed (we don't track per-capsule GUID here)
-    // CapsuleProcessed = zeroed EFI_TIME
-    // CapsuleStatus
-    let status_offset = (total_size - 4) as usize;
-    data[status_offset..status_offset + 4].copy_from_slice(&(result.status as u32).to_le_bytes());
+    // Build the result variable data (EFI_CAPSULE_RESULT_VARIABLE_HEADER).
+    let header = RawCapsuleResultVariableHeader {
+        variable_total_size: U32::new(core::mem::size_of::<RawCapsuleResultVariableHeader>() as u32),
+        reserved: U32::new(0),
+        capsule_guid: [0; 16],
+        capsule_processed: [0; 16],
+        capsule_status: U32::new(result.status as u32),
+    };
 
     // Attributes: NV + BS + RT
     let attributes = 0x07u32; // NV | BS | RT
 
-    let status = variables::set(&EFI_CAPSULE_REPORT_GUID, &name_u16, attributes, &data);
+    let status = variables::set(
+        &EFI_CAPSULE_REPORT_GUID,
+        &name_u16,
+        attributes,
+        header.as_bytes(),
+    );
     if status == r_efi::efi::Status::SUCCESS {
         log::info!(
             "Recorded capsule result: {} -> {:?}",
@@ -170,21 +187,21 @@ pub(crate) fn record_last_attempt(version: u32, status: CapsuleResultStatus) {
 }
 
 fn encode_last_attempt(result: &CapsuleResult) -> [u8; 12] {
-    let mut record = [0u8; 12];
-    record[..4].copy_from_slice(&LAST_ATTEMPT_RECORD_VERSION.to_le_bytes());
-    record[4..8].copy_from_slice(&result.capsule_version.to_le_bytes());
-    record[8..12].copy_from_slice(&(result.status as u32).to_le_bytes());
-    record
+    let raw = RawLastAttemptRecord {
+        record_version: U32::new(LAST_ATTEMPT_RECORD_VERSION),
+        capsule_version: U32::new(result.capsule_version),
+        status: U32::new(result.status as u32),
+    };
+    raw.as_bytes().try_into().unwrap()
 }
 
 fn decode_last_attempt(record: &[u8]) -> Option<(u32, CapsuleResultStatus)> {
-    if record.len() != 12
-        || u32::from_le_bytes(record[..4].try_into().ok()?) != LAST_ATTEMPT_RECORD_VERSION
-    {
+    let raw = RawLastAttemptRecord::ref_from_bytes(record).ok()?;
+    if raw.record_version.get() != LAST_ATTEMPT_RECORD_VERSION {
         return None;
     }
-    let version = u32::from_le_bytes(record[4..8].try_into().ok()?);
-    let status = match u32::from_le_bytes(record[8..12].try_into().ok()?) {
+    let version = raw.capsule_version.get();
+    let status = match raw.status.get() {
         0 => CapsuleResultStatus::Success,
         1 => CapsuleResultStatus::Error,
         2 => CapsuleResultStatus::ErrorAuthFailed,

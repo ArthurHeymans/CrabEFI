@@ -232,20 +232,26 @@ fn is_retained_reservation_capsule(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zerocopy::IntoBytes as _;
+    use zerocopy::little_endian::U32;
 
     fn reservation(inner_guid: &[u8; 16], marker: &[u8; 4]) -> [u8; 64] {
         let mut data = [0u8; 64];
-        let wrapper_size = data.len() as u32;
-        data[..16].copy_from_slice(&RETAINED_RESERVATION_WRAPPER_GUID);
-        data[16..20].copy_from_slice(&(CAPSULE_HEADER_SIZE as u32).to_le_bytes());
-        data[20..24].copy_from_slice(&header::CAPSULE_FLAGS_PERSIST_ACROSS_RESET.to_le_bytes());
-        data[24..28].copy_from_slice(&wrapper_size.to_le_bytes());
+        let wrapper_hdr = header::RawCapsuleHeader {
+            capsule_guid: RETAINED_RESERVATION_WRAPPER_GUID,
+            header_size: U32::new(CAPSULE_HEADER_SIZE as u32),
+            flags: U32::new(header::CAPSULE_FLAGS_PERSIST_ACROSS_RESET),
+            capsule_image_size: U32::new(data.len() as u32),
+        };
+        data[..CAPSULE_HEADER_SIZE].copy_from_slice(wrapper_hdr.as_bytes());
         let private = &mut data[CAPSULE_HEADER_SIZE..];
-        let private_size = private.len() as u32;
-        private[..16].copy_from_slice(inner_guid);
-        private[16..20].copy_from_slice(&(CAPSULE_HEADER_SIZE as u32).to_le_bytes());
-        private[20..24].copy_from_slice(&header::CAPSULE_FLAGS_PERSIST_ACROSS_RESET.to_le_bytes());
-        private[24..28].copy_from_slice(&private_size.to_le_bytes());
+        let private_hdr = header::RawCapsuleHeader {
+            capsule_guid: *inner_guid,
+            header_size: U32::new(CAPSULE_HEADER_SIZE as u32),
+            flags: U32::new(header::CAPSULE_FLAGS_PERSIST_ACROSS_RESET),
+            capsule_image_size: U32::new(private.len() as u32),
+        };
+        private[..CAPSULE_HEADER_SIZE].copy_from_slice(private_hdr.as_bytes());
         private[CAPSULE_HEADER_SIZE..CAPSULE_HEADER_SIZE + marker.len()].copy_from_slice(marker);
         data
     }
@@ -280,7 +286,7 @@ mod tests {
         );
         let private_image_size = CAPSULE_HEADER_SIZE + 24;
         truncated_private[private_image_size..private_image_size + 4]
-            .copy_from_slice(&32u32.to_le_bytes());
+            .copy_from_slice(U32::new(32).as_bytes());
         assert!(!is_retained_reservation_capsule(&truncated_private));
     }
 }
