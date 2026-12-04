@@ -17,7 +17,8 @@ use object::read::pe::{
 };
 use object::{LittleEndian, pe as object_pe};
 use r_efi::efi::Status;
-use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
+use zerocopy::little_endian::{U16, U32, U64};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 /// DOS header magic "MZ"
 pub const DOS_MAGIC: u16 = 0x5A4D;
@@ -66,7 +67,15 @@ pub const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
 const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
 
 /// Size of base relocation block header
-const BASE_RELOCATION_HEADER_SIZE: usize = 8;
+const BASE_RELOCATION_HEADER_SIZE: usize = core::mem::size_of::<BaseRelocationBlockHeader>();
+
+/// Base Relocation Block Header (`IMAGE_BASE_RELOCATION`)
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct BaseRelocationBlockHeader {
+    virtual_address: U32,
+    size_of_block: U32,
+}
 
 /// Size of a data directory entry
 pub const DATA_DIRECTORY_ENTRY_SIZE: usize = 8;
@@ -295,41 +304,24 @@ impl<'a> PeHeaders<'a> {
     pub fn subsystem(&self) -> u16 {
         // The Subsystem field is at byte offset 68 in both PE32 and PE32+
         // optional headers.
-        let offset = self.opt_header_offset + 68;
-        if offset + 2 > self.data.len() {
-            return 0;
-        }
-        u16::from_le_bytes([self.data[offset], self.data[offset + 1]])
+        self.data
+            .get(self.opt_header_offset + 68..)
+            .and_then(|slice| U16::ref_from_prefix(slice).ok())
+            .map_or(0, |(v, _)| v.get())
     }
 
     /// Get the preferred image base recorded in the optional header.
     pub fn preferred_image_base(&self) -> u64 {
         if self.is_pe32_plus {
-            let offset = self.opt_header_offset + 24;
-            if offset + 8 > self.data.len() {
-                return 0;
-            }
-            u64::from_le_bytes([
-                self.data[offset],
-                self.data[offset + 1],
-                self.data[offset + 2],
-                self.data[offset + 3],
-                self.data[offset + 4],
-                self.data[offset + 5],
-                self.data[offset + 6],
-                self.data[offset + 7],
-            ])
+            self.data
+                .get(self.opt_header_offset + 24..)
+                .and_then(|slice| U64::ref_from_prefix(slice).ok())
+                .map_or(0, |(v, _)| v.get())
         } else {
-            let offset = self.opt_header_offset + 28;
-            if offset + 4 > self.data.len() {
-                return 0;
-            }
-            u32::from_le_bytes([
-                self.data[offset],
-                self.data[offset + 1],
-                self.data[offset + 2],
-                self.data[offset + 3],
-            ]) as u64
+            self.data
+                .get(self.opt_header_offset + 28..)
+                .and_then(|slice| U32::ref_from_prefix(slice).ok())
+                .map_or(0, |(v, _)| v.get() as u64)
         }
     }
 
@@ -649,23 +641,16 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
 
     let pe_offset = pe_offset_val as usize;
 
-    // Validate PE offset doesn't overflow and points within data
-    let pe_sig_end = pe_offset.checked_add(4).ok_or_else(|| {
-        log::error!("PE: PE offset overflow");
-        Status::INVALID_PARAMETER
-    })?;
-    if pe_sig_end > data.len() {
+    // Check PE signature using zerocopy
+    let Some(pe_slice) = data.get(pe_offset..) else {
         log::error!("PE: Invalid PE offset: {}", pe_offset);
         return Err(Status::INVALID_PARAMETER);
-    }
-
-    // Check PE signature using safe byte-level read (avoids unaligned pointer UB)
-    let pe_sig = u32::from_le_bytes([
-        data[pe_offset],
-        data[pe_offset + 1],
-        data[pe_offset + 2],
-        data[pe_offset + 3],
-    ]);
+    };
+    let Ok((pe_sig, after_sig)) = U32::ref_from_prefix(pe_slice) else {
+        log::error!("PE: Invalid PE offset: {}", pe_offset);
+        return Err(Status::INVALID_PARAMETER);
+    };
+    let pe_sig = pe_sig.get();
     if pe_sig != PE_SIGNATURE {
         log::error!("PE: Invalid PE signature: {:#x}", pe_sig);
         return Err(Status::INVALID_PARAMETER);
@@ -673,7 +658,7 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
 
     // Parse COFF header using zerocopy
     let coff_offset = pe_offset.checked_add(4).ok_or(Status::INVALID_PARAMETER)?;
-    let coff_header = match CoffHeader::ref_from_prefix(&data[coff_offset..]) {
+    let coff_header = match CoffHeader::ref_from_prefix(after_sig) {
         Ok((h, _)) => h,
         Err(_) => {
             log::error!("PE: COFF header extends beyond data");
@@ -924,19 +909,16 @@ fn apply_relocations(
             );
             Status::INVALID_PARAMETER
         })?;
-    let read_u32 = |image: &[u8], at: usize| {
-        u32::from_le_bytes(image[at..at + 4].try_into().expect("four bytes"))
-    };
-
     let mut block = reloc_start;
     while block < reloc_end {
         let remaining = reloc_end - block;
-        if remaining < BASE_RELOCATION_HEADER_SIZE {
+        let Ok((hdr, _)) = BaseRelocationBlockHeader::ref_from_prefix(&image[block..reloc_end])
+        else {
             log::warn!("PE: Truncated relocation block header");
             break;
-        }
-        let block_rva = read_u32(image, block);
-        let block_size = read_u32(image, block + 4) as usize;
+        };
+        let block_rva = hdr.virtual_address.get();
+        let block_size = hdr.size_of_block.get() as usize;
         if block_size == 0 {
             break;
         }
@@ -955,7 +937,10 @@ fn apply_relocations(
 
         let entries = block + BASE_RELOCATION_HEADER_SIZE..block + block_size - 1;
         for at in entries.step_by(2) {
-            let entry = u16::from_le_bytes([image[at], image[at + 1]]);
+            let entry = U16::ref_from_prefix(&image[at..])
+                .expect("two bytes")
+                .0
+                .get();
             let reloc_type = entry >> 12;
             let reloc_offset = (entry & 0x0FFF) as u32;
 
@@ -984,12 +969,12 @@ fn apply_relocations(
                         })?;
                     let field = &mut image[target..target + width];
                     if width == 8 {
-                        let value = u64::from_le_bytes((&*field).try_into().expect("eight bytes"));
-                        field.copy_from_slice(&value.wrapping_add_signed(delta).to_le_bytes());
+                        let slot = U64::mut_from_bytes(field).expect("eight bytes");
+                        slot.set(slot.get().wrapping_add_signed(delta));
                     } else {
-                        let value = u32::from_le_bytes((&*field).try_into().expect("four bytes"));
+                        let slot = U32::mut_from_bytes(field).expect("four bytes");
                         // HIGHLOW adds the low 32 bits of the delta.
-                        field.copy_from_slice(&value.wrapping_add(delta as u32).to_le_bytes());
+                        slot.set(slot.get().wrapping_add(delta as u32));
                     }
                 }
                 _ => {
@@ -1231,10 +1216,16 @@ mod tests {
 
     fn relocation_block(image: &mut [u8], at: usize, page_rva: u32, entries: &[u16]) -> usize {
         let size = BASE_RELOCATION_HEADER_SIZE + entries.len() * 2;
-        put_u32(image, at, page_rva);
-        put_u32(image, at + 4, size as u32);
-        for (i, entry) in entries.iter().enumerate() {
-            put_u16(image, at + BASE_RELOCATION_HEADER_SIZE + i * 2, *entry);
+        let hdr = BaseRelocationBlockHeader {
+            virtual_address: U32::new(page_rva),
+            size_of_block: U32::new(size as u32),
+        };
+        image[at..at + BASE_RELOCATION_HEADER_SIZE].copy_from_slice(hdr.as_bytes());
+        let entry_dest =
+            <[U16]>::mut_from_bytes(&mut image[at + BASE_RELOCATION_HEADER_SIZE..at + size])
+                .unwrap();
+        for (dest, &entry) in entry_dest.iter_mut().zip(entries) {
+            *dest = U16::new(entry);
         }
         size
     }
