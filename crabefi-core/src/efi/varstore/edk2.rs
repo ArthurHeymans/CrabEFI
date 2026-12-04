@@ -38,7 +38,51 @@ use crabefi_runtime_abi::VariableTimestamp;
 use zerocopy::byteorder::{I16, LittleEndian, U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-#[repr(C, packed)]
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct FirmwareVolumeBlockMapEntry {
+    num_blocks: U32<LittleEndian>,
+    length: U32<LittleEndian>,
+}
+
+/// On-wire `EFI_FIRMWARE_VOLUME_HEADER` with 2-entry block map (72 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct FirmwareVolumeHeader {
+    zero_vector: [u8; 16],
+    file_system_guid: [u8; 16],
+    fv_length: U64<LittleEndian>,
+    signature: U32<LittleEndian>,
+    attributes: U32<LittleEndian>,
+    header_length: U16<LittleEndian>,
+    checksum: U16<LittleEndian>,
+    ext_header_offset: U16<LittleEndian>,
+    reserved: u8,
+    revision: u8,
+    block_map: [FirmwareVolumeBlockMapEntry; 2],
+}
+
+/// On-wire `VARIABLE_STORE_HEADER` (28 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct VariableStoreHeader {
+    signature: [u8; 16],
+    size: U32<LittleEndian>,
+    format: u8,
+    state: u8,
+    reserved: [u8; 2],
+    reserved1: U32<LittleEndian>,
+}
+
+/// Combined FV + variable store header prefix (100 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct FvStoreHeaders {
+    fv: FirmwareVolumeHeader,
+    vs: VariableStoreHeader,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 struct EfiTimeLe {
     year: U16<LittleEndian>,
@@ -54,8 +98,57 @@ struct EfiTimeLe {
     pad2: u8,
 }
 
+impl From<EfiTimeLe> for VariableTimestamp {
+    fn from(raw: EfiTimeLe) -> Self {
+        Self {
+            year: raw.year.get(),
+            month: raw.month,
+            day: raw.day,
+            hour: raw.hour,
+            minute: raw.minute,
+            second: raw.second,
+            pad1: raw.pad1,
+            nanosecond: raw.nanosecond.get(),
+            timezone: raw.timezone.get(),
+            daylight: raw.daylight,
+            pad2: raw.pad2,
+        }
+    }
+}
+
+impl From<VariableTimestamp> for EfiTimeLe {
+    fn from(ts: VariableTimestamp) -> Self {
+        Self {
+            year: U16::new(ts.year),
+            month: ts.month,
+            day: ts.day,
+            hour: ts.hour,
+            minute: ts.minute,
+            second: ts.second,
+            pad1: 0,
+            nanosecond: U32::new(ts.nanosecond),
+            timezone: I16::new(ts.timezone),
+            daylight: ts.daylight,
+            pad2: 0,
+        }
+    }
+}
+
+/// Fixed-width EDK2 standard (non-authenticated) variable record header.
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct StandardVariableHeader {
+    start_id: U16<LittleEndian>,
+    state: u8,
+    reserved: u8,
+    attributes: U32<LittleEndian>,
+    name_size: U32<LittleEndian>,
+    data_size: U32<LittleEndian>,
+    vendor_guid: [u8; 16],
+}
+
 /// Fixed-width EDK2 authenticated-variable record header.
-#[repr(C, packed)]
+#[repr(C)]
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 struct AuthenticatedVariableHeader {
     start_id: U16<LittleEndian>,
@@ -70,7 +163,14 @@ struct AuthenticatedVariableHeader {
     vendor_guid: [u8; 16],
 }
 
+const _: () = assert!(core::mem::size_of::<FirmwareVolumeHeader>() == FV_HEADER_LENGTH);
+const _: () = assert!(core::mem::size_of::<VariableStoreHeader>() == VS_HEADER_LENGTH);
+const _: () =
+    assert!(core::mem::size_of::<FvStoreHeaders>() == FV_HEADER_LENGTH + VS_HEADER_LENGTH);
+const _: () = assert!(core::mem::offset_of!(FirmwareVolumeHeader, checksum) == 0x32);
 const _: () = assert!(core::mem::size_of::<EfiTimeLe>() == 16);
+const _: () = assert!(core::mem::size_of::<StandardVariableHeader>() == VAR_HEADER_SIZE);
+const _: () = assert!(core::mem::offset_of!(StandardVariableHeader, vendor_guid) == 0x10);
 const _: () = assert!(core::mem::size_of::<AuthenticatedVariableHeader>() == AUTH_VAR_HEADER_SIZE);
 const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, start_id) == 0x00);
 const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, attributes) == 0x04);
@@ -88,53 +188,49 @@ const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, vendor_
 /// `region_size` is the total SMMSTORE region size in bytes.
 /// Returns the header bytes (FV_HEADER_LENGTH + VS_HEADER_LENGTH).
 pub fn build_fv_headers(region_size: u32) -> [u8; FV_HEADER_LENGTH + VS_HEADER_LENGTH] {
-    let mut buf = [0u8; FV_HEADER_LENGTH + VS_HEADER_LENGTH];
+    let mut fv = FirmwareVolumeHeader {
+        zero_vector: [0; 16],
+        file_system_guid: EFI_SYSTEM_NV_DATA_FV_GUID,
+        fv_length: U64::new(region_size as u64),
+        signature: U32::new(FV_SIGNATURE),
+        // Standard NV variable store attributes.
+        attributes: U32::new(0x0004_FEFF),
+        header_length: U16::new(FV_HEADER_LENGTH as u16),
+        checksum: U16::new(0),
+        ext_header_offset: U16::new(0),
+        reserved: 0,
+        revision: FV_REVISION,
+        block_map: [
+            FirmwareVolumeBlockMapEntry {
+                num_blocks: U32::new(1),
+                length: U32::new(region_size),
+            },
+            FirmwareVolumeBlockMapEntry {
+                num_blocks: U32::new(0),
+                length: U32::new(0),
+            },
+        ],
+    };
 
-    // --- EFI_FIRMWARE_VOLUME_HEADER (72 bytes) ---
-    // ZeroVector[16] at offset 0x00: already zero
-    // FileSystemGuid at offset 0x10
-    buf[0x10..0x20].copy_from_slice(&EFI_SYSTEM_NV_DATA_FV_GUID);
-    // FvLength (u64 LE) at offset 0x20
-    buf[0x20..0x28].copy_from_slice(&(region_size as u64).to_le_bytes());
-    // Signature at offset 0x28
-    buf[0x28..0x2C].copy_from_slice(&FV_SIGNATURE.to_le_bytes());
-    // Attributes at offset 0x2C (standard NV variable store attributes)
-    buf[0x2C..0x30].copy_from_slice(&0x0004_FEFFu32.to_le_bytes());
-    // HeaderLength at offset 0x30
-    buf[0x30..0x32].copy_from_slice(&(FV_HEADER_LENGTH as u16).to_le_bytes());
-    // Checksum at offset 0x32: computed below
-    // ExtHeaderOffset at offset 0x34: 0
-    // Reserved at offset 0x36: 0
-    // Revision at offset 0x37
-    buf[0x37] = FV_REVISION;
-    // BlockMap[0]: {NumBlocks=1, Length=region_size} at offset 0x38
-    buf[0x38..0x3C].copy_from_slice(&1u32.to_le_bytes());
-    buf[0x3C..0x40].copy_from_slice(&region_size.to_le_bytes());
-    // BlockMap[1]: terminator {0, 0} at offset 0x40 — already zero
+    // Compute FV header checksum (sum of all u16 words over HeaderLength must be 0).
+    fv.checksum = U16::new(compute_fv_checksum(fv.as_bytes()));
 
-    // Compute FV header checksum (sum of all u16 words over HeaderLength must be 0)
-    let checksum = compute_fv_checksum(&buf[..FV_HEADER_LENGTH]);
-    buf[0x32..0x34].copy_from_slice(&checksum.to_le_bytes());
-
-    // --- VARIABLE_STORE_HEADER (28 bytes) at offset 0x48 ---
-    let vs_off = FV_HEADER_LENGTH;
-    // Signature (GUID) — authenticated headers durably carry replay floors.
-    buf[vs_off..vs_off + 16].copy_from_slice(&EFI_AUTH_VARIABLE_GUID);
-    // Size (u32 LE): size of the variable data area (after both FV and VS headers).
-    //
     // Coreboot's efivars.c:199 does:
     //   rdev_chain(rdev, rdev, HeaderLength + sizeof(VS_HEADER), hdr.Size)
     // For this to fit within the region: HeaderLength + sizeof(VS_HEADER) + Size <= region_size
     // Therefore Size must be region_size - FV_HEADER - VS_HEADER.
     let vs_size = region_size - FV_HEADER_LENGTH as u32 - VS_HEADER_LENGTH as u32;
-    buf[vs_off + 0x10..vs_off + 0x14].copy_from_slice(&vs_size.to_le_bytes());
-    // Format
-    buf[vs_off + 0x14] = VARIABLE_STORE_FORMATTED;
-    // State
-    buf[vs_off + 0x15] = VARIABLE_STORE_HEALTHY;
-    // Reserved (2 + 4 bytes): already zero
+    let vs = VariableStoreHeader {
+        signature: EFI_AUTH_VARIABLE_GUID,
+        size: U32::new(vs_size),
+        format: VARIABLE_STORE_FORMATTED,
+        state: VARIABLE_STORE_HEALTHY,
+        reserved: [0; 2],
+        reserved1: U32::new(0),
+    };
 
-    buf
+    let headers = FvStoreHeaders { fv, vs };
+    headers.as_bytes().try_into().unwrap()
 }
 
 /// Compute the 16-bit checksum for the FV header.
@@ -142,21 +238,14 @@ pub fn build_fv_headers(region_size: u32) -> [u8; FV_HEADER_LENGTH + VS_HEADER_L
 /// Returns the value to store at the Checksum field such that the sum of
 /// all u16 words across the header equals 0.
 fn compute_fv_checksum(header: &[u8]) -> u16 {
-    // First zero out the checksum field (at offset 0x32-0x33)
-    let mut sum: u16 = 0;
-    for i in (0..header.len()).step_by(2) {
-        if i == 0x32 {
-            continue; // skip the checksum field itself
-        }
-        let lo = header[i] as u16;
-        let hi = if i + 1 < header.len() {
-            header[i + 1] as u16
-        } else {
-            0
-        };
-        sum = sum.wrapping_add(lo | (hi << 8));
-    }
-    // Checksum must make the total 0
+    let checksum_word_index = core::mem::offset_of!(FirmwareVolumeHeader, checksum) / 2;
+    let words = <[U16<LittleEndian>]>::ref_from_bytes(header)
+        .expect("FV header length is an even number of bytes");
+    let sum = words
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| index != checksum_word_index)
+        .fold(0u16, |acc, (_, word)| acc.wrapping_add(word.get()));
     0u16.wrapping_sub(sum)
 }
 
@@ -232,6 +321,42 @@ where
     complete.then_some(vars)
 }
 
+struct ParsedVarHeader {
+    start_id: u16,
+    state: u8,
+    attributes: u32,
+    name_size: u32,
+    data_size: u32,
+    guid: [u8; 16],
+    timestamp: Option<VariableTimestamp>,
+}
+
+fn parse_var_header(hdr_buf: &[u8], auth_format: bool) -> Option<ParsedVarHeader> {
+    if auth_format {
+        let raw = AuthenticatedVariableHeader::ref_from_bytes(hdr_buf).ok()?;
+        Some(ParsedVarHeader {
+            start_id: raw.start_id.get(),
+            state: raw.state,
+            attributes: raw.attributes.get(),
+            name_size: raw.name_size.get(),
+            data_size: raw.data_size.get(),
+            guid: raw.vendor_guid,
+            timestamp: Some(raw.timestamp.into()),
+        })
+    } else {
+        let raw = StandardVariableHeader::ref_from_bytes(hdr_buf).ok()?;
+        Some(ParsedVarHeader {
+            start_id: raw.start_id.get(),
+            state: raw.state,
+            attributes: raw.attributes.get(),
+            name_size: raw.name_size.get(),
+            data_size: raw.data_size.get(),
+            guid: raw.vendor_guid,
+            timestamp: None,
+        })
+    }
+}
+
 fn walk_variables_inner<F>(
     read_fn: &mut F,
     auth_format: bool,
@@ -260,64 +385,34 @@ where
             return (vars, false);
         }
 
+        let Some(hdr) = parse_var_header(&hdr_buf, auth_format) else {
+            return (vars, false);
+        };
+
         // Check StartId. Records are append-only, so the walk ends cleanly
         // only on blank (uniformly erased or zeroed) space; any other
         // non-record bytes are corruption, not free space.
-        let start_id = u16::from_le_bytes([hdr_buf[0], hdr_buf[1]]);
-        if start_id != VARIABLE_DATA {
+        if hdr.start_id != VARIABLE_DATA {
             let blank = hdr_buf.iter().all(|&b| b == 0xFF) || hdr_buf.iter().all(|&b| b == 0);
             return (vars, blank && !malformed);
         }
 
-        let state = hdr_buf[2];
-
         // A record torn before its state byte was committed sits at the
         // append point and is reused by the next write, so nothing valid
         // can follow it: this is a clean end, not corruption.
-        if state == 0xFF {
+        if hdr.state == 0xFF {
             return (vars, !malformed);
         }
 
-        // Parse fields based on format
-        let (attributes, name_size, data_size_field, guid_offset, timestamp) = if auth_format {
-            // Authenticated: attributes at 0x04, name_size at 0x24, data_size at 0x28,
-            // guid at 0x2C
-            let attrs =
-                u32::from_le_bytes([hdr_buf[0x04], hdr_buf[0x05], hdr_buf[0x06], hdr_buf[0x07]]);
-            let ns =
-                u32::from_le_bytes([hdr_buf[0x24], hdr_buf[0x25], hdr_buf[0x26], hdr_buf[0x27]]);
-            let ds =
-                u32::from_le_bytes([hdr_buf[0x28], hdr_buf[0x29], hdr_buf[0x2A], hdr_buf[0x2B]]);
-            let timestamp = VariableTimestamp {
-                year: u16::from_le_bytes([hdr_buf[0x10], hdr_buf[0x11]]),
-                month: hdr_buf[0x12],
-                day: hdr_buf[0x13],
-                hour: hdr_buf[0x14],
-                minute: hdr_buf[0x15],
-                second: hdr_buf[0x16],
-                pad1: hdr_buf[0x17],
-                nanosecond: u32::from_le_bytes([
-                    hdr_buf[0x18],
-                    hdr_buf[0x19],
-                    hdr_buf[0x1a],
-                    hdr_buf[0x1b],
-                ]),
-                timezone: i16::from_le_bytes([hdr_buf[0x1c], hdr_buf[0x1d]]),
-                daylight: hdr_buf[0x1e],
-                pad2: hdr_buf[0x1f],
-            };
-            (attrs, ns, ds, 0x2Cu32, Some(timestamp))
-        } else {
-            // Non-auth: attributes at 0x04, name_size at 0x08, data_size at 0x0C,
-            // guid at 0x10
-            let attrs =
-                u32::from_le_bytes([hdr_buf[0x04], hdr_buf[0x05], hdr_buf[0x06], hdr_buf[0x07]]);
-            let ns =
-                u32::from_le_bytes([hdr_buf[0x08], hdr_buf[0x09], hdr_buf[0x0A], hdr_buf[0x0B]]);
-            let ds =
-                u32::from_le_bytes([hdr_buf[0x0C], hdr_buf[0x0D], hdr_buf[0x0E], hdr_buf[0x0F]]);
-            (attrs, ns, ds, 0x10u32, None)
-        };
+        let ParsedVarHeader {
+            state,
+            attributes,
+            name_size,
+            data_size: data_size_field,
+            guid,
+            timestamp,
+            ..
+        } = hdr;
 
         // Sanity check sizes — 0xFFFFFFFF means uninitialized
         if name_size == 0xFFFFFFFF || data_size_field == 0xFFFFFFFF || attributes == 0xFFFFFFFF {
@@ -328,10 +423,6 @@ where
             offset += var_size;
             continue;
         }
-
-        // Read GUID
-        let mut guid = [0u8; 16];
-        guid.copy_from_slice(&hdr_buf[guid_offset as usize..guid_offset as usize + 16]);
 
         // Read name (UTF-16LE). Every size comes from the untrusted flash
         // image, so each addition is checked: a wrapping comparison would
@@ -351,12 +442,10 @@ where
             return (vars, false);
         }
         // Convert to Vec<u16>
-        let name: Vec<u16> = name_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
+        let (name_units, _) =
+            <[U16<LittleEndian>]>::ref_from_prefix_with_elems(&name_bytes, name_bytes.len() / 2)
+                .expect("prefix length is within name_bytes");
+        let name: Vec<u16> = name_units.iter().copied().map(U16::get).collect();
 
         // Read data
         let data_offset = name_end;
@@ -436,7 +525,7 @@ where
         if !read_fn(offset, &mut start_id_buf) {
             break;
         }
-        let start_id = u16::from_le_bytes(start_id_buf);
+        let start_id = U16::<LittleEndian>::from_bytes(start_id_buf).get();
         if start_id != VARIABLE_DATA {
             break;
         }
@@ -447,24 +536,15 @@ where
             break;
         }
 
-        let state = hdr_buf[2];
-        if state == 0xFF {
+        let Some(hdr) = parse_var_header(&hdr_buf, auth_format) else {
+            break;
+        };
+
+        if hdr.state == 0xFF {
             break;
         }
 
-        let (name_size, data_size_field) = if auth_format {
-            let ns =
-                u32::from_le_bytes([hdr_buf[0x24], hdr_buf[0x25], hdr_buf[0x26], hdr_buf[0x27]]);
-            let ds =
-                u32::from_le_bytes([hdr_buf[0x28], hdr_buf[0x29], hdr_buf[0x2A], hdr_buf[0x2B]]);
-            (ns, ds)
-        } else {
-            let ns =
-                u32::from_le_bytes([hdr_buf[0x08], hdr_buf[0x09], hdr_buf[0x0A], hdr_buf[0x0B]]);
-            let ds =
-                u32::from_le_bytes([hdr_buf[0x0C], hdr_buf[0x0D], hdr_buf[0x0E], hdr_buf[0x0F]]);
-            (ns, ds)
-        };
+        let (name_size, data_size_field) = (hdr.name_size, hdr.data_size);
 
         if name_size == 0xFFFFFFFF || data_size_field == 0xFFFFFFFF {
             let var_size = align_up(hdr_size, HEADER_ALIGNMENT);
@@ -526,19 +606,7 @@ pub fn build_variable_record(
         reserved: 0,
         attributes: U32::new(attributes),
         monotonic_count: U64::new(0),
-        timestamp: EfiTimeLe {
-            year: U16::new(timestamp.year),
-            month: timestamp.month,
-            day: timestamp.day,
-            hour: timestamp.hour,
-            minute: timestamp.minute,
-            second: timestamp.second,
-            pad1: 0,
-            nanosecond: U32::new(timestamp.nanosecond),
-            timezone: I16::new(timestamp.timezone),
-            daylight: timestamp.daylight,
-            pad2: 0,
-        },
+        timestamp: timestamp.into(),
         pub_key_index: U32::new(0),
         name_size: U32::new(u32::try_from(name_bytes_len).ok()?),
         data_size: U32::new(u32::try_from(data.len()).ok()?),
@@ -547,9 +615,11 @@ pub fn build_variable_record(
     buf[..AUTH_VAR_HEADER_SIZE].copy_from_slice(header.as_bytes());
 
     let name_offset = AUTH_VAR_HEADER_SIZE;
-    for (index, &unit) in name.iter().enumerate() {
-        let offset = name_offset + index * 2;
-        buf[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+    let name_dest =
+        <[U16<LittleEndian>]>::mut_from_bytes(&mut buf[name_offset..name_offset + name_bytes_len])
+            .expect("name slice has exact u16 length");
+    for (dest, &unit) in name_dest.iter_mut().zip(name) {
+        *dest = U16::new(unit);
     }
     let data_offset = name_offset + name_bytes_len;
     buf[data_offset..data_offset + data.len()].copy_from_slice(data);
@@ -671,11 +741,16 @@ mod tests {
     fn region_with_sizes(name_size: u32, data_size: u32) -> alloc::vec::Vec<u8> {
         let mut region = alloc::vec![0u8; VARIABLE_DATA_OFFSET as usize + 0x100];
         let base = VARIABLE_DATA_OFFSET as usize;
-        region[base..base + 2].copy_from_slice(&VARIABLE_DATA.to_le_bytes());
-        region[base + 2] = 0x3F; // state: valid
-        region[base + 4..base + 8].copy_from_slice(&7u32.to_le_bytes());
-        region[base + 8..base + 12].copy_from_slice(&name_size.to_le_bytes());
-        region[base + 12..base + 16].copy_from_slice(&data_size.to_le_bytes());
+        let hdr = StandardVariableHeader {
+            start_id: U16::new(VARIABLE_DATA),
+            state: 0x3F,
+            reserved: 0,
+            attributes: U32::new(7),
+            name_size: U32::new(name_size),
+            data_size: U32::new(data_size),
+            vendor_guid: [0; 16],
+        };
+        region[base..base + VAR_HEADER_SIZE].copy_from_slice(hdr.as_bytes());
         region
     }
 
@@ -764,16 +839,19 @@ mod tests {
         let guid = [0x3c; 16];
         let name = [b'L' as u16, b'e' as u16, b'g' as u16, 0];
         let mut record = [0xffu8; 48];
-        record[..2].copy_from_slice(&VARIABLE_DATA.to_le_bytes());
-        record[2] = VAR_ADDED;
-        record[3] = 0;
-        record[4..8].copy_from_slice(&7u32.to_le_bytes());
-        record[8..12].copy_from_slice(&8u32.to_le_bytes());
-        record[12..16].copy_from_slice(&6u32.to_le_bytes());
-        record[16..32].copy_from_slice(&guid);
-        for (index, unit) in name.iter().enumerate() {
-            let offset = 32 + index * 2;
-            record[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        let hdr = StandardVariableHeader {
+            start_id: U16::new(VARIABLE_DATA),
+            state: VAR_ADDED,
+            reserved: 0,
+            attributes: U32::new(7),
+            name_size: U32::new(8),
+            data_size: U32::new(6),
+            vendor_guid: guid,
+        };
+        record[..VAR_HEADER_SIZE].copy_from_slice(hdr.as_bytes());
+        let name_dest = <[U16<LittleEndian>]>::mut_from_bytes(&mut record[32..40]).unwrap();
+        for (dest, &unit) in name_dest.iter_mut().zip(&name) {
+            *dest = U16::new(unit);
         }
         record[40..46].copy_from_slice(b"policy");
         let start = VARIABLE_DATA_OFFSET as usize;
