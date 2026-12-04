@@ -26,9 +26,20 @@ use core::fmt::Write;
 use crabefi_efi_types::secure_boot::EFI_GLOBAL_VARIABLE_GUID;
 use crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN;
 use r_efi::efi::Guid;
+use zerocopy::little_endian::{U16, U32};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::efi::auth::attributes;
+use crate::efi::protocols::device_path::{RawDevicePathHeader, RawHardDriveMedia};
 use heapless::Vec as HeaplessVec;
+
+/// On-wire `EFI_LOAD_OPTION` fixed header (6 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+struct RawLoadOptionHeader {
+    attributes: U32,
+    file_path_list_length: U16,
+}
 
 // ============================================================================
 // Constants
@@ -184,29 +195,23 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
         return None;
     }
 
-    let mut offset = 0;
-
-    // Attributes (u32 LE)
-    let attrs = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    offset += 4;
-
-    // FilePathListLength (u16 LE)
-    let fp_len = u16::from_le_bytes([data[4], data[5]]) as usize;
-    offset += 2;
+    let (hdr, mut rest) = RawLoadOptionHeader::ref_from_prefix(data).ok()?;
+    let attrs = hdr.attributes.get();
+    let fp_len = hdr.file_path_list_length.get() as usize;
 
     // Description: null-terminated UCS-2 string
     let mut desc = heapless::String::<MAX_DESCRIPTION_CHARS>::new();
 
     loop {
-        if offset + 1 >= data.len() {
+        let Ok((ch, next)) = U16::ref_from_prefix(rest) else {
             log::debug!(
                 "Boot{:04X}: description runs past end of data",
                 option_number
             );
             return None;
-        }
-        let ch = u16::from_le_bytes([data[offset], data[offset + 1]]);
-        offset += 2;
+        };
+        rest = next;
+        let ch = ch.get();
         if ch == 0 {
             break; // Null terminator
         }
@@ -216,7 +221,8 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
     }
 
     // FilePathList
-    if offset + fp_len > data.len() {
+    let Some((fp_bytes, opt_bytes)) = rest.split_at_checked(fp_len) else {
+        let offset = data.len() - rest.len();
         log::debug!(
             "Boot{:04X}: file path list extends past end (offset={}, fp_len={}, total={})",
             option_number,
@@ -225,13 +231,11 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
             data.len()
         );
         return None;
-    }
+    };
 
     let mut file_path = HeaplessVec::<u8, MAX_FILE_PATH_SIZE>::new();
     if fp_len <= MAX_FILE_PATH_SIZE {
-        file_path
-            .extend_from_slice(&data[offset..offset + fp_len])
-            .ok();
+        file_path.extend_from_slice(fp_bytes).ok();
     } else {
         log::warn!(
             "Boot{:04X}: file path list too large ({} bytes, max {})",
@@ -240,14 +244,13 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
             MAX_FILE_PATH_SIZE
         );
     }
-    offset += fp_len;
 
     // OptionalData: everything remaining
     let mut optional_data = HeaplessVec::<u8, MAX_OPTIONAL_DATA_SIZE>::new();
-    if offset < data.len() {
-        let opt_len = data.len() - offset;
+    if !opt_bytes.is_empty() {
+        let opt_len = opt_bytes.len();
         if opt_len <= MAX_OPTIONAL_DATA_SIZE {
-            optional_data.extend_from_slice(&data[offset..]).ok();
+            optional_data.extend_from_slice(opt_bytes).ok();
         }
     }
 
@@ -337,12 +340,12 @@ fn delete_variable(name: &[u16]) -> bool {
 pub fn read_boot_next() -> Option<u16> {
     let (_, data) = read_variable(&BOOT_NEXT_NAME)?;
 
-    if data.len() != 2 {
+    let Ok(value) = U16::ref_from_bytes(&data) else {
         log::warn!("BootNext: invalid size {} (expected 2)", data.len());
         return None;
-    }
+    };
 
-    let value = u16::from_le_bytes([data[0], data[1]]);
+    let value = value.get();
     log::info!("BootNext: Boot{:04X}", value);
     Some(value)
 }
@@ -373,17 +376,16 @@ pub fn read_boot_order() -> alloc::vec::Vec<u16> {
         return order;
     };
 
-    if data.len() % 2 != 0 {
+    let Ok(entries) = <[U16]>::ref_from_bytes(&data) else {
         log::warn!("BootOrder: odd data size {}", data.len());
         return order;
-    }
+    };
 
-    let chunks = data.as_chunks::<2>().0;
-    if order.try_reserve_exact(chunks.len()).is_err() {
-        log::error!("BootOrder: out of heap for {} entries", chunks.len());
+    if order.try_reserve_exact(entries.len()).is_err() {
+        log::error!("BootOrder: out of heap for {} entries", entries.len());
         return order;
     }
-    order.extend(chunks.iter().map(|chunk| u16::from_le_bytes(*chunk)));
+    order.extend(entries.iter().copied().map(U16::get));
 
     if !order.is_empty() {
         log::info!("BootOrder: {} entries", order.len());
@@ -472,12 +474,12 @@ pub fn clear_boot_current() {
 pub fn read_timeout() -> Option<u16> {
     let (_, data) = read_variable(&TIMEOUT_NAME)?;
 
-    if data.len() != 2 {
+    let Ok(value) = U16::ref_from_bytes(&data) else {
         log::warn!("Timeout: invalid size {} (expected 2)", data.len());
         return None;
-    }
+    };
 
-    let value = u16::from_le_bytes([data[0], data[1]]);
+    let value = value.get();
     log::info!("Timeout: {} seconds", value);
     Some(value)
 }
@@ -520,36 +522,33 @@ pub enum PartitionTarget {
 }
 
 pub fn partition_target(load_option: &LoadOption) -> PartitionTarget {
-    const HARD_DRIVE_LENGTH: usize = 42;
     let mut rest: &[u8] = &load_option.file_path;
     let mut file_only = true;
-    while let Some((header, _)) = rest.split_first_chunk::<4>() {
-        let (node_type, subtype) = (header[0], header[1]);
-        let length = usize::from(u16::from_le_bytes([header[2], header[3]]));
-        if length < 4 || length > rest.len() || (node_type == 0x7F && subtype == 0xFF) {
+    while let Ok((header, _)) = RawDevicePathHeader::ref_from_prefix(rest) {
+        let (node_type, subtype) = (header.r#type, header.sub_type);
+        let length = usize::from(header.length.get());
+        if length < core::mem::size_of::<RawDevicePathHeader>()
+            || length > rest.len()
+            || (node_type == 0x7F && subtype == 0xFF)
+        {
             break;
         }
         if node_type == 4 && subtype == 1 {
-            let Some(node) = rest
-                .get(..HARD_DRIVE_LENGTH)
-                .filter(|_| length == HARD_DRIVE_LENGTH)
-            else {
+            let Ok(node) = RawHardDriveMedia::ref_from_bytes(&rest[..length]) else {
                 return PartitionTarget::Unsupported;
             };
-            // Partition number, start, size, signature, MBR type, signature type.
-            let number = u32::from_le_bytes(node[4..8].try_into().unwrap_or_default());
-            let start_lba = u64::from_le_bytes(node[8..16].try_into().unwrap_or_default());
-            let mut signature = [0u8; 16];
-            signature.copy_from_slice(&node[24..40]);
-            let disk_signature =
-                u32::from_le_bytes([signature[0], signature[1], signature[2], signature[3]]);
-            return match node[41] {
+            let signature = node.partition_signature;
+            let disk_signature = U32::ref_from_prefix(&signature)
+                .expect("16-byte signature holds 4-byte disk signature")
+                .0
+                .get();
+            return match node.signature_type {
                 // MBR partitions have an all-zero GUID: it names nothing.
                 0x02 if signature != [0; 16] => PartitionTarget::Gpt(signature),
                 0x01 if disk_signature != 0 => PartitionTarget::Mbr {
-                    number,
+                    number: node.partition_number.get(),
                     disk_signature,
-                    start_lba,
+                    start_lba: node.partition_start.get(),
                 },
                 _ => PartitionTarget::Unsupported,
             };
@@ -574,15 +573,14 @@ pub fn partition_target(load_option: &LoadOption) -> PartitionTarget {
 ///
 /// Returns `None` if no file path node is found.
 pub fn extract_file_path(load_option: &LoadOption) -> Option<heapless::String<128>> {
-    let data = &load_option.file_path;
-    let mut offset = 0;
+    let mut rest: &[u8] = &load_option.file_path;
 
-    while offset + 4 <= data.len() {
-        let node_type = data[offset];
-        let node_subtype = data[offset + 1];
-        let node_length = u16::from_le_bytes([data[offset + 2], data[offset + 3]]) as usize;
+    while let Ok((header, _)) = RawDevicePathHeader::ref_from_prefix(rest) {
+        let node_type = header.r#type;
+        let node_subtype = header.sub_type;
+        let node_length = usize::from(header.length.get());
 
-        if node_length < 4 || offset + node_length > data.len() {
+        if node_length < core::mem::size_of::<RawDevicePathHeader>() || node_length > rest.len() {
             break;
         }
 
@@ -592,13 +590,16 @@ pub fn extract_file_path(load_option: &LoadOption) -> Option<heapless::String<12
         }
 
         // Media/FilePath node (type=4, subtype=4)
-        if node_type == 4 && node_subtype == 4 && node_length > 4 {
-            let path_data = &data[offset + 4..offset + node_length];
+        let hdr_len = core::mem::size_of::<RawDevicePathHeader>();
+        if node_type == 4 && node_subtype == 4 && node_length > hdr_len {
+            let path_data = &rest[hdr_len..node_length];
             let mut path = heapless::String::<128>::new();
 
             // UCS-2 to ASCII conversion
-            for chunk in path_data.as_chunks::<2>().0 {
-                let ch = u16::from_le_bytes(*chunk);
+            let (units, _) = <[U16]>::ref_from_prefix_with_elems(path_data, path_data.len() / 2)
+                .expect("prefix length is within path_data");
+            for &unit in units {
+                let ch = unit.get();
                 if ch == 0 {
                     break;
                 }
@@ -614,7 +615,7 @@ pub fn extract_file_path(load_option: &LoadOption) -> Option<heapless::String<12
             }
         }
 
-        offset += node_length;
+        rest = &rest[node_length..];
     }
 
     None
@@ -713,12 +714,20 @@ mod tests {
         let mut path = alloc::vec::Vec::new();
         // ACPI node, then HD(1,GPT,guid), file path, end.
         path.extend_from_slice(&[2, 1, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        path.extend_from_slice(&[4, 1, 42, 0]);
-        path.extend_from_slice(&1u32.to_le_bytes());
-        path.extend_from_slice(&2048u64.to_le_bytes());
-        path.extend_from_slice(&4096u64.to_le_bytes());
-        path.extend_from_slice(&guid);
-        path.extend_from_slice(&[2, 2]);
+        let hd = RawHardDriveMedia {
+            header: RawDevicePathHeader {
+                r#type: 4,
+                sub_type: 1,
+                length: U16::new(core::mem::size_of::<RawHardDriveMedia>() as u16),
+            },
+            partition_number: U32::new(1),
+            partition_start: zerocopy::little_endian::U64::new(2048),
+            partition_size: zerocopy::little_endian::U64::new(4096),
+            partition_signature: guid,
+            partition_format: 2,
+            signature_type: 2,
+        };
+        path.extend_from_slice(hd.as_bytes());
         path.extend_from_slice(&[4, 4, 8, 0, b'A', 0, 0, 0]);
         path.extend_from_slice(&[0x7F, 0xFF, 4, 0]);
         let mut option = LoadOption {
