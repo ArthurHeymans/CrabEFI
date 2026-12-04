@@ -758,9 +758,12 @@ mod tests {
     /// innermost header with `innermost_guid`. Every header is well-formed:
     /// 28-byte header, image size covering the rest of the buffer.
     fn wrapped_capsule(wrappers: usize, innermost_guid: &Guid) -> Vec<u8> {
-        const HEADER_SIZE: usize = 28;
+        use zerocopy::IntoBytes as _;
+        use zerocopy::little_endian::U32;
+
+        const HEADER_SIZE: usize = core::mem::size_of::<header::RawCapsuleHeader>();
         let total = HEADER_SIZE * (wrappers + 1);
-        let mut data = alloc::vec![0u8; total];
+        let mut data = Vec::with_capacity(total);
         for i in 0..=wrappers {
             let offset = i * HEADER_SIZE;
             let guid = if i == wrappers {
@@ -768,10 +771,13 @@ mod tests {
             } else {
                 &header::EDK2_CAPSULE_ON_DISK_GUID
             };
-            data[offset..offset + 16].copy_from_slice(guid.as_bytes());
-            data[offset + 16..offset + 20].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
-            data[offset + 24..offset + 28]
-                .copy_from_slice(&((total - offset) as u32).to_le_bytes());
+            let hdr = header::RawCapsuleHeader {
+                capsule_guid: *guid.as_bytes(),
+                header_size: U32::new(HEADER_SIZE as u32),
+                flags: U32::new(0),
+                capsule_image_size: U32::new((total - offset) as u32),
+            };
+            data.extend_from_slice(hdr.as_bytes());
         }
         data
     }
@@ -804,66 +810,6 @@ mod tests {
         assert!(version_failure(0x0002_0001, 0x0002_0000).is_none());
     }
 
-    #[derive(
-        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
-    )]
-    #[repr(C)]
-    struct EfiCapsuleHeaderWire {
-        capsule_guid: [u8; 16],
-        header_size: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-        flags: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-        capsule_image_size: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-    }
-
-    #[derive(
-        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
-    )]
-    #[repr(C)]
-    struct FmpCapsuleHeaderWire {
-        version: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-        embedded_driver_count: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
-        payload_item_count: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
-        item_offset_0: zerocopy::byteorder::U64<zerocopy::byteorder::LE>,
-    }
-
-    #[derive(
-        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
-    )]
-    #[repr(C)]
-    struct FmpImageHeaderV3Wire {
-        version: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-        update_image_type_id: [u8; 16],
-        update_image_index: u8,
-        reserved: [u8; 3],
-        update_image_size: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-        update_vendor_code_size: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-        update_hardware_instance: zerocopy::byteorder::U64<zerocopy::byteorder::LE>,
-        image_capsule_support: zerocopy::byteorder::U64<zerocopy::byteorder::LE>,
-    }
-
-    #[derive(
-        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
-    )]
-    #[repr(C)]
-    struct FmpAuthHeaderWire {
-        monotonic_count: zerocopy::byteorder::U64<zerocopy::byteorder::LE>,
-        dw_length: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-        w_revision: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
-        w_certificate_type: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
-        cert_type: [u8; 16],
-    }
-
-    #[derive(
-        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
-    )]
-    #[repr(C)]
-    struct FmpPayloadHeaderWire {
-        signature: [u8; 4],
-        header_size: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-        fw_version: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-        lowest_supported_version: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-    }
-
     fn fmp_capsule_with_auth(
         fw_guid: &[u8; 16],
         cert_type: &[u8; 16],
@@ -874,21 +820,21 @@ mod tests {
         image_bytes: &[u8],
     ) -> (Vec<u8>, Vec<u8>) {
         use zerocopy::IntoBytes as _;
-        use zerocopy::byteorder::{LE, U16, U32, U64};
+        use zerocopy::little_endian::{U16, U32, U64};
 
-        let payload_hdr = FmpPayloadHeaderWire {
+        let payload_hdr = fmp::RawFmpPayloadHeader {
             signature: *b"MSS1",
-            header_size: U32::new(core::mem::size_of::<FmpPayloadHeaderWire>() as u32),
-            fw_version: U32::new(fw_version),
+            header_size: U32::new(core::mem::size_of::<fmp::RawFmpPayloadHeader>() as u32),
+            firmware_version: U32::new(fw_version),
             lowest_supported_version: U32::new(1),
         };
         let mut signed_payload = Vec::new();
         signed_payload.extend_from_slice(payload_hdr.as_bytes());
         signed_payload.extend_from_slice(image_bytes);
         signed_payload.extend_from_slice(region_name.as_bytes());
-        signed_payload.extend_from_slice(U32::<LE>::new(region_name.len() as u32).as_bytes());
+        signed_payload.extend_from_slice(U32::new(region_name.len() as u32).as_bytes());
 
-        let auth_hdr = FmpAuthHeaderWire {
+        let auth_hdr = fmp::RawFirmwareImageAuth {
             monotonic_count: U64::new(monotonic_count),
             dw_length: U32::new((8 + 16 + cert_data.len()) as u32),
             w_revision: U16::new(0x0200),
@@ -897,28 +843,34 @@ mod tests {
         };
         let update_image_size =
             (core::mem::size_of_val(&auth_hdr) + cert_data.len() + signed_payload.len()) as u32;
-        let img_hdr = FmpImageHeaderV3Wire {
-            version: U32::new(3),
-            update_image_type_id: *fw_guid,
-            update_image_index: 1,
-            reserved: [0; 3],
-            update_image_size: U32::new(update_image_size),
-            update_vendor_code_size: U32::new(0),
-            update_hardware_instance: U64::new(0),
+        let img_hdr = fmp::RawFmpImageHeaderV3 {
+            v2: fmp::RawFmpImageHeaderV2 {
+                v1: fmp::RawFmpImageHeaderV1 {
+                    version: U32::new(3),
+                    update_image_type_id: *fw_guid,
+                    update_image_index: 1,
+                    reserved: [0; 3],
+                    update_image_size: U32::new(update_image_size),
+                    update_vendor_code_size: U32::new(0),
+                },
+                update_hardware_instance: U64::new(0),
+            },
             image_capsule_support: U64::new(1),
         };
-        let fmp_hdr = FmpCapsuleHeaderWire {
+        let fmp_hdr = fmp::RawFmpCapsuleHeader {
             version: U32::new(1),
             embedded_driver_count: U16::new(0),
             payload_item_count: U16::new(1),
-            item_offset_0: U64::new(core::mem::size_of::<FmpCapsuleHeaderWire>() as u64),
         };
-        let cap_hdr_size = core::mem::size_of::<EfiCapsuleHeaderWire>() as u32;
+        let item_offset_0 =
+            U64::new((core::mem::size_of_val(&fmp_hdr) + core::mem::size_of::<U64>()) as u64);
+        let cap_hdr_size = core::mem::size_of::<header::RawCapsuleHeader>() as u32;
         let total = cap_hdr_size
             + core::mem::size_of_val(&fmp_hdr) as u32
+            + core::mem::size_of_val(&item_offset_0) as u32
             + core::mem::size_of_val(&img_hdr) as u32
             + update_image_size;
-        let cap_hdr = EfiCapsuleHeaderWire {
+        let cap_hdr = header::RawCapsuleHeader {
             capsule_guid: *header::EFI_FIRMWARE_MANAGEMENT_CAPSULE_ID_GUID.as_bytes(),
             header_size: U32::new(cap_hdr_size),
             flags: U32::new(0),
@@ -928,6 +880,7 @@ mod tests {
         let mut cap = Vec::with_capacity(total as usize);
         cap.extend_from_slice(cap_hdr.as_bytes());
         cap.extend_from_slice(fmp_hdr.as_bytes());
+        cap.extend_from_slice(item_offset_0.as_bytes());
         cap.extend_from_slice(img_hdr.as_bytes());
         cap.extend_from_slice(auth_hdr.as_bytes());
         cap.extend_from_slice(cert_data);

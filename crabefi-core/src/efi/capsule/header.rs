@@ -9,10 +9,22 @@
 //! - UEFI Specification 2.10, Table 8-11 — Capsule Header Flags
 
 use r_efi::efi::Guid;
+use zerocopy::little_endian::U32;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 // ============================================================================
 // Capsule Header
 // ============================================================================
+
+/// On-wire `EFI_CAPSULE_HEADER` layout (28 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub(crate) struct RawCapsuleHeader {
+    pub capsule_guid: [u8; 16],
+    pub header_size: U32,
+    pub flags: U32,
+    pub capsule_image_size: U32,
+}
 
 /// Parsed EFI capsule header.
 ///
@@ -104,8 +116,8 @@ pub enum CapsuleType {
 // Parsing
 // ============================================================================
 
-/// Minimum valid capsule header size (4 GUIDs fields + 3 u32 fields).
-const MIN_CAPSULE_HEADER_SIZE: usize = 16 + 4 + 4 + 4; // 28 bytes
+/// Minimum valid capsule header size (GUID + 3 u32 fields = 28 bytes).
+const MIN_CAPSULE_HEADER_SIZE: usize = core::mem::size_of::<RawCapsuleHeader>();
 
 /// Errors that can occur during capsule header parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,23 +158,13 @@ pub enum CapsuleError {
 /// parsed header. The caller should verify `capsule_image_size` bytes
 /// are available starting from the buffer base.
 pub fn parse_capsule_header(data: &[u8]) -> Result<CapsuleHeader, CapsuleError> {
-    if data.len() < MIN_CAPSULE_HEADER_SIZE {
-        return Err(CapsuleError::BufferTooSmall);
-    }
+    let (raw, _) =
+        RawCapsuleHeader::ref_from_prefix(data).map_err(|_| CapsuleError::BufferTooSmall)?;
 
-    // Parse GUID (mixed-endian: first 3 fields LE, last 2 fields BE)
-    let capsule_guid = Guid::from_fields(
-        u32::from_le_bytes([data[0], data[1], data[2], data[3]]),
-        u16::from_le_bytes([data[4], data[5]]),
-        u16::from_le_bytes([data[6], data[7]]),
-        data[8],
-        data[9],
-        &[data[10], data[11], data[12], data[13], data[14], data[15]],
-    );
-
-    let header_size = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
-    let flags = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
-    let capsule_image_size = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
+    let capsule_guid = Guid::from_bytes(&raw.capsule_guid);
+    let header_size = raw.header_size.get();
+    let flags = raw.flags.get();
+    let capsule_image_size = raw.capsule_image_size.get();
 
     if header_size < MIN_CAPSULE_HEADER_SIZE as u32 {
         return Err(CapsuleError::InvalidHeaderSize);
@@ -214,12 +216,13 @@ mod tests {
 
     /// Build a minimal capsule header byte buffer.
     fn make_capsule_bytes(guid: &Guid, header_size: u32, flags: u32, image_size: u32) -> [u8; 28] {
-        let mut buf = [0u8; 28];
-        buf[0..16].copy_from_slice(guid.as_bytes());
-        buf[16..20].copy_from_slice(&header_size.to_le_bytes());
-        buf[20..24].copy_from_slice(&flags.to_le_bytes());
-        buf[24..28].copy_from_slice(&image_size.to_le_bytes());
-        buf
+        let raw = RawCapsuleHeader {
+            capsule_guid: *guid.as_bytes(),
+            header_size: U32::new(header_size),
+            flags: U32::new(flags),
+            capsule_image_size: U32::new(image_size),
+        };
+        raw.as_bytes().try_into().unwrap()
     }
 
     #[test]

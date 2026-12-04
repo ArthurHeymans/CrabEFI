@@ -45,8 +45,72 @@
 //! - EDK2 `MdePkg/Include/Guid/FmpCapsule.h`
 
 use r_efi::efi::Guid;
+use zerocopy::little_endian::{U16, U32, U64};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use super::header::CapsuleError;
+
+// ============================================================================
+// Wire Layouts
+// ============================================================================
+
+/// On-wire `EFI_FIRMWARE_MANAGEMENT_CAPSULE_HEADER` fixed prefix (8 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub(crate) struct RawFmpCapsuleHeader {
+    pub version: U32,
+    pub embedded_driver_count: U16,
+    pub payload_item_count: U16,
+}
+
+/// On-wire `EFI_FIRMWARE_MANAGEMENT_CAPSULE_IMAGE_HEADER` v1 layout (32 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub(crate) struct RawFmpImageHeaderV1 {
+    pub version: U32,
+    pub update_image_type_id: [u8; 16],
+    pub update_image_index: u8,
+    pub reserved: [u8; 3],
+    pub update_image_size: U32,
+    pub update_vendor_code_size: U32,
+}
+
+/// On-wire `EFI_FIRMWARE_MANAGEMENT_CAPSULE_IMAGE_HEADER` v2 layout (40 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub(crate) struct RawFmpImageHeaderV2 {
+    pub v1: RawFmpImageHeaderV1,
+    pub update_hardware_instance: U64,
+}
+
+/// On-wire `EFI_FIRMWARE_MANAGEMENT_CAPSULE_IMAGE_HEADER` v3 layout (48 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub(crate) struct RawFmpImageHeaderV3 {
+    pub v2: RawFmpImageHeaderV2,
+    pub image_capsule_support: U64,
+}
+
+/// On-wire EDK2 `FMP_PAYLOAD_HEADER` (`MSS1`) fixed prefix (16 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub(crate) struct RawFmpPayloadHeader {
+    pub signature: [u8; 4],
+    pub header_size: U32,
+    pub firmware_version: U32,
+    pub lowest_supported_version: U32,
+}
+
+/// On-wire `EFI_FIRMWARE_IMAGE_AUTHENTICATION` fixed prefix (32 bytes).
+#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub(crate) struct RawFirmwareImageAuth {
+    pub monotonic_count: U64,
+    pub dw_length: U32,
+    pub w_revision: U16,
+    pub w_certificate_type: U16,
+    pub cert_type: [u8; 16],
+}
 
 // ============================================================================
 // FMP Capsule Header
@@ -67,7 +131,7 @@ pub struct FmpCapsuleHeader {
 }
 
 /// Minimum FMP capsule header size (version + counts, no offsets).
-const FMP_CAPSULE_HEADER_MIN_SIZE: usize = 4 + 2 + 2; // 8 bytes
+const FMP_CAPSULE_HEADER_MIN_SIZE: usize = core::mem::size_of::<RawFmpCapsuleHeader>();
 
 // ============================================================================
 // FMP Capsule Image Header
@@ -92,12 +156,12 @@ pub struct FmpImageHeader {
     pub image_capsule_support: u64,
 }
 
-/// Minimum FMP image header size (v1: 4+16+1+3+4+4 = 32 bytes).
-const FMP_IMAGE_HEADER_V1_SIZE: usize = 4 + 16 + 1 + 3 + 4 + 4; // 32 bytes
-/// FMP image header v2 size (v1 + u64 hardware instance).
-const FMP_IMAGE_HEADER_V2_SIZE: usize = FMP_IMAGE_HEADER_V1_SIZE + 8; // 40 bytes
-/// FMP image header v3 size (v2 + u64 capsule support).
-const FMP_IMAGE_HEADER_V3_SIZE: usize = FMP_IMAGE_HEADER_V2_SIZE + 8; // 48 bytes
+/// Minimum FMP image header size (v1: 32 bytes).
+const FMP_IMAGE_HEADER_V1_SIZE: usize = core::mem::size_of::<RawFmpImageHeaderV1>();
+/// FMP image header v2 size (40 bytes).
+const FMP_IMAGE_HEADER_V2_SIZE: usize = core::mem::size_of::<RawFmpImageHeaderV2>();
+/// FMP image header v3 size (48 bytes).
+const FMP_IMAGE_HEADER_V3_SIZE: usize = core::mem::size_of::<RawFmpImageHeaderV3>();
 
 // ============================================================================
 // EDK2 FMP payload metadata
@@ -115,7 +179,7 @@ pub struct FmpPayloadHeader {
 }
 
 const FMP_PAYLOAD_HEADER_SIGNATURE: [u8; 4] = *b"MSS1";
-const FMP_PAYLOAD_HEADER_MIN_SIZE: usize = 16;
+const FMP_PAYLOAD_HEADER_MIN_SIZE: usize = core::mem::size_of::<RawFmpPayloadHeader>();
 
 // ============================================================================
 // EFI_FIRMWARE_IMAGE_AUTHENTICATION
@@ -148,7 +212,7 @@ const WIN_CERT_HEADER_SIZE: usize = 8;
 const WIN_CERT_UEFI_GUID_HEADER_SIZE: usize = WIN_CERT_HEADER_SIZE + 16;
 
 /// EFI_FIRMWARE_IMAGE_AUTHENTICATION: monotonic_count(8) + WIN_CERT_UEFI_GUID.
-const AUTH_HEADER_MIN_SIZE: usize = 8 + WIN_CERT_UEFI_GUID_HEADER_SIZE; // 32 bytes
+const AUTH_HEADER_MIN_SIZE: usize = core::mem::size_of::<RawFirmwareImageAuth>(); // 32 bytes
 
 /// Expected `WIN_CERTIFICATE.wRevision` (`WIN_CERT_REVISION_2_0`).
 const WIN_CERT_REVISION_2_0: u16 = 0x0200;
@@ -174,48 +238,32 @@ pub const EFI_CERT_TYPE_PKCS7_GUID: Guid = Guid::from_fields(
 ///
 /// `data` should start at the first byte after the `EFI_CAPSULE_HEADER`.
 pub fn parse_fmp_capsule_header(data: &[u8]) -> Result<FmpCapsuleHeader, CapsuleError> {
-    if data.len() < FMP_CAPSULE_HEADER_MIN_SIZE {
-        return Err(CapsuleError::InvalidFmpHeader);
-    }
+    let (raw, rest) =
+        RawFmpCapsuleHeader::ref_from_prefix(data).map_err(|_| CapsuleError::InvalidFmpHeader)?;
 
-    let version = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let version = raw.version.get();
     if version != 1 {
         log::warn!("FMP capsule header version {} (expected 1)", version);
         return Err(CapsuleError::InvalidFmpHeader);
     }
 
-    let embedded_driver_count = u16::from_le_bytes([data[4], data[5]]);
-    let payload_item_count = u16::from_le_bytes([data[6], data[7]]);
-
+    let embedded_driver_count = raw.embedded_driver_count.get();
+    let payload_item_count = raw.payload_item_count.get();
     let total_items = embedded_driver_count as usize + payload_item_count as usize;
-    let offsets_size = total_items * 8; // u64 per item
-    let required_size = FMP_CAPSULE_HEADER_MIN_SIZE + offsets_size;
 
-    if data.len() < required_size {
-        log::warn!(
-            "FMP header too small for {} items: need {} bytes, have {}",
-            total_items,
-            required_size,
-            data.len()
-        );
-        return Err(CapsuleError::InvalidFmpHeader);
-    }
+    let (raw_offsets, _) =
+        <[U64]>::ref_from_prefix_with_elems(rest, total_items).map_err(|_| {
+            let required_size = FMP_CAPSULE_HEADER_MIN_SIZE.saturating_add(total_items * 8);
+            log::warn!(
+                "FMP header too small for {} items: need {} bytes, have {}",
+                total_items,
+                required_size,
+                data.len()
+            );
+            CapsuleError::InvalidFmpHeader
+        })?;
 
-    let mut item_offsets = alloc::vec::Vec::with_capacity(total_items);
-    for i in 0..total_items {
-        let off = FMP_CAPSULE_HEADER_MIN_SIZE + i * 8;
-        let offset = u64::from_le_bytes([
-            data[off],
-            data[off + 1],
-            data[off + 2],
-            data[off + 3],
-            data[off + 4],
-            data[off + 5],
-            data[off + 6],
-            data[off + 7],
-        ]);
-        item_offsets.push(offset);
-    }
+    let item_offsets = raw_offsets.iter().copied().map(U64::get).collect();
 
     log::info!(
         "FMP capsule: {} embedded drivers, {} payload items",
@@ -235,43 +283,32 @@ pub fn parse_fmp_capsule_header(data: &[u8]) -> Result<FmpCapsuleHeader, Capsule
 ///
 /// `data` should start at the beginning of the `EFI_FIRMWARE_MANAGEMENT_CAPSULE_IMAGE_HEADER`.
 pub fn parse_fmp_image_header(data: &[u8]) -> Result<FmpImageHeader, CapsuleError> {
-    if data.len() < FMP_IMAGE_HEADER_V1_SIZE {
-        return Err(CapsuleError::InvalidFmpImageHeader);
-    }
+    let (v1, rest) = RawFmpImageHeaderV1::ref_from_prefix(data)
+        .map_err(|_| CapsuleError::InvalidFmpImageHeader)?;
 
-    let version = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let version = v1.version.get();
     if version == 0 || version > 3 {
         log::warn!("FMP image header version {} (expected 1-3)", version);
         return Err(CapsuleError::InvalidFmpImageHeader);
     }
 
-    let update_image_type_id = Guid::from_fields(
-        u32::from_le_bytes([data[4], data[5], data[6], data[7]]),
-        u16::from_le_bytes([data[8], data[9]]),
-        u16::from_le_bytes([data[10], data[11]]),
-        data[12],
-        data[13],
-        &[data[14], data[15], data[16], data[17], data[18], data[19]],
-    );
+    let update_image_type_id = Guid::from_bytes(&v1.update_image_type_id);
+    let update_image_index = v1.update_image_index;
+    let update_image_size = v1.update_image_size.get();
+    let update_vendor_code_size = v1.update_vendor_code_size.get();
 
-    let update_image_index = data[20];
-    // data[21..24] are reserved
-
-    let update_image_size = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
-    let update_vendor_code_size = u32::from_le_bytes([data[28], data[29], data[30], data[31]]);
-
-    let update_hardware_instance = if version >= 2 && data.len() >= FMP_IMAGE_HEADER_V2_SIZE {
-        u64::from_le_bytes([
-            data[32], data[33], data[34], data[35], data[36], data[37], data[38], data[39],
-        ])
+    let (update_hardware_instance, rest) = if version >= 2 {
+        U64::ref_from_prefix(rest)
+            .map(|(val, rest)| (val.get(), rest))
+            .unwrap_or((0, rest))
     } else {
-        0
+        (0, rest)
     };
 
-    let image_capsule_support = if version >= 3 && data.len() >= FMP_IMAGE_HEADER_V3_SIZE {
-        u64::from_le_bytes([
-            data[40], data[41], data[42], data[43], data[44], data[45], data[46], data[47],
-        ])
+    let image_capsule_support = if version >= 3 {
+        U64::ref_from_prefix(rest)
+            .map(|(val, _)| val.get())
+            .unwrap_or(0)
     } else {
         0
     };
@@ -305,24 +342,24 @@ pub fn fmp_image_header_size(version: u32) -> usize {
 
 /// Parse signed EDK2 `MSS1` metadata and return the raw firmware payload.
 pub fn parse_fmp_payload_header(data: &[u8]) -> Result<(FmpPayloadHeader, &[u8]), CapsuleError> {
-    if data.len() < FMP_PAYLOAD_HEADER_MIN_SIZE || data[..4] != FMP_PAYLOAD_HEADER_SIGNATURE {
+    let (raw, _) = RawFmpPayloadHeader::ref_from_prefix(data)
+        .map_err(|_| CapsuleError::InvalidFmpPayloadHeader)?;
+    if raw.signature != FMP_PAYLOAD_HEADER_SIGNATURE {
         return Err(CapsuleError::InvalidFmpPayloadHeader);
     }
 
-    let header_size = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let header_size = raw.header_size.get();
     let header_size_usize =
         usize::try_from(header_size).map_err(|_| CapsuleError::InvalidFmpPayloadHeader)?;
     if header_size_usize < FMP_PAYLOAD_HEADER_MIN_SIZE || header_size_usize > data.len() {
         return Err(CapsuleError::InvalidFmpPayloadHeader);
     }
 
-    let firmware_version = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-    let lowest_supported_version = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
     Ok((
         FmpPayloadHeader {
             header_size,
-            firmware_version,
-            lowest_supported_version,
+            firmware_version: raw.firmware_version.get(),
+            lowest_supported_version: raw.lowest_supported_version.get(),
         },
         &data[header_size_usize..],
     ))
@@ -338,46 +375,31 @@ pub fn parse_fmp_payload_header(data: &[u8]) -> Result<(FmpPayloadHeader, &[u8])
 pub fn parse_firmware_image_auth(
     data: &[u8],
 ) -> Result<(FirmwareImageAuth<'_>, usize), CapsuleError> {
-    if data.len() < AUTH_HEADER_MIN_SIZE {
+    let (raw, _) = RawFirmwareImageAuth::ref_from_prefix(data).map_err(|_| {
         log::warn!(
             "Auth header too small: {} bytes (need {})",
             data.len(),
             AUTH_HEADER_MIN_SIZE
         );
-        return Err(CapsuleError::AuthenticationFailed);
-    }
+        CapsuleError::AuthenticationFailed
+    })?;
 
-    // EFI_FIRMWARE_IMAGE_AUTHENTICATION.MonotonicCount
-    let monotonic_count = u64::from_le_bytes([
-        data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-    ]);
+    let monotonic_count = raw.monotonic_count.get();
+    let dw_length_u32 = raw.dw_length.get();
 
-    // WIN_CERTIFICATE.dwLength (total size of WIN_CERTIFICATE including header)
-    let dw_length_u32 = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-
-    // WIN_CERTIFICATE.wRevision
-    let revision = u16::from_le_bytes([data[12], data[13]]);
+    let revision = raw.w_revision.get();
     if revision != WIN_CERT_REVISION_2_0 {
         log::warn!("Unexpected WIN_CERTIFICATE revision: {:#06x}", revision);
         return Err(CapsuleError::AuthenticationFailed);
     }
 
-    // WIN_CERTIFICATE.wCertificateType
-    let cert_type = u16::from_le_bytes([data[14], data[15]]);
+    let cert_type = raw.w_certificate_type.get();
     if cert_type != WIN_CERT_TYPE_EFI_GUID {
         log::warn!("Unexpected certificate type: {:#06x}", cert_type);
         return Err(CapsuleError::AuthenticationFailed);
     }
 
-    // WIN_CERTIFICATE_UEFI_GUID.CertType (GUID)
-    let cert_type_guid = Guid::from_fields(
-        u32::from_le_bytes([data[16], data[17], data[18], data[19]]),
-        u16::from_le_bytes([data[20], data[21]]),
-        u16::from_le_bytes([data[22], data[23]]),
-        data[24],
-        data[25],
-        &[data[26], data[27], data[28], data[29], data[30], data[31]],
-    );
+    let cert_type_guid = Guid::from_bytes(&raw.cert_type);
 
     let dw_length = dw_length_u32 as usize;
     if dw_length <= WIN_CERT_UEFI_GUID_HEADER_SIZE {
@@ -403,23 +425,7 @@ pub fn parse_firmware_image_auth(
     }
 
     // Signature/certificate payload follows the WIN_CERTIFICATE_UEFI_GUID header.
-    let cert_data_offset = 8 + WIN_CERT_UEFI_GUID_HEADER_SIZE; // monotonic_count + cert header
-    let cert_data_size = dw_length - WIN_CERT_UEFI_GUID_HEADER_SIZE;
-    let cert_data_end = cert_data_offset
-        .checked_add(cert_data_size)
-        .ok_or(CapsuleError::AuthenticationFailed)?;
-
-    if cert_data_end > auth_total_size {
-        log::warn!(
-            "Auth payload extends beyond auth header: offset={}, size={}, auth_size={}",
-            cert_data_offset,
-            cert_data_size,
-            auth_total_size
-        );
-        return Err(CapsuleError::AuthenticationFailed);
-    }
-
-    let cert_data = &data[cert_data_offset..cert_data_end];
+    let cert_data = &data[AUTH_HEADER_MIN_SIZE..auth_total_size];
 
     Ok((
         FirmwareImageAuth {
@@ -438,15 +444,14 @@ mod tests {
 
     /// Build a minimal FMP capsule header (version 1, 0 drivers, 1 payload).
     fn make_fmp_header(payload_offset: u64) -> alloc::vec::Vec<u8> {
-        let mut buf = alloc::vec![0u8; 16]; // 8 header + 8 offset
-        // version = 1
-        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
-        // embedded_driver_count = 0
-        buf[4..6].copy_from_slice(&0u16.to_le_bytes());
-        // payload_item_count = 1
-        buf[6..8].copy_from_slice(&1u16.to_le_bytes());
-        // item_offsets[0]
-        buf[8..16].copy_from_slice(&payload_offset.to_le_bytes());
+        let hdr = RawFmpCapsuleHeader {
+            version: U32::new(1),
+            embedded_driver_count: U16::new(0),
+            payload_item_count: U16::new(1),
+        };
+        let mut buf = alloc::vec::Vec::with_capacity(16);
+        buf.extend_from_slice(hdr.as_bytes());
+        buf.extend_from_slice(U64::new(payload_offset).as_bytes());
         buf
     }
 
@@ -465,7 +470,7 @@ mod tests {
     fn reject_wrong_fmp_version() {
         let mut data = make_fmp_header(64);
         // Set version to 2
-        data[0..4].copy_from_slice(&2u32.to_le_bytes());
+        data[0..4].copy_from_slice(U32::new(2).as_bytes());
         assert_eq!(
             parse_fmp_capsule_header(&data),
             Err(CapsuleError::InvalidFmpHeader)
@@ -483,18 +488,15 @@ mod tests {
 
     /// Build a minimal FMP image header (v1).
     fn make_fmp_image_header_v1(guid: &Guid, index: u8, image_size: u32) -> [u8; 32] {
-        let mut buf = [0u8; 32];
-        // version = 1
-        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
-        // update_image_type_id
-        buf[4..20].copy_from_slice(guid.as_bytes());
-        // update_image_index
-        buf[20] = index;
-        // reserved[3] = 0
-        // update_image_size
-        buf[24..28].copy_from_slice(&image_size.to_le_bytes());
-        // update_vendor_code_size = 0
-        buf
+        let raw = RawFmpImageHeaderV1 {
+            version: U32::new(1),
+            update_image_type_id: *guid.as_bytes(),
+            update_image_index: index,
+            reserved: [0; 3],
+            update_image_size: U32::new(image_size),
+            update_vendor_code_size: U32::new(0),
+        };
+        raw.as_bytes().try_into().unwrap()
     }
 
     #[test]
@@ -522,13 +524,14 @@ mod tests {
 
     #[test]
     fn fmp_payload_header_extracts_attempted_version_and_strips_extensions() {
-        let mut data = alloc::vec![0u8; 20];
-        data[..4].copy_from_slice(b"MSS1");
-        data[4..8].copy_from_slice(&18u32.to_le_bytes());
-        data[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-        data[12..16].copy_from_slice(&0x1000_0000u32.to_le_bytes());
-        data[16..18].copy_from_slice(&[0xaa, 0xbb]);
-        data[18..].copy_from_slice(&[0xcc, 0xdd]);
+        let raw = RawFmpPayloadHeader {
+            signature: *b"MSS1",
+            header_size: U32::new(18),
+            firmware_version: U32::new(0x1234_5678),
+            lowest_supported_version: U32::new(0x1000_0000),
+        };
+        let mut data = alloc::vec::Vec::from(raw.as_bytes());
+        data.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
 
         let (header, payload) = parse_fmp_payload_header(&data).unwrap();
         assert_eq!(header.header_size, 18);
@@ -543,16 +546,22 @@ mod tests {
             parse_fmp_payload_header(&[0; 16]),
             Err(CapsuleError::InvalidFmpPayloadHeader)
         );
-        let mut data = [0u8; 16];
-        data[..4].copy_from_slice(b"MSS1");
-        data[4..8].copy_from_slice(&15u32.to_le_bytes());
+        let raw_small = RawFmpPayloadHeader {
+            signature: *b"MSS1",
+            header_size: U32::new(15),
+            firmware_version: U32::new(0),
+            lowest_supported_version: U32::new(0),
+        };
         assert_eq!(
-            parse_fmp_payload_header(&data),
+            parse_fmp_payload_header(raw_small.as_bytes()),
             Err(CapsuleError::InvalidFmpPayloadHeader)
         );
-        data[4..8].copy_from_slice(&17u32.to_le_bytes());
+        let raw_large = RawFmpPayloadHeader {
+            header_size: U32::new(17),
+            ..raw_small
+        };
         assert_eq!(
-            parse_fmp_payload_header(&data),
+            parse_fmp_payload_header(raw_large.as_bytes()),
             Err(CapsuleError::InvalidFmpPayloadHeader)
         );
     }
@@ -565,18 +574,6 @@ mod tests {
         assert_eq!(fmp_image_header_size(99), 48); // 3+ uses v3 size
     }
 
-    #[derive(
-        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
-    )]
-    #[repr(C)]
-    struct AuthHeaderWire {
-        monotonic_count: zerocopy::byteorder::U64<zerocopy::byteorder::LE>,
-        dw_length: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
-        w_revision: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
-        w_certificate_type: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
-        cert_type: [u8; 16],
-    }
-
     fn make_auth_header(
         monotonic_count: u64,
         dw_length: u32,
@@ -585,10 +582,7 @@ mod tests {
         cert_type_guid: &[u8; 16],
         cert_data: &[u8],
     ) -> alloc::vec::Vec<u8> {
-        use zerocopy::IntoBytes as _;
-        use zerocopy::byteorder::{U16, U32, U64};
-
-        let hdr = AuthHeaderWire {
+        let hdr = RawFirmwareImageAuth {
             monotonic_count: U64::new(monotonic_count),
             dw_length: U32::new(dw_length),
             w_revision: U16::new(revision),
