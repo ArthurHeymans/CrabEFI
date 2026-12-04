@@ -46,8 +46,6 @@ const SECURE_BOOT_KEY_ATTRS: u32 = super::attributes::NON_VOLATILE
 
 struct DatabaseSnapshot {
     initialized: bool,
-    #[cfg(feature = "ui")]
-    complete: bool,
     data: Option<Vec<u8>>,
 }
 
@@ -55,8 +53,6 @@ impl DatabaseSnapshot {
     const fn new() -> Self {
         Self {
             initialized: false,
-            #[cfg(feature = "ui")]
-            complete: false,
             data: None,
         }
     }
@@ -218,7 +214,10 @@ fn refresh_key_database(
         Ok(value) => value.map(|(_, data)| data),
         Err(status) => {
             log::error!("Cannot read {:?} ({:?})", variable, status);
-            key_database(variable).clear();
+            let mut database = key_database(variable);
+            database.clear();
+            database.set_incomplete();
+            drop(database);
             KEY_DATABASE_SNAPSHOTS.lock()[variable.index()] = DatabaseSnapshot::new();
             return false;
         }
@@ -229,16 +228,11 @@ fn refresh_key_database(
 
     let mut database = key_database(variable);
     database.clear();
-    #[cfg(feature = "ui")]
-    let mut complete = true;
     if let Some(value) = data.as_deref()
         && !value.is_empty()
     {
+        // A partial PK/KEK/db only loses trust; a partial dbx fails closed.
         if let Err(error) = database.load_from_signature_lists(value) {
-            #[cfg(feature = "ui")]
-            {
-                complete = false;
-            }
             log::warn!("Failed to parse {:?} variable: {:?}", variable, error);
         } else {
             log::debug!("Loaded {} {:?} entries", database.len(), variable);
@@ -261,8 +255,6 @@ fn refresh_key_database(
     let mut snapshots = KEY_DATABASE_SNAPSHOTS.lock();
     snapshots[variable.index()] = DatabaseSnapshot {
         initialized: true,
-        #[cfg(feature = "ui")]
-        complete,
         data,
     };
     true
@@ -299,10 +291,14 @@ fn refresh_key_databases_with_force(force: bool) -> bool {
 #[cfg(feature = "ui")]
 pub(crate) fn key_inventory_complete() -> bool {
     refresh_key_databases();
-    KEY_DATABASE_SNAPSHOTS
-        .lock()
-        .iter()
-        .all(|snapshot| snapshot.initialized && snapshot.complete)
+    [
+        SecureBootVariable::PK,
+        SecureBootVariable::Kek,
+        SecureBootVariable::Db,
+        SecureBootVariable::Dbx,
+    ]
+    .into_iter()
+    .all(|variable| key_database(variable).is_complete())
 }
 
 /// Get variable data from the authoritative runtime image store.

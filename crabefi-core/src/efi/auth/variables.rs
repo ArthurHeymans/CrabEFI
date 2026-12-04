@@ -37,6 +37,8 @@ pub struct KeyDatabase {
     entries: Vec<KeyDatabaseEntry>,
     /// Last modification timestamp
     timestamp: EfiTime,
+    /// False after a load failed part-way; see [`Self::is_complete`].
+    complete: bool,
 }
 
 impl KeyDatabase {
@@ -45,7 +47,19 @@ impl KeyDatabase {
         Self {
             entries: Vec::new(),
             timestamp: EfiTime::zero(),
+            complete: true,
         }
+    }
+
+    /// Whether the entries are the whole stored database. An incomplete dbx
+    /// may lack revocations, so it must not be taken to revoke only these.
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    /// Record that the stored database could not be loaded in full.
+    pub fn set_incomplete(&mut self) {
+        self.complete = false;
     }
 
     /// Check if the database is empty
@@ -71,6 +85,7 @@ impl KeyDatabase {
     /// Clear all entries
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.complete = true;
     }
 
     /// Add an entry to the database
@@ -85,8 +100,14 @@ impl KeyDatabase {
         Ok(())
     }
 
-    /// Parse and load entries from a signature list blob
+    /// Parse and load entries from a signature list blob. On error the
+    /// entries loaded so far stay and the database is marked incomplete.
     pub fn load_from_signature_lists(&mut self, data: &[u8]) -> Result<(), AuthError> {
+        self.add_signature_lists(data)
+            .inspect_err(|_| self.set_incomplete())
+    }
+
+    fn add_signature_lists(&mut self, data: &[u8]) -> Result<(), AuthError> {
         if !crabefi_efi_types::authentication::validate_signature_database(data) {
             return Err(AuthError::InvalidSignatureList);
         }
@@ -213,6 +234,17 @@ impl KeyDatabase {
             .iter()
             .filter(move |e| e.cert_type == sha256_guid)
             .map(|e| e.data.as_slice())
+    }
+
+    /// Whether an X.509 entry holds a certificate with this TBSCertificate.
+    /// The rest is not compared: one certificate has several encodings that
+    /// verify (RSA signature one octet short, outer signatureAlgorithm with or
+    /// without NULL parameters).
+    pub fn contains_x509_tbs(&self, tbs: &[u8]) -> bool {
+        self.x509_certificates().any(|certificate| {
+            crabefi_pkcs7::x509::Certificate::parse(certificate)
+                .is_ok_and(|parsed| parsed.tbs == tbs)
+        })
     }
 
     /// Get all X.509 certificates in the database

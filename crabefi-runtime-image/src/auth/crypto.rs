@@ -15,6 +15,9 @@
 //! - The SignerInfo `signatureAlgorithm` OID is accepted but ignored;
 //!   verification treats every signature as RSA-SHA256 regardless of the
 //!   declared algorithm.
+//! - A certificate not signed with sha256WithRSAEncryption or without a
+//!   supported RSA key is unusable: it neither anchors, signs nor issues,
+//!   but does not void an envelope that verifies through other certificates.
 
 use crabefi_efi_types::constant_time_eq;
 use crabefi_pkcs7::cms::{SignedAttributes, SignedData, SignerIdentifier};
@@ -78,7 +81,9 @@ pub fn verify_pkcs7_signature_hash(
     if certificates.is_empty() {
         return Err(AuthError::NoSuitableKey);
     }
-    let trusted = parse_certificate(trusted_cert)?;
+    let Some(trusted) = parse_certificate(trusted_cert)? else {
+        return Ok(false);
+    };
 
     let mut signer_count = 0usize;
     for signer in signed.signers() {
@@ -186,7 +191,9 @@ fn find_issuer<'a>(
     certificates: &[&'a [u8]],
 ) -> Result<Option<PolicyCertificate<'a>>, AuthError> {
     for raw in certificates {
-        let candidate = parse_certificate(raw)?;
+        let Some(candidate) = parse_certificate(raw)? else {
+            continue;
+        };
         if candidate.certificate.encoded != certificate.certificate.encoded
             && candidate.certificate.subject == certificate.certificate.issuer
             && verify_certificate(certificate, &candidate)
@@ -338,30 +345,34 @@ fn signed_attributes_digest(
     Ok(attributes.digest())
 }
 
-fn parse_certificate(der: &[u8]) -> Result<PolicyCertificate<'_>, AuthError> {
+/// `None` for a well-formed certificate this policy cannot use.
+fn parse_certificate(der: &[u8]) -> Result<Option<PolicyCertificate<'_>>, AuthError> {
     let certificate = Certificate::parse(der).map_err(|_| AuthError::CertificateParseError)?;
     let signature_algorithm = AlgorithmIdentifier::parse(certificate.signature_algorithm)
         .map_err(|_| AuthError::CertificateParseError)?;
     if signature_algorithm.oid != oid::SHA256_WITH_RSA_ENCRYPTION {
-        return Err(AuthError::CryptoError);
+        return Ok(None);
     }
     if !signature_algorithm.is(oid::SHA256_WITH_RSA_ENCRYPTION) {
         return Err(AuthError::CertificateParseError);
     }
-    let key = certificate.rsa_public_key()?;
+    // The parser keeps no SPKI algorithm: a non-RSA key fails to decode.
+    let Ok(key) = certificate.rsa_public_key() else {
+        return Ok(None);
+    };
     if key.modulus.len() > MAX_RSA_BYTES || key.exponent().is_none() {
-        return Err(AuthError::OutOfResources);
+        return Ok(None);
     }
     let decode_error = |_: DecodeError| AuthError::CertificateParseError;
     let basic_constraints = certificate.basic_constraints().map_err(decode_error)?;
     let key_usage = certificate.key_usage().map_err(decode_error)?;
-    Ok(PolicyCertificate {
+    Ok(Some(PolicyCertificate {
         certificate,
         key,
         subject_key_identifier: certificate.subject_key_identifier().map_err(decode_error)?,
         can_sign_certificates: basic_constraints.is_some_and(|constraints| constraints.ca)
             && key_usage.is_none_or(|usage| usage.key_cert_sign()),
-    })
+    }))
 }
 
 fn find_signer<'a>(
@@ -369,7 +380,9 @@ fn find_signer<'a>(
     certificates: &[&'a [u8]],
 ) -> Result<Option<PolicyCertificate<'a>>, AuthError> {
     for raw in certificates {
-        let candidate = parse_certificate(raw)?;
+        let Some(candidate) = parse_certificate(raw)? else {
+            continue;
+        };
         let matches = match identifier {
             SignerIdentifier::IssuerAndSerialNumber { issuer, serial } => {
                 candidate.certificate.issuer == issuer && candidate.certificate.serial == serial
@@ -399,8 +412,12 @@ fn decide_direct_trust(
     if depth >= MAX_CHAIN_DEPTH {
         return Err(AuthError::ChainTooDeep);
     }
-    let certificate = parse_certificate(cert_raw)?;
-    let trusted = parse_certificate(trusted_raw)?;
+    let (Some(certificate), Some(trusted)) = (
+        parse_certificate(cert_raw)?,
+        parse_certificate(trusted_raw)?,
+    ) else {
+        return Ok(None);
+    };
     if certificate.certificate.issuer == trusted.certificate.subject
         && verify_certificate(&certificate, &trusted)
     {
@@ -412,11 +429,15 @@ fn decide_direct_trust(
 /// Validate `issuer_raw` as a CA certificate that issued and signed `cert_raw`.
 #[inline(never)]
 fn verify_issuer_link(cert_raw: &[u8], issuer_raw: &[u8]) -> Result<bool, AuthError> {
-    let issuer = parse_certificate(issuer_raw)?;
+    let Some(issuer) = parse_certificate(issuer_raw)? else {
+        return Ok(false);
+    };
     if issuer.certificate.encoded == cert_raw || !issuer.can_sign_certificates {
         return Ok(false);
     }
-    let certificate = parse_certificate(cert_raw)?;
+    let Some(certificate) = parse_certificate(cert_raw)? else {
+        return Ok(false);
+    };
     Ok(certificate.certificate.issuer == issuer.certificate.subject
         && verify_certificate(&certificate, &issuer))
 }
