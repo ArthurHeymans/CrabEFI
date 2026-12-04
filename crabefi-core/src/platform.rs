@@ -451,11 +451,38 @@ pub trait CapsuleBackend {
     /// Returns `None` if the platform doesn't support capsule updates.
     fn firmware_info(&self) -> Option<&FirmwareInfo>;
 
-    /// DER-encoded X.509 certificates trusted for capsule signature verification.
+    /// DER-encoded X.509 certificates trusted for PKCS#7 capsule signature
+    /// verification (`EFI_CERT_TYPE_PKCS7_GUID`).
     ///
-    /// Returns an empty slice if capsule authentication is not configured
-    /// (which means all capsules will be rejected when auth is enforced).
-    fn capsule_trust_store(&self) -> &[&[u8]];
+    /// Returns an empty slice by default, which rejects PKCS#7 capsules.
+    fn capsule_trust_store(&self) -> &[&[u8]] {
+        &[]
+    }
+
+    /// Authenticate a non-PKCS#7 (`CertType != EFI_CERT_TYPE_PKCS7_GUID`)
+    /// `WIN_CERTIFICATE_UEFI_GUID` capsule envelope in the backend.
+    ///
+    /// Standard PKCS#7 capsules always use CrabEFI's built-in verifier against
+    /// [`capsule_trust_store`](Self::capsule_trust_store) and never invoke this
+    /// hook. For any other `CertType` GUID, CrabEFI calls this method:
+    /// - `cert_type` is the 16-byte `EFI_GUID` in on-wire little-endian layout.
+    /// - `cert_data` is the non-empty signature payload from `WIN_CERTIFICATE_UEFI_GUID`.
+    /// - The signed message per UEFI 2.10 Section 23.1 covers
+    ///   `signed_image || monotonic_count.to_le_bytes()`.
+    ///
+    /// Implementations must check `cert_type`, validate `cert_data`'s exact
+    /// length, and cryptographically verify `signed_image` together with
+    /// `monotonic_count` before returning `true`. Defaults to `false`
+    /// (fail-closed).
+    fn verify_vendor_capsule_auth(
+        &self,
+        _cert_type: &[u8; 16],
+        _cert_data: &[u8],
+        _monotonic_count: u64,
+        _signed_image: &[u8],
+    ) -> bool {
+        false
+    }
 
     /// Write a firmware image to a named FMAP region.
     ///

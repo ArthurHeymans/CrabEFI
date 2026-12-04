@@ -123,16 +123,22 @@ const FMP_PAYLOAD_HEADER_MIN_SIZE: usize = 16;
 
 /// Parsed authentication header wrapping an FMP update image.
 ///
-/// This corresponds to `EFI_FIRMWARE_IMAGE_AUTHENTICATION` in the UEFI spec.
-/// It contains a `WIN_CERTIFICATE_UEFI_GUID` with PKCS#7 signed data.
-#[derive(Debug, Clone)]
-pub struct FirmwareImageAuth {
+/// Follows the UEFI 2.10 `EFI_FIRMWARE_IMAGE_AUTHENTICATION` envelope layout
+/// (`MonotonicCount` + `WIN_CERTIFICATE_UEFI_GUID`). Standard UEFI FMP
+/// capsules use [`EFI_CERT_TYPE_PKCS7_GUID`]; CrabEFI also allows backends to
+/// authenticate vendor-defined `CertType` GUIDs inside the same envelope via
+/// [`crate::platform::CapsuleBackend::verify_vendor_capsule_auth`].
+#[derive(Debug, Clone, Copy)]
+pub struct FirmwareImageAuth<'a> {
     /// Monotonic count value (for anti-replay).
     pub monotonic_count: u64,
     /// Size of the entire WIN_CERTIFICATE (including header).
     pub auth_info_size: u32,
-    /// PKCS#7 DER-encoded signed data.
-    pub pkcs7_data: alloc::vec::Vec<u8>,
+    /// `WIN_CERTIFICATE_UEFI_GUID.CertType` GUID.
+    pub cert_type: Guid,
+    /// Borrowed payload bytes following the `WIN_CERTIFICATE_UEFI_GUID` header
+    /// (PKCS#7 DER for [`EFI_CERT_TYPE_PKCS7_GUID`], or backend-defined bytes).
+    pub cert_data: &'a [u8],
 }
 
 /// WIN_CERTIFICATE header size: dwLength(4) + wRevision(2) + wCertificateType(2) = 8 bytes.
@@ -144,11 +150,14 @@ const WIN_CERT_UEFI_GUID_HEADER_SIZE: usize = WIN_CERT_HEADER_SIZE + 16;
 /// EFI_FIRMWARE_IMAGE_AUTHENTICATION: monotonic_count(8) + WIN_CERT_UEFI_GUID.
 const AUTH_HEADER_MIN_SIZE: usize = 8 + WIN_CERT_UEFI_GUID_HEADER_SIZE; // 32 bytes
 
-/// Expected certificate type for PKCS#7 signed data.
+/// Expected `WIN_CERTIFICATE.wRevision` (`WIN_CERT_REVISION_2_0`).
+const WIN_CERT_REVISION_2_0: u16 = 0x0200;
+
+/// Expected certificate type for GUID-identified signatures.
 const WIN_CERT_TYPE_EFI_GUID: u16 = 0x0EF1;
 
 /// GUID identifying a PKCS#7 certificate in WIN_CERTIFICATE_UEFI_GUID.
-const EFI_CERT_TYPE_PKCS7_GUID: Guid = Guid::from_fields(
+pub const EFI_CERT_TYPE_PKCS7_GUID: Guid = Guid::from_fields(
     0x4AAFD29D,
     0x68DF,
     0x49EE,
@@ -326,7 +335,9 @@ pub fn parse_fmp_payload_header(data: &[u8]) -> Result<(FmpPayloadHeader, &[u8])
 ///
 /// Returns the parsed auth header and the offset of the actual firmware
 /// image data within `data` (after the auth header).
-pub fn parse_firmware_image_auth(data: &[u8]) -> Result<(FirmwareImageAuth, usize), CapsuleError> {
+pub fn parse_firmware_image_auth(
+    data: &[u8],
+) -> Result<(FirmwareImageAuth<'_>, usize), CapsuleError> {
     if data.len() < AUTH_HEADER_MIN_SIZE {
         log::warn!(
             "Auth header too small: {} bytes (need {})",
@@ -345,7 +356,11 @@ pub fn parse_firmware_image_auth(data: &[u8]) -> Result<(FirmwareImageAuth, usiz
     let dw_length_u32 = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
 
     // WIN_CERTIFICATE.wRevision
-    let _revision = u16::from_le_bytes([data[12], data[13]]);
+    let revision = u16::from_le_bytes([data[12], data[13]]);
+    if revision != WIN_CERT_REVISION_2_0 {
+        log::warn!("Unexpected WIN_CERTIFICATE revision: {:#06x}", revision);
+        return Err(CapsuleError::AuthenticationFailed);
+    }
 
     // WIN_CERTIFICATE.wCertificateType
     let cert_type = u16::from_le_bytes([data[14], data[15]]);
@@ -364,15 +379,10 @@ pub fn parse_firmware_image_auth(data: &[u8]) -> Result<(FirmwareImageAuth, usiz
         &[data[26], data[27], data[28], data[29], data[30], data[31]],
     );
 
-    if cert_type_guid.as_bytes() != EFI_CERT_TYPE_PKCS7_GUID.as_bytes() {
-        log::warn!("Auth header CertType is not PKCS#7");
-        return Err(CapsuleError::AuthenticationFailed);
-    }
-
     let dw_length = dw_length_u32 as usize;
-    if dw_length < WIN_CERT_UEFI_GUID_HEADER_SIZE {
+    if dw_length <= WIN_CERT_UEFI_GUID_HEADER_SIZE {
         log::warn!(
-            "WIN_CERTIFICATE length too small: {} bytes (need at least {})",
+            "WIN_CERTIFICATE length too small for non-empty signature data: {} bytes (need > {})",
             dw_length,
             WIN_CERT_UEFI_GUID_HEADER_SIZE
         );
@@ -392,30 +402,31 @@ pub fn parse_firmware_image_auth(data: &[u8]) -> Result<(FirmwareImageAuth, usiz
         return Err(CapsuleError::AuthenticationFailed);
     }
 
-    // PKCS#7 data follows the WIN_CERTIFICATE_UEFI_GUID header
-    let pkcs7_offset = 8 + WIN_CERT_UEFI_GUID_HEADER_SIZE; // monotonic_count + cert header
-    let pkcs7_size = dw_length - WIN_CERT_UEFI_GUID_HEADER_SIZE;
-    let pkcs7_end = pkcs7_offset
-        .checked_add(pkcs7_size)
+    // Signature/certificate payload follows the WIN_CERTIFICATE_UEFI_GUID header.
+    let cert_data_offset = 8 + WIN_CERT_UEFI_GUID_HEADER_SIZE; // monotonic_count + cert header
+    let cert_data_size = dw_length - WIN_CERT_UEFI_GUID_HEADER_SIZE;
+    let cert_data_end = cert_data_offset
+        .checked_add(cert_data_size)
         .ok_or(CapsuleError::AuthenticationFailed)?;
 
-    if pkcs7_end > auth_total_size {
+    if cert_data_end > auth_total_size {
         log::warn!(
-            "PKCS#7 data extends beyond auth header: offset={}, size={}, auth_size={}",
-            pkcs7_offset,
-            pkcs7_size,
+            "Auth payload extends beyond auth header: offset={}, size={}, auth_size={}",
+            cert_data_offset,
+            cert_data_size,
             auth_total_size
         );
         return Err(CapsuleError::AuthenticationFailed);
     }
 
-    let pkcs7_data = data[pkcs7_offset..pkcs7_end].to_vec();
+    let cert_data = &data[cert_data_offset..cert_data_end];
 
     Ok((
         FirmwareImageAuth {
             monotonic_count,
             auth_info_size: dw_length_u32,
-            pkcs7_data,
+            cert_type: cert_type_guid,
+            cert_data,
         },
         auth_total_size,
     ))
@@ -552,5 +563,112 @@ mod tests {
         assert_eq!(fmp_image_header_size(2), 40);
         assert_eq!(fmp_image_header_size(3), 48);
         assert_eq!(fmp_image_header_size(99), 48); // 3+ uses v3 size
+    }
+
+    #[derive(
+        zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned,
+    )]
+    #[repr(C)]
+    struct AuthHeaderWire {
+        monotonic_count: zerocopy::byteorder::U64<zerocopy::byteorder::LE>,
+        dw_length: zerocopy::byteorder::U32<zerocopy::byteorder::LE>,
+        w_revision: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
+        w_certificate_type: zerocopy::byteorder::U16<zerocopy::byteorder::LE>,
+        cert_type: [u8; 16],
+    }
+
+    fn make_auth_header(
+        monotonic_count: u64,
+        dw_length: u32,
+        revision: u16,
+        cert_type_u16: u16,
+        cert_type_guid: &[u8; 16],
+        cert_data: &[u8],
+    ) -> alloc::vec::Vec<u8> {
+        use zerocopy::IntoBytes as _;
+        use zerocopy::byteorder::{U16, U32, U64};
+
+        let hdr = AuthHeaderWire {
+            monotonic_count: U64::new(monotonic_count),
+            dw_length: U32::new(dw_length),
+            w_revision: U16::new(revision),
+            w_certificate_type: U16::new(cert_type_u16),
+            cert_type: *cert_type_guid,
+        };
+        let mut buf =
+            alloc::vec::Vec::with_capacity(core::mem::size_of_val(&hdr) + cert_data.len());
+        buf.extend_from_slice(hdr.as_bytes());
+        buf.extend_from_slice(cert_data);
+        buf
+    }
+
+    #[test]
+    fn parse_firmware_image_auth_preserves_vendor_guid_and_validates_fields() {
+        let vendor_guid: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+            0xdc, 0xfe,
+        ];
+        let sig = [0x55u8; 64];
+        let mut buf = make_auth_header(
+            42,
+            (WIN_CERT_UEFI_GUID_HEADER_SIZE + sig.len()) as u32,
+            WIN_CERT_REVISION_2_0,
+            WIN_CERT_TYPE_EFI_GUID,
+            &vendor_guid,
+            &sig,
+        );
+        buf.extend_from_slice(b"payload");
+
+        let (auth, offset) = parse_firmware_image_auth(&buf).unwrap();
+        assert_eq!(auth.monotonic_count, 42);
+        assert_eq!(auth.cert_type.as_bytes(), &vendor_guid);
+        assert_eq!(auth.cert_data, sig);
+        assert_eq!(&buf[offset..], b"payload");
+
+        // Bad revision rejected.
+        let bad_rev = make_auth_header(
+            0,
+            (WIN_CERT_UEFI_GUID_HEADER_SIZE + 4) as u32,
+            0x0100,
+            WIN_CERT_TYPE_EFI_GUID,
+            &vendor_guid,
+            &[1, 2, 3, 4],
+        );
+        assert!(parse_firmware_image_auth(&bad_rev).is_err());
+
+        // Bad wCertificateType rejected.
+        let bad_type = make_auth_header(
+            0,
+            (WIN_CERT_UEFI_GUID_HEADER_SIZE + 4) as u32,
+            WIN_CERT_REVISION_2_0,
+            0x0002,
+            &vendor_guid,
+            &[1, 2, 3, 4],
+        );
+        assert!(parse_firmware_image_auth(&bad_type).is_err());
+
+        // dwLength <= 24 (truncated or empty cert_data) rejected.
+        for bad_len in [23u32, 24u32] {
+            let empty = make_auth_header(
+                0,
+                bad_len,
+                WIN_CERT_REVISION_2_0,
+                WIN_CERT_TYPE_EFI_GUID,
+                &vendor_guid,
+                &[],
+            );
+            assert!(parse_firmware_image_auth(&empty).is_err());
+        }
+
+        // dwLength extending past buffer rejected.
+        let overflow = make_auth_header(
+            0,
+            (WIN_CERT_UEFI_GUID_HEADER_SIZE + 16) as u32,
+            WIN_CERT_REVISION_2_0,
+            WIN_CERT_TYPE_EFI_GUID,
+            &vendor_guid,
+            &[1, 2, 3, 4],
+        );
+        assert!(parse_firmware_image_auth(&overflow).is_err());
     }
 }

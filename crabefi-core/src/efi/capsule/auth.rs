@@ -14,7 +14,7 @@
 //! - UEFI Specification 2.10, Section 23.1 — Firmware Image Authentication
 //! - RFC 5652 — Cryptographic Message Syntax (PKCS#7/CMS)
 
-use super::fmp::FirmwareImageAuth;
+use super::fmp::{EFI_CERT_TYPE_PKCS7_GUID, FirmwareImageAuth};
 use super::header::CapsuleError;
 
 /// Verify the PKCS#7 signature on a firmware update image.
@@ -30,23 +30,28 @@ use super::header::CapsuleError;
 /// `Ok(())` if the signature is valid and chains to a trusted root,
 /// `Err(CapsuleError::AuthenticationFailed)` otherwise.
 pub fn verify_capsule_signature(
-    auth: &FirmwareImageAuth,
+    auth: &FirmwareImageAuth<'_>,
     image_data: &[u8],
     trust_store: &[&[u8]],
 ) -> Result<(), CapsuleError> {
+    if auth.cert_type.as_bytes() != EFI_CERT_TYPE_PKCS7_GUID.as_bytes() {
+        log::error!("Capsule auth header CertType is not PKCS#7");
+        return Err(CapsuleError::AuthenticationFailed);
+    }
+
     if trust_store.is_empty() {
         log::error!("Capsule trust store is empty — cannot verify signature");
         return Err(CapsuleError::AuthenticationFailed);
     }
 
-    if auth.pkcs7_data.is_empty() {
+    if auth.cert_data.is_empty() {
         log::error!("Capsule has no PKCS#7 signature data");
         return Err(CapsuleError::AuthenticationFailed);
     }
 
     log::info!(
         "Verifying capsule PKCS#7 signature ({} bytes) over {} bytes of image data",
-        auth.pkcs7_data.len(),
+        auth.cert_data.len(),
         image_data.len()
     );
 
@@ -55,7 +60,7 @@ pub fn verify_capsule_signature(
     for (i, cert_der) in trust_store.iter().enumerate() {
         // UEFI 23.1: the signature covers the image followed by MonotonicCount.
         match crate::efi::auth::verify_pkcs7_signature_chain_parts(
-            auth.pkcs7_data.as_slice(),
+            auth.cert_data,
             &[image_data, &auth.monotonic_count.to_le_bytes()],
             cert_der,
             true,
