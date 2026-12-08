@@ -251,19 +251,27 @@ fn init_persistence_and_boot(
     // A configured but unusable store (corrupted contents, protected media,
     // I/O errors) never halts the boot: log the failure and continue with
     // volatile variables.
-    let persistence_available = match efi::varstore::init_persistence(variable_storage) {
-        Err(_) if mm_variables => false,
-        Ok(()) => {
-            log::info!("Variable store persistence initialized");
-            true
-        }
-        Err(e) => {
-            log::error!(
-                "Variable persistence unavailable ({:?}); variables will be volatile",
-                e
-            );
+    let persistence_available = match variable_storage {
+        platform::VariableStorage::None if mm_variables => false,
+        platform::VariableStorage::None => {
+            log::info!("No persistent variable store configured; variables will be volatile");
             false
         }
+        #[cfg(feature = "variable-store")]
+        storage => match efi::varstore::init_persistence(storage) {
+            Err(_) if mm_variables => false,
+            Ok(()) => {
+                log::info!("Variable store persistence initialized");
+                true
+            }
+            Err(e) => {
+                log::error!(
+                    "Variable persistence unavailable ({:?}); variables will be volatile",
+                    e
+                );
+                false
+            }
+        },
     };
 
     let persistence_writable = persistence_available && efi::varstore::is_varstore_writable();
