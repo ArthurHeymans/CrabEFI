@@ -522,10 +522,10 @@ fn verify_signer_variants(
     Ok(None)
 }
 
-/// Every certificate embedded in the CMS blob must satisfy the runtime RSA
-/// policy, matching the limits the runtime authenticated-variable verifier
-/// enforces on the certificates it consumes (16 certificates, 16 KiB each,
-/// SHA-256-with-RSA, at most 4096-bit keys; at most 8 signers).
+/// The CMS blob must satisfy the runtime envelope limits (16 certificates of
+/// at most 16 KiB each, at most 8 signers). Certificates outside the runtime
+/// RSA policy are unusable there, not fatal; [`verify_with_trusted`] only
+/// accepts a chain without them.
 fn validate_cms_certificates(signed: &crabefi_pkcs7::cms::SignedData) -> Result<(), AuthError> {
     // Match the runtime's detached CMS and digest policy before asking for
     // consent; the boot-image verifier deliberately has a different policy.
@@ -548,7 +548,9 @@ fn validate_cms_certificates(signed: &crabefi_pkcs7::cms::SignedData) -> Result<
         if i >= 16 || certificate.tag != crabefi_pkcs7::der::tag::SEQUENCE {
             return Err(AuthError::InvalidHeader);
         }
-        validate_dbx_certificate(certificate.encoded)?;
+        if certificate.encoded.len() > 16 * 1024 {
+            return Err(AuthError::InputTooLarge);
+        }
     }
     if signed.signers().count() > 8 {
         return Err(AuthError::InvalidHeader);
@@ -576,8 +578,16 @@ fn verify_with_trusted<'a>(
             continue;
         }
         match verify_pkcs7_signature_chain(pkcs7_data, signed_data, cert_data, true) {
-            Ok(Some(chain)) => return Ok(chain.end_entity().map(sha256)),
-            Ok(None) => continue,
+            // Do not ask for consent to a chain the runtime cannot verify.
+            Ok(Some(chain))
+                if chain
+                    .certificates
+                    .iter()
+                    .all(|certificate| validate_dbx_certificate(certificate).is_ok()) =>
+            {
+                return Ok(chain.end_entity().map(sha256));
+            }
+            Ok(_) => continue,
             Err(e) => {
                 log::debug!("dbx verification error: {e:?}");
                 continue;
@@ -710,8 +720,7 @@ mod tests {
         assert_eq!((entries.sha256_count, entries.x509_count), (443, 0));
 
         let signed = crabefi_pkcs7::cms::SignedData::parse(pkcs7).expect("CMS parses");
-        validate_cms_certificates(&signed)
-            .expect("embedded certificates pass the runtime RSA policy");
+        validate_cms_certificates(&signed).expect("CMS passes the runtime envelope limits");
         let certs: Vec<&[u8]> = signed
             .certificates()
             .map(|certificate| certificate.encoded)
@@ -821,6 +830,30 @@ mod tests {
             let signed = crabefi_pkcs7::cms::SignedData::parse(&changed).unwrap();
             assert!(validate_cms_certificates(&signed).is_err());
         }
+    }
+
+    #[test]
+    fn preview_skips_certificates_the_runtime_cannot_use() {
+        // ECDSA then db-signer SignerInfos, from testdata/gen_ecdsa.sh.
+        let cms = include_bytes!("testdata/cms-ecdsa-rsa.der");
+        let content = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../crabefi-pkcs7/testdata/data.bin"
+        ));
+        let signed = crabefi_pkcs7::cms::SignedData::parse(cms).unwrap();
+        assert_eq!(validate_cms_certificates(&signed), Ok(()));
+        let ecdsa = include_bytes!("testdata/ecdsa-p384.der");
+        let db_ca = include_bytes!("testdata/authenticode-db-ca.der");
+        assert_eq!(
+            verify_with_trusted(cms, content, [ecdsa.as_slice(), db_ca.as_slice()]),
+            Ok(Some(sha256(include_bytes!(
+                "testdata/authenticode-db-signer.der"
+            ))))
+        );
+        assert_eq!(
+            verify_with_trusted(cms, content, [ecdsa.as_slice()]),
+            Ok(None)
+        );
     }
 
     #[test]

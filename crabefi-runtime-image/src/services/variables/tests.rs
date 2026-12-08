@@ -619,10 +619,15 @@ fn private_variables_bind_the_signer_name_and_the_top_level_issuer() {
             include_bytes!("../../../tests/fixtures/chain-update.bin"),
             efi::Status::SUCCESS,
         ),
+        // An ECDSA certificate with the issuer's subject comes first.
+        (
+            include_bytes!("../../../tests/fixtures/chain-update-ecdsa.bin"),
+            efi::Status::SUCCESS,
+        ),
     ] {
         assert_eq!(write(data), expected);
     }
-    assert_eq!(value(&fixture.store, &name), Some(b"B".to_vec()));
+    assert_eq!(value(&fixture.store, &name), Some(b"C".to_vec()));
     assert_eq!(
         binding(&fixture.store, true, &name).as_deref(),
         Some(include_bytes!("../../../tests/fixtures/chain-binding.bin").as_slice())

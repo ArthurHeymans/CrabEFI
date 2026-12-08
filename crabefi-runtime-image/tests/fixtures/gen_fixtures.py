@@ -6,8 +6,11 @@ gen_fixtures.py helpers): the "pk" certificate is enrolled as PK, KEK, db and
 dbx and signs every update; "rogue" signs the unauthorized one. Private
 authenticated variables are signed by "db-direct", "rogue" and the "db-ca"
 chain; *-binding.bin hold the signer digests EDK2's certdb records for them.
-Output is deterministic. db and dbx envelopes carry a ContentInfo-wrapped
-SignedData, the others a bare SignedData (as sign-efi-sig-list writes it).
+The *-ecdsa* fixtures add the OpenSSL-generated ECDSA P-384 and db-ca cross
+certificates of crabefi-core/src/efi/auth/testdata (gen_ecdsa.sh) ahead of
+the usable ones. Output is deterministic. db and dbx envelopes carry a
+ContentInfo-wrapped SignedData, the others a bare SignedData (as
+sign-efi-sig-list writes it).
 
 Usage: python3 -I gen_fixtures.py   (needs python3-cryptography)
 """
@@ -17,12 +20,14 @@ import struct
 import sys
 from pathlib import Path
 
+from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.serialization import pkcs7
 from cryptography.x509.oid import NameOID
 
 HERE = Path(__file__).resolve().parent
 SUITE = HERE.parents[2] / "test-apps" / "secure-boot-auth-test"
+CORE_TESTDATA = HERE.parents[2] / "crabefi-core" / "src" / "efi" / "auth" / "testdata"
 sys.path.insert(0, str(SUITE))
 sys.dont_write_bytecode = True
 
@@ -55,16 +60,20 @@ def encode(tag, body):
     return bytes([tag]) + length + body
 
 
-def with_certificates(signed, extra):
-    """Bare SignedData `signed` with `extra` added to its certificates."""
+def with_certificates(signed, extra, first=()):
+    """Bare SignedData `signed` with `first` and `extra` around its certificates."""
     fields = suite.children(suite.content(signed))
     assert fields[3][0] == 0xA0
-    certificates = suite.content(fields[3]) + b"".join(suite.der(cert) for cert in extra)
+    certificates = (
+        b"".join(suite.der(cert) for cert in first)
+        + suite.content(fields[3])
+        + b"".join(suite.der(cert) for cert in extra)
+    )
     fields[3] = encode(0xA0, certificates)
     return encode(0x30, b"".join(fields))
 
 
-def signed_data(signer, message, wrapped, extra=()):
+def signed_data(signer, message, wrapped, extra=(), first=()):
     contentinfo = (
         pkcs7.PKCS7SignatureBuilder()
         .set_data(message)
@@ -79,18 +88,18 @@ def signed_data(signer, message, wrapped, extra=()):
         )
     )
     if wrapped:
-        assert not extra
+        assert not extra and not first
         return contentinfo
     # PKCS7SignatureBuilder.add_certificate() does not reach the output.
-    return with_certificates(suite.signed_data(contentinfo), extra)
+    return with_certificates(suite.signed_data(contentinfo), extra, first)
 
 
-def envelope(variable, attributes, payload, signer, year, extra=()):
+def envelope(variable, attributes, payload, signer, year, extra=(), first=()):
     """EFI_VARIABLE_AUTHENTICATION_2 || payload."""
     name, guid = VARIABLES[variable]
     time = timestamp(year)
     message = name.encode("utf-16-le") + guid + struct.pack("<I", attributes) + time + payload
-    signature = signed_data(signer, message, variable in ("db", "dbx"), extra)
+    signature = signed_data(signer, message, variable in ("db", "dbx"), extra, first)
     header = struct.pack("<IHH", 24 + len(signature), 0x0200, 0x0EF1) + suite.CERT_TYPE_PKCS7
     return time + header + signature + payload
 
@@ -116,6 +125,12 @@ def main():
         files[f"{variable}-delete.bin"] = envelope(variable, AUTH, b"", signer, 2027)
     files["unauthorized-update.bin"] = envelope("kek", AUTH, certificate_list, rogue, 2028)
 
+    ecdsa, cross = (
+        x509.load_der_x509_certificate((CORE_TESTDATA / f"{name}.der").read_bytes())
+        for name in ("ecdsa-p384", "db-ca-cross")
+    )
+    files["kek-ecdsa-pk.esl"] = suite.esl_x509(ecdsa) + certificate_list
+
     direct = (certs["db-direct"], suite.key("db-direct"))
     leaf = (certs["db-signer"], suite.key("db-signer"))
     sibling = (certs["db-signer2"], suite.key("db-signer2"))
@@ -131,6 +146,9 @@ def main():
         "chain-update": ("chain", AUTH, b"B", leaf, 2026, ca),
         "chain-update-sibling": ("chain", AUTH, b"X", sibling, 2027, ca),
         "chain-update-leaf": ("chain", AUTH, b"X", leaf, 2027),
+        "chain-update-ecdsa": ("chain", AUTH, b"C", leaf, 2028, ca, [ecdsa]),
+        # PK-authorized through db-ca-cross, which pk issued.
+        "kek-update-ecdsa-chain": ("kek", AUTH, certificate_list, leaf, 2025, [cross], [ecdsa]),
         "volatile-create": ("volatile", suite.BS | suite.RT | suite.AT, b"V", direct, 2025),
     }.items():
         files[f"{name}.bin"] = envelope(*args)

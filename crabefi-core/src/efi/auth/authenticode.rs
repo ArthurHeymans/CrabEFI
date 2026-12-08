@@ -393,12 +393,17 @@ pub fn verify_pe_image_secure_boot(pe_data: &[u8]) -> Result<bool, AuthError> {
 /// UEFI 2.10 chapter 32 image verification, over every signature as in
 /// EDK2's DxeImageVerificationHandler:
 ///
-/// 1. Reject if the image hash is in dbx, or if any signature is revoked by
-///    dbx (see [`signature_forbidden`]), whatever the other signatures say.
+/// 1. Reject if dbx could not be loaded completely, if the image hash is in
+///    dbx, or if any signature is revoked by dbx (see
+///    [`signature_forbidden`]), whatever the other signatures say.
 /// 2. Otherwise accept if any signature verifies against a certificate in db,
 ///    or if the image hash is in db.
 #[cfg(feature = "secure-boot")]
 fn verify_pe_image(pe_data: &[u8], db: &KeyDatabase, dbx: &KeyDatabase) -> Result<bool, AuthError> {
+    if !dbx.is_complete() {
+        log::error!("Secure Boot: dbx is incomplete; refusing every image");
+        return Ok(false);
+    }
     let image_hash = compute_authenticode_hash(pe_data)?;
     log::debug!("PE Authenticode hash: {:02x?}", &image_hash[..8]);
     if dbx.contains_sha256_hash(&image_hash) {
@@ -673,6 +678,53 @@ mod tests {
             }
         }
 
+        /// The certificate with the NULL parameters of its outer
+        /// signatureAlgorithm dropped: other DER, same TBSCertificate and
+        /// signature, still verifies under its issuer.
+        fn re_encoded(certificate: &[u8]) -> Vec<u8> {
+            fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+                let mut out = alloc::vec![tag];
+                let len = value.len();
+                match len {
+                    0..0x80 => out.push(len as u8),
+                    0x80..0x100 => out.extend_from_slice(&[0x81, len as u8]),
+                    _ => out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]),
+                }
+                out.extend_from_slice(value);
+                out
+            }
+            let parsed = crabefi_pkcs7::x509::Certificate::parse(certificate).unwrap();
+            let algorithm = parsed.signature_algorithm.value;
+            let oid = algorithm.strip_suffix(&[0x05, 0x00]).unwrap();
+            let mut bits = alloc::vec![0];
+            bits.extend_from_slice(parsed.signature);
+            let mut body = parsed.tbs.to_vec();
+            body.extend(tlv(0x30, oid));
+            body.extend(tlv(0x03, &bits));
+            tlv(0x30, &body)
+        }
+
+        #[test]
+        fn a_re_encoded_dbx_certificate_still_revokes() {
+            for certificate in [DB_SIGNER, DB_CA] {
+                let other = re_encoded(certificate);
+                assert_ne!(other, certificate);
+                assert_eq!(
+                    crabefi_pkcs7::x509::Certificate::parse(&other).unwrap().tbs,
+                    crabefi_pkcs7::x509::Certificate::parse(certificate)
+                        .unwrap()
+                        .tbs
+                );
+                let dbx = database(&[(EFI_CERT_X509_GUID, &other)]);
+                for trusted in [DB_CA, DB_SIGNER] {
+                    let db = database(&[(EFI_CERT_X509_GUID, trusted)]);
+                    for image in [DUAL, REVERSED] {
+                        assert_eq!(verify_pe_image(image, &db, &dbx), Ok(false));
+                    }
+                }
+            }
+        }
+
         #[test]
         fn a_revoked_signature_rejects_the_image_whatever_the_others_say() {
             let db = database(&[(EFI_CERT_X509_GUID, DB_CA)]);
@@ -698,6 +750,37 @@ mod tests {
             let dbx = database(&[(EFI_CERT_X509_GUID, ROGUE)]);
             assert_eq!(verify_pe_image(DUAL, &hash_db, &dbx), Ok(false));
             assert_eq!(verify_pe_image(DUAL, &db, &hash_db), Ok(false));
+        }
+
+        #[test]
+        fn an_incomplete_dbx_rejects_every_image() {
+            let db = database(&[(EFI_CERT_X509_GUID, DB_CA)]);
+            // One SHA-256 entry more than the 64 KiB cache holds, none of
+            // them for this image.
+            let count = 64 * 1024 / 32 + 1;
+            let mut oversized = Vec::new();
+            oversized.extend_from_slice(&EFI_CERT_SHA256_GUID);
+            oversized.extend_from_slice(&(28 + count as u32 * 48).to_le_bytes());
+            oversized.extend_from_slice(&0u32.to_le_bytes());
+            oversized.extend_from_slice(&48u32.to_le_bytes());
+            for index in 0..count as u32 {
+                oversized.extend_from_slice(&[0; 16]);
+                oversized.extend_from_slice(&[0xee; 28]);
+                oversized.extend_from_slice(&index.to_le_bytes());
+            }
+            let mut truncated = empty();
+            assert_eq!(
+                truncated.load_from_signature_lists(&oversized),
+                Err(AuthError::BufferTooSmall)
+            );
+            assert!(!truncated.is_empty());
+            let mut malformed = empty();
+            assert!(malformed.load_from_signature_lists(&[1, 2, 3]).is_err());
+            for mut dbx in [truncated, malformed] {
+                assert_eq!(verify_pe_image(DUAL, &db, &dbx), Ok(false));
+                dbx.clear();
+                assert_eq!(verify_pe_image(DUAL, &db, &dbx), Ok(true));
+            }
         }
 
         fn read_u32(image: &[u8], offset: usize) -> u32 {
