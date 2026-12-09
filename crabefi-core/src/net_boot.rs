@@ -227,7 +227,18 @@ pub fn try_net_boot_all() -> bool {
         return false;
     }
 
-    for nic_index in 0..count {
+    let candidates = if count > 1 {
+        let linked = net_boot::probe_linked_nics(4000);
+        if linked.is_empty() {
+            log::info!("net-boot: no NIC reported link up");
+            return false;
+        }
+        linked
+    } else {
+        alloc::vec![0]
+    };
+
+    for nic_index in candidates {
         match fetch_boot_image(nic_index) {
             Ok(img) => {
                 log::info!(

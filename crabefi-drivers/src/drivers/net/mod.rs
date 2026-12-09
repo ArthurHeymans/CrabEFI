@@ -118,6 +118,8 @@ pub enum NetError {
     InvalidParameter,
     /// Interface has not been started/initialized yet.
     NotStarted,
+    /// Interface is currently claimed by another consumer.
+    Busy,
     /// No packet is currently available or TX ring is full.
     NotReady,
     /// Caller-supplied receive buffer is smaller than the pending frame.
@@ -213,6 +215,61 @@ pub trait NetDevice {
 static NET_CONTROLLERS: ControllerRegistry<Box<dyn NetDevice + Send>> =
     ControllerRegistry::new("Net");
 
+/// Bitmask of currently claimed controller indices (up to 64 NICs),
+/// arbitrating exclusive ownership between consumers (e.g. UEFI SNP and
+/// native network boot).
+static CLAIMED_DEVICES: spin::Mutex<u64> = spin::Mutex::new(0);
+
+/// RAII exclusive claim on a registered network controller.
+pub struct DeviceClaim {
+    index: usize,
+}
+
+impl DeviceClaim {
+    /// Controller index owned by this claim.
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+}
+
+impl Drop for DeviceClaim {
+    fn drop(&mut self) {
+        release_claim(self.index);
+    }
+}
+
+/// Claim exclusive ownership of controller `index` until the returned
+/// [`DeviceClaim`] is dropped.
+pub fn try_claim(index: usize) -> Result<DeviceClaim, NetError> {
+    if try_claim_raw(index) {
+        Ok(DeviceClaim { index })
+    } else {
+        Err(NetError::Busy)
+    }
+}
+
+/// Low-level claim for FFI-driven lifecycles (such as UEFI SNP) that cannot
+/// hold a Rust RAII guard across separate `Initialize` / `Shutdown` calls.
+pub fn try_claim_raw(index: usize) -> bool {
+    if index >= 64 || index >= device_count() {
+        return false;
+    }
+    let bit = 1u64 << index;
+    let mut claimed = CLAIMED_DEVICES.lock();
+    if (*claimed & bit) != 0 {
+        return false;
+    }
+    *claimed |= bit;
+    true
+}
+
+/// Release a claim acquired via [`try_claim_raw`].
+pub fn release_claim(index: usize) {
+    if index < 64 {
+        *CLAIMED_DEVICES.lock() &= !(1u64 << index);
+    }
+}
+
 /// Register a newly probed network controller.
 pub fn register_device(dev: Box<dyn NetDevice + Send>) -> Result<(), NetError> {
     NET_CONTROLLERS
@@ -247,6 +304,7 @@ pub fn shutdown() {
     NET_CONTROLLERS.for_each_mut(|controller| {
         let _ = controller.stop();
     });
+    *CLAIMED_DEVICES.lock() = 0;
     NET_CONTROLLERS.shutdown_log();
 }
 

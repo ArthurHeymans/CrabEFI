@@ -368,6 +368,64 @@ impl<'a> LeasedSession<'a> {
     }
 }
 
+/// Start all unclaimed NICs in parallel, poll link status together for up to
+/// `timeout_ms` until at least one reports link up, stop them cleanly, and
+/// return the linked NICs first followed by any remaining started NICs.
+///
+/// If no NIC reports link within `timeout_ms`, returns an empty list so
+/// unplugged multi-port boards don't burn `timeout_ms` serially per port.
+/// Including slower-linking started NICs after the initially linked ones
+/// ensures a management port that links first cannot starve a slower PXE port.
+pub fn probe_linked_nics(timeout_ms: u64) -> Vec<usize> {
+    let count = net::device_count();
+    let mut claims = Vec::new();
+    for idx in 0..count {
+        let Ok(claim) = net::try_claim(idx) else {
+            continue;
+        };
+        let started = net::with_device(idx, |dev| dev.start().is_ok()).unwrap_or(false);
+        if started {
+            claims.push(claim);
+        }
+    }
+    if claims.is_empty() {
+        return Vec::new();
+    }
+
+    let deadline = time::Timeout::from_ms(timeout_ms);
+    let mut linked = Vec::new();
+    loop {
+        linked.clear();
+        for claim in &claims {
+            let up = net::with_device(claim.index(), |dev| dev.is_link_up()).unwrap_or(false);
+            if up {
+                linked.push(claim.index());
+            }
+        }
+        if !linked.is_empty() || deadline.is_expired() {
+            break;
+        }
+        time::delay_ms(20);
+    }
+
+    for claim in &claims {
+        let _ = net::with_device(claim.index(), |dev| dev.stop());
+    }
+
+    if linked.is_empty() {
+        return linked;
+    }
+
+    // Append any remaining started NICs as fallback in case a slower port
+    // finished link negotiation after the first port came up.
+    for claim in &claims {
+        if !linked.contains(&claim.index()) {
+            linked.push(claim.index());
+        }
+    }
+    linked
+}
+
 /// Download the DHCP-advertised bootfile on registered NIC `nic_index` into `sink`.
 ///
 /// Leaves the NIC cleanly stopped (`dev.stop()`) before returning and refuses
@@ -377,6 +435,10 @@ pub fn fetch_boot_file_on_nic(
     arch: ClientArch,
     sink: &mut impl DownloadSink,
 ) -> Result<FetchedFile, NetBootError> {
+    if nic_index >= net::device_count() {
+        return Err(NetBootError::NoSuchDevice);
+    }
+    let _claim = net::try_claim(nic_index)?;
     let result = net::with_device(nic_index, |dev| {
         let session = NetSession::start(dev)?;
         let mut leased = session.acquire_lease(arch)?;

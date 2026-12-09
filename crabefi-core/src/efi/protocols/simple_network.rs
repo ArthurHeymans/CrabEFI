@@ -126,6 +126,7 @@ fn net_error_to_status(err: NetError) -> Status {
         NetError::Unsupported => Status::UNSUPPORTED,
         NetError::InvalidParameter => Status::INVALID_PARAMETER,
         NetError::NotStarted => Status::NOT_STARTED,
+        NetError::Busy => Status::ACCESS_DENIED,
         NetError::NotReady => Status::NOT_READY,
         NetError::BufferTooSmall { .. } => Status::BUFFER_TOO_SMALL,
         NetError::DeviceError | NetError::Dma(_) => Status::DEVICE_ERROR,
@@ -254,6 +255,10 @@ unsafe extern "efiapi" fn snp_initialize(
             _ => return Status::DEVICE_ERROR,
         }
 
+        if !net::try_claim_raw(state.controller_index) {
+            return Status::ACCESS_DENIED;
+        }
+
         let filters = ReceiveFilters::from_bits_truncate(state.mode.receive_filter_setting);
         let result = net::with_device(state.controller_index, |dev| {
             dev.start()?;
@@ -271,8 +276,14 @@ unsafe extern "efiapi" fn snp_initialize(
                 state.mode.state = snp::INITIALIZED;
                 Status::SUCCESS
             }
-            Some(Err(e)) => net_error_to_status(e),
-            None => Status::DEVICE_ERROR,
+            Some(Err(e)) => {
+                net::release_claim(state.controller_index);
+                net_error_to_status(e)
+            }
+            None => {
+                net::release_claim(state.controller_index);
+                Status::DEVICE_ERROR
+            }
         }
     }) {
         Ok(status) => status,
@@ -310,11 +321,13 @@ unsafe extern "efiapi" fn snp_reset(
             }
             Some(Err(e)) => {
                 let _ = net::with_device(state.controller_index, |dev| dev.stop());
+                net::release_claim(state.controller_index);
                 state.mode.media_present = Boolean::FALSE;
                 state.mode.state = snp::STARTED;
                 net_error_to_status(e)
             }
             None => {
+                net::release_claim(state.controller_index);
                 state.mode.media_present = Boolean::FALSE;
                 state.mode.state = snp::STARTED;
                 Status::DEVICE_ERROR
@@ -340,6 +353,7 @@ unsafe extern "efiapi" fn snp_shutdown(this: *mut snp::Protocol) -> Status {
         state.mode.media_present = Boolean::FALSE;
         match stop_res {
             Some(Ok(())) => {
+                net::release_claim(state.controller_index);
                 state.mode.state = snp::STARTED;
                 Status::SUCCESS
             }

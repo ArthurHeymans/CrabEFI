@@ -1,15 +1,14 @@
 //! `smoltcp::phy::Device` adapter over CrabEFI's polled [`NetDevice`].
 
-use alloc::vec::Vec;
+use alloc::boxed::Box;
 use core::mem::MaybeUninit;
 
+use crabefi_drivers::drivers::net::{ETHERNET_MAX_FRAME_LEN, NetDevice, NetError};
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 
-use crabefi_drivers::drivers::net::{ETHERNET_MAX_FRAME_LEN, NetDevice, NetError};
-
-/// Standard untagged Ethernet MTU (14-byte header + 1500-byte IP payload).
-const ETHERNET_MTU: usize = 1514;
+/// Standard untagged Ethernet frame MTU (14-byte header + 1500-byte IP payload).
+const ETHERNET_FRAME_MTU: usize = 1514;
 /// Hardware RX scratch size (matches 2 KiB DMA receive buffers so oversize
 /// frames are drained and discarded rather than wedging the RX ring).
 const RX_SCRATCH_LEN: usize = 2048;
@@ -18,9 +17,14 @@ const RX_SCRATCH_LEN: usize = 2048;
 const MAX_RX_PER_POLL: usize = 64;
 
 /// Polled `smoltcp` physical device backed by a CrabEFI [`NetDevice`].
+///
+/// Owns reusable RX/TX scratch buffers allocated once per session so packet
+/// polling never allocates per frame on small firmware heaps.
 pub struct NetDevicePhy<'a> {
     dev: &'a mut dyn NetDevice,
     rx_budget: usize,
+    rx_buf: Box<[u8; RX_SCRATCH_LEN]>,
+    tx_buf: Box<[u8; ETHERNET_MAX_FRAME_LEN]>,
 }
 
 impl<'a> NetDevicePhy<'a> {
@@ -28,6 +32,8 @@ impl<'a> NetDevicePhy<'a> {
         Self {
             dev,
             rx_budget: MAX_RX_PER_POLL,
+            rx_buf: Box::new([0u8; RX_SCRATCH_LEN]),
+            tx_buf: Box::new([0u8; ETHERNET_MAX_FRAME_LEN]),
         }
     }
 
@@ -42,21 +48,22 @@ impl<'a> NetDevicePhy<'a> {
     }
 }
 
-pub struct NetRxToken {
-    buf: Vec<u8>,
+pub struct NetRxToken<'a> {
+    buf: &'a [u8],
 }
 
-impl phy::RxToken for NetRxToken {
+impl phy::RxToken for NetRxToken<'_> {
     fn consume<R, F>(self, f: F) -> R
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.buf)
+        f(self.buf)
     }
 }
 
 pub struct NetTxToken<'a, 'b> {
     dev: &'a mut &'b mut dyn NetDevice,
+    tx_buf: &'a mut [u8; ETHERNET_MAX_FRAME_LEN],
 }
 
 impl phy::TxToken for NetTxToken<'_, '_> {
@@ -64,9 +71,10 @@ impl phy::TxToken for NetTxToken<'_, '_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut buf = alloc::vec![0u8; len];
-        let result = f(&mut buf);
-        if let Err(e) = self.dev.transmit(&buf) {
+        let buf = &mut self.tx_buf[..len];
+        buf.fill(0);
+        let result = f(buf);
+        if let Err(e) = self.dev.transmit(buf) {
             log::debug!("net-boot phy TX drop (len={}): {:?}", len, e);
         }
         result
@@ -75,7 +83,7 @@ impl phy::TxToken for NetTxToken<'_, '_> {
 
 impl<'a> Device for NetDevicePhy<'a> {
     type RxToken<'b>
-        = NetRxToken
+        = NetRxToken<'b>
     where
         Self: 'b;
     type TxToken<'b>
@@ -86,24 +94,25 @@ impl<'a> Device for NetDevicePhy<'a> {
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         while self.rx_budget > 0 {
             self.rx_budget -= 1;
-            // Zero-initialized buffer: safe regardless of `NetDevice::receive`
-            // implementation (no uninitialized-memory assumption).
-            let mut raw = [0u8; RX_SCRATCH_LEN];
-            // SAFETY: `[u8; N]` and `[MaybeUninit<u8>; N]` have identical layout.
+            // SAFETY: `[u8; N]` and `[MaybeUninit<u8>; N]` have identical layout,
+            // and `self.rx_buf` is initialized.
             let uninit_buf = unsafe {
                 core::slice::from_raw_parts_mut(
-                    raw.as_mut_ptr().cast::<MaybeUninit<u8>>(),
-                    raw.len(),
+                    self.rx_buf.as_mut_ptr().cast::<MaybeUninit<u8>>(),
+                    self.rx_buf.len(),
                 )
             };
             match self.dev.receive(uninit_buf) {
                 Ok(len) if len <= ETHERNET_MAX_FRAME_LEN => {
-                    let mut buf = Vec::new();
-                    if buf.try_reserve_exact(len).is_err() {
-                        return None;
-                    }
-                    buf.extend_from_slice(&raw[..len]);
-                    return Some((NetRxToken { buf }, NetTxToken { dev: &mut self.dev }));
+                    return Some((
+                        NetRxToken {
+                            buf: &self.rx_buf[..len],
+                        },
+                        NetTxToken {
+                            dev: &mut self.dev,
+                            tx_buf: &mut self.tx_buf,
+                        },
+                    ));
                 }
                 // Oversize frame drained and discarded; continue to next slot.
                 Ok(_) => continue,
@@ -114,13 +123,16 @@ impl<'a> Device for NetDevicePhy<'a> {
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        Some(NetTxToken { dev: &mut self.dev })
+        Some(NetTxToken {
+            dev: &mut self.dev,
+            tx_buf: &mut self.tx_buf,
+        })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = ETHERNET_MTU;
+        caps.max_transmission_unit = ETHERNET_FRAME_MTU;
         caps.max_burst_size = Some(4);
         caps
     }
