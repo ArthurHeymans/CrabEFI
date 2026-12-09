@@ -13,7 +13,8 @@
 
 pub mod regs;
 
-use core::mem::MaybeUninit;
+use alloc::boxed::Box;
+use core::mem::{self, MaybeUninit};
 use core::ptr;
 
 use bitflags::bitflags;
@@ -23,8 +24,8 @@ use crate::barrier;
 use crate::dma::{DmaBuffer, DmaCoherency, DmaDomain, DmaMask};
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::net::{
-    ETHERNET_HEADER_LEN, ETHERNET_MAX_FRAME_LEN, ETHERNET_MIN_FRAME_LEN, MacAddress, NetController,
-    NetDevice, NetError, ReceiveFilters,
+    ETHERNET_HEADER_LEN, ETHERNET_MAX_FRAME_LEN, ETHERNET_MIN_FRAME_LEN, MacAddress, NetDevice,
+    NetDeviceLocation, NetError, ReceiveFilters,
 };
 use crate::drivers::pci::{self, BarType, PciAddress, PciDevice};
 use crate::time;
@@ -173,10 +174,15 @@ struct ActiveRings {
     tx_head: usize,
     tx_tail: usize,
     tx_in_flight: usize,
-    tx_tags: [usize; NUM_TX_DESC],
 }
 
 impl ActiveRings {
+    fn reap_completed_tx(&mut self) {
+        while self.tx_in_flight > 0 && self.is_tx_desc_done(self.tx_head) {
+            self.tx_head = (self.tx_head + 1) % NUM_TX_DESC;
+            self.tx_in_flight -= 1;
+        }
+    }
     fn rx_desc_ptr<T>(&self, slot: usize) -> *mut T {
         debug_assert!(slot < NUM_RX_DESC);
         debug_assert_eq!(core::mem::size_of::<T>(), RX_DESC_SIZE);
@@ -266,6 +272,22 @@ impl ActiveRings {
     }
 }
 
+enum NicState {
+    Stopped,
+    Running(ActiveRings),
+    /// DMA rings retained because hardware quiescence could not be verified.
+    Quarantined(ActiveRings),
+}
+
+impl NicState {
+    fn running_rings_mut(&mut self) -> Option<&mut ActiveRings> {
+        match self {
+            Self::Running(rings) => Some(rings),
+            Self::Stopped | Self::Quarantined(_) => None,
+        }
+    }
+}
+
 /// Polled Intel 1G Ethernet controller instance.
 pub struct IntelNic {
     pci_address: PciAddress,
@@ -275,25 +297,21 @@ pub struct IntelNic {
     mac: MacAddress,
     filters: ReceiveFilters,
     /// Whether the MAC has already been reset at least once; preserved across
-    /// `stop()` -> `start()` (`SNP.Shutdown -> Initialize`) so iPXE retries
-    /// do not flap the PHY link.
+    /// `stop()` -> `start()` so retries do not flap the PHY link.
     mac_initialized: bool,
-    /// Whether hardware rings are currently armed for RX/TX.
-    running: bool,
-    /// Retained DMA rings. Kept alive if DMA quiesce ever fails so hardware
-    /// can never write into freed pages.
-    rings: Option<ActiveRings>,
+    state: NicState,
 }
 
 impl Drop for IntelNic {
     fn drop(&mut self) {
-        if self.running || self.rings.is_some() {
-            let quiet = self.stop_hardware();
-            self.running = false;
-            if !quiet {
-                // Keep DMA ring pages leaked rather than freeing them while
-                // hardware may still be performing DMA.
-                core::mem::forget(self.rings.take());
+        match mem::replace(&mut self.state, NicState::Stopped) {
+            NicState::Stopped => {}
+            NicState::Running(rings) | NicState::Quarantined(rings) => {
+                if !self.stop_hardware() {
+                    // Keep DMA ring pages leaked rather than freeing them while
+                    // hardware may still be performing DMA.
+                    mem::forget(rings);
+                }
             }
         }
     }
@@ -627,7 +645,7 @@ impl IntelNic {
     fn advance_rx_to_valid_frame(&mut self) -> bool {
         let rxq = self.rxq_base();
         let modern = self.info.quirks.contains(IntelQuirks::MODERN_QUEUES);
-        let Some(rings) = self.rings.as_mut() else {
+        let Some(rings) = self.state.running_rings_mut() else {
             return false;
         };
 
@@ -722,8 +740,7 @@ impl IntelNic {
             mac: MacAddress::ZERO,
             filters: ReceiveFilters::UNICAST | ReceiveFilters::BROADCAST,
             mac_initialized: false,
-            running: false,
-            rings: None,
+            state: NicState::Stopped,
         };
 
         // Ensure inherited RX/TX engines and interrupts are stopped.
@@ -761,47 +778,67 @@ impl IntelNic {
     }
 
     fn start_queues(&mut self, force_mac_reset: bool) -> Result<(), NetError> {
-        if self.running {
+        if matches!(self.state, NicState::Running(_)) {
             return Ok(());
         }
 
         let modern = self.info.quirks.contains(IntelQuirks::MODERN_QUEUES);
 
-        // Allocate DMA rings once (or reuse retained rings if a prior stop
-        // could not verify quiescence — re-verify quiescence before touching
-        // any retained descriptors).
-        if self.rings.is_some() && !self.stop_hardware() {
-            return Err(NetError::DeviceError);
-        }
-        if self.rings.is_none() {
-            let rx_ring =
-                DmaBuffer::allocate_in_domain(RX_RING_BYTES, DmaMask::bits64(), self.dma_domain)?;
-            let rx_bufs =
-                DmaBuffer::allocate_in_domain(RX_BUFS_BYTES, DmaMask::bits64(), self.dma_domain)?;
-            let tx_ring =
-                DmaBuffer::allocate_in_domain(TX_RING_BYTES, DmaMask::bits64(), self.dma_domain)?;
-            let tx_bufs =
-                DmaBuffer::allocate_in_domain(TX_BUFS_BYTES, DmaMask::bits64(), self.dma_domain)?;
-
-            // Intel descriptor rings require 128-byte aligned DMA base addresses
-            // on I210/igb (bits 6:0 ignored) and 16-byte on legacy parts.
-            if (rx_ring.dma_address() & 0x7f) != 0 || (tx_ring.dma_address() & 0x7f) != 0 {
-                return Err(NetError::DeviceError);
+        // Allocate DMA rings (or reuse quarantined rings after re-verifying
+        // hardware quiescence).
+        let mut rings = match mem::replace(&mut self.state, NicState::Stopped) {
+            NicState::Running(r) => {
+                self.state = NicState::Running(r);
+                return Ok(());
             }
+            NicState::Quarantined(r) => {
+                if !self.stop_hardware() {
+                    self.state = NicState::Quarantined(r);
+                    return Err(NetError::DeviceError);
+                }
+                r
+            }
+            NicState::Stopped => {
+                let rx_ring = DmaBuffer::allocate_in_domain(
+                    RX_RING_BYTES,
+                    DmaMask::bits64(),
+                    self.dma_domain,
+                )?;
+                let rx_bufs = DmaBuffer::allocate_in_domain(
+                    RX_BUFS_BYTES,
+                    DmaMask::bits64(),
+                    self.dma_domain,
+                )?;
+                let tx_ring = DmaBuffer::allocate_in_domain(
+                    TX_RING_BYTES,
+                    DmaMask::bits64(),
+                    self.dma_domain,
+                )?;
+                let tx_bufs = DmaBuffer::allocate_in_domain(
+                    TX_BUFS_BYTES,
+                    DmaMask::bits64(),
+                    self.dma_domain,
+                )?;
 
-            self.rings = Some(ActiveRings {
-                rx_ring,
-                rx_bufs,
-                tx_ring,
-                tx_bufs,
-                rx_next: 0,
-                rx_dropping_fragment: false,
-                tx_head: 0,
-                tx_tail: 0,
-                tx_in_flight: 0,
-                tx_tags: [0; NUM_TX_DESC],
-            });
-        }
+                // Intel descriptor rings require 128-byte aligned DMA base addresses
+                // on I210/igb (bits 6:0 ignored) and 16-byte on legacy parts.
+                if (rx_ring.dma_address() & 0x7f) != 0 || (tx_ring.dma_address() & 0x7f) != 0 {
+                    return Err(NetError::DeviceError);
+                }
+
+                ActiveRings {
+                    rx_ring,
+                    rx_bufs,
+                    tx_ring,
+                    tx_bufs,
+                    rx_next: 0,
+                    rx_dropping_fragment: false,
+                    tx_head: 0,
+                    tx_tail: 0,
+                    tx_in_flight: 0,
+                }
+            }
+        };
 
         if force_mac_reset || !self.mac_initialized {
             self.reset_mac()?;
@@ -835,34 +872,30 @@ impl IntelNic {
         }
 
         // Initialize descriptor rings before touching hardware queue registers.
-        let (rx_ring_dma, tx_ring_dma) = {
-            let rings = self.rings.as_mut().ok_or(NetError::DeviceError)?;
-            rings.rx_next = 0;
-            rings.rx_dropping_fragment = false;
-            rings.tx_head = 0;
-            rings.tx_tail = 0;
-            rings.tx_in_flight = 0;
-            rings.tx_tags = [0; NUM_TX_DESC];
+        rings.rx_next = 0;
+        rings.rx_dropping_fragment = false;
+        rings.tx_head = 0;
+        rings.tx_tail = 0;
+        rings.tx_in_flight = 0;
 
-            for i in 0..NUM_RX_DESC {
-                rings.write_rx_desc_arm(i, modern);
-            }
-            let tx_bufs_dma = rings.tx_bufs.dma_address();
-            for i in 0..NUM_TX_DESC {
-                let desc = LegacyTxDesc {
-                    buffer_addr: tx_bufs_dma + (i * PACKET_BUF_SIZE) as u64,
-                    length: 0,
-                    cso: 0,
-                    cmd: 0,
-                    status: TXD_STAT_DD,
-                    css: 0,
-                    special: 0,
-                };
-                // SAFETY: `tx_ring` owns `NUM_TX_DESC` 16-byte aligned slots.
-                unsafe { ptr::write_volatile(rings.tx_desc_ptr(i), desc) };
-            }
-            (rings.rx_ring.dma_address(), rings.tx_ring.dma_address())
-        };
+        for i in 0..NUM_RX_DESC {
+            rings.write_rx_desc_arm(i, modern);
+        }
+        let tx_bufs_dma = rings.tx_bufs.dma_address();
+        for i in 0..NUM_TX_DESC {
+            let desc = LegacyTxDesc {
+                buffer_addr: tx_bufs_dma + (i * PACKET_BUF_SIZE) as u64,
+                length: 0,
+                cso: 0,
+                cmd: 0,
+                status: TXD_STAT_DD,
+                css: 0,
+                special: 0,
+            };
+            // SAFETY: `tx_ring` owns `NUM_TX_DESC` 16-byte aligned slots.
+            unsafe { ptr::write_volatile(rings.tx_desc_ptr(i), desc) };
+        }
+        let (rx_ring_dma, tx_ring_dma) = (rings.rx_ring.dma_address(), rings.tx_ring.dma_address());
         barrier::mmio_write();
 
         // Program and enable queues with rollback on any error so DMA can never
@@ -923,13 +956,13 @@ impl IntelNic {
         })();
 
         if let Err(err) = setup_result {
-            if self.stop_hardware() {
-                self.rings = None;
+            if !self.stop_hardware() {
+                self.state = NicState::Quarantined(rings);
             }
             return Err(err);
         }
 
-        self.running = true;
+        self.state = NicState::Running(rings);
 
         // Kick PHY autonegotiation non-blockingly if link is currently down.
         self.ensure_phy_autoneg_started();
@@ -949,8 +982,8 @@ impl NetDevice for IntelNic {
         self.mac
     }
 
-    fn pci_address(&self) -> PciAddress {
-        self.pci_address
+    fn location(&self) -> NetDeviceLocation {
+        NetDeviceLocation::Pci(self.pci_address)
     }
 
     fn model_name(&self) -> &'static str {
@@ -967,14 +1000,17 @@ impl NetDevice for IntelNic {
     }
 
     fn stop(&mut self) -> Result<(), NetError> {
-        let quiet = self.stop_hardware();
-        self.running = false;
-        if quiet {
-            self.rings = None;
-            Ok(())
-        } else {
-            // Keep `self.rings` alive so hardware can never DMA into freed pages.
-            Err(NetError::DeviceError)
+        match mem::replace(&mut self.state, NicState::Stopped) {
+            NicState::Stopped => Ok(()),
+            NicState::Running(rings) | NicState::Quarantined(rings) => {
+                if self.stop_hardware() {
+                    Ok(())
+                } else {
+                    // Keep rings alive so hardware can never DMA into freed pages.
+                    self.state = NicState::Quarantined(rings);
+                    Err(NetError::DeviceError)
+                }
+            }
         }
     }
 
@@ -985,22 +1021,20 @@ impl NetDevice for IntelNic {
 
     fn set_receive_filters(&mut self, filters: ReceiveFilters) -> Result<(), NetError> {
         self.filters = filters;
-        if self.running {
+        if matches!(self.state, NicState::Running(_)) {
             self.program_filters(true);
             barrier::mmio_write();
         }
         Ok(())
     }
 
-    fn transmit(&mut self, frame: &[u8], tag: usize) -> Result<(), NetError> {
-        if !self.running {
-            return Err(NetError::NotStarted);
-        }
-        let txq = self.txq_base();
-        let rings = self.rings.as_mut().ok_or(NetError::NotStarted)?;
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
         if !(ETHERNET_HEADER_LEN..=ETHERNET_MAX_FRAME_LEN).contains(&frame.len()) {
             return Err(NetError::InvalidParameter);
         }
+        let txq = self.txq_base();
+        let rings = self.state.running_rings_mut().ok_or(NetError::NotStarted)?;
+        rings.reap_completed_tx();
 
         // Reserve one ring slot so `TDT` never wraps onto `TDH` (which hardware
         // interprets as an empty ring).
@@ -1035,7 +1069,6 @@ impl NetDevice for IntelNic {
         // SAFETY: `slot` is exclusively owned by CPU until `TDT` advances below.
         unsafe { ptr::write_volatile(rings.tx_desc_ptr(slot), desc) };
 
-        rings.tx_tags[slot] = tag;
         rings.tx_tail = (slot + 1) % NUM_TX_DESC;
         rings.tx_in_flight += 1;
 
@@ -1044,37 +1077,8 @@ impl NetDevice for IntelNic {
         Ok(())
     }
 
-    fn reap_tx(&mut self) -> Option<usize> {
-        if !self.running {
-            return None;
-        }
-        let rings = self.rings.as_mut()?;
-        if rings.tx_in_flight == 0 {
-            return None;
-        }
-        let slot = rings.tx_head;
-        if !rings.is_tx_desc_done(slot) {
-            return None;
-        }
-        let tag = rings.tx_tags[slot];
-        rings.tx_tags[slot] = 0;
-        rings.tx_head = (slot + 1) % NUM_TX_DESC;
-        rings.tx_in_flight -= 1;
-        Some(tag)
-    }
-
-    fn has_completed_tx(&self) -> bool {
-        if !self.running {
-            return false;
-        }
-        let Some(rings) = self.rings.as_ref() else {
-            return false;
-        };
-        rings.tx_in_flight > 0 && rings.is_tx_desc_done(rings.tx_head)
-    }
-
     fn receive(&mut self, buf: &mut [MaybeUninit<u8>]) -> Result<usize, NetError> {
-        if !self.running {
+        if !matches!(self.state, NicState::Running(_)) {
             return Err(NetError::NotStarted);
         }
         if !self.advance_rx_to_valid_frame() {
@@ -1083,7 +1087,7 @@ impl NetDevice for IntelNic {
 
         let rxq = self.rxq_base();
         let modern = self.info.quirks.contains(IntelQuirks::MODERN_QUEUES);
-        let rings = self.rings.as_mut().ok_or(NetError::NotStarted)?;
+        let rings = self.state.running_rings_mut().ok_or(NetError::NotStarted)?;
         let slot = rings.rx_next;
         let (_, _, frame_len) = rings.poll_rx_desc(slot, modern).ok_or(NetError::NotReady)?;
 
@@ -1111,15 +1115,7 @@ impl NetDevice for IntelNic {
     }
 
     fn has_rx_packet(&mut self) -> bool {
-        self.running && self.advance_rx_to_valid_frame()
-    }
-
-    fn shutdown(&mut self) {
-        let quiet = self.stop_hardware();
-        self.running = false;
-        if quiet {
-            self.rings = None;
-        }
+        matches!(self.state, NicState::Running(_)) && self.advance_rx_to_valid_frame()
     }
 }
 
@@ -1130,9 +1126,9 @@ pub fn probe_pci(device: &PciDevice) -> bool {
 
 /// PCI driver entry point: initialize a matched Intel Ethernet controller
 /// in its lazy stopped state.
-pub(crate) async fn init_controller(device: &PciDevice) -> Result<NetController, ()> {
+pub(crate) async fn init_controller(device: &PciDevice) -> Result<Box<dyn NetDevice + Send>, ()> {
     IntelNic::probe_and_create(device)
-        .map(NetController::Intel)
+        .map(|nic| Box::new(nic) as Box<dyn NetDevice + Send>)
         .map_err(|e| {
             log::warn!("IntelNet {}: init failed: {:?}", device.address, e);
         })

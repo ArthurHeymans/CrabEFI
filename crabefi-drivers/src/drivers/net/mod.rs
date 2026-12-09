@@ -17,6 +17,7 @@
 pub mod i40e;
 pub mod intel;
 
+use alloc::boxed::Box;
 use core::fmt;
 use core::mem::MaybeUninit;
 
@@ -135,13 +136,41 @@ impl From<DmaError> for NetError {
     }
 }
 
+/// Bus or platform location of a network controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetDeviceLocation {
+    /// PCI / PCIe bus-device-function address.
+    Pci(PciAddress),
+    /// Non-PCI platform or bus-local device identifier.
+    Platform(u32),
+}
+
+impl NetDeviceLocation {
+    /// Return the PCI address if this controller is PCI-attached.
+    pub const fn pci_address(self) -> Option<PciAddress> {
+        match self {
+            Self::Pci(addr) => Some(addr),
+            Self::Platform(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for NetDeviceLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pci(addr) => write!(f, "PCI {addr}"),
+            Self::Platform(id) => write!(f, "Platform({id})"),
+        }
+    }
+}
+
 /// Polled Ethernet NIC interface.
 pub trait NetDevice {
     /// Permanent station MAC address read from the NIC.
     fn mac_address(&self) -> MacAddress;
 
-    /// PCI bus/device/function address of this NIC.
-    fn pci_address(&self) -> PciAddress;
+    /// Bus or platform location of this NIC.
+    fn location(&self) -> NetDeviceLocation;
 
     /// Human-readable driver/hardware model name.
     fn model_name(&self) -> &'static str;
@@ -154,7 +183,7 @@ pub trait NetDevice {
     fn start(&mut self) -> Result<(), NetError>;
 
     /// Disable TX/RX queues and quiesce DMA (may be restarted without a MAC
-    /// reset so link state is preserved across `Shutdown -> Initialize`).
+    /// reset so link state is preserved across stop -> start).
     fn stop(&mut self) -> Result<(), NetError>;
 
     /// Full hardware reset: stop queues, reset MAC, and restart queues.
@@ -164,15 +193,9 @@ pub trait NetDevice {
     fn set_receive_filters(&mut self, filters: ReceiveFilters) -> Result<(), NetError>;
 
     /// Enqueue a complete Ethernet frame (including 14-byte Ethernet header)
-    /// for transmission, associating opaque `tag` (e.g. caller buffer pointer)
-    /// to be returned by [`NetDevice::reap_tx`] once hardware completes DMA.
-    fn transmit(&mut self, frame: &[u8], tag: usize) -> Result<(), NetError>;
-
-    /// Reap one hardware-completed TX descriptor and return its caller `tag`.
-    fn reap_tx(&mut self) -> Option<usize>;
-
-    /// Whether at least one TX descriptor has completed hardware writeback.
-    fn has_completed_tx(&self) -> bool;
+    /// for transmission, copying it into driver-owned DMA buffers and reaping
+    /// any completed TX descriptors internally.
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError>;
 
     /// Receive the next complete Ethernet frame into potentially uninitialized
     /// caller memory `buf`.
@@ -185,129 +208,28 @@ pub trait NetDevice {
     /// Check whether a deliverable RX frame is currently ready (discarding any
     /// leading malformed/fragment descriptors).
     fn has_rx_packet(&mut self) -> bool;
-
-    /// Unconditionally stop RX/TX DMA for OS handoff (`ExitBootServices`).
-    fn shutdown(&mut self);
 }
 
-/// Concrete network controller variants held in the global registry.
-#[allow(clippy::large_enum_variant)]
-pub enum NetController {
-    /// Intel 1G PCIe Ethernet controller (`e1000`/`e1000e`/`igb`).
-    Intel(intel::IntelNic),
-    /// Intel 700-series 10/25/40GbE PCIe Ethernet controller (`i40e`).
-    I40e(i40e::I40eNic),
-}
-
-impl NetDevice for NetController {
-    fn mac_address(&self) -> MacAddress {
-        match self {
-            Self::Intel(nic) => nic.mac_address(),
-            Self::I40e(nic) => nic.mac_address(),
-        }
-    }
-
-    fn pci_address(&self) -> PciAddress {
-        match self {
-            Self::Intel(nic) => nic.pci_address(),
-            Self::I40e(nic) => nic.pci_address(),
-        }
-    }
-
-    fn model_name(&self) -> &'static str {
-        match self {
-            Self::Intel(nic) => nic.model_name(),
-            Self::I40e(nic) => nic.model_name(),
-        }
-    }
-
-    fn is_link_up(&self) -> bool {
-        match self {
-            Self::Intel(nic) => nic.is_link_up(),
-            Self::I40e(nic) => nic.is_link_up(),
-        }
-    }
-
-    fn start(&mut self) -> Result<(), NetError> {
-        match self {
-            Self::Intel(nic) => nic.start(),
-            Self::I40e(nic) => nic.start(),
-        }
-    }
-
-    fn stop(&mut self) -> Result<(), NetError> {
-        match self {
-            Self::Intel(nic) => nic.stop(),
-            Self::I40e(nic) => nic.stop(),
-        }
-    }
-
-    fn reset(&mut self) -> Result<(), NetError> {
-        match self {
-            Self::Intel(nic) => nic.reset(),
-            Self::I40e(nic) => nic.reset(),
-        }
-    }
-
-    fn set_receive_filters(&mut self, filters: ReceiveFilters) -> Result<(), NetError> {
-        match self {
-            Self::Intel(nic) => nic.set_receive_filters(filters),
-            Self::I40e(nic) => nic.set_receive_filters(filters),
-        }
-    }
-
-    fn transmit(&mut self, frame: &[u8], tag: usize) -> Result<(), NetError> {
-        match self {
-            Self::Intel(nic) => nic.transmit(frame, tag),
-            Self::I40e(nic) => nic.transmit(frame, tag),
-        }
-    }
-
-    fn reap_tx(&mut self) -> Option<usize> {
-        match self {
-            Self::Intel(nic) => nic.reap_tx(),
-            Self::I40e(nic) => nic.reap_tx(),
-        }
-    }
-
-    fn has_completed_tx(&self) -> bool {
-        match self {
-            Self::Intel(nic) => nic.has_completed_tx(),
-            Self::I40e(nic) => nic.has_completed_tx(),
-        }
-    }
-
-    fn receive(&mut self, buf: &mut [MaybeUninit<u8>]) -> Result<usize, NetError> {
-        match self {
-            Self::Intel(nic) => nic.receive(buf),
-            Self::I40e(nic) => nic.receive(buf),
-        }
-    }
-
-    fn has_rx_packet(&mut self) -> bool {
-        match self {
-            Self::Intel(nic) => nic.has_rx_packet(),
-            Self::I40e(nic) => nic.has_rx_packet(),
-        }
-    }
-
-    fn shutdown(&mut self) {
-        match self {
-            Self::Intel(nic) => nic.shutdown(),
-            Self::I40e(nic) => nic.shutdown(),
-        }
-    }
-}
-
-static NET_CONTROLLERS: ControllerRegistry<NetController> = ControllerRegistry::new("Net");
+static NET_CONTROLLERS: ControllerRegistry<Box<dyn NetDevice + Send>> =
+    ControllerRegistry::new("Net");
 
 /// Register a newly probed network controller.
-pub(crate) fn register_controller(_addr: PciAddress, controller: NetController) -> Result<(), ()> {
+pub fn register_device(dev: Box<dyn NetDevice + Send>) -> Result<(), NetError> {
     NET_CONTROLLERS
-        .register(controller, |mut c| c.shutdown())
+        .register(dev, |mut d| {
+            let _ = d.stop();
+        })
         .map_err(|e| {
             log::error!("Net: failed to register controller: {e}");
+            NetError::OutOfResources
         })
+}
+
+pub(crate) fn register_controller(
+    _addr: PciAddress,
+    dev: Box<dyn NetDevice + Send>,
+) -> Result<(), ()> {
+    register_device(dev).map_err(|_| ())
 }
 
 /// Number of registered network controllers.
@@ -317,12 +239,14 @@ pub fn device_count() -> usize {
 
 /// Mutably access a registered network controller by index.
 pub fn with_device<R>(index: usize, f: impl FnOnce(&mut dyn NetDevice) -> R) -> Option<R> {
-    NET_CONTROLLERS.with_mut(index, |controller| f(controller))
+    NET_CONTROLLERS.with_mut(index, |controller| f(controller.as_mut()))
 }
 
 /// Quiesce all registered network controllers for OS handoff.
 pub fn shutdown() {
-    NET_CONTROLLERS.for_each_mut(|controller| controller.shutdown());
+    NET_CONTROLLERS.for_each_mut(|controller| {
+        let _ = controller.stop();
+    });
     NET_CONTROLLERS.shutdown_log();
 }
 

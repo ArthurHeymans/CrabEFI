@@ -40,10 +40,6 @@ impl<'a> NetDevicePhy<'a> {
     pub(crate) fn device_mut(&mut self) -> &mut dyn NetDevice {
         self.dev
     }
-
-    fn drain_tx_completions(&mut self) {
-        while self.dev.reap_tx().is_some() {}
-    }
 }
 
 pub struct NetRxToken {
@@ -70,8 +66,7 @@ impl phy::TxToken for NetTxToken<'_, '_> {
     {
         let mut buf = alloc::vec![0u8; len];
         let result = f(&mut buf);
-        while self.dev.reap_tx().is_some() {}
-        if let Err(e) = self.dev.transmit(&buf, 0) {
+        if let Err(e) = self.dev.transmit(&buf) {
             log::debug!("net-boot phy TX drop (len={}): {:?}", len, e);
         }
         result
@@ -89,7 +84,6 @@ impl<'a> Device for NetDevicePhy<'a> {
         Self: 'b;
 
     fn receive(&mut self, _timestamp: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        self.drain_tx_completions();
         while self.rx_budget > 0 {
             self.rx_budget -= 1;
             // Zero-initialized buffer: safe regardless of `NetDevice::receive`
@@ -120,7 +114,6 @@ impl<'a> Device for NetDevicePhy<'a> {
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        self.drain_tx_completions();
         Some(NetTxToken { dev: &mut self.dev })
     }
 

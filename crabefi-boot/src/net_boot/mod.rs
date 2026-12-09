@@ -187,9 +187,9 @@ impl<'a> NetSession<'a> {
     /// for physical link up, and initialize a `smoltcp` Ethernet interface.
     pub fn start(dev: &'a mut dyn NetDevice) -> Result<Self, NetBootError> {
         log::info!(
-            "net-boot: starting {} (PCI {}, MAC {})",
+            "net-boot: starting {} ({}, MAC {})",
             dev.model_name(),
-            dev.pci_address(),
+            dev.location(),
             dev.mac_address()
         );
 

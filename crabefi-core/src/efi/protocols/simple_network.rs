@@ -33,6 +33,9 @@ pub const SIMPLE_NETWORK_PROTOCOL_GUID: Guid = snp::PROTOCOL_GUID;
 /// RFC 3232 interface type for Ethernet.
 const IF_TYPE_ETHERNET: u8 = 0x01;
 
+/// Maximum number of completed TX buffer pointers queued for `SNP.GetStatus`.
+const MAX_RECYCLED_TX: usize = 64;
+
 /// Heap-allocated per-NIC state backing one published SNP instance.
 ///
 /// `mode` lives inside this stable allocation so `Protocol::mode` remains valid
@@ -42,6 +45,9 @@ struct SnpState {
     handle: r_efi::efi::Handle,
     mode: snp::Mode,
     stats: snp::Statistics,
+    /// Caller buffer pointers copied into driver-owned DMA buffers and ready
+    /// to be returned via `SNP.GetStatus(tx_buf)`.
+    recycled_tx: heapless::Deque<usize, MAX_RECYCLED_TX>,
 }
 
 static INSTANCES: Registry<snp::Protocol, *mut SnpState> = Registry::new();
@@ -260,6 +266,7 @@ unsafe extern "efiapi" fn snp_initialize(
 
         match result {
             Some(Ok(link_up)) => {
+                state.recycled_tx.clear();
                 state.mode.media_present = Boolean::from(link_up);
                 state.mode.state = snp::INITIALIZED;
                 Status::SUCCESS
@@ -295,6 +302,7 @@ unsafe extern "efiapi" fn snp_reset(
             Ok::<bool, NetError>(dev.is_link_up())
         });
 
+        state.recycled_tx.clear();
         match result {
             Some(Ok(link_up)) => {
                 state.mode.media_present = Boolean::from(link_up);
@@ -328,6 +336,7 @@ unsafe extern "efiapi" fn snp_shutdown(this: *mut snp::Protocol) -> Status {
         }
 
         let stop_res = net::with_device(state.controller_index, |dev| dev.stop());
+        state.recycled_tx.clear();
         state.mode.media_present = Boolean::FALSE;
         match stop_res {
             Some(Ok(())) => {
@@ -530,19 +539,17 @@ unsafe extern "efiapi" fn snp_get_status(
             _ => return Status::DEVICE_ERROR,
         }
 
-        let (link_up, rx_ready, reaped_tx, more_tx_done) =
-            net::with_device(state.controller_index, |dev| {
-                let link_up = dev.is_link_up();
-                let rx_ready = dev.has_rx_packet();
-                let reaped_tx = if !tx_buf.is_null() {
-                    dev.reap_tx()
-                } else {
-                    None
-                };
-                let more_tx_done = dev.has_completed_tx();
-                (link_up, rx_ready, reaped_tx, more_tx_done)
-            })
-            .unwrap_or((false, false, None, false));
+        let (link_up, rx_ready) = net::with_device(state.controller_index, |dev| {
+            (dev.is_link_up(), dev.has_rx_packet())
+        })
+        .unwrap_or((false, false));
+
+        let reaped_tx = if !tx_buf.is_null() {
+            state.recycled_tx.pop_front()
+        } else {
+            None
+        };
+        let more_tx_done = !state.recycled_tx.is_empty();
 
         state.mode.media_present = Boolean::from(link_up);
         if reaped_tx.is_some() {
@@ -632,10 +639,13 @@ unsafe extern "efiapi" fn snp_transmit(
             return status;
         }
 
-        match net::with_device(state.controller_index, |dev| {
-            dev.transmit(frame, buffer as usize)
-        }) {
+        if state.recycled_tx.is_full() {
+            return Status::NOT_READY;
+        }
+
+        match net::with_device(state.controller_index, |dev| dev.transmit(frame)) {
             Some(Ok(())) => {
+                let _ = state.recycled_tx.push_back(buffer as usize);
                 state.stats.tx_total_frames += 1;
                 state.stats.tx_total_bytes += buffer_size as u64;
                 Status::SUCCESS
@@ -738,6 +748,7 @@ fn create_protocol(
             handle,
             mode: initial_mode(mac),
             stats: zero_stats(),
+            recycled_tx: heapless::Deque::new(),
         },
     );
     if state_ptr.is_null() {
@@ -825,8 +836,8 @@ pub fn init() {
     );
 
     for index in 0..count {
-        let Some((pci_addr, mac, model)) = net::with_device(index, |dev| {
-            (dev.pci_address(), dev.mac_address(), dev.model_name())
+        let Some((location, mac, model)) = net::with_device(index, |dev| {
+            (dev.location(), dev.mac_address(), dev.model_name())
         }) else {
             continue;
         };
@@ -853,11 +864,10 @@ pub fn init() {
             continue;
         }
 
-        let dp = device_path::create_mac_device_path(
-            pci_addr.device(),
-            pci_addr.function(),
-            *mac.as_bytes(),
-        );
+        let (pci_dev, pci_func) = location
+            .pci_address()
+            .map_or((0, 0), |addr| (addr.device(), addr.function()));
+        let dp = device_path::create_mac_device_path(pci_dev, pci_func, *mac.as_bytes());
         if !dp.is_null() {
             let _ = boot_services::install_protocol(
                 handle,
@@ -867,10 +877,10 @@ pub fn init() {
         }
 
         log::info!(
-            "SNP: installed on handle {:?} for {} (PCI {}, MAC {})",
+            "SNP: installed on handle {:?} for {} ({}, MAC {})",
             handle,
             model,
-            pci_addr,
+            location,
             mac
         );
     }

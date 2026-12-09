@@ -28,8 +28,8 @@ use crate::drivers::net::i40e::aq::AdminQueue;
 use crate::drivers::net::i40e::hmc::{LanHmc, RxQueueContext, TxQueueContext};
 use crate::drivers::net::i40e::regs::Mmio;
 use crate::drivers::net::{
-    ETHERNET_HEADER_LEN, ETHERNET_MAX_FRAME_LEN, ETHERNET_MIN_FRAME_LEN, MacAddress, NetController,
-    NetDevice, NetError, ReceiveFilters,
+    ETHERNET_HEADER_LEN, ETHERNET_MAX_FRAME_LEN, ETHERNET_MIN_FRAME_LEN, MacAddress, NetDevice,
+    NetDeviceLocation, NetError, ReceiveFilters,
 };
 use crate::drivers::pci::{self, BarType, PciAddress, PciDevice};
 use crate::time;
@@ -186,7 +186,6 @@ struct ActiveState {
     vsi_seid: u16,
     tx_ring: DmaBuffer,
     tx_bufs: DmaBuffer,
-    tx_tags: [usize; NUM_TX_DESC],
     tx_head: usize,
     tx_tail: usize,
     tx_in_flight: usize,
@@ -217,7 +216,7 @@ pub fn probe_pci(dev: &PciDevice) -> bool {
 }
 
 /// Initialize an Intel 700-series NIC in a stopped/lazy state.
-pub(crate) async fn init_controller(dev: &PciDevice) -> Result<NetController, ()> {
+pub(crate) async fn init_controller(dev: &PciDevice) -> Result<Box<dyn NetDevice + Send>, ()> {
     let entry = lookup_device(dev.device_id).ok_or(())?;
     let bar0 = dev.bars[0];
     if !matches!(bar0.bar_type, BarType::Memory32 | BarType::Memory64) || bar0.address == 0 {
@@ -307,7 +306,7 @@ pub(crate) async fn init_controller(dev: &PciDevice) -> Result<NetController, ()
         nic.mac,
     );
 
-    Ok(NetController::I40e(nic))
+    Ok(Box::new(nic))
 }
 
 fn decode_prtgl_mac(sal: u32, sah: u32) -> MacAddress {
@@ -621,8 +620,8 @@ impl NetDevice for I40eNic {
         self.mac
     }
 
-    fn pci_address(&self) -> PciAddress {
-        self.pci_addr
+    fn location(&self) -> NetDeviceLocation {
+        NetDeviceLocation::Pci(self.pci_addr)
     }
 
     fn model_name(&self) -> &'static str {
@@ -809,7 +808,6 @@ impl NetDevice for I40eNic {
                     vsi_seid,
                     tx_ring: tx_ring.unwrap(),
                     tx_bufs: tx_bufs.unwrap(),
-                    tx_tags: [0; NUM_TX_DESC],
                     tx_head: 0,
                     tx_tail: 0,
                     tx_in_flight: 0,
@@ -898,13 +896,26 @@ impl NetDevice for I40eNic {
         Ok(())
     }
 
-    fn transmit(&mut self, frame: &[u8], tag: usize) -> Result<(), NetError> {
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
         if frame.len() < ETHERNET_HEADER_LEN || frame.len() > ETHERNET_MAX_FRAME_LEN {
             return Err(NetError::InvalidParameter);
         }
         let Some(st) = self.active.as_mut() else {
             return Err(NetError::NotStarted);
         };
+
+        // Reap any completed TX descriptors before checking ring capacity.
+        let ring_ptr = st.tx_ring.cpu_address() as *const TxDesc;
+        while st.tx_in_flight > 0 {
+            // SAFETY: `tx_head < NUM_TX_DESC` and `tx_ring` is 16-byte aligned.
+            let desc = unsafe { ptr::read_volatile(ring_ptr.add(st.tx_head)) };
+            if (desc.cmd_type_offset_bsz & TXD_DTYPE_MASK) != TXD_DTYPE_DESC_DONE {
+                break;
+            }
+            barrier::dma_read();
+            st.tx_head = (st.tx_head + 1) % NUM_TX_DESC;
+            st.tx_in_flight -= 1;
+        }
 
         // Reserve one slot so tx_tail never wraps onto hardware tx_head.
         if st.tx_in_flight >= NUM_TX_DESC - 1 {
@@ -936,42 +947,10 @@ impl NetDevice for I40eNic {
         unsafe { ptr::write_volatile(ring_ptr.add(idx), desc) };
         barrier::mmio_write();
 
-        st.tx_tags[idx] = tag;
         st.tx_tail = (idx + 1) % NUM_TX_DESC;
         st.tx_in_flight += 1;
         self.mmio.write32(regs::qtx_tail(0), st.tx_tail as u32);
         Ok(())
-    }
-
-    fn reap_tx(&mut self) -> Option<usize> {
-        let st = self.active.as_mut()?;
-        if st.tx_in_flight == 0 {
-            return None;
-        }
-        let ring_ptr = st.tx_ring.cpu_address() as *const TxDesc;
-        // SAFETY: `tx_head < NUM_TX_DESC` and `tx_ring` is 16-byte aligned.
-        let desc = unsafe { ptr::read_volatile(ring_ptr.add(st.tx_head)) };
-        if (desc.cmd_type_offset_bsz & TXD_DTYPE_MASK) != TXD_DTYPE_DESC_DONE {
-            return None;
-        }
-        barrier::dma_read();
-        let tag = st.tx_tags[st.tx_head];
-        st.tx_head = (st.tx_head + 1) % NUM_TX_DESC;
-        st.tx_in_flight -= 1;
-        Some(tag)
-    }
-
-    fn has_completed_tx(&self) -> bool {
-        let Some(st) = self.active.as_ref() else {
-            return false;
-        };
-        if st.tx_in_flight == 0 {
-            return false;
-        }
-        let ring_ptr = st.tx_ring.cpu_address() as *const TxDesc;
-        // SAFETY: `tx_head < NUM_TX_DESC` and `tx_ring` is 16-byte aligned.
-        let desc = unsafe { ptr::read_volatile(ring_ptr.add(st.tx_head)) };
-        (desc.cmd_type_offset_bsz & TXD_DTYPE_MASK) == TXD_DTYPE_DESC_DONE
     }
 
     fn receive(&mut self, buf: &mut [MaybeUninit<u8>]) -> Result<usize, NetError> {
@@ -1006,10 +985,6 @@ impl NetDevice for I40eNic {
             return false;
         };
         Self::peek_deliverable_rx(mmio, st).is_some()
-    }
-
-    fn shutdown(&mut self) {
-        let _ = self.stop();
     }
 }
 
