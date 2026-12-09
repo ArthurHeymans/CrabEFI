@@ -553,9 +553,9 @@ fn prepare_native_memory_inner(config: &mut PlatformConfig<'_>) {
     }
     #[cfg(feature = "platform-entry")]
     efi::allocator::reserve_native_boot_image();
-    if !config.heap_pre_initialized {
+    if config.heap_init == platform::HeapInit::Managed {
         heap::init().unwrap_or_else(|e| panic!("Failed to initialize heap allocator: {e}"));
-        config.heap_pre_initialized = true;
+        config.heap_init = platform::HeapInit::PreInitialized;
     }
     assert!(
         heap::is_initialized(),

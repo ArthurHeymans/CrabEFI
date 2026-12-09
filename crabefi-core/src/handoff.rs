@@ -40,7 +40,7 @@ pub struct Handoff {
     /// Platform info from ACPI tables (GIC from MADT, UART from SPCR, ECAM from MCFG).
     ///
     /// Populated by platforms that perform ACPI discovery before calling
-    /// [`crate::init_platform()`] (using `heap_pre_initialized`).  Library
+    /// [`crate::init_platform()`] (using `heap_init`).  Library
     /// consumers that provide MMIO regions via `PlatformConfig.memory_map`
     /// and ECAM via `PlatformConfig.ecam_regions` leave this empty.
     ///
