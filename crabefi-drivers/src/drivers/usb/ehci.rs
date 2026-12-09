@@ -133,6 +133,8 @@ impl Qtd {
     pub const TOKEN_STATUS_BUFFER_ERR: u32 = qtd_token::STATUS_BUFFER_ERR;
     pub const TOKEN_STATUS_BABBLE: u32 = qtd_token::STATUS_BABBLE;
     pub const TOKEN_STATUS_XACT_ERR: u32 = qtd_token::STATUS_XACT_ERR;
+    pub const TOKEN_STATUS_MISSED_UFRAME: u32 = qtd_token::STATUS_MISSED_UFRAME;
+    pub const TOKEN_STATUS_PERR: u32 = qtd_token::STATUS_PERR;
 
     // PID codes
     pub const TOKEN_PID_OUT: u32 = qtd_token::PID_OUT;
@@ -314,13 +316,50 @@ impl Qh {
         // High-bandwidth multiplier = 1
         self.ep_caps = 1 << Self::CAP_MULT_SHIFT;
 
-        // For low/full-speed devices behind a high-speed hub, set up split transactions
+        // For low/full-speed devices behind a high-speed hub, set hub address
+        // and port number for split transactions. Per EHCI 1.0 §3.6.2, S-Mask
+        // must be zero for Queue Heads in the Asynchronous Schedule (C-Mask is
+        // periodic-only).
         if hub_addr != 0 && speed != UsbSpeed::High {
             self.ep_caps |= (hub_addr as u32) << Self::CAP_HUBADDR_SHIFT;
             self.ep_caps |= (hub_port as u32) << Self::CAP_PORTNUM_SHIFT;
-            // Set split transaction masks
-            self.ep_caps |= 0x01 << Self::CAP_SMASK_SHIFT; // Start split in microframe 0
-            self.ep_caps |= 0x1C << Self::CAP_CMASK_SHIFT; // Complete splits in microframes 2,3,4
+        }
+    }
+
+    /// Configure QH for an Interrupt IN endpoint in the Periodic Schedule.
+    ///
+    /// Per EHCI 1.0 §3.6.2:
+    /// - NAK Count Reload (`RL`) must be 0 in the Periodic Schedule.
+    /// - `S-Mask` selects the start microframe (microframe 0).
+    /// - Low/full-speed devices behind a high-speed hub also set `Hub Addr`,
+    ///   `Port Number`, and `C-Mask` (complete splits in microframes 2, 3, 4).
+    pub fn configure_periodic_interrupt(
+        &mut self,
+        device_addr: u8,
+        endpoint: u8,
+        max_packet: u16,
+        speed: UsbSpeed,
+        hub_addr: u8,
+        hub_port: u8,
+    ) {
+        let eps = match speed {
+            UsbSpeed::Low => Self::EP_EPS_LOW,
+            UsbSpeed::Full => Self::EP_EPS_FULL,
+            _ => Self::EP_EPS_HIGH,
+        };
+
+        self.ep_chars = (device_addr as u32 & Self::EP_DEVADDR_MASK)
+            | ((endpoint as u32) << Self::EP_ENDPT_SHIFT)
+            | eps
+            | Self::EP_DTC // Data toggle from qTD
+            | ((max_packet as u32) << Self::EP_MAXPKT_SHIFT);
+
+        self.ep_caps = (1 << Self::CAP_MULT_SHIFT) | (0x01 << Self::CAP_SMASK_SHIFT);
+
+        if hub_addr != 0 && speed != UsbSpeed::High {
+            self.ep_caps |= (hub_addr as u32) << Self::CAP_HUBADDR_SHIFT;
+            self.ep_caps |= (hub_port as u32) << Self::CAP_PORTNUM_SHIFT;
+            self.ep_caps |= 0x1C << Self::CAP_CMASK_SHIFT;
         }
     }
 }
@@ -417,12 +456,97 @@ pub(crate) fn debug_port_in_use(device: &PciDevice) -> bool {
     )
 }
 
+/// Persistent Periodic Schedule Interrupt IN endpoint state.
+///
+/// Backed by a single 4 KiB DMA page below 4 GiB laid out as:
+/// - `+0x000`: `Qh` (96 bytes, 32-byte aligned)
+/// - `+0x080`: `Qtd` slot 0 (64 bytes, 32-byte aligned)
+/// - `+0x0C0`: `Qtd` slot 1 (64 bytes, 32-byte aligned)
+/// - `+0x100`: data buffer (up to 3840 bytes, never crosses a 4 KiB page)
+///
+/// Uses EHCI's two-qTD dummy-tail pattern (§4.10.2): `qtd_addrs[active_idx]` is
+/// the armed qTD pointing to the inactive dummy `qtd_addrs[active_idx ^ 1]`.
+/// When the active qTD retires, the HC advances to the dummy and idles on its
+/// `ACTIVE == 0` token, so re-arming only writes the qTDs and never touches the
+/// live QH overlay.
+struct PeriodicInterrupt {
+    device: u8,
+    endpoint: u8,
+    qh_addr: u64,
+    qtd_addrs: [u64; 2],
+    active_idx: usize,
+    buf_addr: u64,
+    len: usize,
+    toggle: bool,
+    is_split: bool,
+    interval_frames: usize,
+}
+
+impl PeriodicInterrupt {
+    const QTD0_OFFSET: u64 = 0x80;
+    const QTD1_OFFSET: u64 = 0xC0;
+    const BUF_OFFSET: u64 = 0x100;
+    const MAX_BUF_LEN: usize = 4096 - Self::BUF_OFFSET as usize;
+
+    fn active_qtd(&self) -> u64 {
+        self.qtd_addrs[self.active_idx]
+    }
+
+    fn dummy_qtd(&self) -> u64 {
+        self.qtd_addrs[self.active_idx ^ 1]
+    }
+
+    /// Convert USB `bInterval` to a power-of-two frame stride in `1..=8` ms
+    /// (never slower than the endpoint's advertised interval per USB 2.0 §5.7.4).
+    fn frame_stride(speed: UsbSpeed, b_interval: u8) -> usize {
+        let frames = match speed {
+            UsbSpeed::High => {
+                // High-speed bInterval is 2^(bInterval - 1) microframes (1/8 ms each).
+                let exp = b_interval.saturating_sub(1).min(15);
+                (1usize << exp) / 8
+            }
+            _ => usize::from(b_interval),
+        };
+        match frames {
+            0..=1 => 1,
+            2..=3 => 2,
+            4..=7 => 4,
+            _ => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeriodicRebuild {
+    Ok,
+    StopTimeout,
+    StartTimeout,
+}
+
+/// Classify a halted periodic qTD token as Stall vs TransactionError.
+///
+/// Bit 0 (`STATUS_PERR`) is Ping State on high-speed endpoints and Split ERR
+/// on low/full-speed split endpoints (EHCI 1.0 §3.5.3).
+fn halted_periodic_error(token: u32, is_split: bool) -> UsbError {
+    let mut bus_errors = Qtd::TOKEN_STATUS_BUFFER_ERR
+        | Qtd::TOKEN_STATUS_BABBLE
+        | Qtd::TOKEN_STATUS_XACT_ERR
+        | Qtd::TOKEN_STATUS_MISSED_UFRAME;
+    if is_split {
+        bus_errors |= Qtd::TOKEN_STATUS_PERR;
+    }
+    if (token & bus_errors) == 0 {
+        UsbError::Stall
+    } else {
+        UsbError::TransactionError
+    }
+}
+
 /// EHCI Host Controller
 pub struct EhciController {
     /// PCI address
     pci_address: PciAddress,
     /// Pointer to capability registers (hardware MMIO region — must remain referenced)
-    #[allow(dead_code)] // MMIO mapping must stay referenced; reads go through op_regs.
     cap_regs: *const EhciCapRegs,
     /// Pointer to operational registers
     op_regs: *const EhciOpRegs,
@@ -452,6 +576,12 @@ pub struct EhciController {
     bulk_qtd: u64,
     /// Whether bulk QH is linked to async schedule
     bulk_qh_linked: bool,
+    /// Active periodic Interrupt IN endpoints
+    interrupt_polls: alloc::vec::Vec<PeriodicInterrupt>,
+    /// Retired periodic QH pages awaiting confirmed schedule stop or reset
+    retired_interrupt_pages: alloc::vec::Vec<u64>,
+    /// Pending periodic schedule rebuild/restart after a stop or start timeout
+    periodic_schedule_dirty: bool,
 }
 
 impl EhciController {
@@ -562,6 +692,9 @@ impl EhciController {
             bulk_qh,
             bulk_qtd,
             bulk_qh_linked: false,
+            interrupt_polls: alloc::vec::Vec::new(),
+            retired_interrupt_pages: alloc::vec::Vec::new(),
+            periodic_schedule_dirty: false,
         };
 
         // Take ownership from BIOS (PCI controllers only)
@@ -710,6 +843,19 @@ impl EhciController {
         // the USB 2.0 100 ms attach debounce before resetting, so a short
         // settle after CONFIGFLAG is sufficient here.
         self.op().configflag.write(CONFIGFLAG::CF::SET);
+
+        // Power on root ports when the controller has port power switches
+        // (HCSPARAMS.PPC = 1, e.g. Intel PCH EHCI). HCRESET clears PORTSC.PP,
+        // so without this even integrated Rate Matching Hubs stay powered off.
+        if unsafe { &*self.cap_regs }.hcsparams.is_set(HCSPARAMS::PPC) {
+            let w1c = PORTSC::CSC::SET + PORTSC::PEC::SET + PORTSC::OCC::SET;
+            for port in 0..self.num_ports {
+                let reg = &self.port(port).portsc;
+                if !reg.is_set(PORTSC::PP) {
+                    reg.set((PORTSC::PP::SET).modify(reg.get() & !w1c.value));
+                }
+            }
+        }
 
         exec::sleep_ms(20).await;
 
@@ -941,12 +1087,13 @@ impl EhciController {
         // Build ep_caps with high bandwidth multiplier
         let mut ep_caps = 1u32 << Qh::CAP_MULT_SHIFT;
 
-        // For low/full-speed devices behind a high-speed hub, set up split transactions
+        // For low/full-speed devices behind a high-speed hub, set hub address
+        // and port number for split transactions. Per EHCI 1.0 §3.6.2, S-Mask
+        // must be zero for Queue Heads in the Asynchronous Schedule (C-Mask is
+        // periodic-only).
         if device.hub_addr != 0 && device.speed != UsbSpeed::High {
             ep_caps |= (device.hub_addr as u32) << Qh::CAP_HUBADDR_SHIFT;
             ep_caps |= (device.hub_port as u32) << Qh::CAP_PORTNUM_SHIFT;
-            ep_caps |= 0x01 << Qh::CAP_SMASK_SHIFT; // Start split in microframe 0
-            ep_caps |= 0x1C << Qh::CAP_CMASK_SHIFT; // Complete splits in microframes 2,3,4
             log::trace!(
                 "EHCI: Split transaction for dev {} via hub {}:{}",
                 device.address,
@@ -1368,6 +1515,344 @@ impl EhciController {
         Ok((transferred, new_toggle))
     }
 
+    fn wait_periodic_schedule(&self, running: bool) -> bool {
+        wait_for(100, || self.op().usbsts.is_set(USBSTS::PSS) == running)
+    }
+
+    /// Stop the periodic schedule per EHCI 1.0 §4.6: wait until `PSS == PSE`
+    /// before clearing `PSE`, then wait until `PSS == 0`.
+    fn stop_periodic_schedule(&self) -> bool {
+        let pse = self.op().usbcmd.is_set(USBCMD::PSE);
+        if !self.wait_periodic_schedule(pse) {
+            log::warn!("EHCI: Periodic schedule status did not settle before stop");
+            return false;
+        }
+        if pse {
+            self.op().usbcmd.modify(USBCMD::PSE::CLEAR);
+            if !self.wait_periodic_schedule(false) {
+                log::warn!("EHCI: Periodic schedule did not stop");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Prepare the initial active qTD + dummy qTD pair and point the QH overlay
+    /// at the active qTD before linking the QH into the periodic schedule.
+    fn init_periodic_interrupt(poll: &PeriodicInterrupt) -> Result<(), UsbError> {
+        invalidate_cache_range(poll.buf_addr, poll.len);
+
+        // SAFETY: `poll.qtd_addrs` and `poll.qh_addr` lie in a controller-owned
+        // 4 KiB DMA page below 4 GiB.
+        let dummy = unsafe { &mut *(poll.dummy_qtd() as *mut Qtd) };
+        *dummy = Qtd::default();
+        dummy.next_qtd = Qtd::TERMINATE;
+        dummy.alt_next_qtd = Qtd::TERMINATE;
+        flush_cache_range(poll.dummy_qtd(), 64);
+
+        let active = unsafe { &mut *(poll.active_qtd() as *mut Qtd) };
+        *active = Qtd::default();
+        active.next_qtd = poll.dummy_qtd() as u32;
+        active.alt_next_qtd = Qtd::TERMINATE;
+        active.set_buffers(poll.buf_addr, poll.len)?;
+        active.token = Qtd::TOKEN_STATUS_ACTIVE
+            | Qtd::TOKEN_PID_IN
+            | if poll.toggle { Qtd::TOKEN_TOGGLE } else { 0 }
+            | (3 << Qtd::TOKEN_CERR_SHIFT)
+            | ((poll.len as u32) << Qtd::TOKEN_BYTES_SHIFT);
+        flush_cache_range(poll.active_qtd(), 64);
+
+        let qh = unsafe { &mut *(poll.qh_addr as *mut Qh) };
+        qh.current_qtd = 0;
+        qh.overlay.next_qtd = poll.active_qtd() as u32;
+        qh.overlay.alt_next_qtd = Qtd::TERMINATE;
+        qh.overlay.token = 0;
+        barrier::dma_write();
+        flush_cache_range(poll.qh_addr, 96);
+        Ok(())
+    }
+
+    /// Re-arm a retired periodic Interrupt IN endpoint without touching the
+    /// live QH overlay (EHCI 1.0 §4.10.2 dummy-tail protocol).
+    ///
+    /// After `active_qtd` retires, the HC advances to `dummy_qtd` and idles on
+    /// its `ACTIVE == 0` token. We turn the retired qTD into the new dummy,
+    /// populate the old dummy's fields, and write its `ACTIVE` token last.
+    fn rearm_periodic_interrupt(poll: &mut PeriodicInterrupt) -> Result<(), UsbError> {
+        let new_dummy_addr = poll.active_qtd();
+        let new_active_addr = poll.dummy_qtd();
+
+        invalidate_cache_range(poll.buf_addr, poll.len);
+
+        // SAFETY: controller-owned 4 KiB DMA page below 4 GiB.
+        let new_dummy = unsafe { &mut *(new_dummy_addr as *mut Qtd) };
+        *new_dummy = Qtd::default();
+        new_dummy.next_qtd = Qtd::TERMINATE;
+        new_dummy.alt_next_qtd = Qtd::TERMINATE;
+        flush_cache_range(new_dummy_addr, 64);
+
+        let new_active = unsafe { &mut *(new_active_addr as *mut Qtd) };
+        new_active.next_qtd = new_dummy_addr as u32;
+        new_active.alt_next_qtd = Qtd::TERMINATE;
+        new_active.set_buffers(poll.buf_addr, poll.len)?;
+        barrier::dma_write();
+        flush_cache_range(new_active_addr, 64);
+
+        let token = Qtd::TOKEN_STATUS_ACTIVE
+            | Qtd::TOKEN_PID_IN
+            | if poll.toggle { Qtd::TOKEN_TOGGLE } else { 0 }
+            | (3 << Qtd::TOKEN_CERR_SHIFT)
+            | ((poll.len as u32) << Qtd::TOKEN_BYTES_SHIFT);
+        // SAFETY: publishing `ACTIVE` last makes the prepared qTD live.
+        unsafe { core::ptr::addr_of_mut!(new_active.token).write_volatile(token) };
+        barrier::dma_write();
+        flush_cache_range(new_active_addr, 64);
+
+        poll.active_idx ^= 1;
+        Ok(())
+    }
+
+    /// Rebuild the periodic frame list from `self.interrupt_polls` while the
+    /// periodic schedule is confirmed stopped, free `self.retired_interrupt_pages`,
+    /// and restart the schedule if any polls remain.
+    ///
+    /// Distinguishes a stop timeout before linking from a start timeout after
+    /// linking so callers never free a page already referenced by the frame list,
+    /// and marks `periodic_schedule_dirty` so a subsequent poll recovers the
+    /// schedule once `PSS` settles.
+    fn rebuild_periodic_list(&mut self) -> PeriodicRebuild {
+        if !self.stop_periodic_schedule() {
+            self.periodic_schedule_dirty = true;
+            return PeriodicRebuild::StopTimeout;
+        }
+
+        // Chain active periodic QHs in a singly-linked list. Invalidate each
+        // QH first so non-coherent targets do not write back stale overlay
+        // lines when flushing `qh_link`.
+        for i in 0..self.interrupt_polls.len() {
+            let next_link = self
+                .interrupt_polls
+                .get(i + 1)
+                .map_or(Qh::TERMINATE, |next| (next.qh_addr as u32) | Qh::TYPE_QH);
+            let qh_addr = self.interrupt_polls[i].qh_addr;
+            invalidate_cache_range(qh_addr, 96);
+            barrier::dma_read();
+            // SAFETY: controller-owned QH page below 4 GiB; periodic schedule is stopped.
+            let qh = unsafe { &mut *(qh_addr as *mut Qh) };
+            qh.qh_link = next_link;
+            barrier::dma_write();
+            flush_cache_range(qh_addr, 96);
+        }
+
+        let head_link = self
+            .interrupt_polls
+            .first()
+            .map_or(Qh::TERMINATE, |head| (head.qh_addr as u32) | Qh::TYPE_QH);
+        let stride = self
+            .interrupt_polls
+            .iter()
+            .map(|poll| poll.interval_frames)
+            .min()
+            .unwrap_or(8);
+
+        // SAFETY: `self.periodic_list` is a 4 KiB page of 1024 frame links.
+        let frame_list = unsafe {
+            core::slice::from_raw_parts_mut(self.periodic_list as *mut u32, Self::FRAME_LIST_SIZE)
+        };
+        for (i, slot) in frame_list.iter_mut().enumerate() {
+            *slot = if i.is_multiple_of(stride) {
+                head_link
+            } else {
+                Qh::TERMINATE
+            };
+        }
+        barrier::dma_write();
+        flush_cache_range(self.periodic_list, Self::FRAME_LIST_SIZE * 4);
+        barrier::mmio_write();
+
+        // Schedule is confirmed stopped and the frame list no longer references
+        // any retired QH pages, so their DMA pages can be safely reclaimed.
+        for page in self.retired_interrupt_pages.drain(..) {
+            // SAFETY: each page was allocated via `dma::allocate_pages_below_4g(1)`.
+            unsafe { dma::free_pages_raw(page, 1) };
+        }
+
+        if !self.interrupt_polls.is_empty() {
+            self.op().usbcmd.modify(USBCMD::PSE::SET);
+            if !self.wait_periodic_schedule(true) {
+                log::warn!("EHCI: Periodic schedule did not start");
+                self.periodic_schedule_dirty = true;
+                return PeriodicRebuild::StartTimeout;
+            }
+        }
+
+        self.periodic_schedule_dirty = false;
+        PeriodicRebuild::Ok
+    }
+
+    fn remove_interrupt_polls_for_devices(&mut self, addresses: &[u8]) {
+        let mut removed = false;
+        let mut i = 0;
+        while i < self.interrupt_polls.len() {
+            if addresses.contains(&self.interrupt_polls[i].device) {
+                let page = self.interrupt_polls.swap_remove(i).qh_addr;
+                self.retired_interrupt_pages.push(page);
+                removed = true;
+            } else {
+                i += 1;
+            }
+        }
+        if removed {
+            let _ = self.rebuild_periodic_list();
+        }
+    }
+
+    /// Non-blocking persistent Interrupt IN transfer over the Periodic Schedule.
+    ///
+    /// Matches xHCI's contract: returns `Ok(0)` when no report has arrived yet,
+    /// `Ok(n)` when `n` bytes were received, or an error on stall/bus failure.
+    fn interrupt_transfer_internal(
+        &mut self,
+        device_addr: u8,
+        endpoint: u8,
+        data: &mut [u8],
+    ) -> Result<usize, UsbError> {
+        if endpoint == 0 || endpoint > 15 || data.len() > PeriodicInterrupt::MAX_BUF_LEN {
+            return Err(UsbError::InvalidParameter);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+
+        // Recover any pending schedule rebuild/restart from a prior stop/start
+        // timeout before treating an idle qTD as a normal pending report.
+        if self.periodic_schedule_dirty && self.rebuild_periodic_list() != PeriodicRebuild::Ok {
+            return Err(UsbError::Timeout);
+        }
+
+        if let Some(index) = self
+            .interrupt_polls
+            .iter()
+            .position(|poll| poll.device == device_addr && poll.endpoint == endpoint)
+        {
+            let poll = &self.interrupt_polls[index];
+            if poll.len != data.len() {
+                return Err(UsbError::InvalidParameter);
+            }
+
+            let active_addr = poll.active_qtd();
+            invalidate_cache_range(active_addr, 64);
+            barrier::dma_read();
+            // SAFETY: controller-owned qTD in the periodic poll page.
+            let token = unsafe { (*(active_addr as *const Qtd)).token };
+
+            if (token & Qtd::TOKEN_STATUS_ACTIVE) != 0 {
+                return Ok(0);
+            }
+
+            // Per EHCI 1.0 §4.15.1.1, a transaction error recovered by CERR
+            // retries leaves XactErr set without Halted. Only Halted indicates
+            // a terminal error on the endpoint.
+            if (token & Qtd::TOKEN_STATUS_HALTED) != 0 {
+                let removed = self.interrupt_polls.swap_remove(index);
+                self.retired_interrupt_pages.push(removed.qh_addr);
+                let _ = self.rebuild_periodic_list();
+                return Err(halted_periodic_error(token, removed.is_split));
+            }
+
+            let remaining = ((token >> Qtd::TOKEN_BYTES_SHIFT) & 0x7FFF) as usize;
+            let transferred = poll.len.saturating_sub(remaining).min(data.len());
+            if transferred > 0 {
+                invalidate_cache_range(poll.buf_addr, transferred);
+                barrier::dma_read();
+                // SAFETY: `poll.buf_addr` holds `transferred <= data.len()` bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        poll.buf_addr as *const u8,
+                        data.as_mut_ptr(),
+                        transferred,
+                    );
+                }
+            }
+
+            let poll = &mut self.interrupt_polls[index];
+            // EHCI writes back the next expected data toggle bit into the
+            // retired qTD token (§3.5.3 / §4.10.3).
+            poll.toggle = (token & Qtd::TOKEN_TOGGLE) != 0;
+            Self::rearm_periodic_interrupt(poll)?;
+            return Ok(transferred);
+        }
+
+        // First poll for this endpoint: allocate a periodic QH/qTD/buffer page
+        // and link it into the periodic frame list.
+        let dev = self
+            .get_device(device_addr)
+            .ok_or(UsbError::DeviceNotFound)?
+            .clone();
+        let ep_info = [dev.interrupt_in, dev.mouse_interrupt_in]
+            .into_iter()
+            .flatten()
+            .find(|ep| ep.number == endpoint);
+        let max_packet = ep_info
+            .map(|ep| ep.max_packet_size & 0x7ff)
+            .filter(|&size| size > 0)
+            .unwrap_or_else(|| data.len().min(64) as u16);
+        let interval_frames = ep_info.map_or(8, |ep| {
+            PeriodicInterrupt::frame_stride(dev.speed, ep.interval)
+        });
+        let is_split = dev.hub_addr != 0 && dev.speed != UsbSpeed::High;
+
+        let page = dma::allocate_pages_below_4g(1).ok_or(UsbError::AllocationFailed)?;
+        page.fill(0);
+        let qh_addr = page.as_ptr() as u64;
+        let poll = PeriodicInterrupt {
+            device: device_addr,
+            endpoint,
+            qh_addr,
+            qtd_addrs: [
+                qh_addr + PeriodicInterrupt::QTD0_OFFSET,
+                qh_addr + PeriodicInterrupt::QTD1_OFFSET,
+            ],
+            active_idx: 0,
+            buf_addr: qh_addr + PeriodicInterrupt::BUF_OFFSET,
+            len: data.len(),
+            toggle: false,
+            is_split,
+            interval_frames,
+        };
+
+        // SAFETY: freshly allocated 4 KiB page below 4 GiB.
+        let qh = unsafe { &mut *(poll.qh_addr as *mut Qh) };
+        *qh = Qh::new();
+        qh.configure_periodic_interrupt(
+            dev.address,
+            endpoint,
+            max_packet,
+            dev.speed,
+            dev.hub_addr,
+            dev.hub_port,
+        );
+        Self::init_periodic_interrupt(&poll)?;
+
+        self.interrupt_polls.push(poll);
+        match self.rebuild_periodic_list() {
+            PeriodicRebuild::Ok => Ok(0),
+            PeriodicRebuild::StopTimeout => {
+                // Schedule never stopped, so this QH was never linked into the
+                // frame list and its page is safe to reclaim immediately.
+                if let Some(unlinked) = self.interrupt_polls.pop() {
+                    unsafe { dma::free_pages_raw(unlinked.qh_addr, 1) };
+                }
+                Err(UsbError::Timeout)
+            }
+            PeriodicRebuild::StartTimeout => {
+                // The QH is already linked into the frame list; retain
+                // ownership and let a later poll retry starting the schedule.
+                Err(UsbError::Timeout)
+            }
+        }
+    }
+
     fn get_device_mut(&mut self, address: u8) -> Option<&mut UsbDevice> {
         self.devices
             .iter_mut()
@@ -1394,10 +1879,25 @@ impl EhciController {
         // Reset
         self.op().usbcmd.write(USBCMD::HCRESET::SET);
 
-        wait_for(250, || !self.op().usbcmd.is_set(USBCMD::HCRESET));
+        let reset_done = wait_for(250, || !self.op().usbcmd.is_set(USBCMD::HCRESET));
 
         // Clear configure flag
         self.op().configflag.set(0);
+
+        if reset_done {
+            for poll in self.interrupt_polls.drain(..) {
+                // SAFETY: controller reset completed, so DMA has stopped and
+                // each page was allocated via `dma::allocate_pages_below_4g(1)`.
+                unsafe { dma::free_pages_raw(poll.qh_addr, 1) };
+            }
+            for page in self.retired_interrupt_pages.drain(..) {
+                unsafe { dma::free_pages_raw(page, 1) };
+            }
+        } else {
+            self.interrupt_polls.clear();
+            self.retired_interrupt_pages.clear();
+        }
+        self.periodic_schedule_dirty = false;
 
         log::debug!("EHCI cleanup complete");
     }
@@ -1490,6 +1990,15 @@ impl UsbController for EhciController {
         Ok(transferred)
     }
 
+    fn interrupt_transfer(
+        &mut self,
+        device: u8,
+        endpoint: u8,
+        data: &mut [u8],
+    ) -> Result<usize, UsbError> {
+        self.interrupt_transfer_internal(device, endpoint, data)
+    }
+
     fn create_interrupt_queue(
         &mut self,
         _device: u8,
@@ -1520,6 +2029,10 @@ impl PortController for EhciController {
 
     fn legacy_devices(&mut self) -> Option<(&mut [Option<UsbDevice>], &mut u8)> {
         Some((&mut self.devices, &mut self.next_address))
+    }
+
+    fn on_legacy_detach(&mut self, addresses: &[u8]) {
+        self.remove_interrupt_polls_for_devices(addresses);
     }
 
     fn legacy_control(
@@ -1589,5 +2102,66 @@ pub fn bind_mmio(device: crate::platform::MmioPeripheral) {
         Err(e) => {
             log::error!("Failed to init MMIO EHCI at {:#x}: {:?}", device.base, e);
         }
+    }
+}
+
+#[cfg(test)]
+mod qh_tests {
+    use super::{PeriodicInterrupt, Qh, Qtd, UsbError, UsbSpeed, halted_periodic_error};
+
+    #[test]
+    fn async_split_qh_clears_periodic_masks() {
+        let mut qh = Qh::new();
+        qh.configure_with_hub(3, 1, 8, UsbSpeed::Low, false, 1, 2);
+        assert_eq!(qh.ep_caps & 0xff, 0, "S-Mask must be 0 in async schedule");
+        assert_eq!(
+            (qh.ep_caps >> Qh::CAP_CMASK_SHIFT) & 0xff,
+            0,
+            "C-Mask must be 0 in async schedule"
+        );
+        assert_eq!((qh.ep_caps >> Qh::CAP_HUBADDR_SHIFT) & 0x7f, 1);
+        assert_eq!((qh.ep_caps >> Qh::CAP_PORTNUM_SHIFT) & 0x7f, 2);
+    }
+
+    #[test]
+    fn periodic_interrupt_qh_sets_masks_and_zero_nak_reload() {
+        let mut split = Qh::new();
+        split.configure_periodic_interrupt(4, 1, 8, UsbSpeed::Low, 1, 3);
+        assert_eq!((split.ep_chars >> Qh::EP_RL_SHIFT) & 0xf, 0);
+        assert_eq!(split.ep_caps & 0xff, 0x01);
+        assert_eq!((split.ep_caps >> Qh::CAP_CMASK_SHIFT) & 0xff, 0x1c);
+        assert_eq!((split.ep_caps >> Qh::CAP_HUBADDR_SHIFT) & 0x7f, 1);
+        assert_eq!((split.ep_caps >> Qh::CAP_PORTNUM_SHIFT) & 0x7f, 3);
+
+        let mut high = Qh::new();
+        high.configure_periodic_interrupt(5, 2, 64, UsbSpeed::High, 1, 3);
+        assert_eq!((high.ep_chars >> Qh::EP_RL_SHIFT) & 0xf, 0);
+        assert_eq!(high.ep_caps & 0xff, 0x01);
+        assert_eq!((high.ep_caps >> Qh::CAP_CMASK_SHIFT) & 0xff, 0);
+        assert_eq!((high.ep_caps >> Qh::CAP_HUBADDR_SHIFT) & 0x7f, 0);
+    }
+
+    #[test]
+    fn periodic_frame_stride_respects_binterval() {
+        assert_eq!(PeriodicInterrupt::frame_stride(UsbSpeed::Full, 1), 1);
+        assert_eq!(PeriodicInterrupt::frame_stride(UsbSpeed::Full, 3), 2);
+        assert_eq!(PeriodicInterrupt::frame_stride(UsbSpeed::Full, 5), 4);
+        assert_eq!(PeriodicInterrupt::frame_stride(UsbSpeed::Low, 10), 8);
+        assert_eq!(PeriodicInterrupt::frame_stride(UsbSpeed::High, 4), 1);
+        assert_eq!(PeriodicInterrupt::frame_stride(UsbSpeed::High, 6), 4);
+        assert_eq!(PeriodicInterrupt::frame_stride(UsbSpeed::High, 7), 8);
+    }
+
+    #[test]
+    fn halted_split_perr_is_transaction_error_while_high_speed_ping_is_stall() {
+        let token = Qtd::TOKEN_STATUS_HALTED | Qtd::TOKEN_STATUS_PERR;
+        assert!(matches!(
+            halted_periodic_error(token, true),
+            UsbError::TransactionError
+        ));
+        assert!(matches!(
+            halted_periodic_error(token, false),
+            UsbError::Stall
+        ));
     }
 }
