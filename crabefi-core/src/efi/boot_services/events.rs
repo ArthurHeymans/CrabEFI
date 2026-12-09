@@ -5,7 +5,10 @@
 //! pointers; this module owns the slot state machine.
 
 use super::super::guid_fmt::GuidFmt;
-use super::super::tables::{EventEntry, MAX_EVENTS, TimerType, tables, with_tables_mut};
+use super::super::tables::{
+    EventNotifyHandler, EventSlot, LiveEvent, MAX_EVENTS, TimerSchedule, TimerType, tables,
+    with_tables_mut,
+};
 use core::ffi::c_void;
 use r_efi::efi::{self, Guid, Status, Tpl};
 
@@ -42,12 +45,12 @@ const fn boot_event_type_supported(event_type: u32) -> bool {
             && event_type & notify_bits != notify_bits)
 }
 
-fn find_free_event_slot(events: &[EventEntry]) -> Option<usize> {
+fn find_free_event_slot(events: &[EventSlot]) -> Option<usize> {
     events
         .iter()
         .enumerate()
         .skip(FIRST_DYNAMIC_EVENT_ID)
-        .find_map(|(event_id, entry)| (!entry.in_use).then_some(event_id))
+        .find_map(|(event_id, entry)| entry.is_free().then_some(event_id))
 }
 
 fn next_event_generation(generation: usize) -> usize {
@@ -63,7 +66,7 @@ pub(super) fn event_handle(event_id: usize, generation: usize) -> efi::Event {
     (generation * MAX_EVENTS + event_id) as *mut c_void
 }
 
-pub(super) fn event_id_for_handle(events: &[EventEntry], event: efi::Event) -> Option<usize> {
+pub(super) fn event_id_for_handle(events: &[EventSlot], event: efi::Event) -> Option<usize> {
     let raw = event as usize;
     if raw == KEYBOARD_EVENT_ID {
         return Some(KEYBOARD_EVENT_ID);
@@ -77,13 +80,14 @@ pub(super) fn event_id_for_handle(events: &[EventEntry], event: efi::Event) -> O
     let generation = raw / MAX_EVENTS;
     (event_id >= FIRST_DYNAMIC_EVENT_ID
         && generation != 0
-        && events[event_id].in_use
-        && events[event_id].generation == generation)
-        .then_some(event_id)
+        && events[event_id]
+            .as_live()
+            .is_some_and(|live| live.generation == generation))
+    .then_some(event_id)
 }
 
 pub(super) fn dynamic_event_id_for_handle(
-    events: &[EventEntry],
+    events: &[EventSlot],
     event: efi::Event,
 ) -> Option<usize> {
     event_id_for_handle(events, event).filter(|event_id| *event_id >= FIRST_DYNAMIC_EVENT_ID)
@@ -109,18 +113,21 @@ pub(super) extern "efiapi" fn create_event(
         return Status::INVALID_PARAMETER;
     }
     let notifies = event_type & (EVT_NOTIFY_WAIT | EVT_NOTIFY_SIGNAL) != 0;
-    if notifies
-        && (notify_function.is_none()
-            || notify_tpl <= efi::TPL_APPLICATION
-            || notify_tpl >= efi::TPL_HIGH_LEVEL)
-    {
-        return Status::INVALID_PARAMETER;
-    }
     // Notification parameters are ignored for ordinary/timer-only events.
-    let (notify_tpl, notify_function, notify_context) = if notifies {
-        (notify_tpl, notify_function, notify_context)
+    let notify = if notifies {
+        let Some(function) = notify_function else {
+            return Status::INVALID_PARAMETER;
+        };
+        if notify_tpl <= efi::TPL_APPLICATION || notify_tpl >= efi::TPL_HIGH_LEVEL {
+            return Status::INVALID_PARAMETER;
+        }
+        Some(EventNotifyHandler {
+            tpl: notify_tpl,
+            function,
+            context: notify_context,
+        })
     } else {
-        (0, None, core::ptr::null_mut())
+        None
     };
 
     // Allocate a reusable event slot from centralized state.
@@ -130,23 +137,17 @@ pub(super) extern "efiapi" fn create_event(
             return Status::OUT_OF_RESOURCES;
         };
 
-        let generation = next_event_generation(efi_state.events[event_id].generation);
+        let generation = next_event_generation(efi_state.events[event_id].generation());
 
         // Store event info including notify callback.
-        efi_state.events[event_id] = EventEntry {
-            in_use: true,
+        efi_state.events[event_id] = EventSlot::Live(LiveEvent {
             generation,
             event_type,
-            notify_tpl,
             signaled: false,
-            is_keyboard_event: false,
-            notify_function,
-            notify_context,
+            notify,
             event_group: None,
-            timer_type: TimerType::Cancel,
-            timer_trigger_time: 0,
-            timer_deadline_tsc: 0,
-        };
+            timer: TimerSchedule::Cancelled,
+        });
 
         let handle = event_handle(event_id, generation);
         unsafe {
@@ -187,7 +188,9 @@ pub(super) extern "efiapi" fn set_timer(
         let Some(event_id) = dynamic_event_id_for_handle(&efi_state.events, event) else {
             return Status::INVALID_PARAMETER;
         };
-        let entry = &mut efi_state.events[event_id];
+        let Some(entry) = efi_state.events[event_id].as_live_mut() else {
+            return Status::INVALID_PARAMETER;
+        };
 
         // Verify this is a timer event
         if entry.event_type & EVT_TIMER == 0 {
@@ -195,28 +198,30 @@ pub(super) extern "efiapi" fn set_timer(
             return Status::INVALID_PARAMETER;
         }
 
-        entry.timer_type = timer;
-        entry.timer_trigger_time = trigger_time;
-
         match timer {
             TimerType::Cancel => {
-                entry.timer_deadline_tsc = 0;
+                entry.timer = TimerSchedule::Cancelled;
                 entry.signaled = false;
                 log::debug!("  -> SUCCESS (timer cancelled)");
             }
-            TimerType::Periodic | TimerType::Relative => {
-                // Convert 100ns units to TSC ticks
-                let tsc_freq = crate::time::tsc_frequency();
-                if tsc_freq == 0 {
+            TimerType::Periodic => {
+                let Some(deadline_tsc) = timer_deadline_tsc(trigger_time) else {
                     log::error!("  -> DEVICE_ERROR (TSC not calibrated)");
                     return Status::DEVICE_ERROR;
-                }
-                let tsc_per_us = tsc_freq / 1_000_000;
-                let us = trigger_time / 10;
-                let tsc_offset = us * tsc_per_us.max(1);
-                let now = crate::time::rdtsc();
-                entry.timer_deadline_tsc = now + tsc_offset;
-                log::debug!("  -> SUCCESS (deadline in {}us)", us);
+                };
+                entry.timer = TimerSchedule::Periodic {
+                    interval_100ns: trigger_time,
+                    deadline_tsc,
+                };
+                log::debug!("  -> SUCCESS (deadline in {}us)", trigger_time / 10);
+            }
+            TimerType::Relative => {
+                let Some(deadline_tsc) = timer_deadline_tsc(trigger_time) else {
+                    log::error!("  -> DEVICE_ERROR (TSC not calibrated)");
+                    return Status::DEVICE_ERROR;
+                };
+                entry.timer = TimerSchedule::Relative { deadline_tsc };
+                log::debug!("  -> SUCCESS (deadline in {}us)", trigger_time / 10);
             }
         }
 
@@ -224,11 +229,21 @@ pub(super) extern "efiapi" fn set_timer(
     })
 }
 
+fn timer_deadline_tsc(trigger_time: u64) -> Option<u64> {
+    let tsc_freq = crate::time::tsc_frequency();
+    if tsc_freq == 0 {
+        return None;
+    }
+    let tsc_per_us = (tsc_freq / 1_000_000).max(1);
+    let us = trigger_time / 10;
+    Some(crate::time::rdtsc() + us * tsc_per_us)
+}
+
 fn notify_wait_event(event_id: usize, event: efi::Event) {
     let notify_fn = with_tables_mut(|efi_state| {
-        let entry = &efi_state.events[event_id];
+        let entry = efi_state.events[event_id].as_live()?;
         if !entry.signaled && entry.event_type & EVT_NOTIFY_WAIT != 0 {
-            entry.notify_function.map(|f| (f, entry.notify_context))
+            entry.notify.map(|h| (h.function, h.context))
         } else {
             None
         }
@@ -291,19 +306,18 @@ type SignaledNotify = Option<(efi::EventNotify, *mut c_void)>;
 /// static keyboard/pointer events) signals successfully. Only the
 /// notification behavior depends on the event type.
 fn signal_event_entry(
-    events: &mut [EventEntry],
+    events: &mut [EventSlot],
     event: efi::Event,
 ) -> Result<(usize, SignaledNotify), Status> {
     let Some(event_id) = event_id_for_handle(events, event) else {
         return Err(Status::INVALID_PARAMETER);
     };
-    events[event_id].signaled = true;
-    let entry = &events[event_id];
-    let notify_fn = if entry.event_type & EVT_NOTIFY_SIGNAL != 0 {
-        entry.notify_function.map(|f| (f, entry.notify_context))
-    } else {
-        None
-    };
+    events[event_id].set_signaled(true);
+    let notify_fn = events[event_id].as_live().and_then(|entry| {
+        (entry.event_type & EVT_NOTIFY_SIGNAL != 0)
+            .then_some(entry.notify.map(|h| (h.function, h.context)))
+            .flatten()
+    });
     Ok((event_id, notify_fn))
 }
 
@@ -325,13 +339,12 @@ pub(super) extern "efiapi" fn signal_event(event: efi::Event) -> Status {
     Status::SUCCESS
 }
 
-fn close_dynamic_event(events: &mut [EventEntry], event: efi::Event) -> bool {
+fn close_dynamic_event(events: &mut [EventSlot], event: efi::Event) -> bool {
     let Some(event_id) = dynamic_event_id_for_handle(events, event) else {
         return false;
     };
-    let generation = events[event_id].generation;
-    events[event_id] = EventEntry::empty();
-    events[event_id].generation = generation;
+    let generation = events[event_id].generation();
+    events[event_id] = EventSlot::Free { generation };
     true
 }
 
@@ -377,14 +390,16 @@ pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
 }
 
 /// Revalidate after foreign callbacks before touching timers or consuming a signal.
-fn consume_event_signal(events: &mut [EventEntry], event: efi::Event, ready: bool) -> Status {
+fn consume_event_signal(events: &mut [EventSlot], event: efi::Event, ready: bool) -> Status {
     let Some(event_id) = event_id_for_handle(events, event) else {
         return Status::INVALID_PARAMETER;
     };
-    let entry = &mut events[event_id];
-    check_timer_event(entry);
-    if ready || entry.signaled {
-        entry.signaled = false;
+    let slot = &mut events[event_id];
+    if let Some(live) = slot.as_live_mut() {
+        check_timer_event(live);
+    }
+    if ready || slot.signaled() {
+        slot.set_signaled(false);
         Status::SUCCESS
     } else {
         Status::NOT_READY
@@ -392,33 +407,34 @@ fn consume_event_signal(events: &mut [EventEntry], event: efi::Event, ready: boo
 }
 
 /// Check if a timer event has expired and signal it if so.
-fn check_timer_event(entry: &mut EventEntry) {
-    // Only process timer events with an active deadline
-    if entry.event_type & EVT_TIMER == 0 || entry.timer_type == TimerType::Cancel {
+fn check_timer_event(entry: &mut LiveEvent) {
+    if entry.event_type & EVT_TIMER == 0 {
         return;
     }
 
-    if entry.timer_deadline_tsc == 0 {
-        return;
-    }
-
-    let now = crate::time::rdtsc();
-    if now >= entry.timer_deadline_tsc {
-        entry.signaled = true;
-
-        match entry.timer_type {
-            TimerType::Periodic => {
-                // Reset deadline for next period
+    match entry.timer {
+        TimerSchedule::Cancelled => {}
+        TimerSchedule::Relative { deadline_tsc } => {
+            if crate::time::rdtsc() >= deadline_tsc {
+                entry.signaled = true;
+                entry.timer = TimerSchedule::Cancelled;
+            }
+        }
+        TimerSchedule::Periodic {
+            interval_100ns,
+            deadline_tsc,
+        } => {
+            let now = crate::time::rdtsc();
+            if now >= deadline_tsc {
+                entry.signaled = true;
                 let tsc_per_us = (crate::time::tsc_frequency() / 1_000_000).max(1);
-                let us = entry.timer_trigger_time / 10;
+                let us = interval_100ns / 10;
                 let tsc_offset = us * tsc_per_us;
-                entry.timer_deadline_tsc = now + tsc_offset;
+                entry.timer = TimerSchedule::Periodic {
+                    interval_100ns,
+                    deadline_tsc: now + tsc_offset,
+                };
             }
-            TimerType::Relative => {
-                // One-shot: clear the deadline
-                entry.timer_deadline_tsc = 0;
-            }
-            TimerType::Cancel => {}
         }
     }
 }
@@ -442,17 +458,14 @@ pub(super) fn signal_event_group(group_guid: &Guid) {
     > = heapless::Vec::new();
 
     with_tables_mut(|efi_state| {
-        for (i, entry) in efi_state.events.iter_mut().enumerate() {
-            if entry.in_use
-                && let Some(ref group) = entry.event_group
-                && *group == *group_guid
+        for (i, slot) in efi_state.events.iter_mut().enumerate() {
+            if let Some(entry) = slot.as_live_mut()
+                && entry.event_group == Some(*group_guid)
             {
                 entry.signaled = true;
-                let notify = if entry.event_type & EVT_NOTIFY_SIGNAL != 0 {
-                    entry.notify_function.map(|f| (f, entry.notify_context))
-                } else {
-                    None
-                };
+                let notify = (entry.event_type & EVT_NOTIFY_SIGNAL != 0)
+                    .then_some(entry.notify.map(|h| (h.function, h.context)))
+                    .flatten();
                 let _ = events_to_signal.push((
                     event_handle(i, entry.generation) as usize,
                     notify.map(|(f, _)| f),
@@ -580,8 +593,10 @@ pub(super) extern "efiapi" fn create_event_ex(
     if status == Status::SUCCESS && !event_group.is_null() {
         let handle = unsafe { *event };
         with_tables_mut(|efi_state| {
-            if let Some(event_id) = dynamic_event_id_for_handle(&efi_state.events, handle) {
-                efi_state.events[event_id].event_group = Some(unsafe { *event_group });
+            if let Some(event_id) = dynamic_event_id_for_handle(&efi_state.events, handle)
+                && let Some(live) = efi_state.events[event_id].as_live_mut()
+            {
+                live.event_group = Some(unsafe { *event_group });
             }
         });
     }
@@ -689,12 +704,12 @@ mod tests {
     /// instead of silently regressing to INVALID_PARAMETER.
     #[test]
     fn signal_helper_accepts_static_events() {
-        let mut events = [EventEntry::empty(); MAX_EVENTS];
+        let mut events: [EventSlot; MAX_EVENTS] = core::array::from_fn(EventSlot::for_slot);
         let (event_id, notify) = signal_event_entry(&mut events, KEYBOARD_EVENT_ID as efi::Event)
             .expect("SignalEvent must accept the static keyboard event");
         assert_eq!(event_id, KEYBOARD_EVENT_ID);
         assert!(notify.is_none());
-        assert!(events[KEYBOARD_EVENT_ID].signaled);
+        assert!(events[KEYBOARD_EVENT_ID].signaled());
         assert_eq!(
             consume_event_signal(&mut events, KEYBOARD_EVENT_ID as efi::Event, false),
             Status::SUCCESS
@@ -708,18 +723,18 @@ mod tests {
             let (event_id, _) = signal_event_entry(&mut events, POINTER_EVENT_ID as efi::Event)
                 .expect("SignalEvent must accept the static pointer event");
             assert_eq!(event_id, POINTER_EVENT_ID);
-            assert!(events[POINTER_EVENT_ID].signaled);
+            assert!(events[POINTER_EVENT_ID].signaled());
             assert_eq!(
                 consume_event_signal(&mut events, POINTER_EVENT_ID as efi::Event, false),
                 Status::SUCCESS
             );
-            assert!(!events[POINTER_EVENT_ID].signaled);
+            assert!(!events[POINTER_EVENT_ID].signaled());
         }
     }
 
     #[test]
     fn signal_helper_rejects_invalid_handles() {
-        let mut events = [EventEntry::empty(); MAX_EVENTS];
+        let mut events = [EventSlot::empty(); MAX_EVENTS];
         assert_eq!(
             signal_event_entry(&mut events, core::ptr::null_mut()).unwrap_err(),
             Status::INVALID_PARAMETER
@@ -729,34 +744,32 @@ mod tests {
     #[test]
     fn signal_helper_returns_notify_signal_callbacks() {
         extern "efiapi" fn notify(_event: efi::Event, _context: *mut c_void) {}
-        let mut events = [EventEntry::empty(); MAX_EVENTS];
+        let mut events = [EventSlot::empty(); MAX_EVENTS];
         let event_id = find_free_event_slot(&events).unwrap();
-        let generation = next_event_generation(events[event_id].generation);
-        events[event_id] = EventEntry {
-            in_use: true,
+        let generation = next_event_generation(events[event_id].generation());
+        events[event_id] = EventSlot::Live(LiveEvent {
             generation,
             event_type: EVT_NOTIFY_SIGNAL,
-            notify_tpl: 0,
             signaled: false,
-            is_keyboard_event: false,
-            notify_function: Some(notify),
-            notify_context: core::ptr::null_mut(),
+            notify: Some(EventNotifyHandler {
+                tpl: efi::TPL_CALLBACK,
+                function: notify,
+                context: core::ptr::null_mut(),
+            }),
             event_group: None,
-            timer_type: TimerType::Cancel,
-            timer_trigger_time: 0,
-            timer_deadline_tsc: 0,
-        };
+            timer: TimerSchedule::Cancelled,
+        });
         let handle = event_handle(event_id, generation);
         let (signaled_id, callback) =
             signal_event_entry(&mut events, handle).expect("dynamic notify event must signal");
         assert_eq!(signaled_id, event_id);
         assert!(callback.is_some());
-        assert!(events[event_id].signaled);
+        assert!(events[event_id].signaled());
     }
 
     #[test]
     fn static_events_are_not_dynamic_handles() {
-        let events = [EventEntry::empty(); MAX_EVENTS];
+        let events = [EventSlot::empty(); MAX_EVENTS];
         assert_eq!(
             dynamic_event_id_for_handle(&events, KEYBOARD_EVENT_ID as efi::Event),
             None
@@ -770,11 +783,17 @@ mod tests {
 
     #[test]
     fn close_rejects_closed_events_and_double_close() {
-        let mut events = [EventEntry::empty(); MAX_EVENTS];
+        let mut events = [EventSlot::empty(); MAX_EVENTS];
         let event_id = find_free_event_slot(&events).unwrap();
-        let generation = next_event_generation(events[event_id].generation);
-        events[event_id].in_use = true;
-        events[event_id].generation = generation;
+        let generation = next_event_generation(events[event_id].generation());
+        events[event_id] = EventSlot::Live(LiveEvent {
+            generation,
+            event_type: 0,
+            signaled: false,
+            notify: None,
+            event_group: None,
+            timer: TimerSchedule::Cancelled,
+        });
         let handle = event_handle(event_id, generation);
 
         assert!(close_dynamic_event(&mut events, handle));
@@ -784,19 +803,31 @@ mod tests {
 
     #[test]
     fn closed_event_slots_are_reused_without_reusing_handles() {
-        let mut events = [EventEntry::empty(); MAX_EVENTS];
+        let mut events = [EventSlot::empty(); MAX_EVENTS];
         let first = find_free_event_slot(&events).unwrap();
-        let first_generation = next_event_generation(events[first].generation);
-        events[first].in_use = true;
-        events[first].generation = first_generation;
+        let first_generation = next_event_generation(events[first].generation());
+        events[first] = EventSlot::Live(LiveEvent {
+            generation: first_generation,
+            event_type: 0,
+            signaled: false,
+            notify: None,
+            event_group: None,
+            timer: TimerSchedule::Cancelled,
+        });
         let stale_handle = event_handle(first, first_generation);
         assert_eq!(event_id_for_handle(&events, stale_handle), Some(first));
         assert_eq!(find_free_event_slot(&events), Some(first + 1));
 
         assert!(close_dynamic_event(&mut events, stale_handle));
-        let second_generation = next_event_generation(events[first].generation);
-        events[first].in_use = true;
-        events[first].generation = second_generation;
+        let second_generation = next_event_generation(events[first].generation());
+        events[first] = EventSlot::Live(LiveEvent {
+            generation: second_generation,
+            event_type: 0,
+            signaled: false,
+            notify: None,
+            event_group: None,
+            timer: TimerSchedule::Cancelled,
+        });
         let replacement_handle = event_handle(first, second_generation);
 
         // Model a notify callback closing itself and signaling its replacement.
@@ -805,12 +836,12 @@ mod tests {
             consume_event_signal(&mut events, stale_handle, false),
             Status::INVALID_PARAMETER
         );
-        assert!(events[first].signaled);
+        assert!(events[first].signaled());
         assert_eq!(
             consume_event_signal(&mut events, replacement_handle, false),
             Status::SUCCESS
         );
-        assert!(!events[first].signaled);
+        assert!(!events[first].signaled());
 
         assert_ne!(stale_handle, replacement_handle);
         assert_eq!(event_id_for_handle(&events, stale_handle), None);
@@ -818,5 +849,41 @@ mod tests {
             event_id_for_handle(&events, replacement_handle),
             Some(first)
         );
+    }
+
+    #[test]
+    fn timer_schedule_transitions_on_expiry() {
+        let mut relative = LiveEvent {
+            generation: 1,
+            event_type: EVT_TIMER,
+            signaled: false,
+            notify: None,
+            event_group: None,
+            timer: TimerSchedule::Relative { deadline_tsc: 0 },
+        };
+        check_timer_event(&mut relative);
+        assert!(relative.signaled);
+        assert_eq!(relative.timer, TimerSchedule::Cancelled);
+
+        let mut periodic = LiveEvent {
+            generation: 2,
+            event_type: EVT_TIMER,
+            signaled: false,
+            notify: None,
+            event_group: None,
+            timer: TimerSchedule::Periodic {
+                interval_100ns: 100,
+                deadline_tsc: 0,
+            },
+        };
+        check_timer_event(&mut periodic);
+        assert!(periodic.signaled);
+        assert!(matches!(
+            periodic.timer,
+            TimerSchedule::Periodic {
+                interval_100ns: 100,
+                ..
+            }
+        ));
     }
 }

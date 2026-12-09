@@ -1185,13 +1185,24 @@ pub struct PlatformConfig<'a> {
     // ---- Pre-initialization ----
     /// Whether the page allocator and heap were initialized before entry.
     ///
-    /// When `true`, `init_platform()` skips heap initialization. The EFI
-    /// tables and protocols are still set up by `init_platform()`.
+    /// When [`HeapInit::PreInitialized`], `init_platform()` skips heap
+    /// initialization. The EFI tables and protocols are still set up by
+    /// `init_platform()`.
     ///
     /// This allows platforms to perform heap-dependent initialization
     /// (e.g., ACPI AML parsing, firmware configuration parsing) *before*
     /// handing off to the library, removing the need for a callback.
-    pub heap_pre_initialized: bool,
+    pub heap_init: HeapInit,
+}
+
+/// Whether the platform already initialized the CrabEFI heap before entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HeapInit {
+    /// Let `init_platform()` initialize the heap allocator.
+    #[default]
+    Managed,
+    /// Caller already initialized the page allocator and heap.
+    PreInitialized,
 }
 
 /// Builder for [`PlatformConfig`].
@@ -1244,7 +1255,7 @@ pub struct PlatformConfigBuilder<'a> {
     #[cfg(feature = "tpm")]
     tpm_event_log: Option<TpmEventLogConfig<'a>>,
     boot_policy: crate::boot_policy::BootPolicy,
-    heap_pre_initialized: bool,
+    heap_init: HeapInit,
 }
 
 impl<'a> PlatformConfigBuilder<'a> {
@@ -1286,7 +1297,7 @@ impl<'a> PlatformConfigBuilder<'a> {
             #[cfg(feature = "tpm")]
             tpm_event_log: None,
             boot_policy: crate::boot_policy::BootPolicy::default(),
-            heap_pre_initialized: false,
+            heap_init: HeapInit::Managed,
         }
     }
 
@@ -1456,11 +1467,11 @@ impl<'a> PlatformConfigBuilder<'a> {
         self
     }
 
-    /// Skip heap setup because the caller already initialized it.
+    /// Configure whether the caller already initialized the heap.
     ///
-    /// See [`PlatformConfig::heap_pre_initialized`] for the contract.
-    pub fn heap_pre_initialized(mut self, value: bool) -> Self {
-        self.heap_pre_initialized = value;
+    /// See [`PlatformConfig::heap_init`] for the contract.
+    pub fn heap_init(mut self, value: HeapInit) -> Self {
+        self.heap_init = value;
         self
     }
 
@@ -1495,7 +1506,7 @@ impl<'a> PlatformConfigBuilder<'a> {
             #[cfg(feature = "tpm")]
             tpm_event_log: self.tpm_event_log,
             boot_policy: self.boot_policy,
-            heap_pre_initialized: self.heap_pre_initialized,
+            heap_init: self.heap_init,
         }
     }
 }

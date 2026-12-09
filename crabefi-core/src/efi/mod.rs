@@ -78,7 +78,7 @@ pub fn init_from_platform(config: &mut crate::platform::PlatformConfig) {
     // The EFI state tables are heap-backed, so initialize the heap after the
     // page allocator and runtime regions are ready but before system-table and
     // protocol setup starts using them.
-    if !config.heap_pre_initialized {
+    if config.heap_init == crate::platform::HeapInit::Managed {
         crate::heap::init().unwrap_or_else(|e| panic!("Failed to initialize heap allocator: {e}"));
     }
     if !crate::heap::is_initialized() {

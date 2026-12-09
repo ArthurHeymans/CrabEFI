@@ -114,7 +114,7 @@ pub(crate) fn boot(
         runtime: runtime_platform_config(),
         tpm_event_log: Some(crate::measured_boot::event_log(cb_info)),
         boot_policy: boot_policy(),
-        heap_pre_initialized: false,
+        heap_init: crabefi::platform::HeapInit::Managed,
     };
 
     // Bootstrap the heap for AML and CFR; init_platform reuses it.
@@ -123,7 +123,7 @@ pub(crate) fn boot(
     crate::payload_mm::reserve_buffer();
     match crabefi::heap::init() {
         Ok(()) | Err(crabefi::heap::HeapInitError::AlreadyInitialized) => {
-            config.heap_pre_initialized = true;
+            config.heap_init = crabefi::platform::HeapInit::PreInitialized;
         }
         Err(e) => {
             panic!("Failed to initialize heap allocator: {e}");

@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
 use crabefi_runtime_abi::{
     ConfigurationRegistration, ConsoleRegistration, EsrtRegistration, ExportOffsets,
@@ -44,11 +45,75 @@ unsafe fn entry_point<F: Copy>(base: u64, offset: u32) -> F {
     unsafe { core::mem::transmute_copy(&address) }
 }
 
+/// Freshly relocated runtime image before `initialize()` accepts a handoff.
+pub(crate) struct UninitRuntimeImage {
+    exports: RuntimeExports,
+}
+
+impl UninitRuntimeImage {
+    /// # Safety
+    ///
+    /// `offsets` must come from the validated image loaded and relocated at `base`.
+    pub(crate) unsafe fn new(base: u64, offsets: ExportOffsets) -> Self {
+        Self {
+            // SAFETY: forwarded from the caller.
+            exports: unsafe { RuntimeExports::resolve(base, offsets) },
+        }
+    }
+
+    /// Pass the normalized handoff into the runtime image, advancing it to
+    /// [`LoadedRuntimeImage`].
+    pub(crate) fn initialize(self, handoff: &RuntimeHandoff) -> Result<LoadedRuntimeImage, Status> {
+        // SAFETY: the handoff is a live reference for this immediate call.
+        status_result(unsafe { (self.exports.init)(handoff) })?;
+        Ok(LoadedRuntimeImage {
+            exports: self.exports,
+        })
+    }
+}
+
+/// Runtime image that accepted its handoff and is ready for relocation import
+/// and activation.
+pub(crate) struct LoadedRuntimeImage {
+    exports: RuntimeExports,
+}
+
+impl LoadedRuntimeImage {
+    pub(crate) fn import_relocation(&self, relocation: &RelocationImport) -> Result<(), Status> {
+        // SAFETY: the record is a live reference for this immediate call.
+        status_result(unsafe { (self.exports.import_relocation)(relocation) })
+    }
+
+    /// Activate the runtime image against `boot_services`, yielding an
+    /// activated [`RuntimeImageClient`] with non-null EFI table pointers.
+    pub(crate) fn activate(
+        self,
+        boot_services: *mut efi::BootServices,
+    ) -> Result<RuntimeImageClient, Status> {
+        status_result((self.exports.activate)(boot_services as u64))?;
+        let runtime_services =
+            NonNull::new((self.exports.runtime_services)() as *mut efi::RuntimeServices)
+                .ok_or(Status::LOAD_ERROR)?;
+        let system_table = NonNull::new((self.exports.system_table)() as *mut efi::SystemTable)
+            .ok_or(Status::LOAD_ERROR)?;
+        Ok(RuntimeImageClient {
+            exports: self.exports,
+            runtime_services,
+            system_table,
+        })
+    }
+}
+
+/// Activated boot-side client for the separately loaded runtime image.
+///
+/// Only constructible via [`UninitRuntimeImage::initialize`] followed by
+/// [`LoadedRuntimeImage::activate`], guaranteeing non-null `RuntimeServices`
+/// and `SystemTable` pointers.
 #[derive(Clone, Copy)]
 pub struct RuntimeImageClient {
     exports: RuntimeExports,
-    runtime_services: *mut efi::RuntimeServices,
-    system_table: *mut efi::SystemTable,
+    runtime_services: NonNull<efi::RuntimeServices>,
+    system_table: NonNull<efi::SystemTable>,
 }
 
 // SAFETY: this boot-only value contains validated image addresses. Firmware is
@@ -57,28 +122,6 @@ unsafe impl Send for RuntimeImageClient {}
 unsafe impl Sync for RuntimeImageClient {}
 
 impl RuntimeImageClient {
-    /// # Safety
-    ///
-    /// `offsets` must come from the validated image loaded and relocated at `base`.
-    pub(crate) unsafe fn new(base: u64, offsets: ExportOffsets) -> Self {
-        Self {
-            // SAFETY: forwarded from the caller.
-            exports: unsafe { RuntimeExports::resolve(base, offsets) },
-            runtime_services: core::ptr::null_mut(),
-            system_table: core::ptr::null_mut(),
-        }
-    }
-
-    pub(crate) fn initialize(&self, handoff: &RuntimeHandoff) -> Result<(), Status> {
-        // SAFETY: the handoff is a live reference for this immediate call.
-        status_result(unsafe { (self.exports.init)(handoff) })
-    }
-
-    pub(crate) fn import_relocation(&self, relocation: &RelocationImport) -> Result<(), Status> {
-        // SAFETY: the record is a live reference for this immediate call.
-        status_result(unsafe { (self.exports.import_relocation)(relocation) })
-    }
-
     pub fn import_variable(&self, import: &VariableImport) -> Result<(), Status> {
         // SAFETY: the record and the buffers it names are live for this call.
         status_result(unsafe { (self.exports.import_variable)(import) })
@@ -98,16 +141,6 @@ impl RuntimeImageClient {
 
     pub fn complete_import(&self) -> Result<(), Status> {
         status_result((self.exports.complete_import)())
-    }
-
-    pub(crate) fn activate(&mut self, boot_services: *mut efi::BootServices) -> Result<(), Status> {
-        status_result((self.exports.activate)(boot_services as u64))?;
-        self.runtime_services = (self.exports.runtime_services)() as *mut efi::RuntimeServices;
-        self.system_table = (self.exports.system_table)() as *mut efi::SystemTable;
-        if self.runtime_services.is_null() || self.system_table.is_null() {
-            return Err(Status::LOAD_ERROR);
-        }
-        Ok(())
     }
 
     pub fn register_configuration(
@@ -140,11 +173,11 @@ impl RuntimeImageClient {
     }
 
     pub const fn runtime_services(&self) -> *mut efi::RuntimeServices {
-        self.runtime_services
+        self.runtime_services.as_ptr()
     }
 
     pub const fn system_table(&self) -> *mut efi::SystemTable {
-        self.system_table
+        self.system_table.as_ptr()
     }
 }
 
@@ -196,9 +229,6 @@ pub mod variables {
     pub fn try_get(guid: &Guid, name: &[u16]) -> Result<Option<(u32, Vec<u8>)>, Status> {
         let client = client().ok_or(Status::NOT_READY)?;
         let runtime = client.runtime_services();
-        if runtime.is_null() {
-            return Err(Status::NOT_READY);
-        }
         let mut name = nul_terminated(name).ok_or(Status::INVALID_PARAMETER)?;
         let mut guid = *guid;
         let mut attributes = 0u32;
@@ -251,9 +281,6 @@ pub mod variables {
             return Status::INVALID_PARAMETER;
         };
         let mut guid = *guid;
-        if runtime.is_null() {
-            return Status::NOT_READY;
-        }
         // SAFETY: runtime points to the validated image table and all immediate
         // caller buffers remain live for the duration of this call.
         crate::efi::boot_services::with_image_callback(|| unsafe {

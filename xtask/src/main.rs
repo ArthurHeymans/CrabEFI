@@ -21,6 +21,7 @@ mod disk;
 mod qemu;
 mod rom;
 mod runtime;
+mod verify;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
@@ -169,6 +170,12 @@ enum Commands {
 
     /// Check additive firmware capability dependency, build, and test boundaries
     CheckCapabilities,
+
+    /// Run host, Miri, Kani, fuzzing, and composite verification suites
+    Verify {
+        #[command(subcommand)]
+        command: verify::VerifyCommand,
+    },
 
     /// Run CrabEFI in QEMU
     Run {
@@ -390,6 +397,7 @@ fn main() -> Result<()> {
             checks::check_x86_entry(mode, &root.join(elf), summary.as_deref())
         }
         Commands::CheckCapabilities => checks::capabilities::check(project_root()),
+        Commands::Verify { command } => verify::run(project_root(), command),
         Commands::Run {
             coreboot_rom,
             ahci,

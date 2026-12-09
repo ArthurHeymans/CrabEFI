@@ -585,8 +585,14 @@ Test apps live in `test-apps/` and target `x86_64-unknown-uefi` / `aarch64-unkno
 The CI pipeline runs (replicate locally before pushing):
 
 ```bash
-# Formatting
-cargo fmt --all --check
+# Fast local verification (fmt, host unit/feature/excluded-crate/capability tests, host clippy)
+./crabefi verify fast
+
+# Individual verification suites (see `./crabefi verify --help`)
+./crabefi verify host
+./crabefi verify miri
+./crabefi verify kani
+./crabefi verify fuzz --seconds 60
 
 # Complete release builds (each creates and binds the matching runtime image)
 ./crabefi build --arch x86-64

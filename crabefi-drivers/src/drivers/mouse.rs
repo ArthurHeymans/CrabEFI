@@ -117,9 +117,19 @@ impl MouseProtocol {
 // State
 // ============================================================================
 
+/// Initialization lifecycle for the PS/2 AUX pointing device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MouseInit {
+    /// Keyboard BAT not yet complete; AUX init has not been attempted.
+    Pending,
+    /// AUX init was attempted and no supported pointing device responded.
+    Unavailable,
+    /// AUX pointing device is initialized and ready for packets.
+    Ready,
+}
+
 struct MouseState {
-    initialized: bool,
-    init_attempted: bool,
+    init: MouseInit,
     protocol: MouseProtocol,
     /// Packet assembly buffer — large enough for 6-byte Synaptics packets.
     packet_buf: [u8; 6],
@@ -176,8 +186,7 @@ static AUX_FIFO: Mutex<heapless::Deque<u8, 128>> = Mutex::new(heapless::Deque::n
 impl MouseState {
     const fn new() -> Self {
         Self {
-            initialized: false,
-            init_attempted: false,
+            init: MouseInit::Pending,
             protocol: MouseProtocol::Standard,
             packet_buf: [0; 6],
             packet_idx: 0,
@@ -560,13 +569,13 @@ pub fn push_aux_byte(byte: u8) {
 /// X280 and similar models.
 pub fn init() {
     let mut mouse = MOUSE.lock();
-    if mouse.init_attempted {
+    if mouse.init != MouseInit::Pending {
         return;
     }
     let Some(keyboard_ready) = super::keyboard::ready_for_aux_init() else {
         return;
     };
-    mouse.init_attempted = true;
+    mouse.init = MouseInit::Unavailable;
 
     if mouse.status_port.get() == 0xFF {
         log::debug!("No i8042 controller");
@@ -574,8 +583,8 @@ pub fn init() {
     }
 
     log::debug!("Initializing PS/2 mouse");
-    mouse.initialized = i8042::init_aux(&mut *mouse, keyboard_ready, init_device);
-    if mouse.initialized {
+    if i8042::init_aux(&mut *mouse, keyboard_ready, init_device) {
+        mouse.init = MouseInit::Ready;
         log::info!("PS/2 mouse initialized (protocol: {:?})", mouse.protocol);
     }
 }
@@ -623,7 +632,7 @@ pub fn poll() {
     // deferred start, not a failed AUX discovery, when the event loop polls.
     init();
     let mut mouse = MOUSE.lock();
-    if !mouse.initialized {
+    if mouse.init != MouseInit::Ready {
         return;
     }
 
@@ -663,7 +672,7 @@ pub fn get_buttons() -> u32 {
 
 /// Returns `true` if the PS/2 mouse (or Synaptics+TrackPoint) is ready.
 pub fn is_available() -> bool {
-    MOUSE.lock().initialized
+    MOUSE.lock().init == MouseInit::Ready
 }
 
 /// The i8042 AUX device as a pointing device.

@@ -206,15 +206,24 @@ fn register_notify(state: &mut Tables, protocol: Guid, event: efi::Event) -> Res
 mod tests {
     use super::*;
     use crate::efi::boot_services::events::event_handle;
-    use crate::efi::tables::{EventEntry, MAX_EVENTS};
+    use crate::efi::tables::{EventSlot, LiveEvent, MAX_EVENTS, TimerSchedule};
 
     #[test]
     fn notification_registration_validates_event_generations() {
         let mut state = Tables::new();
-        state.events.resize(MAX_EVENTS, EventEntry::empty());
+        state.events.resize(MAX_EVENTS, EventSlot::empty());
         let slot = 3;
-        state.events[slot].in_use = true;
-        state.events[slot].generation = 1;
+        let live_slot = |generation| {
+            EventSlot::Live(LiveEvent {
+                generation,
+                event_type: 0,
+                signaled: false,
+                notify: None,
+                event_group: None,
+                timer: TimerSchedule::Cancelled,
+            })
+        };
+        state.events[slot] = live_slot(1);
         let event = event_handle(slot, 1);
         let guid = Guid::from_fields(1, 2, 3, 4, 5, &[6; 6]);
 
@@ -223,14 +232,14 @@ mod tests {
             protocol_notification_events(&state, &guid).as_slice(),
             &[event]
         );
-        state.events[slot].generation = 2;
+        state.events[slot] = live_slot(2);
         assert_eq!(
             register_notify(&mut state, guid, event),
             Err(Status::INVALID_PARAMETER)
         );
         let replacement = event_handle(slot, 2);
         assert!(register_notify(&mut state, guid, replacement).is_ok());
-        state.events[slot].in_use = false;
+        state.events[slot] = EventSlot::Free { generation: 2 };
         assert_eq!(
             register_notify(&mut state, guid, replacement),
             Err(Status::INVALID_PARAMETER)

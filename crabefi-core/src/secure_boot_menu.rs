@@ -272,21 +272,25 @@ pub fn show_secure_boot_menu() {
 /// Shared action for graphical and text setup; report persistence failures.
 pub(crate) fn toggle_secure_boot_action() -> (&'static str, bool) {
     match auth::toggle_secure_boot() {
-        Ok(state) if !state.requested => ("Secure Boot disabled", true),
-        Ok(state) if state.enforcing => ("Secure Boot enabled", true),
-        Ok(_) => ("Secure Boot enabled; awaiting PK enrollment", true),
+        Ok(
+            auth::SecureBootState::SetupMode { requested: false }
+            | auth::SecureBootState::UserMode { enforcing: false },
+        ) => ("Secure Boot disabled", true),
+        Ok(auth::SecureBootState::UserMode { enforcing: true }) => ("Secure Boot enabled", true),
+        Ok(auth::SecureBootState::SetupMode { requested: true }) => {
+            ("Secure Boot enabled; awaiting PK enrollment", true)
+        }
         Err(_) => ("Failed to save Secure Boot preference", false),
     }
 }
 
 /// Effective state displayed independently from the requested preference.
 pub(crate) fn secure_boot_state_label(state: auth::SecureBootState) -> &'static str {
-    if state.enforcing {
-        "ACTIVE"
-    } else if state.requested {
-        "AWAITING PK"
-    } else {
-        "DISABLED"
+    match state {
+        auth::SecureBootState::UserMode { enforcing: true } => "ACTIVE",
+        auth::SecureBootState::SetupMode { requested: true } => "AWAITING PK",
+        auth::SecureBootState::SetupMode { requested: false }
+        | auth::SecureBootState::UserMode { enforcing: false } => "DISABLED",
     }
 }
 
@@ -417,7 +421,6 @@ fn draw_menu(
         fb_console,
         status_start_row,
         setup_mode,
-        secure_boot_enabled,
         pk_count,
         kek_count,
         db_count,
@@ -455,23 +458,18 @@ fn draw_status(
     fb_console: &mut Option<FramebufferConsole>,
     start_row: usize,
     setup_mode: bool,
-    secure_boot_enabled: bool,
     pk_count: usize,
     kek_count: usize,
     db_count: usize,
     dbx_count: usize,
 ) {
+    let state = auth::secure_boot_state();
     let mode_str = if setup_mode {
         "Setup Mode"
     } else {
         "User Mode"
     };
-    let enforcing = auth::is_secure_boot_enabled();
-    let sb_str = secure_boot_state_label(auth::SecureBootState {
-        requested: secure_boot_enabled,
-        setup_mode,
-        enforcing,
-    });
+    let sb_str = secure_boot_state_label(state);
 
     // Mode color: yellow for setup, green for user
     let mode_color = if setup_mode {
@@ -480,12 +478,11 @@ fn draw_status(
         Color::new(0, 255, 0)
     };
 
-    let sb_color = if enforcing {
-        Color::new(0, 255, 0)
-    } else if secure_boot_enabled {
-        Color::new(255, 190, 0)
-    } else {
-        Color::new(255, 100, 100)
+    let sb_color = match state {
+        auth::SecureBootState::UserMode { enforcing: true } => Color::new(0, 255, 0),
+        auth::SecureBootState::SetupMode { requested: true } => Color::new(255, 190, 0),
+        auth::SecureBootState::SetupMode { requested: false }
+        | auth::SecureBootState::UserMode { enforcing: false } => Color::new(255, 100, 100),
     };
 
     // Serial output
@@ -502,12 +499,17 @@ fn draw_status(
     serial_driver::write_str("\x1b[0m\r\n");
 
     serial_driver::write_str("    Secure Boot: ");
-    if enforcing {
-        serial_driver::write_str("\x1b[32m"); // Green
-    } else if secure_boot_enabled {
-        serial_driver::write_str("\x1b[33m"); // Pending enrollment
-    } else {
-        serial_driver::write_str("\x1b[31m"); // Red
+    match state {
+        auth::SecureBootState::UserMode { enforcing: true } => {
+            serial_driver::write_str("\x1b[32m"); // Green
+        }
+        auth::SecureBootState::SetupMode { requested: true } => {
+            serial_driver::write_str("\x1b[33m"); // Pending enrollment
+        }
+        auth::SecureBootState::SetupMode { requested: false }
+        | auth::SecureBootState::UserMode { enforcing: false } => {
+            serial_driver::write_str("\x1b[31m"); // Red
+        }
     }
     serial_driver::write_str(sb_str);
     serial_driver::write_str("\x1b[0m\r\n\r\n");
@@ -645,27 +647,19 @@ mod tests {
     fn displayed_pending_state_is_not_reported_as_active_enforcement() {
         for (state, label) in [
             (
-                auth::SecureBootState {
-                    requested: false,
-                    setup_mode: true,
-                    enforcing: false,
-                },
+                auth::SecureBootState::SetupMode { requested: false },
                 "DISABLED",
             ),
             (
-                auth::SecureBootState {
-                    requested: true,
-                    setup_mode: true,
-                    enforcing: false,
-                },
+                auth::SecureBootState::SetupMode { requested: true },
                 "AWAITING PK",
             ),
             (
-                auth::SecureBootState {
-                    requested: true,
-                    setup_mode: false,
-                    enforcing: true,
-                },
+                auth::SecureBootState::UserMode { enforcing: false },
+                "DISABLED",
+            ),
+            (
+                auth::SecureBootState::UserMode { enforcing: true },
                 "ACTIVE",
             ),
         ] {

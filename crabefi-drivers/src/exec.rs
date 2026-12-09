@@ -47,53 +47,74 @@ pub fn poll_background() {
 
 /// Permanently stop background work, retaining task storage for OS handoff.
 pub fn stop_background() {
-    BACKGROUND.stopped.set(true);
+    BACKGROUND.state.set(ExecState::Stopped);
+}
+
+/// Lifecycle of the cooperative background executor.
+///
+/// `Stopped` is an absorbing terminal state: once entered (even from inside a
+/// polled task), neither polling nor spawning can resume.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExecState {
+    Idle,
+    Polling,
+    Stopped,
+}
+
+/// Restores `Idle` when leaving `poll()`, without clobbering `Stopped`.
+struct PollGuard<'a>(&'a LocalCell<ExecState>);
+
+impl Drop for PollGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.get() == ExecState::Polling {
+            self.0.set(ExecState::Idle);
+        }
+    }
 }
 
 struct Background {
     tasks: Local<Vec<Option<BoxFuture<'static, ()>>>>,
-    polling: LocalCell<bool>,
-    stopped: LocalCell<bool>,
+    state: LocalCell<ExecState>,
 }
 
 impl Background {
     const fn new() -> Self {
         Self {
             tasks: Local::new(Vec::new()),
-            polling: LocalCell::new(false),
-            stopped: LocalCell::new(false),
+            state: LocalCell::new(ExecState::Idle),
         }
     }
 
     fn spawn(&self, task: impl Future<Output = ()> + 'static) {
-        if !self.stopped.get() {
+        if self.state.get() != ExecState::Stopped {
             self.tasks.borrow_mut().push(Some(Box::pin(task)));
         }
     }
 
     fn poll(&self) {
-        if self.polling.get() || self.stopped.get() {
+        if self.state.get() != ExecState::Idle {
             return;
         }
-        let _polling = self.polling.scoped_set(true);
+        self.state.set(ExecState::Polling);
+        let _guard = PollGuard(&self.state);
         let mut cx = Context::from_waker(Waker::noop());
         let len = self.tasks.borrow().len();
         for i in 0..len {
-            if self.stopped.get() {
+            if self.state.get() == ExecState::Stopped {
                 return;
             }
             // Poll without a borrow so a task can spawn another task.
             let task = self.tasks.borrow_mut()[i].take();
             let Some(mut task) = task else { continue };
             let result = task.as_mut().poll(&mut cx);
-            if result.is_pending() || self.stopped.get() {
+            if result.is_pending() || self.state.get() == ExecState::Stopped {
                 self.tasks.borrow_mut()[i] = Some(task);
             }
-            if self.stopped.get() {
+            if self.state.get() == ExecState::Stopped {
                 return;
             }
         }
-        if !self.stopped.get() {
+        if self.state.get() != ExecState::Stopped {
             self.tasks.borrow_mut().retain(Option::is_some);
         }
     }
@@ -233,11 +254,31 @@ mod tests {
             yield_now().await;
             drop(task_capture);
         });
-        background.stopped.set(true);
+        background.state.set(ExecState::Stopped);
         background.poll();
         background.poll();
         assert_eq!(alloc::rc::Rc::strong_count(&captured), 2);
         assert_eq!(background.tasks.borrow().len(), 1);
+    }
+
+    #[test]
+    fn stop_during_poll_stays_stopped() {
+        let background = alloc::rc::Rc::new(Background::new());
+        let bg = alloc::rc::Rc::downgrade(&background);
+        let polled = alloc::rc::Rc::new(LocalCell::new(0u32));
+        let p = polled.clone();
+        background.spawn(async move {
+            p.set(p.get() + 1);
+            if let Some(bg) = bg.upgrade() {
+                bg.state.set(ExecState::Stopped);
+            }
+            yield_now().await;
+            p.set(p.get() + 1);
+        });
+        background.poll();
+        background.poll();
+        assert_eq!(polled.get(), 1);
+        assert!(background.state.get() == ExecState::Stopped);
     }
 
     #[test]

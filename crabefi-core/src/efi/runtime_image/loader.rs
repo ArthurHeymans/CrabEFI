@@ -11,7 +11,7 @@ use crate::efi::allocator::{self, MemoryType, PAGE_SIZE};
 use crate::platform::{RuntimeImageSource, RuntimePlatformConfig};
 
 use super::bridge;
-use super::client::RuntimeImageClient;
+use super::client::{RuntimeImageClient, UninitRuntimeImage};
 
 #[derive(Debug, Clone, Copy)]
 pub enum LoadError {
@@ -104,7 +104,7 @@ pub fn load(
     let exports = image.exports().map_err(LoadError::InvalidFormat)?;
     // SAFETY: the exports come from the validated image just loaded and
     // relocated at `base`.
-    let mut client = unsafe { RuntimeImageClient::new(base, exports) };
+    let uninit = unsafe { UninitRuntimeImage::new(base, exports) };
     let mut handoff = RuntimeHandoff::empty();
     handoff.architecture = current_architecture();
     handoff.abi_version = crabefi_runtime_abi::ABI_VERSION;
@@ -138,12 +138,12 @@ pub fn load(
     {
         *destination = *source;
     }
-    client.initialize(&handoff).map_err(LoadError::Image)?;
+    let loaded = uninit.initialize(&handoff).map_err(LoadError::Image)?;
     for index in
         0..usize::try_from(header.relocation_count).map_err(|_| LoadError::InvalidLayout)?
     {
         let relocation = image.relocation(index).map_err(LoadError::InvalidFormat)?;
-        client
+        loaded
             .import_relocation(&RelocationImport {
                 patch_offset: relocation.patch_offset,
                 target_offset: relocation.target_offset,
@@ -154,10 +154,9 @@ pub fn load(
             })
             .map_err(LoadError::Image)?;
     }
-    client
+    loaded
         .activate(super::super::boot_services::get_boot_services())
-        .map_err(LoadError::Image)?;
-    Ok(client)
+        .map_err(LoadError::Image)
 }
 
 fn validate_deferred_buffer(

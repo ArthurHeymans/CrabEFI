@@ -785,11 +785,7 @@ fn actual_loader_seal_svam_and_runtime_services_with_and_without_retained_stagin
             let pending = auth::toggle_secure_boot().unwrap();
             assert_eq!(
                 pending,
-                auth::SecureBootState {
-                    requested: true,
-                    setup_mode: true,
-                    enforcing: false
-                }
+                auth::SecureBootState::SetupMode { requested: true }
             );
             assert_eq!(secure_boot_flags(runtime), (1, 1, 0));
             assert!(auth::boot::init_secure_boot_default().unwrap().setup_mode);
@@ -804,7 +800,7 @@ fn actual_loader_seal_svam_and_runtime_services_with_and_without_retained_stagin
             assert_eq!(auth::secure_boot_state(), pending);
             assert_eq!(*media.lock().unwrap(), saved_media);
             failure.store(0, Ordering::Relaxed);
-            assert!(!auth::toggle_secure_boot().unwrap().requested);
+            assert!(!auth::toggle_secure_boot().unwrap().is_requested());
             assert_eq!(secure_boot_flags(runtime), (1, 0, 0));
             assert_eq!(auth::toggle_secure_boot().unwrap(), pending);
 

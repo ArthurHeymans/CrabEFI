@@ -209,7 +209,7 @@ fn riscv_fdt_only_boot(fdt_ptr: u64, fdt_size: u32) -> ! {
         runtime: runtime_platform_config(),
         tpm_event_log: None,
         boot_policy: boot_policy(),
-        heap_pre_initialized: false,
+        heap_init: crabefi::platform::HeapInit::Managed,
     };
 
     crabefi::init_platform(config)
