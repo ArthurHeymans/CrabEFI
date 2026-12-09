@@ -48,7 +48,7 @@ jobs:
         with:
           tool: cargo-fuzz
       - name: Fuzz each parser for one minute
-        run: ci/fuzz.sh 60
+        run: ./crabefi verify fuzz --seconds 60
       - name: Upload crashing inputs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -66,7 +66,7 @@ jobs:
       - uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # v1
         with:
           kani-version: '0.68.0'
-          command: bash ci/kani.sh
+          command: cargo +stable run -q --manifest-path xtask/Cargo.toml -- --project-dir . verify kani --group workspace
   miri:
     name: Miri (host tests)
     runs-on: ubuntu-latest
@@ -82,7 +82,7 @@ jobs:
           rustup component add miri
           cargo miri setup
       - name: Run host tests under Miri
-        run: ci/miri.sh
+        run: ./crabefi verify miri
   verify-svam:
     name: Verify runtime address mapping
     runs-on: ubuntu-latest
@@ -94,15 +94,7 @@ jobs:
       - uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # v1
         with:
           kani-version: '0.68.0'
-          working-directory: crabefi-runtime-image
-          # Exact names: a renamed or deleted proof fails CI.
-          args: >-
-            --exact
-            --harness svam::proofs::svam_overlap_agrees_with_intersection
-            --harness svam::proofs::svam_validated_pair_has_disjoint_extents
-            --harness svam::proofs::svam_covered_translation_preserves_every_byte
-            --harness svam::proofs::svam_canonical_addresses_copy_their_top_bit
-            --harness svam::proofs::svam_canonical_ends_in_one_half_cover_the_range
+          command: cargo +stable run -q --manifest-path xtask/Cargo.toml -- --project-dir . verify kani --group svam
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
@@ -143,29 +135,8 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
-      - name: Run coreboot feature regression tests
-        run: ci/run-coreboot-feature-tests.sh
-      - name: Run workspace library unit tests
-        run: |
-          cargo test --workspace
-          cargo test -p crabefi-coreboot --lib --features fallback-memory-map
-          cargo test -p crabefi-coreboot --lib --features ui
-      - name: Run Secure Boot, graphical UI and touchpad unit tests
-        # Auth, graphical repaint and touchpad tests are feature-gated and
-        # not built by the plain workspace test run above.
-        run: |
-          cargo test -p crabefi-core --features secure-boot,ui,elan-i2c,hid-i2c
-          cargo test -p crabefi-drivers --lib --features ui
-      - name: Run runtime host tests
-        run: |
-          cd "$HOME"
-          cargo test --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-abi/Cargo.toml"
-          cargo test --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-image/Cargo.toml"
-          cargo test --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-image/Cargo.toml" --features secure-boot
-          cargo test --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-bundle/Cargo.toml"
-          cargo test --manifest-path "$GITHUB_WORKSPACE/xtask/Cargo.toml"
-      - name: Check additive capability boundaries
-        run: ./crabefi check-capabilities
+      - name: Run host verification suite
+        run: ./crabefi verify host
   # ── x86_64 ────────────────────────────────────────────────────────────
   clippy:
     name: Clippy (x86_64)

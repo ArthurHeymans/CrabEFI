@@ -112,6 +112,6 @@ doctest = false
 name = "crabefi"
 path = "src/main.rs"
 # The no_std/no_main firmware binary cannot link Rust's host test harness.
-# Host-testable leaf modules are covered by ci/run-coreboot-feature-tests.sh.
+# Host-testable leaf modules are covered by `./crabefi verify feature-tests`.
 test = false
 bench = false
