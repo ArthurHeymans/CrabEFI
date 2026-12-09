@@ -54,7 +54,7 @@ pub fn init_caches() -> Result<(), TableInitError> {
             efi.events
                 .try_reserve_exact(MAX_EVENTS)
                 .map_err(|_| TableInitError)?;
-            efi.events.resize_with(MAX_EVENTS, EventEntry::empty);
+            efi.events.extend((0..MAX_EVENTS).map(EventSlot::for_slot));
         }
         efi.handles
             .try_reserve(INITIAL_HANDLES)
@@ -143,48 +143,131 @@ impl core::fmt::Display for InvalidTimerType {
     }
 }
 
-/// Event entry for tracking created events
+/// Notification callback bound to a live event.
 #[derive(Clone, Copy)]
-pub struct EventEntry {
-    /// Whether this slot currently holds a live EFI event.
-    pub in_use: bool,
+pub struct EventNotifyHandler {
+    pub tpl: efi::Tpl,
+    pub function: efi::EventNotify,
+    pub context: *mut core::ffi::c_void,
+}
+
+/// Active timer schedule for a timer event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerSchedule {
+    /// No active timer.
+    Cancelled,
+    /// One-shot timer expiring at `deadline_tsc`.
+    Relative { deadline_tsc: u64 },
+    /// Repeating timer firing every `interval_100ns` starting at `deadline_tsc`.
+    Periodic {
+        interval_100ns: u64,
+        deadline_tsc: u64,
+    },
+}
+
+/// Dynamic event state owned by a live slot.
+#[derive(Clone, Copy)]
+pub struct LiveEvent {
     /// Generation encoded into dynamic handles to reject stale slot aliases.
     pub generation: usize,
     pub event_type: u32,
-    pub notify_tpl: efi::Tpl,
     pub signaled: bool,
-    pub is_keyboard_event: bool,
-    /// Notify callback function (for EVT_NOTIFY_SIGNAL and EVT_NOTIFY_WAIT)
-    pub notify_function: Option<efi::EventNotify>,
-    /// Context pointer passed to notify callback
-    pub notify_context: *mut core::ffi::c_void,
-    /// Event group GUID (for CreateEventEx)
+    /// Notification callback (for `EVT_NOTIFY_SIGNAL` and `EVT_NOTIFY_WAIT`).
+    pub notify: Option<EventNotifyHandler>,
+    /// Event group GUID (for `CreateEventEx`).
     pub event_group: Option<efi::Guid>,
-    /// Timer type (Cancel, Periodic, Relative)
-    pub timer_type: TimerType,
-    /// Timer trigger time in 100ns units (UEFI convention)
-    pub timer_trigger_time: u64,
-    /// TSC deadline for next timer firing
-    pub timer_deadline_tsc: u64,
+    /// Active timer schedule.
+    pub timer: TimerSchedule,
 }
 
-impl EventEntry {
+/// Slot in the Boot Services event table.
+#[derive(Clone, Copy)]
+pub enum EventSlot {
+    /// Unused dynamic slot; carries only its last generation.
+    Free { generation: usize },
+    /// Static firmware event slot (keyboard / pointer) with a signal latch.
+    Static { signaled: bool },
+    /// Live dynamic EFI event created by `CreateEvent` / `CreateEventEx`.
+    Live(LiveEvent),
+}
+
+impl EventSlot {
     pub const fn empty() -> Self {
-        Self {
-            in_use: false,
-            generation: 0,
-            event_type: 0,
-            notify_tpl: 0,
-            signaled: false,
-            is_keyboard_event: false,
-            notify_function: None,
-            notify_context: core::ptr::null_mut(),
-            event_group: None,
-            timer_type: TimerType::Cancel,
-            timer_trigger_time: 0,
-            timer_deadline_tsc: 0,
+        Self::Free { generation: 0 }
+    }
+
+    /// Initial slot state for index `slot_id` in the fixed event table.
+    pub const fn for_slot(slot_id: usize) -> Self {
+        match slot_id {
+            super::boot_services::KEYBOARD_EVENT_ID => Self::Static { signaled: false },
+            #[cfg(feature = "ui")]
+            super::boot_services::POINTER_EVENT_ID => Self::Static { signaled: false },
+            _ => Self::empty(),
         }
     }
+
+    pub const fn is_free(&self) -> bool {
+        matches!(self, Self::Free { .. })
+    }
+
+    pub const fn generation(&self) -> usize {
+        match self {
+            Self::Free { generation } => *generation,
+            Self::Static { .. } => 0,
+            Self::Live(event) => event.generation,
+        }
+    }
+
+    pub const fn signaled(&self) -> bool {
+        match self {
+            Self::Free { .. } => false,
+            Self::Static { signaled } => *signaled,
+            Self::Live(event) => event.signaled,
+        }
+    }
+
+    pub fn set_signaled(&mut self, value: bool) {
+        match self {
+            Self::Free { .. } => {}
+            Self::Static { signaled } => *signaled = value,
+            Self::Live(event) => event.signaled = value,
+        }
+    }
+
+    pub const fn as_live(&self) -> Option<&LiveEvent> {
+        match self {
+            Self::Free { .. } | Self::Static { .. } => None,
+            Self::Live(event) => Some(event),
+        }
+    }
+
+    pub fn as_live_mut(&mut self) -> Option<&mut LiveEvent> {
+        match self {
+            Self::Free { .. } | Self::Static { .. } => None,
+            Self::Live(event) => Some(event),
+        }
+    }
+}
+
+/// Secure Boot authorization state of a loaded image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageTrust {
+    /// Image is allowed to start (verified under Secure Boot, or Secure Boot is off).
+    Allowed,
+    /// `LoadImage` returned `SECURITY_VIOLATION`; `StartImage` must refuse it.
+    SecurityViolation,
+}
+
+/// Precomputed TPM measurement deferred until `StartImage`.
+#[cfg(feature = "tpm")]
+#[derive(Clone, Copy)]
+pub struct DeferredImageMeasurement {
+    pub pcr_index: u32,
+    pub event_type: u32,
+    pub digest_count: usize,
+    pub digests: [TaggedDigest; 5],
+    pub event_data: *mut u8,
+    pub event_data_size: usize,
 }
 
 /// Loaded image entry - tracks PE images loaded via LoadImage
@@ -206,26 +289,11 @@ pub struct LoadedImageEntry {
     pub parent_handle: Handle,
     /// PE subsystem value from the optional header.
     pub subsystem: u16,
-    /// LoadImage returned SECURITY_VIOLATION; StartImage must refuse it.
-    pub security_violation: bool,
-    /// Pending PCR index for deferred application image measurement.
+    /// Secure Boot verification outcome for this loaded image.
+    pub trust: ImageTrust,
+    /// Pending deferred TPM measurement for application images.
     #[cfg(feature = "tpm")]
-    pub measurement_pcr: u32,
-    /// Pending TCG event type for deferred application image measurement.
-    #[cfg(feature = "tpm")]
-    pub measurement_event_type: u32,
-    /// Number of valid precomputed authenticode digests.
-    #[cfg(feature = "tpm")]
-    pub measurement_digest_count: usize,
-    /// Precomputed authenticode digests for deferred application measurement.
-    #[cfg(feature = "tpm")]
-    pub measurement_digests: [TaggedDigest; 5],
-    /// Serialized EFI_IMAGE_LOAD_EVENT data for deferred application measurement.
-    #[cfg(feature = "tpm")]
-    pub measurement_event_data: *mut u8,
-    /// Size of the deferred event data buffer.
-    #[cfg(feature = "tpm")]
-    pub measurement_event_data_size: usize,
+    pub deferred_measurement: Option<DeferredImageMeasurement>,
 }
 
 impl LoadedImageEntry {
@@ -239,19 +307,9 @@ impl LoadedImageEntry {
             num_pages: 0,
             parent_handle: core::ptr::null_mut(),
             subsystem: 0,
-            security_violation: false,
+            trust: ImageTrust::Allowed,
             #[cfg(feature = "tpm")]
-            measurement_pcr: 0,
-            #[cfg(feature = "tpm")]
-            measurement_event_type: 0,
-            #[cfg(feature = "tpm")]
-            measurement_digest_count: 0,
-            #[cfg(feature = "tpm")]
-            measurement_digests: [TaggedDigest::zeroed(0); 5],
-            #[cfg(feature = "tpm")]
-            measurement_event_data: core::ptr::null_mut(),
-            #[cfg(feature = "tpm")]
-            measurement_event_data_size: 0,
+            deferred_measurement: None,
         }
     }
 }
@@ -302,7 +360,7 @@ pub struct Tables {
     pub protocol_generation: u64,
 
     /// Event database, allocated after heap startup.
-    pub events: Vec<EventEntry>,
+    pub events: Vec<EventSlot>,
 
     /// Loaded images database; a null `handle` marks a free slot.
     pub loaded_images: Vec<LoadedImageEntry>,

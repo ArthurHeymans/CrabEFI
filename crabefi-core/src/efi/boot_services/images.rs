@@ -10,7 +10,11 @@ use super::super::protocols::loaded_image::{
 };
 use super::super::runtime_image::RuntimeImageClient;
 use super::super::system_table;
-use super::super::tables::{LoadedImageEntry, MAX_EVENTS, Tables, tables, with_tables_mut};
+#[cfg(feature = "tpm")]
+use super::super::tables::DeferredImageMeasurement;
+use super::super::tables::{
+    ImageTrust, LoadedImageEntry, MAX_EVENTS, Tables, tables, with_tables_mut,
+};
 use super::events::signal_event_group;
 use super::events::{
     EVT_SIGNAL_EXIT_BOOT_SERVICES, dynamic_event_id_for_handle, event_handle,
@@ -219,31 +223,31 @@ pub(super) extern "efiapi" fn load_image(
     // An enforced build verifies every image, so StartImage never sees one
     // that was loaded unverified while enforcement happened to be off.
     #[cfg(feature = "secure-boot")]
-    let security_violation = (cfg!(feature = "secure-boot-enforced")
-        || super::super::auth::is_secure_boot_enabled())
-        && {
-            log::debug!("BS.LoadImage: Secure Boot verification required");
-            match super::super::auth::verify_pe_image_secure_boot(data) {
-                Ok(true) => {
-                    log::info!("BS.LoadImage: Secure Boot verification passed");
-                    false
-                }
-                Ok(false) => {
-                    log::error!(
-                        "BS.LoadImage: Secure Boot verification FAILED - image not authorized"
-                    );
-                    crate::display_secure_boot_error();
-                    true
-                }
-                Err(e) => {
-                    log::error!("BS.LoadImage: Secure Boot verification error: {:?}", e);
-                    crate::display_secure_boot_error();
-                    true
-                }
+    let trust = if cfg!(feature = "secure-boot-enforced")
+        || super::super::auth::is_secure_boot_enabled()
+    {
+        log::debug!("BS.LoadImage: Secure Boot verification required");
+        match super::super::auth::verify_pe_image_secure_boot(data) {
+            Ok(true) => {
+                log::info!("BS.LoadImage: Secure Boot verification passed");
+                ImageTrust::Allowed
             }
-        };
+            Ok(false) => {
+                log::error!("BS.LoadImage: Secure Boot verification FAILED - image not authorized");
+                crate::display_secure_boot_error();
+                ImageTrust::SecurityViolation
+            }
+            Err(e) => {
+                log::error!("BS.LoadImage: Secure Boot verification error: {:?}", e);
+                crate::display_secure_boot_error();
+                ImageTrust::SecurityViolation
+            }
+        }
+    } else {
+        ImageTrust::Allowed
+    };
     #[cfg(not(feature = "secure-boot"))]
-    let security_violation = false;
+    let trust = ImageTrust::Allowed;
 
     // Load the PE image using our PE loader
     let loaded_image = match pe::load_image(data) {
@@ -400,15 +404,10 @@ pub(super) extern "efiapi" fn load_image(
                 entry.num_pages = pending.loaded_image.num_pages;
                 entry.parent_handle = parent_image_handle;
                 entry.subsystem = image_subsystem;
-                entry.security_violation = security_violation;
+                entry.trust = trust;
                 #[cfg(feature = "tpm")]
-                if let Some(measurement) = pending.deferred_measurement {
-                    entry.measurement_pcr = measurement.pcr_index;
-                    entry.measurement_event_type = measurement.event_type;
-                    entry.measurement_digest_count = measurement.digest_count;
-                    entry.measurement_digests = measurement.digests;
-                    entry.measurement_event_data = measurement.event_data;
-                    entry.measurement_event_data_size = measurement.event_data_size;
+                {
+                    entry.deferred_measurement = pending.deferred_measurement;
                 }
                 true
             }
@@ -440,7 +439,7 @@ pub(super) extern "efiapi" fn load_image(
         *image_handle = new_handle;
     }
 
-    if security_violation {
+    if trust == ImageTrust::SecurityViolation {
         log::error!(
             "BS.LoadImage: handle={:?} loaded but not startable",
             new_handle
@@ -471,7 +470,7 @@ pub(super) extern "efiapi" fn start_image(
     }
 
     // Find the loaded image entry
-    let (entry_point, image_base, image_subsystem, security_violation) = {
+    let (entry_point, image_base, image_subsystem, trust) = {
         let efi_state = tables();
         match efi_state
             .loaded_images
@@ -482,7 +481,7 @@ pub(super) extern "efiapi" fn start_image(
                     entry.entry_point,
                     entry.image_base,
                     entry.subsystem,
-                    entry.security_violation,
+                    entry.trust,
                 )
             }) {
             Some(info) => info,
@@ -496,7 +495,7 @@ pub(super) extern "efiapi" fn start_image(
         }
     };
 
-    if security_violation {
+    if trust == ImageTrust::SecurityViolation {
         log::error!("BS.StartImage: image failed Secure Boot verification");
         return Status::SECURITY_VIOLATION;
     }
@@ -545,23 +544,7 @@ pub(super) extern "efiapi" fn start_image(
             .loaded_images
             .iter_mut()
             .find(|entry| entry.handle == image_handle)
-            .and_then(|entry| {
-                if entry.measurement_event_data.is_null() {
-                    return None;
-                }
-                let measurement = DeferredImageMeasurement {
-                    pcr_index: entry.measurement_pcr,
-                    event_type: entry.measurement_event_type,
-                    digest_count: entry.measurement_digest_count,
-                    digests: entry.measurement_digests,
-                    event_data: entry.measurement_event_data,
-                    event_data_size: entry.measurement_event_data_size,
-                };
-                entry.measurement_event_data = core::ptr::null_mut();
-                entry.measurement_event_data_size = 0;
-                entry.measurement_digest_count = 0;
-                Some(measurement)
-            })
+            .and_then(|entry| entry.deferred_measurement.take())
     });
 
     #[cfg(feature = "tpm")]
@@ -1045,8 +1028,10 @@ fn release_image(image_handle: Handle) -> Status {
         let _ = allocator::free_pool(protocol.cast());
     }
     #[cfg(feature = "tpm")]
-    if !image.measurement_event_data.is_null() {
-        let _ = allocator::free_pool(image.measurement_event_data);
+    if let Some(measurement) = image.deferred_measurement
+        && !measurement.event_data.is_null()
+    {
+        let _ = allocator::free_pool(measurement.event_data);
     }
     allocator::free_pe_image(image.alloc_base, image.num_pages)
 }
@@ -1128,8 +1113,10 @@ fn notify_exit_boot_services() {
     {
         let mut legacy_events: heapless::Vec<usize, MAX_EVENTS> = heapless::Vec::new();
         with_tables_mut(|efi_state| {
-            for (i, event) in efi_state.events.iter_mut().enumerate() {
-                if event.in_use && event.event_type == EVT_SIGNAL_EXIT_BOOT_SERVICES {
+            for (i, slot) in efi_state.events.iter_mut().enumerate() {
+                if let Some(event) = slot.as_live_mut()
+                    && event.event_type == EVT_SIGNAL_EXIT_BOOT_SERVICES
+                {
                     event.signaled = true;
                     let _ = legacy_events.push(event_handle(i, event.generation) as usize);
                 }
@@ -1140,8 +1127,9 @@ fn notify_exit_boot_services() {
                 let efi_state = tables();
                 dynamic_event_id_for_handle(&efi_state.events, *handle as efi::Event).and_then(
                     |event_id| {
-                        let entry = &efi_state.events[event_id];
-                        entry.notify_function.map(|f| (f, entry.notify_context))
+                        efi_state.events[event_id]
+                            .as_live()
+                            .and_then(|entry| entry.notify.map(|h| (h.function, h.context)))
                     },
                 )
             };
@@ -1234,17 +1222,6 @@ fn finish_exit(runtime_image: RuntimeImageClient) {
     // not identify fstart or authorize its vendor-specific NS-switch SMC.
     // Platforms needing that service must opt in through their own
     // on_exit_boot_services hook, with the matching EL3 ABI.
-}
-
-#[derive(Clone, Copy)]
-#[cfg(feature = "tpm")]
-struct DeferredImageMeasurement {
-    pcr_index: u32,
-    event_type: u32,
-    digest_count: usize,
-    digests: [super::super::tcg::types::TaggedDigest; 5],
-    event_data: *mut u8,
-    event_data_size: usize,
 }
 
 #[cfg(feature = "tpm")]
