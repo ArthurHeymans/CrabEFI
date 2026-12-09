@@ -1,0 +1,94 @@
+name: Nightly Dependency Audit
+
+on:
+  schedule:
+    # Run daily at 06:00 UTC.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: audit-nightly
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    name: Nightly dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: master
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2
+        with:
+          tool: cargo-audit
+
+      - name: Fetch advisory database
+        run: |
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$RUNNER_TEMP/advisory-db"
+            git clone --quiet --depth 1 https://github.com/RustSec/advisory-db.git \
+              "$RUNNER_TEMP/advisory-db" && exit 0
+            sleep $((attempt * 10))
+          done
+          exit 1
+
+      - name: Audit all lockfiles
+        id: audit
+        run: |
+          report="$RUNNER_TEMP/audit-report.txt"
+          : > "$report"
+          failed=0
+          for lock in $(git ls-files '*Cargo.lock'); do
+            echo "== $lock"
+            if ! out=$(cargo-audit audit --no-fetch --db "$RUNNER_TEMP/advisory-db" --file "$lock" 2>&1); then
+              failed=1
+              {
+                echo "### \`$lock\`"
+                echo '```text'
+                printf '%s\n' "$out"
+                echo '```'
+                echo
+              } >> "$report"
+            fi
+            printf '%s\n' "$out"
+          done
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
+
+      - name: File, update, or close audit issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Dependency audit: RustSec advisories found"
+          existing=$(gh issue list \
+            --state open \
+            --search "in:title \"$title\"" \
+            --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
+
+          if [ "${{ steps.audit.outputs.failed }}" = "1" ]; then
+            body_file="$RUNNER_TEMP/issue-body.md"
+            {
+              echo "Nightly \`cargo-audit\` reported RustSec advisories on \`master\`."
+              echo
+              echo "Run: $RUN_URL"
+              echo
+              cat "$RUNNER_TEMP/audit-report.txt"
+            } > "$body_file"
+
+            if [ -n "$existing" ]; then
+              gh issue edit "$existing" --body-file "$body_file"
+            else
+              gh issue create --title "$title" --body-file "$body_file"
+            fi
+          elif [ -n "$existing" ]; then
+            gh issue close "$existing" --comment "All lockfiles passed nightly \`cargo-audit\` ($RUN_URL)."
+          fi
