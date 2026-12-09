@@ -78,6 +78,8 @@ pub(super) trait PortController: UsbController {
         None
     }
 
+    fn on_legacy_detach(&mut self, _addresses: &[u8]) {}
+
     fn legacy_control(
         &mut self,
         _device: &UsbDevice,
@@ -1450,6 +1452,9 @@ impl PortOps for Port {
         with_port_controller(self.controller, |host| {
             if let Some((devices, _)) = host.legacy_devices() {
                 super::controller::detach_legacy_device(devices, address, &mut removed);
+            }
+            if !removed.is_empty() {
+                host.on_legacy_detach(&removed);
             }
         });
         for address in removed {
