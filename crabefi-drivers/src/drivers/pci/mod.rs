@@ -558,12 +558,47 @@ pub fn shutdown_drivers() {
     driver::shutdown_all();
 }
 
+/// Whether a device must keep bus mastering after ExitBootServices.
+///
+/// The display engine keeps scanning out the GOP framebuffer the OS takes
+/// over, so display controllers and every bridge leading to one stay
+/// enabled. `bridge_buses` is the `secondary..=subordinate` range of a
+/// PCI-to-PCI bridge, and `display_buses` marks buses in the same segment
+/// that host a display controller.
+fn keeps_bus_master_for_display(
+    class: u8,
+    bridge_buses: Option<(u8, u8)>,
+    display_buses: &[bool; 256],
+) -> bool {
+    class == CLASS_DISPLAY
+        || bridge_buses.is_some_and(|(secondary, subordinate)| {
+            (secondary..=subordinate).any(|bus| display_buses[usize::from(bus)])
+        })
+}
+
+/// Secondary and subordinate bus numbers of a PCI-to-PCI bridge.
+fn bridge_bus_range(access: &impl PciAccess, address: PciAddress) -> Option<(u8, u8)> {
+    let header_type = PciHeader::new(address).header_type(access);
+    if !matches!(header_type, HeaderType::PciPciBridge) {
+        return None;
+    }
+    let buses = access.try_read32(address, 0x18).ok()?;
+    let secondary = (buses >> 8) as u8;
+    let subordinate = (buses >> 16) as u8;
+    if secondary == 0 {
+        return None;
+    }
+    Some((secondary, subordinate))
+}
+
 /// Clear PCI Bus Master Enable on every present function in the selected backend.
 ///
 /// This is a conservative OS-handoff safety net: once ExitBootServices has
 /// succeeded, firmware-owned DMA rings and bounce buffers are no longer owned
 /// by firmware.  Any device left bus-mastering can scribble over pages Linux
-/// has already repurposed for early stacks or metadata.
+/// has already repurposed for early stacks or metadata.  The display path is
+/// left alone, otherwise the screen goes dark until the OS graphics driver
+/// takes over.
 pub fn disable_all_bus_mastering_for_handoff() {
     // Handoff must not allocate: the boot heap may already be exhausted.
     let pci = PCI.borrow();
@@ -617,13 +652,31 @@ fn disable_bus_mastering(access: &impl PciAccess, address: PciAddress) -> bool {
     true
 }
 
-/// Quiesce every present function in a backend range without allocating.
+/// Quiesce every present function in a backend range without allocating,
+/// leaving display controllers and the bridges leading to them enabled.
 fn disable_region_bus_mastering(
     access: &AnyPciAccess,
     segment: u16,
     bus_start: u8,
     bus_end: u8,
 ) -> usize {
+    let mut display_buses = [false; 256];
+    for bus in bus_start..=bus_end {
+        for device in 0..32 {
+            for function in 0..8 {
+                let address = PciAddress::new(segment, bus, device, function);
+                let header = PciHeader::new(address);
+                let (vendor, device_id) = header.id(access);
+                let id = u32::from(vendor) | (u32::from(device_id) << 16);
+                if access_rules::valid_device_id(id)
+                    && header.revision_and_class(access).1 == CLASS_DISPLAY
+                {
+                    display_buses[usize::from(bus)] = true;
+                }
+            }
+        }
+    }
+
     let mut changed = 0;
     for bus in bus_start..=bus_end {
         for device in 0..32 {
@@ -631,9 +684,21 @@ fn disable_region_bus_mastering(
             // multifunction flag is unreliable. This is a safety-only sweep.
             for function in 0..8 {
                 let address = PciAddress::new(segment, bus, device, function);
-                let (vendor, device_id) = PciHeader::new(address).id(access);
+                let header = PciHeader::new(address);
+                let (vendor, device_id) = header.id(access);
                 let id = u32::from(vendor) | (u32::from(device_id) << 16);
-                if access_rules::valid_device_id(id) && disable_bus_mastering(access, address) {
+                if !access_rules::valid_device_id(id) {
+                    continue;
+                }
+                let class = header.revision_and_class(access).1;
+                if keeps_bus_master_for_display(
+                    class,
+                    bridge_bus_range(access, address),
+                    &display_buses,
+                ) {
+                    continue;
+                }
+                if disable_bus_mastering(access, address) {
                     changed += 1;
                 }
             }
@@ -904,6 +969,47 @@ mod tests {
         unsafe fn write(&self, _address: PciAddress, _offset: u16, _value: u32) {
             unsafe { panic!("header test must not write configuration space") }
         }
+    }
+
+    #[test]
+    fn display_path_keeps_bus_mastering_at_handoff() {
+        let mut display_buses = [false; 256];
+        display_buses[0] = true; // IGD on bus 0
+        display_buses[1] = true; // discrete GPU on bus 1
+
+        // Display controllers themselves.
+        assert!(keeps_bus_master_for_display(
+            CLASS_DISPLAY,
+            None,
+            &display_buses
+        ));
+
+        // The root port above the discrete GPU, not one above an NVMe drive.
+        assert!(keeps_bus_master_for_display(
+            CLASS_BRIDGE,
+            Some((1, 1)),
+            &display_buses
+        ));
+        assert!(!keeps_bus_master_for_display(
+            CLASS_BRIDGE,
+            Some((2, 2)),
+            &display_buses
+        ));
+
+        // Other devices.
+        assert!(!keeps_bus_master_for_display(
+            CLASS_SERIAL,
+            None,
+            &display_buses
+        ));
+
+        // Bridges on another segment see that segment's own empty bitmap.
+        let other_segment_displays = [false; 256];
+        assert!(!keeps_bus_master_for_display(
+            CLASS_BRIDGE,
+            Some((1, 1)),
+            &other_segment_displays
+        ));
     }
 
     #[test]
