@@ -103,8 +103,8 @@ pub extern "C" fn rust_main(coreboot_table_ptr: u64) -> ! {
         .map(crabefi::FramebufferConfig::from)
         .filter(|fb| fb.size() != 0 && fb.physical_address != 0);
     #[cfg(not(feature = "native-only"))]
-    if let Some(addr) = cb_info.framebuffer_record_addr {
-        framebuffer::store_framebuffer_record_addr(addr);
+    if let Some(record) = cb_info.framebuffer_record {
+        framebuffer::store_framebuffer_record(record);
     }
     #[cfg(not(feature = "native-only"))]
     varstore::configure_pflash(&cb_info);

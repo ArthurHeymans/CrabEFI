@@ -207,6 +207,8 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                 serial("FWUI NORMAL BOOTORDER PASSED\r\n");
                 set(rt, &TEST, "FwUiTestPhase", &[4]);
                 exit_boot_services(image, system);
+                verify_coreboot_table();
+                serial("FWUI COREBOOT TABLE CHECKSUM PASSED\r\n");
                 // OS-equivalent request: only runtime services remain. This
                 // goes through the retained journal, then replays on reboot.
                 set(rt, &GLOBAL, "OsIndications", &(OTHER_BIT | 1).to_le_bytes());
@@ -235,6 +237,166 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
         _ => check(false, "unexpected phase"),
     }
     Status::SUCCESS
+}
+
+/// RFC 1071 16-bit ones'-complement checksum matching coreboot's `ipchksum`.
+fn ip_checksum(bytes: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut chunks = bytes.chunks_exact(2);
+    for pair in &mut chunks {
+        sum += u32::from(u16::from_le_bytes([pair[0], pair[1]]));
+    }
+    if let [last] = chunks.remainder() {
+        sum += u32::from(*last);
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Read and validate a coreboot `lb_header` at `addr`, returning `(body_ptr, table_bytes)`.
+unsafe fn validate_cb_header(addr: u64, available: usize) -> Option<(*const u8, usize)> {
+    const HEADER_BYTES: usize = 24;
+    const MAX_TABLE_BYTES: usize = 256 * 1024;
+    if addr == 0 || available < HEADER_BYTES {
+        return None;
+    }
+    let base = addr as *const u8;
+    let hdr = unsafe { core::slice::from_raw_parts(base, HEADER_BYTES) };
+    if &hdr[0..4] != b"LBIO" {
+        return None;
+    }
+    let header_bytes = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+    let table_bytes = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+    let table_checksum = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    if header_bytes != HEADER_BYTES
+        || table_bytes > MAX_TABLE_BYTES
+        || header_bytes + table_bytes > available
+        || ip_checksum(hdr) != 0
+    {
+        return None;
+    }
+    let body_ptr = unsafe { base.add(header_bytes) };
+    let body = unsafe { core::slice::from_raw_parts(body_ptr, table_bytes) };
+    (u32::from(ip_checksum(body)) == table_checksum).then_some((body_ptr, table_bytes))
+}
+
+/// Scan standard x86 low-memory locations for the coreboot table, follow any
+/// `CB_TAG_FORWARD` entry, and verify that both header and body checksums
+/// remain valid after `ExitBootServices` (matching `cbmem`'s `lbtable_scan`)
+/// and that `CB_TAG_FRAMEBUFFER` has been invalidated.
+fn verify_coreboot_table() {
+    const CB_TAG_MEMORY: u32 = 0x0001;
+    const CB_TAG_FORWARD: u32 = 0x0011;
+    const CB_TAG_FRAMEBUFFER: u32 = 0x0012;
+
+    let mut found = None;
+    for &(start, len) in &[(0x0000u64, 0x1000usize), (0x000f_0000u64, 0x1_0000usize)] {
+        let mut offset = 0usize;
+        while offset < len {
+            let addr = start + offset as u64;
+            if let Some(table) = unsafe { validate_cb_header(addr, len - offset) } {
+                found = Some(table);
+                break;
+            }
+            offset += 16;
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some((mut body_ptr, mut table_bytes)) = found else {
+        check(false, "coreboot table not found after ExitBootServices");
+        exit();
+    };
+
+    // Follow CB_TAG_FORWARD (if present) and validate the forwarded table's checksums.
+    for _ in 0..4 {
+        let body = unsafe { core::slice::from_raw_parts(body_ptr, table_bytes) };
+        let mut offset = 0usize;
+        let mut forwarded = None;
+        while offset + 8 <= body.len() {
+            let tag = u32::from_le_bytes([
+                body[offset],
+                body[offset + 1],
+                body[offset + 2],
+                body[offset + 3],
+            ]);
+            let size = u32::from_le_bytes([
+                body[offset + 4],
+                body[offset + 5],
+                body[offset + 6],
+                body[offset + 7],
+            ]) as usize;
+            if size < 8 || offset + size > body.len() {
+                break;
+            }
+            if tag == CB_TAG_FORWARD && size >= 16 {
+                let target = u64::from_le_bytes([
+                    body[offset + 8],
+                    body[offset + 9],
+                    body[offset + 10],
+                    body[offset + 11],
+                    body[offset + 12],
+                    body[offset + 13],
+                    body[offset + 14],
+                    body[offset + 15],
+                ]);
+                forwarded = Some(target);
+                break;
+            }
+            offset += size;
+        }
+        let Some(target) = forwarded else {
+            break;
+        };
+        match unsafe { validate_cb_header(target, 24 + 256 * 1024) } {
+            Some((next_body, next_bytes)) => {
+                body_ptr = next_body;
+                table_bytes = next_bytes;
+            }
+            None => {
+                check(
+                    false,
+                    "forwarded coreboot table checksum invalid after ExitBootServices",
+                );
+                exit();
+            }
+        }
+    }
+
+    let body = unsafe { core::slice::from_raw_parts(body_ptr, table_bytes) };
+    let mut offset = 0usize;
+    let mut saw_memory = false;
+    while offset + 8 <= body.len() {
+        let tag = u32::from_le_bytes([
+            body[offset],
+            body[offset + 1],
+            body[offset + 2],
+            body[offset + 3],
+        ]);
+        let size = u32::from_le_bytes([
+            body[offset + 4],
+            body[offset + 5],
+            body[offset + 6],
+            body[offset + 7],
+        ]) as usize;
+        if size < 8 || offset + size > body.len() {
+            break;
+        }
+        if tag == CB_TAG_FRAMEBUFFER {
+            check(
+                false,
+                "CB_TAG_FRAMEBUFFER still active after ExitBootServices",
+            );
+        }
+        if tag == CB_TAG_MEMORY {
+            saw_memory = true;
+        }
+        offset += size;
+    }
+    check(saw_memory, "coreboot table missing CB_TAG_MEMORY");
 }
 
 /// Log directly to QEMU's UART, including after ExitBootServices.
