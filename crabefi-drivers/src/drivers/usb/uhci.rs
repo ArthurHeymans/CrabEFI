@@ -375,36 +375,15 @@ impl UhciController {
         wait_for(100, || !regs.usbsts().is_set(USBSTS::HCHALTED))
     }
 
-    /// Disable UHCI legacy support (BIOS keyboard/mouse emulation)
-    ///
-    /// UHCI has a legacy support register at PCI config offset 0xC0 (USBLEGSUP)
-    /// that enables BIOS keyboard/mouse emulation via SMM. We need to disable
-    /// this before taking control of the controller.
-    fn disable_legacy_support(&mut self) {
-        // UHCI legacy support register is at PCI config offset 0xC0
-        const USBLEGSUP: u16 = 0xC0;
-
-        let legsup = pci::read_config_u16(self.pci_address, USBLEGSUP);
-
-        // Clear legacy support bits:
-        // Bit 13: PIRQ enable (disable SMM interrupt routing)
-        // Bit 4: Trap by 64h write
-        // Bit 3: Trap by 64h read
-        // Bit 2: Trap by 60h write
-        // Bit 1: Trap by 60h read
-        // Bit 0: SMI at end of pass-through
-        // Mask 0xDF80 clears bits 0-6 and bit 13 (from libpayload)
-        let new_legsup = legsup & 0xDF80;
-
-        if legsup != new_legsup {
-            log::debug!(
-                "UHCI: Disabling legacy support: {:#06x} -> {:#06x}",
-                legsup,
-                new_legsup
-            );
-            pci::write_config_u16(self.pci_address, USBLEGSUP, new_legsup);
-            crate::time::delay_ms(1);
-        }
+    /// Disable PIRQ and legacy SMI/trap enables, and acknowledge all pending
+    /// legacy events. USBLEGSUP is in PCI configuration space, separate from
+    /// the host controller registers reset by HCRESET.
+    fn disable_legacy_support(&self) {
+        const USBLEGSUP: u16 = 0xc0;
+        // Write ones only to the W1C flags, as Linux's uhci_reset_hc does.
+        // RMW would preserve pending flags that become set after the read.
+        const LEGACY_STATUS_W1C: u16 = 0x8f00;
+        pci::write_config_u16(self.pci_address, USBLEGSUP, LEGACY_STATUS_W1C);
     }
 
     /// Initialize the controller
@@ -1026,6 +1005,8 @@ impl UhciController {
 
         let regs = self.regs();
 
+        self.disable_legacy_support();
+        regs.usbintr().set(0);
         // 1. Stop the controller
         regs.usbcmd().set(0);
 
@@ -1041,8 +1022,11 @@ impl UhciController {
         // Wait for reset to complete (should be quick, timeout after 100ms)
         wait_for(100, || !regs.usbcmd().is_set(USBCMD::HCRESET));
 
-        // 4. Clear status register
-        regs.usbsts().set(0x3F);
+        // Leave both interrupt gates disabled and acknowledge any status
+        // latched during the reset, before the OS unmasks the shared GSI.
+        regs.usbintr().set(0);
+        regs.usbsts().set(0x1f);
+        self.disable_legacy_support();
 
         log::debug!("UHCI cleanup complete");
     }
