@@ -6,7 +6,7 @@
 use crate::framebuffer::FramebufferInfo;
 use crate::memory::{MemoryRegion, MemoryType};
 use heapless::Vec;
-use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 /// Maximum number of memory regions we can store
 const MAX_MEMORY_REGIONS: usize = 64;
@@ -75,8 +75,7 @@ pub mod tpm_tags {
 
 /// Coreboot header structure
 #[repr(C, packed)]
-#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-#[cfg_attr(test, derive(zerocopy::IntoBytes))]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct CbHeader {
     signature: [u8; 4],
     header_bytes: u32,
@@ -129,6 +128,7 @@ struct CbSerial {
 /// Coreboot framebuffer info
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+#[cfg_attr(test, derive(zerocopy::IntoBytes))]
 struct CbFramebuffer {
     tag: u32,
     size: u32,
@@ -476,10 +476,11 @@ pub struct CorebootInfo {
     pub serial: Option<SerialInfo>,
     /// Framebuffer information
     pub framebuffer: Option<FramebufferInfo>,
-    /// Physical address of the framebuffer record in the coreboot tables.
-    /// This is stored so we can invalidate it at ExitBootServices to prevent
-    /// a race condition between Linux's simplefb (coreboot) and efifb (EFI GOP).
-    pub framebuffer_record_addr: Option<u64>,
+    /// Physical address of the framebuffer record and its owning table header.
+    /// This is stored so we can invalidate the record at ExitBootServices
+    /// (and recompute the table checksums) to prevent a race condition between
+    /// Linux's simplefb (coreboot) and efifb (EFI GOP).
+    pub framebuffer_record: Option<FramebufferRecord>,
     /// ACPI RSDP pointer
     pub acpi_rsdp: Option<u64>,
     /// Coreboot version string
@@ -524,6 +525,15 @@ pub struct CorebootInfo {
     pub boot_events: Option<(u64, u32)>,
 }
 
+/// Location of the coreboot framebuffer record and the `CbHeader` that owns it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramebufferRecord {
+    /// Physical address of the owning `CbHeader` (after any `CB_TAG_FORWARD`).
+    pub header_addr: u64,
+    /// Physical address of the `CB_TAG_FRAMEBUFFER` record inside that table.
+    pub record_addr: u64,
+}
+
 /// Information about a TPM event log found in CBMEM.
 #[cfg_attr(feature = "native-only", allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
@@ -542,7 +552,7 @@ impl CorebootInfo {
             memory_map: Vec::new(),
             serial: None,
             framebuffer: None,
-            framebuffer_record_addr: None,
+            framebuffer_record: None,
             acpi_rsdp: None,
             version: None,
             cbmem_console: None,
@@ -837,7 +847,12 @@ unsafe fn scan_for_header_at(base: *const u8, size: usize) -> Option<*const CbHe
 /// The `parse_forward` case still requires unsafe internally to follow the pointer.
 /// `depth` is the current `CB_TAG_FORWARD` nesting, bounded by
 /// [`MAX_FORWARD_DEPTH`].
-fn parse_record(record_bytes: &[u8], info: &mut CorebootInfo, depth: usize) {
+fn parse_record(
+    table_header: *const CbHeader,
+    record_bytes: &[u8],
+    info: &mut CorebootInfo,
+    depth: usize,
+) {
     let Ok((header, _)) = CbRecord::read_from_prefix(record_bytes) else {
         return;
     };
@@ -851,7 +866,7 @@ fn parse_record(record_bytes: &[u8], info: &mut CorebootInfo, depth: usize) {
             parse_serial(record_bytes, info);
         }
         tags::CB_TAG_FRAMEBUFFER => {
-            parse_framebuffer(record_bytes, info);
+            parse_framebuffer(table_header, record_bytes, info);
         }
         tags::CB_TAG_FORWARD => {
             // This one still needs unsafe to follow the pointer
@@ -1011,7 +1026,7 @@ fn parse_serial(record_bytes: &[u8], info: &mut CorebootInfo) {
 /// Parse framebuffer information
 ///
 /// This function is safe - it uses zerocopy to parse the framebuffer struct.
-fn parse_framebuffer(record_bytes: &[u8], info: &mut CorebootInfo) {
+fn parse_framebuffer(table_header: *const CbHeader, record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((fb, _)) = CbFramebuffer::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse framebuffer record");
         return;
@@ -1043,13 +1058,19 @@ fn parse_framebuffer(record_bytes: &[u8], info: &mut CorebootInfo) {
         blue_mask_size,
     });
 
-    // Store the record address so we can invalidate it at ExitBootServices.
-    // This prevents Linux from trying to use both simplefb (coreboot) and efifb (EFI GOP).
+    // Store the record and its owning table header so we can invalidate the
+    // tag at ExitBootServices and recompute the table checksums. This prevents
+    // Linux from trying to use both simplefb (coreboot) and efifb (EFI GOP)
+    // while keeping the coreboot table valid for cbmem and Linux's
+    // coreboot_table driver.
     //
     // SAFETY: Coreboot tables are placed in reserved memory (LB_MEM_TABLE type) that
-    // persists throughout the boot process. The address remains valid and stable until
+    // persists throughout the boot process. The addresses remain valid and stable until
     // the OS takes over, at which point we've already invalidated the record.
-    info.framebuffer_record_addr = Some(record_bytes.as_ptr() as u64);
+    info.framebuffer_record = Some(FramebufferRecord {
+        header_addr: table_header as u64,
+        record_addr: record_bytes.as_ptr() as u64,
+    });
 
     log::debug!(
         "Framebuffer: {}x{} @ {:#x}, {} bpp (record at {:#x})",
@@ -1108,11 +1129,109 @@ unsafe fn iterate_table_records(header: *const CbHeader, info: &mut CorebootInfo
             }
 
             let record_bytes = core::slice::from_raw_parts(record_ptr, record_size as usize);
-            parse_record(record_bytes, info, depth);
+            parse_record(header, record_bytes, info, depth);
 
             offset += record_size;
         }
     }
+}
+
+/// Replace a coreboot table record's tag with `CB_TAG_UNUSED` and recompute
+/// the owning table's `table_checksum` and `header_checksum`.
+///
+/// Without updating both checksums in `CbHeader`, userspace `cbmem`
+/// (`lbtable_scan`) rejects the entire coreboot table as corrupt.
+///
+/// # Safety
+///
+/// `record` must point to a writable, identity-mapped `CbHeader` and record
+/// within coreboot table memory, with exclusive access while this runs.
+#[cfg(any(test, not(feature = "native-only")))]
+pub(crate) unsafe fn invalidate_record_tag(record: FramebufferRecord, expected_tag: u32) -> bool {
+    if record.header_addr == 0 || record.record_addr == 0 || !record.record_addr.is_multiple_of(4) {
+        return false;
+    }
+
+    // SAFETY: caller guarantees `record.header_addr` points to a readable `CbHeader`.
+    let header_bytes_slice = unsafe {
+        core::slice::from_raw_parts(record.header_addr as *const u8, size_of::<CbHeader>())
+    };
+    let Ok(mut header) = CbHeader::read_from_bytes(header_bytes_slice) else {
+        return false;
+    };
+    let header_bytes = header.header_bytes;
+    let table_bytes = header.table_bytes;
+    if &header.signature != b"LBIO"
+        || header_bytes != size_of::<CbHeader>() as u32
+        || table_bytes > MAX_TABLE_BYTES
+    {
+        log::warn!(
+            "Coreboot table header at {:#x} invalid, not invalidating record",
+            record.header_addr
+        );
+        return false;
+    }
+
+    let Some(body_start) = record.header_addr.checked_add(u64::from(header_bytes)) else {
+        return false;
+    };
+    let Some(body_end) = body_start.checked_add(u64::from(table_bytes)) else {
+        return false;
+    };
+    if record.record_addr < body_start
+        || record
+            .record_addr
+            .checked_add(4)
+            .is_none_or(|end| end > body_end)
+    {
+        log::warn!(
+            "Coreboot record {:#x} lies outside table body {:#x}..{:#x}",
+            record.record_addr,
+            body_start,
+            body_end
+        );
+        return false;
+    }
+
+    let tag_ptr = record.record_addr as *mut u32;
+    // SAFETY: `record_addr` is 4-byte aligned and inside the table body.
+    let old_tag = unsafe { tag_ptr.read_volatile() };
+    if old_tag != expected_tag {
+        log::warn!(
+            "Coreboot record at {:#x} has unexpected tag {:#x}, not invalidating",
+            record.record_addr,
+            old_tag
+        );
+        return false;
+    }
+
+    // SAFETY: caller grants exclusive write access to the coreboot table.
+    unsafe { tag_ptr.write_volatile(tags::CB_TAG_UNUSED) };
+
+    // SAFETY: `body_start..body_end` is the validated table body.
+    let body =
+        unsafe { core::slice::from_raw_parts(body_start as *const u8, table_bytes as usize) };
+    header.table_checksum = u32::from(ip_checksum(body));
+    header.header_checksum = 0;
+    header.header_checksum = u32::from(ip_checksum(header.as_bytes()));
+
+    // SAFETY: `header_addr` is writable for `size_of::<CbHeader>()` bytes.
+    let header_dst = unsafe {
+        core::slice::from_raw_parts_mut(record.header_addr as *mut u8, size_of::<CbHeader>())
+    };
+    for (slot, &byte) in header_dst.iter_mut().zip(header.as_bytes()) {
+        // SAFETY: `slot` points to a byte within the writable header.
+        unsafe { core::ptr::write_volatile(slot, byte) };
+    }
+
+    log::info!(
+        "Invalidated coreboot record at {:#x} (tag: {:#x} -> {:#x}, updated table checksums at {:#x})",
+        record.record_addr,
+        old_tag,
+        tags::CB_TAG_UNUSED,
+        record.header_addr
+    );
+    true
 }
 
 /// Parse forward pointer and follow it
@@ -1801,5 +1920,64 @@ mod tests {
         let mut info = CorebootInfo::new();
         unsafe { iterate_table_records(bytes.as_ptr().cast(), &mut info, 0) };
         assert!(info.memory_map.is_empty());
+    }
+
+    #[test]
+    fn invalidating_framebuffer_preserves_forwarded_table_checksums() {
+        let mut body = alloc::vec::Vec::new();
+        body.extend_from_slice(
+            CbFramebuffer {
+                tag: tags::CB_TAG_FRAMEBUFFER,
+                size: size_of::<CbFramebuffer>() as u32,
+                physical_address: 0xe000_0000,
+                x_resolution: 1024,
+                y_resolution: 768,
+                bytes_per_line: 4096,
+                bits_per_pixel: 32,
+                red_mask_pos: 16,
+                red_mask_size: 8,
+                green_mask_pos: 8,
+                green_mask_size: 8,
+                blue_mask_pos: 0,
+                blue_mask_size: 8,
+                reserved_mask_pos: 24,
+                reserved_mask_size: 8,
+            }
+            .as_bytes(),
+        );
+        body.extend_from_slice(
+            CbSerial {
+                tag: tags::CB_TAG_SERIAL,
+                size: size_of::<CbSerial>() as u32,
+                serial_type: 1,
+                baseaddr: 0x3f8,
+                baud: 115200,
+                regwidth: 1,
+                input_hertz: 1843200,
+            }
+            .as_bytes(),
+        );
+        let mut target = table(&body);
+        let outer = table(
+            CbForward {
+                tag: tags::CB_TAG_FORWARD,
+                size: size_of::<CbForward>() as u32,
+                forward: target.as_mut_ptr() as u64,
+            }
+            .as_bytes(),
+        );
+
+        let before = unsafe { parse(outer.as_ptr()) };
+        let record = before.framebuffer_record.expect("framebuffer record found");
+        assert_eq!(record.header_addr, target.as_ptr() as u64);
+        assert!(before.framebuffer.is_some());
+        assert_eq!(before.serial.unwrap().baseaddr, 0x3f8);
+
+        assert!(unsafe { invalidate_record_tag(record, tags::CB_TAG_FRAMEBUFFER) });
+        assert!(unsafe { validate_header(target.as_ptr().cast(), target.len()) });
+
+        let after = unsafe { parse(outer.as_ptr()) };
+        assert!(after.framebuffer.is_none());
+        assert_eq!(after.serial.unwrap().baseaddr, 0x3f8);
     }
 }
