@@ -182,20 +182,53 @@ pub fn is_secure_boot_requested() -> bool {
 }
 
 /// Setup UI state: the requested policy is not the effective UEFI status.
+///
+/// Only the four legal combinations of Setup/User mode and policy are
+/// representable: Setup Mode cannot enforce, and User Mode enforces iff
+/// Secure Boot is enabled.
 #[cfg(feature = "secure-boot")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SecureBootState {
-    pub requested: bool,
-    pub setup_mode: bool,
-    pub enforcing: bool,
+pub enum SecureBootState {
+    /// No Platform Key is enrolled; enforcement is always inactive.
+    SetupMode { requested: bool },
+    /// A Platform Key is enrolled; enforcement follows the UEFI status.
+    UserMode { enforcing: bool },
+}
+
+#[cfg(feature = "secure-boot")]
+impl SecureBootState {
+    /// Whether the saved preference requests Secure Boot.
+    pub const fn is_requested(self) -> bool {
+        match self {
+            Self::SetupMode { requested } => requested,
+            Self::UserMode { enforcing } => enforcing,
+        }
+    }
+
+    /// Whether the platform is in Setup Mode (no PK enrolled).
+    pub const fn is_setup_mode(self) -> bool {
+        matches!(self, Self::SetupMode { .. })
+    }
+
+    /// Whether Secure Boot is actively enforcing image verification.
+    pub const fn is_enforcing(self) -> bool {
+        matches!(self, Self::UserMode { enforcing: true })
+    }
 }
 
 #[cfg(feature = "secure-boot")]
 pub fn secure_boot_state() -> SecureBootState {
-    SecureBootState {
-        requested: is_secure_boot_requested(),
-        setup_mode: is_setup_mode(),
-        enforcing: is_secure_boot_enabled(),
+    // Check enforcement first so variable-read failures (where both
+    // `is_secure_boot_enabled()` and `is_setup_mode()` fail closed to `true`)
+    // report active enforcement rather than Setup Mode.
+    if is_secure_boot_enabled() {
+        SecureBootState::UserMode { enforcing: true }
+    } else if is_setup_mode() {
+        SecureBootState::SetupMode {
+            requested: is_secure_boot_requested(),
+        }
+    } else {
+        SecureBootState::UserMode { enforcing: false }
     }
 }
 

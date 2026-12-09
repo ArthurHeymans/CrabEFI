@@ -173,9 +173,9 @@ impl Backend for FirmwareBackend {
         let state = crate::efi::auth::secure_boot_state();
         let keys = crate::efi::auth::enrollment::get_enrollment_status();
         crabefi_ui::SecurityState {
-            requested: state.requested,
-            setup_mode: state.setup_mode,
-            enforcing: state.enforcing,
+            requested: state.is_requested(),
+            setup_mode: state.is_setup_mode(),
+            enforcing: state.is_enforcing(),
             keys: crabefi_ui::KeyCounts {
                 pk: keys.pk_count,
                 kek: keys.kek_count,
