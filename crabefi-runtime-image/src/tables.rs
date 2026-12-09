@@ -392,12 +392,41 @@ impl ImageTables {
     }
 
     fn recompute_system_crc(&mut self) {
+        const {
+            assert!(
+                core::mem::size_of::<efi::TableHeader>() == 24,
+                "unexpected EFI TableHeader size"
+            );
+            assert!(
+                core::mem::size_of::<efi::RuntimeServices>()
+                    == 24 + 14 * core::mem::size_of::<usize>(),
+                "EFI RuntimeServices gained unexpected padding"
+            );
+            assert!(
+                core::mem::size_of::<efi::SystemTable>()
+                    == core::mem::offset_of!(efi::SystemTable, console_in_handle)
+                        + 10 * core::mem::size_of::<usize>(),
+                "EFI SystemTable gained unexpected padding"
+            );
+        }
+
         self.system.hdr.crc32 = 0;
-        let system = core::ptr::addr_of!(self.system).cast::<u8>();
+        let system = core::ptr::addr_of_mut!(self.system).cast::<u8>();
+        let pad_start = core::mem::offset_of!(efi::SystemTable, firmware_revision)
+            + core::mem::size_of::<u32>();
+        let pad_end = core::mem::offset_of!(efi::SystemTable, console_in_handle);
+        // SAFETY: `[pad_start..pad_end]` is the alignment padding between
+        // `firmware_revision` and `console_in_handle` inside `self.system`.
+        // Zeroing it in place ensures the raw-byte CRC32 never reads
+        // uninitialized memory and matches OS CRC32 checks over the table.
+        unsafe {
+            core::ptr::write_bytes(system.add(pad_start), 0, pad_end - pad_start);
+        }
+
         let system_size = self.system.hdr.header_size as usize;
-        // SAFETY: the table is initialized image-owned storage and header_size
-        // is fixed to its exact Rust layout in `new`.
-        let system_bytes = unsafe { core::slice::from_raw_parts(system, system_size) };
+        // SAFETY: every field and the single padding gap in `self.system` are
+        // initialized, and `header_size` matches `size_of::<efi::SystemTable>()`.
+        let system_bytes = unsafe { core::slice::from_raw_parts(system.cast_const(), system_size) };
         self.system.hdr.crc32 = crc32::calculate(system_bytes);
     }
 

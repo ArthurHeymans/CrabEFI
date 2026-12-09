@@ -343,7 +343,10 @@ fn run_miri(root: &Path) -> Result<()> {
     // Excluded crates run outside the repo so `.cargo/config.toml` is bypassed.
     let outside = outside_repo_dir();
     let toolchain = format!("+{}", pinned_toolchain()?);
-    let excluded_runs: &[(&str, &[&str])] = &[("crabefi-runtime-abi/Cargo.toml", &["--lib"])];
+    let excluded_runs: &[(&str, &[&str])] = &[
+        ("crabefi-runtime-abi/Cargo.toml", &["--lib"]),
+        ("crabefi-runtime-image/Cargo.toml", &["--bins"]),
+    ];
     for (manifest, extra) in excluded_runs {
         let manifest_path = root.join(manifest);
         let mut cmd = Command::new("cargo");
