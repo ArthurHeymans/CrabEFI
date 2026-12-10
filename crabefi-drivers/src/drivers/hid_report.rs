@@ -148,36 +148,69 @@ fn normalize(field: &VariableField, value: i32) -> u16 {
     ((value - minimum) * i64::from(u16::MAX) / (maximum - minimum)) as u16
 }
 
-/// Boot-keyboard-like fields of one input report.
+enum KeyFields {
+    Array(hidreport::ArrayField),
+    /// NKRO bitmap keyboard: 1-bit variable fields per key usage (0x04..=0xdf).
+    Bitmap(Vec<(u8, VariableField)>),
+}
+
+/// Output report format for keyboard LEDs declared by a HID report descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedOutput {
+    /// Descriptor declares no LED output report.
+    None,
+    /// Unnumbered output report (no Report ID prefix byte).
+    Unnumbered,
+    /// Numbered output report prefixed with the given Report ID byte.
+    Numbered(u8),
+}
+
+/// Boot-keyboard-like or NKRO-bitmap fields of one input report.
 pub struct Keyboard {
     pub report_id: Option<u8>,
+    pub led_output: LedOutput,
     pub size: usize,
     modifiers: Vec<(u8, VariableField)>,
-    keys: hidreport::ArrayField,
+    keys: KeyFields,
 }
 
 impl Keyboard {
     pub fn find(descriptor: &ReportDescriptor) -> Option<Self> {
         let collection = usage(GENERIC_DESKTOP, KEYBOARD);
         descriptor.input_reports().iter().find_map(|report| {
-            let keys = report.fields().iter().find_map(|field| match field {
-                Field::Array(field)
-                    if usize::from(field.report_count) > 0
-                        && (1..=32)
-                            .contains(&(field.bits.len() / usize::from(field.report_count)))
-                        && field
-                            .collections
-                            .iter()
-                            .any(|c| c.usages().iter().any(|u| u32::from(u) == collection))
-                        && field
-                            .usages()
-                            .first()
-                            .is_some_and(|u| u16::from(u.usage_page) == KEY_CODES) =>
-                {
-                    Some(field.clone())
-                }
-                _ => None,
-            })?;
+            let keys = report
+                .fields()
+                .iter()
+                .find_map(|field| match field {
+                    Field::Array(field)
+                        if usize::from(field.report_count) > 0
+                            && (1..=32).contains(
+                                &(field.bits.len() / usize::from(field.report_count)),
+                            )
+                            && field
+                                .collections
+                                .iter()
+                                .any(|c| c.usages().iter().any(|u| u32::from(u) == collection))
+                            && field
+                                .usages()
+                                .first()
+                                .is_some_and(|u| u16::from(u.usage_page) == KEY_CODES) =>
+                    {
+                        Some(KeyFields::Array(field.clone()))
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    let bitmap: Vec<(u8, VariableField)> = variables(report, collection)
+                        .filter_map(|field| {
+                            let id = u16::from(field.usage.usage_id);
+                            (u16::from(field.usage.usage_page) == KEY_CODES
+                                && (0x04..=0xdf).contains(&id))
+                            .then(|| (id as u8, field.clone()))
+                        })
+                        .collect();
+                    (!bitmap.is_empty()).then_some(KeyFields::Bitmap(bitmap))
+                })?;
             let modifiers = variables(report, collection)
                 .filter_map(|field| {
                     let id = u16::from(field.usage.usage_id);
@@ -185,8 +218,23 @@ impl Keyboard {
                         .then(|| (1 << (id - 0xe0), field.clone()))
                 })
                 .collect();
+            let led_output = descriptor
+                .output_reports()
+                .iter()
+                .find_map(|out| {
+                    let has_leds = out.fields().iter().any(|field| match field {
+                        Field::Variable(v) => u16::from(v.usage.usage_page) == 0x08,
+                        _ => false,
+                    });
+                    has_leds.then(|| match (*out.report_id()).map(u8::from) {
+                        Some(id) => LedOutput::Numbered(id),
+                        None => LedOutput::Unnumbered,
+                    })
+                })
+                .unwrap_or(LedOutput::None);
             Some(Self {
                 report_id: (*report.report_id()).map(u8::from),
+                led_output,
                 size: report.size_in_bytes(),
                 modifiers,
                 keys,
@@ -204,22 +252,35 @@ impl Keyboard {
             .filter(|(_, field)| field.extract(report).is_ok_and(|v| u32::from(v) != 0))
             .fold(0, |modifiers, (bit, _)| modifiers | bit);
         let mut keys = [0; 6];
-        self.keys
-            .extract(report)
-            .ok()?
-            .iter()
-            .filter_map(|selector| {
-                let index = i64::from(i32::from(selector))
-                    - i64::from(i32::from(self.keys.logical_minimum));
-                let usage = self.keys.usages().get(usize::try_from(index).ok()?)?;
-                (u16::from(usage.usage_page) == KEY_CODES)
-                    .then(|| u8::try_from(u16::from(usage.usage_id)).ok())
-                    .flatten()
-            })
-            .filter(|&key| key > 3)
-            .take(keys.len())
-            .enumerate()
-            .for_each(|(slot, key)| keys[slot] = key);
+        match &self.keys {
+            KeyFields::Array(array) => {
+                array
+                    .extract(report)
+                    .ok()?
+                    .iter()
+                    .filter_map(|selector| {
+                        let index = i64::from(i32::from(selector))
+                            - i64::from(i32::from(array.logical_minimum));
+                        let usage = array.usages().get(usize::try_from(index).ok()?)?;
+                        (u16::from(usage.usage_page) == KEY_CODES)
+                            .then(|| u8::try_from(u16::from(usage.usage_id)).ok())
+                            .flatten()
+                    })
+                    .filter(|&key| key > 3)
+                    .take(keys.len())
+                    .enumerate()
+                    .for_each(|(slot, key)| keys[slot] = key);
+            }
+            KeyFields::Bitmap(bitmap) => {
+                bitmap
+                    .iter()
+                    .filter(|(_, field)| field.extract(report).is_ok_and(|v| u32::from(v) != 0))
+                    .map(|&(code, _)| code)
+                    .take(keys.len())
+                    .enumerate()
+                    .for_each(|(slot, key)| keys[slot] = key);
+            }
+        }
         Some(KeyboardReport {
             modifiers,
             reserved: 0,

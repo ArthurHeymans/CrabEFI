@@ -302,6 +302,17 @@ impl UsbMassStorage {
         })
     }
 
+    fn is_retryable_bot_error(error: &MassStorageError) -> bool {
+        matches!(
+            error,
+            MassStorageError::PhaseError
+                | MassStorageError::InvalidCsw
+                | MassStorageError::Usb(
+                    UsbError::Stall | UsbError::Babble | UsbError::TransactionError
+                )
+        )
+    }
+
     async fn init(&mut self, transport: &mut Transport<'_>) -> Result<(), MassStorageError> {
         log::debug!(
             "USB Mass Storage: init device={} bulk_in={} bulk_out={}",
@@ -310,35 +321,66 @@ impl UsbMassStorage {
             self.bulk_out
         );
 
-        // A drive without media answers TUR with CHECK CONDITION. Only retry
-        // after it positively reports readiness/attention in REQUEST SENSE.
+        // A drive without media answers TUR with CHECK CONDITION. Retry while
+        // the device reports UNIT ATTENTION or 04h/01h ("in process of becoming
+        // ready"), or on transient BOT transport errors. Do not retry Timeout
+        // here so an unresponsive stick fails fast.
         for attempt in 0..5 {
             match self.test_unit_ready(transport).await {
                 Ok(()) => break,
                 Err(MassStorageError::CommandFailed) => {
-                    match self.request_sense_with(transport).await? {
-                        Some(0x02) if matches!(transport, Transport::Discovery { .. }) => {
+                    match self.request_sense_with(transport).await {
+                        Ok(Some((0x02, 0x04, 0x01))) if attempt < 4 => {
+                            // SPC-4 04h/01h: logical unit is in process of becoming ready.
+                            transport.pause(100).await;
+                        }
+                        Ok(Some((0x02, _, _)))
+                            if matches!(transport, Transport::Discovery { .. }) =>
+                        {
                             return Err(MassStorageError::NotReady);
                         }
-                        Some(0x02 | 0x06) if attempt < 4 => transport.pause(100).await,
-                        Some(0x02) => return Err(MassStorageError::NotReady),
-                        _ => return Err(MassStorageError::CommandFailed),
+                        Ok(Some((0x02 | 0x06, _, _))) if attempt < 4 => transport.pause(100).await,
+                        Ok(Some((0x02, _, _))) => return Err(MassStorageError::NotReady),
+                        Ok(_) => return Err(MassStorageError::CommandFailed),
+                        Err(error) if Self::is_retryable_bot_error(&error) && attempt < 4 => {
+                            transport.pause(10).await;
+                        }
+                        Err(error) => return Err(error),
                     }
+                }
+                Err(error) if Self::is_retryable_bot_error(&error) && attempt < 4 => {
+                    transport.pause(10).await;
                 }
                 Err(error) => return Err(error),
             }
         }
 
-        // Inquiry
+        // Inquiry (retry transient BOT transport errors after reset recovery)
         log::debug!("USB Mass Storage: sending INQUIRY");
-        self.inquiry(transport).await?;
+        for attempt in 0..3 {
+            match self.inquiry(transport).await {
+                Ok(()) => break,
+                Err(error) if Self::is_retryable_bot_error(&error) && attempt < 2 => {
+                    transport.pause(10).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         log::debug!(
             "USB Mass Storage: INQUIRY succeeded, vendor={:?}",
             core::str::from_utf8(&self.vendor).unwrap_or("?").trim()
         );
 
         log::debug!("USB Mass Storage: sending READ_CAPACITY");
-        self.read_capacity(transport).await?;
+        for attempt in 0..3 {
+            match self.read_capacity(transport).await {
+                Ok(()) => break,
+                Err(error) if Self::is_retryable_bot_error(&error) && attempt < 2 => {
+                    transport.pause(10).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         log::debug!(
             "USB Mass Storage: READ_CAPACITY succeeded, blocks={} size={}",
             self.num_blocks,
@@ -398,6 +440,12 @@ impl UsbMassStorage {
     ) -> Result<(), MassStorageError> {
         log::debug!("USB BOT: Performing reset recovery");
 
+        let map_reset_err = |e: UsbError| match e {
+            UsbError::DeviceNotFound | UsbError::Disconnected | UsbError::Timeout => {
+                MassStorageError::Usb(e)
+            }
+            _ => MassStorageError::NotReady,
+        };
         // Step 1: Send class-specific Bulk-Only Mass Storage Reset
         // bmRequestType=0x21 (class, interface), bRequest=0xFF, wValue=0, wIndex=interface
         transport
@@ -411,7 +459,8 @@ impl UsbMassStorage {
                     None,                         // No data
                 )
             })
-            .await?;
+            .await
+            .map_err(map_reset_err)?;
 
         // Step 2: Wait for device recovery (EDK2 uses 100ms, Linux uses 6 seconds)
         transport.pause(100).await;
@@ -419,9 +468,17 @@ impl UsbMassStorage {
         // Steps 3-4: clear both bulk endpoint halts. The host-controller
         // implementation also restores any software/HCD endpoint state.
         self.clear_endpoint_halt(transport, self.bulk_in, true)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                MassStorageError::Usb(u) => map_reset_err(u),
+                other => other,
+            })?;
         self.clear_endpoint_halt(transport, self.bulk_out, false)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                MassStorageError::Usb(u) => map_reset_err(u),
+                other => other,
+            })?;
 
         log::debug!("USB BOT: Reset recovery complete");
         Ok(())
@@ -577,8 +634,13 @@ impl UsbMassStorage {
                 log::debug!("USB SCSI: CSW transfer failed: {:?}", e);
                 // CSW transfer failed even after retry — perform full reset recovery
                 self.bot_reset_recovery_with(transport).await?;
-                // Return the original data phase error if there was one
-                return Err(MassStorageError::Usb(data_phase_error.unwrap_or(e)));
+                // Preserve a CSW Timeout so init() does not mask it behind an earlier data STALL.
+                let reported = if matches!(e, UsbError::Timeout) {
+                    e
+                } else {
+                    data_phase_error.unwrap_or(e)
+                };
+                return Err(MassStorageError::Usb(reported));
             }
         };
         if csw_len != csw_buf.len() {
@@ -632,15 +694,19 @@ impl UsbMassStorage {
             return Err(MassStorageError::InvalidCsw);
         }
 
-        // If the data phase had an error, report it even if CSW says success
-        // (like Linux's fake_sense approach for babble)
-        if let Some(e) = data_phase_error {
+        // Per USB BOT §6.7.2 / Linux usb_stor_Bulk_transport:
+        // - PHASE_ERROR always requires BOT Reset Recovery, even after a data-phase STALL.
+        // - Validate CSW residue before classifying a data-phase STALL + CSW FAILED.
+        // - A data-phase STALL followed by a valid CSW with status=FAILED is normal
+        //   BOT termination for an unsupported or failed SCSI command (e.g. MODE SENSE).
+        // - Non-STALL data-phase errors (Babble, TransactionError) override a PASSED CSW.
+        if csw_stat == csw_status::PHASE_ERROR {
             log::debug!(
-                "USB SCSI: Data phase error {:?}, CSW status={}",
-                e,
-                csw_stat
+                "USB SCSI: Phase error for command {:#04x}",
+                cdb.first().copied().unwrap_or(0)
             );
-            return Err(MassStorageError::Usb(e));
+            self.bot_reset_recovery_with(transport).await?;
+            return Err(MassStorageError::PhaseError);
         }
 
         if csw_residue as usize > data_len {
@@ -655,6 +721,22 @@ impl UsbMassStorage {
             return Err(MassStorageError::InvalidCsw);
         }
 
+        if let Some(e) = data_phase_error {
+            if matches!(e, UsbError::Stall) && csw_stat == csw_status::FAILED {
+                log::debug!(
+                    "USB SCSI: Command {:#04x} failed after data-phase STALL (CSW status=1)",
+                    cdb.first().copied().unwrap_or(0)
+                );
+                return Err(MassStorageError::CommandFailed);
+            }
+            log::debug!(
+                "USB SCSI: Data phase error {:?}, CSW status={}",
+                e,
+                csw_stat
+            );
+            return Err(MassStorageError::Usb(e));
+        }
+
         match csw_stat {
             csw_status::PASSED => Ok(ScsiTransfer {
                 transferred,
@@ -666,15 +748,6 @@ impl UsbMassStorage {
                     cdb.first().copied().unwrap_or(0)
                 );
                 Err(MassStorageError::CommandFailed)
-            }
-            csw_status::PHASE_ERROR => {
-                log::debug!(
-                    "USB SCSI: Phase error for command {:#04x}",
-                    cdb.first().copied().unwrap_or(0)
-                );
-                // Phase error requires Reset Recovery per BOT spec
-                self.bot_reset_recovery_with(transport).await?;
-                Err(MassStorageError::PhaseError)
             }
             _ => {
                 log::debug!("USB SCSI: Unknown CSW status {}", csw_stat);
@@ -714,7 +787,7 @@ impl UsbMassStorage {
     async fn request_sense_with(
         &mut self,
         transport: &mut Transport<'_>,
-    ) -> Result<Option<u8>, MassStorageError> {
+    ) -> Result<Option<(u8, u8, u8)>, MassStorageError> {
         let mut response = [0u8; 18];
         let result = match self
             .scsi_command_with(
@@ -733,8 +806,24 @@ impl UsbMassStorage {
             return Ok(None);
         }
         Ok(match response[0] & 0x7f {
-            0x70 | 0x71 => Some(response[2] & 0xf),
-            0x72 | 0x73 => Some(response[1] & 0xf),
+            0x70 | 0x71 => {
+                let valid_len = if result.transferred >= 8 {
+                    result.transferred.min(usize::from(response[7]) + 8)
+                } else {
+                    result.transferred
+                };
+                let asc = if valid_len >= 13 { response[12] } else { 0 };
+                let ascq = if valid_len >= 14 { response[13] } else { 0 };
+                Some((response[2] & 0xf, asc, ascq))
+            }
+            0x72 | 0x73 => {
+                let ascq = if result.transferred >= 4 {
+                    response[3]
+                } else {
+                    0
+                };
+                Some((response[1] & 0xf, response[2], ascq))
+            }
             _ => None,
         })
     }
@@ -875,6 +964,7 @@ impl UsbMassStorage {
         synchronous(self.request_sense_with(&mut Transport::Foreground(controller)))
             .ok()
             .flatten()
+            .map(|(key, _, _)| key)
     }
 
     /// Maximum number of retries for failed SCSI read commands.

@@ -12,6 +12,18 @@ use crate::drivers::pointer::{PointerDevice, PointerReport};
 use crate::time::Timeout;
 use alloc::vec::Vec;
 
+/// Polling lifecycle for a USB HID mouse.
+enum PollHealth {
+    /// Actively polling with consecutive error count, failure-logged flag, and deadline.
+    Active {
+        errors: u8,
+        logged_failure: bool,
+        next_poll: Option<Timeout>,
+    },
+    /// Disabled after repeated terminal failures until replug.
+    Disabled,
+}
+
 /// USB HID mouse, owned by the common pointer registry.
 pub struct UsbHidMouse {
     controller_idx: usize,
@@ -21,10 +33,7 @@ pub struct UsbHidMouse {
     report: Option<Mouse>,
     buffer: Vec<u8>,
     pending: Option<PointerReport>,
-    next_poll: Option<Timeout>,
-    stall_count: u8,
-    get_report_disabled: bool,
-    transfer_failed: bool,
+    poll_health: PollHealth,
     seen_report: bool,
 }
 
@@ -66,34 +75,62 @@ impl UsbHidMouse {
     }
 
     fn poll_controller<C: UsbController + ?Sized>(&mut self, controller: &mut C) {
-        if self
-            .next_poll
-            .as_ref()
-            .is_some_and(|next| !next.is_expired())
-        {
+        let PollHealth::Active { next_poll, .. } = &mut self.poll_health else {
+            return;
+        };
+        if next_poll.as_ref().is_some_and(|next| !next.is_expired()) {
             return;
         }
-        self.next_poll = Some(Timeout::from_ms(8));
-        if self.get_report_disabled {
-            return;
-        }
+        *next_poll = Some(Timeout::from_ms(8));
         match controller.interrupt_transfer(self.device_address, self.endpoint, &mut self.buffer) {
             Ok(0) | Err(UsbError::Nak) => return,
             Ok(length) => {
-                self.transfer_failed = false;
+                if let PollHealth::Active {
+                    errors,
+                    logged_failure,
+                    ..
+                } = &mut self.poll_health
+                {
+                    *errors = 0;
+                    *logged_failure = false;
+                }
                 self.decode(length);
                 return;
             }
             Err(UsbError::NotSupported) => {}
             Err(error) => {
-                if !self.transfer_failed {
-                    log::warn!(
-                        "USB mouse {} EP {} interrupt failed: {:?}",
-                        self.device_address,
-                        self.endpoint,
-                        error
-                    );
-                    self.transfer_failed = true;
+                let mut should_clear_halt = false;
+                if let PollHealth::Active {
+                    errors,
+                    logged_failure,
+                    ..
+                } = &mut self.poll_health
+                {
+                    *errors = errors.saturating_add(1);
+                    if matches!(error, UsbError::Stall) && *errors < 5 {
+                        should_clear_halt = true;
+                    }
+                    if *errors >= 5 {
+                        log::warn!(
+                            "USB mouse {} EP {} repeatedly failed ({:?}); disabling until replug",
+                            self.device_address,
+                            self.endpoint,
+                            error
+                        );
+                        self.poll_health = PollHealth::Disabled;
+                    } else if !*logged_failure {
+                        log::warn!(
+                            "USB mouse {} EP {} interrupt failed: {:?}",
+                            self.device_address,
+                            self.endpoint,
+                            error
+                        );
+                        *logged_failure = true;
+                    }
+                }
+                if should_clear_halt {
+                    let _ =
+                        controller.clear_endpoint_halt(self.device_address, self.endpoint, true);
                 }
                 return;
             }
@@ -113,17 +150,21 @@ impl UsbHidMouse {
             Some(&mut self.buffer),
         ) {
             Ok(length) => {
-                self.stall_count = 0;
+                if let PollHealth::Active { errors, .. } = &mut self.poll_health {
+                    *errors = 0;
+                }
                 self.decode(length);
             }
             Err(_) => {
-                self.stall_count += 1;
-                if self.stall_count >= 3 {
-                    log::warn!(
-                        "USB mouse {}: GET_REPORT repeatedly failed; disabling fallback",
-                        self.device_address
-                    );
-                    self.get_report_disabled = true;
+                if let PollHealth::Active { errors, .. } = &mut self.poll_health {
+                    *errors = errors.saturating_add(1);
+                    if *errors >= 3 {
+                        log::warn!(
+                            "USB mouse {}: GET_REPORT repeatedly failed; disabling fallback",
+                            self.device_address
+                        );
+                        self.poll_health = PollHealth::Disabled;
+                    }
                 }
             }
         }
@@ -195,10 +236,11 @@ fn mouse_for_interface(
         report,
         buffer: alloc::vec![0; capacity],
         pending: None,
-        next_poll: None,
-        stall_count: 0,
-        get_report_disabled: false,
-        transfer_failed: false,
+        poll_health: PollHealth::Active {
+            errors: 0,
+            logged_failure: false,
+            next_poll: None,
+        },
         seen_report: false,
     })
 }

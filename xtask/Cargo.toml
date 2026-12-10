@@ -12,6 +12,9 @@ description = "Build and test automation for CrabEFI"
 name = "crabefi-xtask"
 path = "src/main.rs"
 
+[features]
+femu = ["dep:femu-bus", "dep:femu-pc", "dep:femu-pci", "dep:femu-usb"]
+
 [dependencies]
 anyhow = "1"
 capstone = { version = "0.14", default-features = false, features = ["std", "full", "arch_x86", "arch_arm64", "arch_riscv"] }
@@ -23,3 +26,7 @@ serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
 object = { version = "0.40.0", features = ["read_core", "elf"] }
 tempfile = "3"
+femu-bus = { git = "https://github.com/ArthurHeymans/femu.git", rev = "62932d03efd606fda87b5a8d9d556010e10e59b6", optional = true }
+femu-pc = { git = "https://github.com/ArthurHeymans/femu.git", rev = "62932d03efd606fda87b5a8d9d556010e10e59b6", optional = true }
+femu-pci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "62932d03efd606fda87b5a8d9d556010e10e59b6", optional = true }
+femu-usb = { git = "https://github.com/ArthurHeymans/femu.git", rev = "62932d03efd606fda87b5a8d9d556010e10e59b6", optional = true }

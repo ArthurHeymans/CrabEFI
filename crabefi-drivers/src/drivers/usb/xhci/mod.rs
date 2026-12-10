@@ -98,6 +98,8 @@ pub struct XhciController {
     mmio: MmioRegion,
     /// xHCI register accessors.
     registers: Registers<IdentityMapper>,
+    /// Controller interface version (HCIVERSION, e.g. 0x0100 for xHCI 1.0)
+    hci_version: u16,
     /// Number of ports
     num_ports: u8,
     /// USB3 root-port ranges and their controller-local speed IDs.

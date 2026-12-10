@@ -40,6 +40,18 @@ pub(crate) enum VerifyCommand {
     Host,
     /// Run fast local checks: formatting, host tests, and host clippy
     Fast,
+    /// Run strict USB host controller validation against the real CrabEFI ELF in femu
+    UsbFemu {
+        /// Path to the CrabEFI x86-64 ELF (defaults to target/x86_64-unknown-none/release/crabefi)
+        #[arg(long)]
+        elf: Option<PathBuf>,
+        /// Path to a bootable EFI test app (defaults to image-exit-test.efi) for ExitBootServices quiesce profiles
+        #[arg(long)]
+        efi_app: Option<PathBuf>,
+        /// Run only a single named profile
+        #[arg(long)]
+        profile: Option<String>,
+    },
     /// Run full verification: fast checks, Miri, Kani, and runtime bundle check
     Full {
         /// Also rebuild all six runtime images to check bundle freshness
@@ -230,6 +242,24 @@ pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
         VerifyCommand::FeatureTests => run_feature_tests(root),
         VerifyCommand::Host => run_host(root),
         VerifyCommand::Fast => run_fast(root),
+        VerifyCommand::UsbFemu {
+            elf,
+            efi_app,
+            profile,
+        } => {
+            #[cfg(feature = "femu")]
+            {
+                crate::usb_femu::run(root, elf.as_deref(), efi_app.as_deref(), profile.as_deref())
+            }
+            #[cfg(not(feature = "femu"))]
+            {
+                let _ = (elf, efi_app, profile);
+                bail!(
+                    "usb-femu requires the optional `femu` feature: \
+                     cargo run --release --manifest-path xtask/Cargo.toml --features femu -- verify usb-femu"
+                )
+            }
+        }
         VerifyCommand::Full { rebuild_bundle } => {
             run_fast(root)?;
             run_miri(root)?;

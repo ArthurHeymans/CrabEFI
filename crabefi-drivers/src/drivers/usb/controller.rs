@@ -967,27 +967,39 @@ impl UsbDevice {
         device
     }
 
-    /// Reset one configured bulk endpoint's software toggle to DATA0.
-    pub fn reset_bulk_toggle(&mut self, endpoint: u8, is_in: bool) -> Result<(), UsbError> {
-        let configured = if is_in {
-            self.bulk_in.as_ref()
-        } else {
-            self.bulk_out.as_ref()
-        }
-        .ok_or(UsbError::InvalidParameter)?;
-
-        if configured.number != endpoint
-            || configured.direction != if is_in { Direction::In } else { Direction::Out }
-        {
+    /// Reset one configured bulk or interrupt endpoint's software toggle to DATA0.
+    pub fn reset_endpoint_toggle(&mut self, endpoint: u8, is_in: bool) -> Result<(), UsbError> {
+        if is_in {
+            if self
+                .bulk_in
+                .as_ref()
+                .is_some_and(|ep| ep.number == endpoint && ep.direction == Direction::In)
+            {
+                self.bulk_in_toggle = false;
+                return Ok(());
+            }
+            if self
+                .interrupt_in
+                .as_ref()
+                .is_some_and(|ep| ep.number == endpoint && ep.direction == Direction::In)
+                || self
+                    .mouse_interrupt_in
+                    .as_ref()
+                    .is_some_and(|ep| ep.number == endpoint && ep.direction == Direction::In)
+            {
+                return Ok(());
+            }
             return Err(UsbError::InvalidParameter);
         }
-
-        if is_in {
-            self.bulk_in_toggle = false;
-        } else {
+        if self
+            .bulk_out
+            .as_ref()
+            .is_some_and(|ep| ep.number == endpoint && ep.direction == Direction::Out)
+        {
             self.bulk_out_toggle = false;
+            return Ok(());
         }
-        Ok(())
+        Err(UsbError::InvalidParameter)
     }
 
     /// Get DeviceInfo for this device

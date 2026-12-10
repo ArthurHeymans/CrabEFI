@@ -162,7 +162,9 @@ fn absolute_bmc_mouse_polls_six_bytes_despite_class_stalls() {
     assert_eq!(report.absolute, Some((u16::MAX, 0)));
     assert_eq!(report.buttons, 1);
     assert_eq!((report.dx, report.dy), (0, 0));
-    mouse.next_poll = None;
+    if let PollHealth::Active { next_poll, .. } = &mut mouse.poll_health {
+        *next_poll = None;
+    }
     mouse.poll_controller(&mut controller);
     assert!(
         mouse.pending.is_none(),
@@ -279,7 +281,9 @@ fn unrelated_report_ids_fit_and_do_not_prevent_later_pointer_input() {
     mouse.poll_controller(&mut controller);
     assert!(mouse.pending.is_none());
     controller.report = Some(alloc::vec![7, 1, 0xff, 0x7f, 0, 0, 0]);
-    mouse.next_poll = None;
+    if let PollHealth::Active { next_poll, .. } = &mut mouse.poll_health {
+        *next_poll = None;
+    }
     mouse.poll_controller(&mut controller);
     assert_eq!(mouse.pending.take().unwrap().absolute, Some((u16::MAX, 0)));
 }

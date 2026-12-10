@@ -89,6 +89,17 @@ const REPEAT_INITIAL_DELAY_MS: u64 = 500;
 /// Interval between key repeats (ms) - about 33 chars/sec
 const REPEAT_INTERVAL_MS: u64 = 30;
 
+/// Polling lifecycle for a USB HID keyboard.
+enum PollHealth {
+    /// Actively polling with consecutive error count and next-poll deadline.
+    Active {
+        errors: u8,
+        next_poll: Option<Timeout>,
+    },
+    /// Disabled after repeated terminal failures until replug.
+    Disabled,
+}
+
 /// USB HID keyboard state
 pub struct UsbHidKeyboard {
     /// Controller index
@@ -108,12 +119,8 @@ pub struct UsbHidKeyboard {
     interval: u8,
     /// Key translation, buffer and repeat
     pub(crate) keys: BootKeys,
-    /// Earliest time of the next poll
-    next_poll: Option<Timeout>,
-    /// Consecutive terminal poll failures
-    error_count: u8,
-    /// Stop polling after repeated terminal failures until replug
-    poll_disabled: bool,
+    /// Polling health and rate-limiting state
+    poll_health: PollHealth,
     report_buffer: Vec<u8>,
     report: Option<crate::drivers::hid_report::Keyboard>,
 }
@@ -161,9 +168,10 @@ impl UsbHidKeyboard {
             max_packet,
             interval,
             keys: BootKeys::default(),
-            next_poll: None,
-            error_count: 0,
-            poll_disabled: false,
+            poll_health: PollHealth::Active {
+                errors: 0,
+                next_poll: None,
+            },
             report_buffer: alloc::vec![0; 8],
             report: None,
         }
@@ -201,14 +209,27 @@ impl UsbHidKeyboard {
         }
         // Scroll Lock would be bit 2
 
-        let mut data = [led_byte];
+        let led_output = match &self.report {
+            Some(report) => report.led_output,
+            None => crate::drivers::hid_report::LedOutput::Unnumbered,
+        };
+        let mut boot_data = [led_byte];
+        let mut id_data = [0u8, led_byte];
+        let (w_value, payload): (u16, &mut [u8]) = match led_output {
+            crate::drivers::hid_report::LedOutput::None => return Ok(()),
+            crate::drivers::hid_report::LedOutput::Unnumbered => (0x0200, &mut boot_data),
+            crate::drivers::hid_report::LedOutput::Numbered(id) => {
+                id_data[0] = id;
+                (0x0200 | u16::from(id), &mut id_data)
+            }
+        };
         controller.control_transfer(
             self.device_address,
             req_type::DIR_OUT | req_type::TYPE_CLASS | req_type::RCPT_INTERFACE,
             hid_request::SET_REPORT,
-            0x0200, // Report type = Output (2), Report ID = 0
+            w_value,
             self.interface_number as u16,
-            Some(&mut data),
+            Some(payload),
         )?;
         Ok(())
     }
@@ -232,21 +253,21 @@ impl BootKeys {
 
         // Process each new keycode
         for keycode in new_keycodes {
+            // Handle lock keys before translation: Caps/Num Lock have no EFI keycode.
+            match keycode {
+                0x39 => {
+                    self.caps_lock = !self.caps_lock;
+                    continue;
+                }
+                0x53 => {
+                    self.num_lock = !self.num_lock;
+                    continue;
+                }
+                _ => {}
+            }
+
             if let Some(efi_key) = self.translate_keycode(keycode, report) {
                 self.enqueue_key(efi_key, self.efi_state_for(report.modifiers));
-
-                // Handle lock keys
-                match keycode {
-                    0x39 => {
-                        // Caps Lock
-                        self.caps_lock = !self.caps_lock;
-                    }
-                    0x53 => {
-                        // Num Lock
-                        self.num_lock = !self.num_lock;
-                    }
-                    _ => {}
-                }
 
                 // Set last key for repeat - start the initial delay timer
                 self.last_key = efi_key;
@@ -720,23 +741,19 @@ impl UsbHidKeyboard {
     /// Poll for a new report, at most every [`MIN_POLL_INTERVAL_MS`], and
     /// generate key repeats.
     fn poll<C: UsbController + ?Sized>(&mut self, controller: &mut C) {
-        if self.poll_disabled {
+        let PollHealth::Active { next_poll, .. } = &mut self.poll_health else {
             return;
-        }
-        if self
-            .next_poll
-            .as_ref()
-            .is_some_and(|next| !next.is_expired())
-        {
+        };
+        if next_poll.as_ref().is_some_and(|next| !next.is_expired()) {
             self.keys.handle_repeat();
             return;
         }
-        self.next_poll = Some(Timeout::from_ms(MIN_POLL_INTERVAL_MS));
+        *next_poll = Some(Timeout::from_ms(MIN_POLL_INTERVAL_MS));
         self.poll_report(controller);
     }
 
     fn poll_report<C: UsbController + ?Sized>(&mut self, controller: &mut C) {
-        if self.poll_disabled {
+        if matches!(self.poll_health, PollHealth::Disabled) {
             return;
         }
         // Most real keyboards require interrupt IN; GET_REPORT is only a legacy
@@ -746,45 +763,68 @@ impl UsbHidKeyboard {
             .as_ref()
             .and_then(|report| report.report_id)
             .map_or(0, u16::from);
+        let mut used_interrupt = true;
         let result = match controller.interrupt_transfer(
             self.device_address,
             self.endpoint,
             &mut self.report_buffer,
         ) {
-            Err(UsbError::NotSupported) => controller.control_transfer(
-                self.device_address,
-                req_type::DIR_IN | req_type::TYPE_CLASS | req_type::RCPT_INTERFACE,
-                hid_request::GET_REPORT,
-                0x0100 | report_id,
-                self.interface_number as u16,
-                Some(&mut self.report_buffer),
-            ),
+            Err(UsbError::NotSupported) => {
+                used_interrupt = false;
+                controller.control_transfer(
+                    self.device_address,
+                    req_type::DIR_IN | req_type::TYPE_CLASS | req_type::RCPT_INTERFACE,
+                    hid_request::GET_REPORT,
+                    0x0100 | report_id,
+                    self.interface_number as u16,
+                    Some(&mut self.report_buffer),
+                )
+            }
             result => result,
         };
 
         match result {
+            Ok(0) => {
+                // Pending xHCI interrupt TD submission: do not clear errors so a
+                // perpetually stalling keyboard still hits MAX_CONSECUTIVE_ERRORS.
+            }
             Ok(length) => {
-                self.error_count = 0;
+                if let PollHealth::Active { errors, .. } = &mut self.poll_health {
+                    *errors = 0;
+                }
                 if let Some(report) = self.decode_report(length) {
+                    let prev_leds = (self.keys.num_lock, self.keys.caps_lock);
                     self.keys.process_report(&report);
+                    let next_leds = (self.keys.num_lock, self.keys.caps_lock);
+                    if next_leds != prev_leds {
+                        let _ = self.set_leds(controller);
+                    }
                 }
             }
             Err(UsbError::Nak) => {
-                self.error_count = 0;
+                if let PollHealth::Active { errors, .. } = &mut self.poll_health {
+                    *errors = 0;
+                }
             }
             Err(error) => {
-                self.error_count = self.error_count.saturating_add(1);
+                if used_interrupt && matches!(error, UsbError::Stall) {
+                    let _ =
+                        controller.clear_endpoint_halt(self.device_address, self.endpoint, true);
+                }
                 // Release held keys so an unresponsive keyboard cannot repeat forever.
                 self.keys.process_report(&KeyboardReport::default());
-                if self.error_count >= Self::MAX_CONSECUTIVE_ERRORS {
-                    log::warn!(
-                        "USB keyboard {}: polling repeatedly failed ({:?}); disabling until replug",
-                        self.device_address,
-                        error
-                    );
-                    self.poll_disabled = true;
-                } else {
-                    self.next_poll = Some(Timeout::from_ms(Self::ERROR_BACKOFF_MS));
+                if let PollHealth::Active { errors, next_poll } = &mut self.poll_health {
+                    *errors = errors.saturating_add(1);
+                    if *errors >= Self::MAX_CONSECUTIVE_ERRORS {
+                        log::warn!(
+                            "USB keyboard {}: polling repeatedly failed ({:?}); disabling until replug",
+                            self.device_address,
+                            error
+                        );
+                        self.poll_health = PollHealth::Disabled;
+                    } else {
+                        *next_poll = Some(Timeout::from_ms(Self::ERROR_BACKOFF_MS));
+                    }
                 }
                 return;
             }

@@ -16,28 +16,61 @@ fn bulk_dma_offset(address: u64) -> usize {
     (address.wrapping_neg() & (TD_MAX_TRANSFER_SIZE as u64 - 1)) as usize
 }
 
+/// Lifecycle state of one persistent interrupt-IN poll.
+enum PollState {
+    /// A TD is queued on hardware and DMA may still touch `bounce`.
+    InFlight {
+        td: u64,
+        bounce: Option<DmaBuffer>,
+        offset: usize,
+        len: usize,
+    },
+    /// Hardware posted a Transfer Event for this TD; `bounce` is safe to read or drop.
+    Completed {
+        raw: super::RawTrb,
+        bounce: Option<DmaBuffer>,
+        offset: usize,
+        len: usize,
+    },
+    /// Recovery failed or a non-STALL terminal error occurred; never re-submit or re-reset.
+    Quarantined {
+        len: usize,
+        code: Result<event::CompletionCode, u8>,
+    },
+}
+
 /// Owns the DMA buffer for one endpoint across nonblocking polls.
 pub(super) struct InterruptPoll {
     slot: u8,
     dci: u8,
-    td: u64,
-    bounce: Option<DmaBuffer>,
-    offset: usize,
-    len: usize,
-    completion: Option<super::RawTrb>,
+    state: PollState,
 }
 
 impl InterruptPoll {
     fn capture(&mut self, raw: super::RawTrb) -> bool {
+        let PollState::InFlight {
+            td,
+            bounce,
+            offset,
+            len,
+        } = &mut self.state
+        else {
+            return false;
+        };
         let pointer = u64::from(raw[0]) | (u64::from(raw[1]) << 32);
         let slot = (raw[3] >> 24) as u8;
         let dci = ((raw[3] >> 16) & 0x1f) as u8;
-        if super::raw_trb_type(&raw) == 32
-            && self.slot == slot
-            && self.dci == dci
-            && self.td == pointer
+        if super::raw_trb_type(&raw) == 32 && self.slot == slot && self.dci == dci && *td == pointer
         {
-            self.completion = Some(raw);
+            let bounce = bounce.take();
+            let offset = *offset;
+            let len = *len;
+            self.state = PollState::Completed {
+                raw,
+                bounce,
+                offset,
+                len,
+            };
             true
         } else {
             false
@@ -47,12 +80,12 @@ impl InterruptPoll {
 
 impl Drop for InterruptPoll {
     fn drop(&mut self) {
-        if self.td != 0 && self.completion.is_none() {
+        if let PollState::InFlight { bounce, .. } = &mut self.state
+            && let Some(bounce) = bounce.take()
+        {
             // No completion proves that DMA stopped. Preserve the mapping if
             // the controller is dropped without first quiescing this endpoint.
-            if let Some(bounce) = self.bounce.take() {
-                core::mem::forget(bounce);
-            }
+            core::mem::forget(bounce);
         }
     }
 }
@@ -79,35 +112,76 @@ impl super::XhciController {
             .iter()
             .position(|poll| poll.slot == slot_id && poll.dci == in_dci as u8);
         let mut transferred = 0;
-        let mut poll = if let Some(index) = index {
-            let poll = &self.interrupt_polls[index];
-            if poll.len != data.len() {
-                return Err(XhciError::InvalidParameter);
+        let (bounce, offset, len) = if let Some(index) = index {
+            match &self.interrupt_polls[index].state {
+                PollState::InFlight { len, .. } => {
+                    if *len != data.len() {
+                        return Err(XhciError::InvalidParameter);
+                    }
+                    return Ok(0);
+                }
+                PollState::Quarantined { len, code } => {
+                    if *len != data.len() {
+                        return Err(XhciError::InvalidParameter);
+                    }
+                    return Err(XhciError::TransferFailed(*code));
+                }
+                PollState::Completed { len, .. } => {
+                    if *len != data.len() {
+                        return Err(XhciError::InvalidParameter);
+                    }
+                }
             }
-            let Some(raw) = poll.completion else {
-                return Ok(0);
+            let mut poll = self.interrupt_polls.swap_remove(index);
+            let PollState::Completed {
+                raw,
+                bounce,
+                offset,
+                len,
+            } = core::mem::replace(
+                &mut poll.state,
+                PollState::Quarantined {
+                    len: 0,
+                    code: Err(0),
+                },
+            )
+            else {
+                unreachable!("checked Completed above");
             };
-            // Leave failed endpoints quarantined. Never reset an idle endpoint
-            // or repeatedly allocate buffers when a device is unplugged.
+            // Leave non-STALL failed endpoints quarantined so unplugged devices
+            // do not spin or allocate. A STALL on a live HID interrupt endpoint
+            // is recoverable via Reset Endpoint + Set TR Dequeue + CLEAR_FEATURE.
             let event =
                 event::TransferEvent::try_from(raw).map_err(|_| XhciError::InvalidParameter)?;
+            let code = event.completion_code();
+            if code == Ok(event::CompletionCode::StallError) {
+                if self.reset_endpoint(slot_id, in_dci as u8).is_ok() {
+                    return Err(XhciError::StallError);
+                }
+                // Recovery failed: leak the bounce buffer and quarantine the poll
+                // so a later call cannot re-issue Reset Endpoint or DMA into freed memory.
+                if let Some(bounce) = bounce {
+                    core::mem::forget(bounce);
+                }
+                poll.state = PollState::Quarantined { len, code };
+                self.interrupt_polls.push(poll);
+                return Err(XhciError::TransferFailed(code));
+            }
             if !matches!(
-                event.completion_code(),
+                code,
                 Ok(event::CompletionCode::Success | event::CompletionCode::ShortPacket)
             ) {
-                return Err(XhciError::TransferFailed(event.completion_code()));
+                poll.state = PollState::Quarantined { len, code };
+                self.interrupt_polls.push(poll);
+                return Err(XhciError::TransferFailed(code));
             }
-            let poll = self.interrupt_polls.swap_remove(index);
-            let bounce = poll.bounce.as_ref().ok_or(XhciError::NotReady)?;
+            let bounce = bounce.ok_or(XhciError::NotReady)?;
             bounce
                 .sync_for_cpu(0..bounce.len(), DmaDirection::FromDevice)
                 .map_err(|_| XhciError::NotReady)?;
-            transferred = poll
-                .len
-                .saturating_sub(event.trb_transfer_length() as usize);
-            data[..transferred]
-                .copy_from_slice(&bounce.as_slice()[poll.offset..poll.offset + transferred]);
-            poll
+            transferred = len.saturating_sub(event.trb_transfer_length() as usize);
+            data[..transferred].copy_from_slice(&bounce.as_slice()[offset..offset + transferred]);
+            (bounce, offset, len)
         } else {
             let domain = pci::dma_domain(self.pci_address).ok_or(XhciError::NotReady)?;
             let mask = if self
@@ -125,29 +199,28 @@ impl super::XhciController {
                 DmaBuffer::allocate_in_domain(data.len() + TD_MAX_TRANSFER_SIZE - 1, mask, domain)
                     .map_err(|_| XhciError::AllocationFailed)?;
             let offset = bulk_dma_offset(bounce.dma_address());
-            InterruptPoll {
-                slot: slot_id,
-                dci: in_dci as u8,
-                td: 0,
-                bounce: Some(bounce),
-                offset,
-                len: data.len(),
-                completion: None,
-            }
+            (bounce, offset, data.len())
         };
-        let bounce = poll.bounce.as_ref().ok_or(XhciError::NotReady)?;
         bounce
             .sync_for_device(0..bounce.len(), DmaDirection::FromDevice)
             .map_err(|_| XhciError::NotReady)?;
-        poll.td = self.queue_bulk_trb(
+        let td = self.queue_bulk_trb(
             slot_id,
             in_dci,
             true,
-            bounce.dma_address() + poll.offset as u64,
-            poll.len,
+            bounce.dma_address() + offset as u64,
+            len,
         )?;
-        poll.completion = None;
-        self.interrupt_polls.push(poll);
+        self.interrupt_polls.push(InterruptPoll {
+            slot: slot_id,
+            dci: in_dci as u8,
+            state: PollState::InFlight {
+                td,
+                bounce: Some(bounce),
+                offset,
+                len,
+            },
+        });
         barrier::mmio_write();
         self.ring_doorbell(slot_id, in_dci as u8);
         Ok(transferred)
@@ -165,10 +238,10 @@ impl super::XhciController {
         while idx < self.interrupt_polls.len() {
             if self.interrupt_polls[idx].slot == slot_id {
                 let mut poll = self.interrupt_polls.swap_remove(idx);
-                if slot_disabled {
+                if slot_disabled && let PollState::InFlight { bounce, .. } = &mut poll.state {
                     // Disable Slot completion proved the controller stopped
                     // all endpoints on this slot, so the DMA buffer is safe to free.
-                    poll.td = 0;
+                    drop(bounce.take());
                 }
             } else {
                 idx += 1;
@@ -507,18 +580,19 @@ impl super::XhciController {
 
 #[cfg(test)]
 mod tests {
-    use super::{InterruptPoll, TD_MAX_TRANSFER_SIZE, bulk_dma_offset};
+    use super::{InterruptPoll, PollState, TD_MAX_TRANSFER_SIZE, bulk_dma_offset};
 
     #[test]
     fn interrupt_completion_matches_slot_direction_and_td() {
         let mut poll = InterruptPoll {
             slot: 2,
             dci: 3,
-            td: 0x1000,
-            bounce: None,
-            offset: 0,
-            len: 8,
-            completion: None,
+            state: PollState::InFlight {
+                td: 0x1000,
+                bounce: None,
+                offset: 0,
+                len: 8,
+            },
         };
         let completed = [
             0x1000,
@@ -530,10 +604,13 @@ mod tests {
             let mut unrelated = completed;
             unrelated[word] ^= bit;
             assert!(!poll.capture(unrelated));
-            assert!(poll.completion.is_none());
+            assert!(matches!(poll.state, PollState::InFlight { .. }));
         }
         assert!(poll.capture(completed));
-        assert_eq!(poll.completion, Some(completed));
+        assert!(matches!(
+            poll.state,
+            PollState::Completed { raw, .. } if raw == completed
+        ));
     }
 
     #[test]

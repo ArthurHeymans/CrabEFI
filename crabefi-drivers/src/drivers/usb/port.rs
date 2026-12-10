@@ -1500,6 +1500,12 @@ fn addressable_hub_ports(kind: RootKind, advertised: u8) -> u8 {
     }
 }
 
+/// Extract TT Think Time (`wHubCharacteristics[6:5]`, USB 2.0 §11.23.2.1).
+#[cfg(feature = "xhci")]
+fn hub_tt_think_time(descriptor: &[u8]) -> u8 {
+    ((u16::from_le_bytes([descriptor[3], descriptor[4]]) >> 5) & 0x03) as u8
+}
+
 async fn configure_hub(parent: &Port, pipe: Pipe) -> Result<(Rc<Hub>, u8, u64), UsbError> {
     #[cfg(feature = "xhci")]
     let geometry = if parent.kind == RootKind::Xhci {
@@ -1535,7 +1541,8 @@ async fn configure_hub(parent: &Port, pipe: Pipe) -> Result<(Rc<Hub>, u8, u64), 
     }
     #[cfg(feature = "xhci")]
     if let Some(geometry) = geometry {
-        super::xhci::enumerate::configure_hub(pipe, geometry, ports).await?;
+        let tt_think_time = hub_tt_think_time(&descriptor);
+        super::xhci::enumerate::configure_hub(pipe, geometry, ports, tt_think_time).await?;
         note_startup_progress();
     }
     let hub = Rc::new(Hub {
@@ -1638,6 +1645,8 @@ async fn reset_xhci(
         if force_reset && !confirmed {
             return Err(UsbError::NotReady);
         }
+        // USB 2.0 §7.1.7.5 TRSTRCY (10 ms) reset recovery before Address Device.
+        exec::sleep_ms(10).await;
     }
     let now = status();
     if !now.connected {
@@ -1890,6 +1899,17 @@ mod tests {
         port.advance(DEBOUNCE_MS, task.as_mut());
         assert_eq!(port.attempted.get(), 2);
         assert_eq!(*port.events.borrow(), [("attached", 1)]);
+    }
+
+    #[cfg(feature = "xhci")]
+    #[test]
+    fn hub_tt_think_time_extracts_characteristics_bits() {
+        for ttt in 0u8..=3 {
+            let mut desc = [0u8; 7];
+            desc[3] = (ttt << 5) | 0x95;
+            desc[4] = 0xff;
+            assert_eq!(hub_tt_think_time(&desc), ttt);
+        }
     }
 
     #[test]
