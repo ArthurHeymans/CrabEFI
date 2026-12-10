@@ -75,6 +75,50 @@ pub fn cmd6_selected_function(status: &[u8; 64]) -> u8 {
     status[16] & 0x0f
 }
 
+/// Encode `CLOCK_CONTROL` divider fields `(freq_select_lo, freq_select_hi, actual_clock_hz)`
+/// for SDHCI 2.0 (`spec_version < 2`) and SDHCI 3.0+ (`spec_version >= 2`).
+///
+/// In both versions, a non-zero register value `n` divides `max_clock` by `2 * n`
+/// (`n = 0` selects divide-by-1). SDHCI 2.0 restricts `n` to powers of two in
+/// `0..=128`; SDHCI 3.0+ supports any 10-bit `n` in `0..=1023`.
+///
+/// Returns `None` if `max_clock` or `target_clock` is zero, or if `target_clock`
+/// is below the controller's minimum achievable clock (`max_clock / max_div`).
+pub fn clock_divider_fields(
+    spec_version: u8,
+    max_clock: u32,
+    target_clock: u32,
+) -> Option<(u16, u16, u32)> {
+    if max_clock == 0 || target_clock == 0 {
+        return None;
+    }
+    if target_clock >= max_clock {
+        return Some((0, 0, max_clock));
+    }
+
+    let needed = max_clock.div_ceil(target_clock);
+    let half = needed.div_ceil(2);
+
+    let n: u16 = if spec_version >= 2 {
+        // 10-bit divider: actual = max_clock / (2 * n), n in 1..=1023.
+        if half > 1023 {
+            return None;
+        }
+        half as u16
+    } else {
+        // 8-bit power-of-two divider: actual = max_clock / (2 * n), n in {1,2,4,...,128}.
+        if half > 128 {
+            return None;
+        }
+        half.next_power_of_two() as u16
+    };
+
+    let actual_clock = max_clock / (2 * u32::from(n));
+    let div_lo = n & 0xff;
+    let div_hi = (n >> 8) & 0x03;
+    Some((div_lo, div_hi, actual_clock))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,5 +181,76 @@ mod tests {
         assert_eq!(cmd6_selected_function(&status), 0);
         status[16] = 1;
         assert_eq!(cmd6_selected_function(&status), 1);
+    }
+
+    #[test]
+    fn encodes_sdhci_v2_and_v3_clock_dividers() {
+        // SDHCI 3.0: 200 MHz -> 400 kHz needs 2*N = 500 -> N = 250 (0x0fa)
+        assert_eq!(
+            clock_divider_fields(2, 200_000_000, 400_000),
+            Some((0xfa, 0, 400_000))
+        );
+        // SDHCI 3.0: 200 MHz -> 25 MHz needs 2*N = 8 -> N = 4
+        assert_eq!(
+            clock_divider_fields(2, 200_000_000, 25_000_000),
+            Some((4, 0, 25_000_000))
+        );
+        // SDHCI 3.0: 200 MHz -> 50 MHz needs 2*N = 4 -> N = 2
+        assert_eq!(
+            clock_divider_fields(2, 200_000_000, 50_000_000),
+            Some((2, 0, 50_000_000))
+        );
+        // SDHCI 3.0: high bits used when N >= 256 (200 MHz -> 200 kHz -> N = 500 = 0x1f4)
+        assert_eq!(
+            clock_divider_fields(2, 200_000_000, 200_000),
+            Some((0xf4, 1, 200_000))
+        );
+        // SDHCI 3.0: exact boundary at max divider N = 1023 (200 MHz / 2046 = 97_751.71 Hz)
+        assert_eq!(
+            clock_divider_fields(2, 200_000_000, 97_752),
+            Some((0xff, 3, 200_000_000 / 2046))
+        );
+        // SDHCI 3.0: non-divisible base rounds divider up so actual clock does not exceed target
+        assert_eq!(
+            clock_divider_fields(2, 200_000_001, 400_000),
+            Some((0xfb, 0, 200_000_001 / 502))
+        );
+
+        // SDHCI 2.0: 50 MHz -> 400 kHz needs 2*N >= 125 -> N = 64 (power of two, 390.625 kHz)
+        assert_eq!(
+            clock_divider_fields(1, 50_000_000, 400_000),
+            Some((64, 0, 390_625))
+        );
+        // SDHCI 2.0: 50 MHz -> 25 MHz needs 2*N = 2 -> N = 1
+        assert_eq!(
+            clock_divider_fields(1, 50_000_000, 25_000_000),
+            Some((1, 0, 25_000_000))
+        );
+        // SDHCI 2.0: 50 MHz -> 50 MHz -> N = 0 (divide by 1)
+        assert_eq!(
+            clock_divider_fields(1, 50_000_000, 50_000_000),
+            Some((0, 0, 50_000_000))
+        );
+        // SDHCI 2.0: max divider N = 128 (100 MHz / 256 = 390.625 kHz <= 400 kHz)
+        assert_eq!(
+            clock_divider_fields(1, 100_000_000, 400_000),
+            Some((128, 0, 390_625))
+        );
+    }
+
+    #[test]
+    fn rejects_unachievable_clock_rates() {
+        // SDHCI 3.0: 200 MHz / 2046 = 97_751.71 Hz > 50 kHz and > 97_751 Hz
+        assert_eq!(clock_divider_fields(2, 200_000_000, 50_000), None);
+        assert_eq!(clock_divider_fields(2, 200_000_000, 97_751), None);
+
+        // SDHCI 2.0: 200 MHz / 256 = 781.25 kHz > 400 kHz (would overclock card init)
+        assert_eq!(clock_divider_fields(1, 200_000_000, 400_000), None);
+        // SDHCI 2.0: 102.5 MHz / 256 = 400_390.625 Hz > 400 kHz
+        assert_eq!(clock_divider_fields(1, 102_500_000, 400_000), None);
+
+        // Zero base or target clock cannot be encoded
+        assert_eq!(clock_divider_fields(2, 0, 400_000), None);
+        assert_eq!(clock_divider_fields(2, 200_000_000, 0), None);
     }
 }

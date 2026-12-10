@@ -271,6 +271,10 @@ impl SdhciController {
         // Reset the controller
         self.reset_all()?;
 
+        // Configure maximum data timeout counter (TMCLK * 2^27) so slower
+        // cards do not trigger spurious data timeouts.
+        self.regs().timeout_control.set(0x0E);
+
         // Select a bus voltage supported by the controller.
         self.set_power().await?;
 
@@ -396,51 +400,30 @@ impl SdhciController {
             return Ok(());
         }
 
-        // Calculate divider
-        let divider = if self.version >= SDHCI_SPEC_300 {
-            // Version 3.0+: 10-bit divider
-            let mut div = 0u16;
-            if clock < self.max_clock {
-                for d in (2..=SDHCI_MAX_DIV_SPEC_300 as u16).step_by(2) {
-                    if self.max_clock / d as u32 <= clock {
-                        div = d;
-                        break;
-                    }
-                }
-            }
-            div
-        } else {
-            // Version 2.0: 8-bit divider, powers of 2
-            let mut div = 1u16;
-            while div < SDHCI_MAX_DIV_SPEC_200 as u16 {
-                if self.max_clock / div as u32 <= clock {
-                    break;
-                }
-                div *= 2;
-            }
-            div / 2 // SDHCI 2.0 stores div/2
-        };
-
-        let actual_clock = if divider == 0 {
-            self.max_clock
-        } else {
-            self.max_clock / divider as u32
+        // Calculate and encode divider for SDHCI 2.0 or 3.0+
+        let Some((div_lo, div_hi, actual_clock)) =
+            logic::clock_divider_fields(self.version, self.max_clock, clock)
+        else {
+            log::error!(
+                "SDHCI: cannot derive {} Hz from {} Hz base clock (spec {}.0)",
+                clock,
+                self.max_clock,
+                self.version + 1
+            );
+            return Err(SdhciError::ClockFailed);
         };
 
         log::debug!(
-            "SDHCI: Setting clock to {} Hz (divider={}, actual={})",
+            "SDHCI: Setting clock to {} Hz (div_hi={}, div_lo={}, actual={})",
             clock,
-            divider,
+            div_hi,
+            div_lo,
             actual_clock
         );
 
-        // Encode divider into clock control register
-        let div_lo = (divider & 0xFF) >> 1;
-        let div_hi = ((divider >> 8) & 0x03) as u8;
-
         regs.clock_control.write(
             CLOCK_CONTROL::FREQ_SELECT.val(div_lo)
-                + CLOCK_CONTROL::FREQ_SELECT_HI.val(div_hi as u16)
+                + CLOCK_CONTROL::FREQ_SELECT_HI.val(div_hi)
                 + CLOCK_CONTROL::INTERNAL_CLK_EN::SET,
         );
 
@@ -1287,13 +1270,14 @@ impl SdhciController {
                         is_end_bit: status & INT_STATUS::DATA_END_BIT::SET.value != 0,
                         is_adma: status & INT_STATUS::ADMA::SET.value != 0,
                     }
-                } else if regs.int_status.is_set(INT_STATUS::DMA_INT) {
-                    // For SDMA, handle DMA interrupts if transfer crosses boundary
+                } else if status & INT_STATUS::DMA_INT::SET.value != 0 {
+                    // For SDMA, clear DMA_INT before rewriting SDMA_ADDR to resume
+                    // at the next buffer boundary without racing a subsequent IRQ.
+                    regs.int_status.write(INT_STATUS::DMA_INT::SET);
                     let current_addr = regs.sdma_addr.get();
                     regs.sdma_addr.set(current_addr);
-                    regs.int_status.write(INT_STATUS::DMA_INT::SET);
                     DataResult::Continue
-                } else if regs.int_status.is_set(INT_STATUS::TRANSFER_COMPLETE) {
+                } else if status & INT_STATUS::TRANSFER_COMPLETE::SET.value != 0 {
                     regs.int_status.write(INT_STATUS::TRANSFER_COMPLETE::SET);
                     DataResult::Complete
                 } else if timeout.is_expired() {
