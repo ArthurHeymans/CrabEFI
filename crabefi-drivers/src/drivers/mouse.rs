@@ -49,6 +49,7 @@ mod mouse_cmd {
     pub const ENABLE: u8 = 0xF4;
     pub const DISABLE: u8 = 0xF5;
     pub const SET_DEFAULTS: u8 = 0xF6;
+    pub const RESET: u8 = 0xFF;
 }
 
 mod aux_cmd {
@@ -456,10 +457,9 @@ impl MouseState {
             }
             MouseProtocol::IntelliMouse => {
                 self.decode_standard_packet();
-                // 4th byte carries a 4-bit signed wheel delta in bits 0..3
-                // (bits 4..5 are extra buttons on IntelliMouse Explorer).
-                let dz = ((self.packet_buf[3] as i8) << 4) >> 4;
-                self.rel_z += i32::from(dz);
+                // IntelliMouse (ID 0x03) carries a full signed 8-bit wheel delta
+                // in byte 3, matching Linux `psmouse-base.c`.
+                self.rel_z += i32::from(self.packet_buf[3] as i8);
             }
             MouseProtocol::SynapticsAbsolute => {
                 self.decode_synaptics_packet();
@@ -619,9 +619,9 @@ fn synaptics_has_pass_through(cap: [u8; 3]) -> bool {
 }
 
 /// Negotiate IntelliMouse 4-byte wheel mode after `SET_DEFAULTS`, selecting
-/// packet framing strictly from the final `GET_DEVICE_ID` response. If a
-/// partial wheel knock fails, restore defaults and re-read the device ID
-/// before assuming 3-byte framing.
+/// packet framing strictly from the `GET_DEVICE_ID` response. If a partial
+/// wheel knock fails or returns an unexpected ID, recover with a full PS/2
+/// `RESET` (`0xFF`) and wait for `0xAA 0x00` before assuming 3-byte framing.
 fn negotiate_relative_protocol(
     mut send_byte: impl FnMut(u8) -> bool,
     mut send_cmd_data: impl FnMut(u8, u8) -> bool,
@@ -646,15 +646,20 @@ fn negotiate_relative_protocol(
         Some(0x03) => Some(MouseProtocol::IntelliMouse),
         Some(0x00) => Some(MouseProtocol::Standard),
         _ => {
-            if !send_byte(mouse_cmd::SET_DEFAULTS) || !send_byte(mouse_cmd::GET_DEVICE_ID) {
-                log::warn!("Failed to recover mouse defaults after wheel probe");
+            if !send_byte(mouse_cmd::RESET) {
+                log::warn!("Failed to reset mouse after wheel probe");
                 return None;
             }
-            match read_byte() {
-                Some(0x00) => Some(MouseProtocol::Standard),
-                Some(0x03) => Some(MouseProtocol::IntelliMouse),
-                other => {
-                    log::warn!("Unexpected mouse device ID after recovery: {:?}", other);
+            let bat = read_byte();
+            let id = if bat == Some(0xAA) { read_byte() } else { None };
+            match (bat, id) {
+                (Some(0xAA), Some(0x00)) => Some(MouseProtocol::Standard),
+                _ => {
+                    log::warn!(
+                        "Unexpected mouse reset response after wheel probe: bat={:?} id={:?}",
+                        bat,
+                        id
+                    );
                     None
                 }
             }
@@ -842,19 +847,21 @@ mod click_tests {
     }
 
     #[test]
-    fn intellimouse_decodes_signed_4bit_scroll_wheel() {
+    fn intellimouse_decodes_signed_8bit_scroll_wheel() {
         let mut mouse = MouseState::new();
         mouse.protocol = MouseProtocol::IntelliMouse;
-        feed(&mut mouse, &[0x29, 4, 0xfe, 0x0f]); // left down, dx=+4, dy=-2 (screen +2), dz=-1
+        feed(&mut mouse, &[0x29, 4, 0xfe, 0xff]); // left down, dx=+4, dy=-2 (screen +2), dz=-1
         assert_eq!((mouse.rel_x, mouse.rel_y, mouse.rel_z), (4, 2, -1));
         assert_eq!(mouse.take_buttons(), 1);
-        feed(&mut mouse, &[0x08, 0, 0, 0x32]); // left up, extra bits ignored, dz=+2
-        assert_eq!(mouse.rel_z, 1);
+        feed(&mut mouse, &[0x08, 0, 0, 0x10]); // left up, full signed i8 dz=+16
+        assert_eq!(mouse.rel_z, 15);
         assert_eq!(mouse.take_buttons(), 0);
+        feed(&mut mouse, &[0x08, 0, 0, 0xf8]); // full signed i8 dz=-8
+        assert_eq!(mouse.rel_z, 7);
     }
 
     #[test]
-    fn negotiate_relative_protocol_uses_final_id_and_recovers_partial_knock() {
+    fn negotiate_relative_protocol_uses_final_id_and_resets_partial_knock() {
         // IntelliMouse knock succeeds and reports ID 0x03.
         let mut rates = alloc::vec::Vec::new();
         let proto = negotiate_relative_protocol(
@@ -869,25 +876,21 @@ mod click_tests {
         assert_eq!(proto, Some(MouseProtocol::IntelliMouse));
         assert_eq!(rates, alloc::vec![200, 100, 80]);
 
-        // Partial knock failure triggers SET_DEFAULTS recovery and selects
-        // framing from the post-recovery GET_DEVICE_ID response.
+        // Partial knock failure triggers full PS/2 RESET (0xFF) and waits for 0xAA 0x00.
         let mut single_cmds = alloc::vec::Vec::new();
+        let mut reset_replies = [0xAA, 0x00].into_iter();
         let proto = negotiate_relative_protocol(
             |cmd| {
                 single_cmds.push(cmd);
                 true
             },
             |_cmd, rate| rate != 100,
-            || Some(0x00),
+            || reset_replies.next(),
         );
         assert_eq!(proto, Some(MouseProtocol::Standard));
         assert_eq!(
             single_cmds,
-            alloc::vec![
-                mouse_cmd::SET_DEFAULTS,
-                mouse_cmd::SET_DEFAULTS,
-                mouse_cmd::GET_DEVICE_ID
-            ]
+            alloc::vec![mouse_cmd::SET_DEFAULTS, mouse_cmd::RESET]
         );
     }
 }
