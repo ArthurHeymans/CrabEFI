@@ -268,6 +268,7 @@ pub(crate) const SUITES: &[Suite] = &[
     suites::sdhci::SUITE,
     suites::i2c::SUITE,
     suites::tpm::SUITE,
+    suites::spi::SUITE,
 ];
 
 /// Entry point for `./crabefi verify femu`.

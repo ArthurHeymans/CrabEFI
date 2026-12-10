@@ -7,5 +7,6 @@ pub(crate) mod nvme;
 pub(crate) mod pci;
 pub(crate) mod sdhci;
 pub(crate) mod serial;
+pub(crate) mod spi;
 pub(crate) mod tpm;
 pub(crate) mod usb;

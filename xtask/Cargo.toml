@@ -13,7 +13,7 @@ name = "crabefi-xtask"
 path = "src/main.rs"
 
 [features]
-femu = ["dep:femu-ahci", "dep:femu-amd", "dep:femu-bus", "dep:femu-i2c", "dep:femu-pc", "dep:femu-pci", "dep:femu-sdhci", "dep:femu-usb"]
+femu = ["dep:femu-ahci", "dep:femu-amd", "dep:femu-bus", "dep:femu-i2c", "dep:femu-pc", "dep:femu-pci", "dep:femu-sdhci", "dep:femu-spi", "dep:femu-usb"]
 
 [dependencies]
 anyhow = "1"
@@ -26,11 +26,12 @@ serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
 object = { version = "0.40.0", features = ["read_core", "elf"] }
 tempfile = "3"
-femu-ahci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "b939f47d7f61702052514cd91fec213455756101", optional = true }
-femu-amd = { git = "https://github.com/ArthurHeymans/femu.git", rev = "b939f47d7f61702052514cd91fec213455756101", optional = true }
-femu-bus = { git = "https://github.com/ArthurHeymans/femu.git", rev = "b939f47d7f61702052514cd91fec213455756101", optional = true }
-femu-i2c = { git = "https://github.com/ArthurHeymans/femu.git", rev = "b939f47d7f61702052514cd91fec213455756101", optional = true }
-femu-pc = { git = "https://github.com/ArthurHeymans/femu.git", rev = "b939f47d7f61702052514cd91fec213455756101", optional = true }
-femu-pci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "b939f47d7f61702052514cd91fec213455756101", optional = true }
-femu-sdhci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "b939f47d7f61702052514cd91fec213455756101", optional = true }
-femu-usb = { git = "https://github.com/ArthurHeymans/femu.git", rev = "b939f47d7f61702052514cd91fec213455756101", optional = true }
+femu-ahci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "3f821d5b838ccfe2621a713d1ac2cde0b5edf250", optional = true }
+femu-amd = { git = "https://github.com/ArthurHeymans/femu.git", rev = "3f821d5b838ccfe2621a713d1ac2cde0b5edf250", optional = true }
+femu-bus = { git = "https://github.com/ArthurHeymans/femu.git", rev = "3f821d5b838ccfe2621a713d1ac2cde0b5edf250", optional = true }
+femu-i2c = { git = "https://github.com/ArthurHeymans/femu.git", rev = "3f821d5b838ccfe2621a713d1ac2cde0b5edf250", optional = true }
+femu-pc = { git = "https://github.com/ArthurHeymans/femu.git", rev = "3f821d5b838ccfe2621a713d1ac2cde0b5edf250", optional = true }
+femu-pci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "3f821d5b838ccfe2621a713d1ac2cde0b5edf250", optional = true }
+femu-sdhci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "3f821d5b838ccfe2621a713d1ac2cde0b5edf250", optional = true }
+femu-spi = { git = "https://github.com/ArthurHeymans/femu.git", rev = "3f821d5b838ccfe2621a713d1ac2cde0b5edf250", optional = true }
+femu-usb = { git = "https://github.com/ArthurHeymans/femu.git", rev = "3f821d5b838ccfe2621a713d1ac2cde0b5edf250", optional = true }
