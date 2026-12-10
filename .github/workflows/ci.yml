@@ -575,7 +575,8 @@ jobs:
         run: ./crabefi test --app device-path-test --disable-kvm --timeout 120
   test-storage-security:
     name: Test x86_64 (Storage security test app)
-    runs-on: ubuntu-latest
+    # The Ubuntu 26.04 runner failed to index the packages needed for QEMU tests.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
