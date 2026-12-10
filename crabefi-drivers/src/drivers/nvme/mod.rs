@@ -18,7 +18,8 @@ use tock_registers::registers::{ReadOnly, ReadWrite};
 
 use logic::{
     QueueState, build_prps, cap_timeout_ms, decode_lba_size, effective_queue_depth,
-    max_prp_transfer, ready_timeout_ms, sectors_per_chunk, supports_4k_page,
+    max_data_transfer_bytes, max_prp_transfer, ready_timeout_ms, sectors_per_chunk,
+    supports_4k_page,
 };
 
 // NVMe Controller Register definitions using tock-registers
@@ -480,6 +481,8 @@ pub struct NvmeController {
     identify: DmaBuffer,
     /// Controller memory page size selected in CC.MPS.
     controller_page_size: usize,
+    /// Controller-imposed Maximum Data Transfer Size from Identify Controller `MDTS`, if nonzero.
+    max_transfer_bytes: Option<usize>,
     /// Page-backed staging area sized for the largest accepted logical block.
     staging: Option<DmaBuffer>,
     /// One page containing PRP-list entries for transfers over two pages.
@@ -787,6 +790,7 @@ impl NvmeController {
             namespaces: alloc::vec::Vec::new(),
             identify,
             controller_page_size: CONTROLLER_PAGE_SIZE,
+            max_transfer_bytes: None,
             staging: None,
             prp_list,
             dma_quarantined: false,
@@ -1212,6 +1216,11 @@ impl NvmeController {
             .sync_for_cpu(0..self.identify.len(), DmaDirection::FromDevice)
             .map_err(|_| NvmeError::DmaError)?;
         let ctrl = unsafe { &*(self.identify.cpu_address() as *const IdentifyController) };
+        let min_mps = ((self.initial_cap >> 48) & 0xf) as u32;
+        let min_page_size = CONTROLLER_PAGE_SIZE
+            .checked_shl(min_mps)
+            .unwrap_or(CONTROLLER_PAGE_SIZE);
+        self.max_transfer_bytes = max_data_transfer_bytes(ctrl.mdts, min_page_size);
         let model = core::str::from_utf8(&ctrl.mn).unwrap_or("Unknown").trim();
         let serial = core::str::from_utf8(&ctrl.sn).unwrap_or("Unknown").trim();
         let firmware = core::str::from_utf8(&ctrl.fr).unwrap_or("Unknown").trim();
@@ -1366,11 +1375,14 @@ impl NvmeController {
             );
             return Ok(None);
         };
-        let max_transfer =
+        let prp_limit =
             max_prp_transfer(self.controller_page_size).ok_or(NvmeError::UnsupportedLbaFormat)?;
+        let max_transfer = self
+            .max_transfer_bytes
+            .map_or(prp_limit, |mdts| prp_limit.min(mdts));
         if block_size as usize > max_transfer {
             log::warn!(
-                "NVMe namespace {} LBA size {} exceeds PRP limit {}",
+                "NVMe namespace {} LBA size {} exceeds transfer limit {}",
                 nsid,
                 block_size,
                 max_transfer
@@ -1445,8 +1457,11 @@ impl NvmeController {
             return Err(NvmeError::InvalidParameter);
         }
         let staging_len = self.staging.as_ref().ok_or(NvmeError::NotReady)?.len();
-        let chunk_limit =
-            sectors_per_chunk(block_size, staging_len).ok_or(NvmeError::UnsupportedLbaFormat)?;
+        let max_chunk_bytes = self
+            .max_transfer_bytes
+            .map_or(staging_len, |mdts| staging_len.min(mdts));
+        let chunk_limit = sectors_per_chunk(block_size, max_chunk_bytes)
+            .ok_or(NvmeError::UnsupportedLbaFormat)?;
         let mut remaining = num_sectors;
         let mut current_lba = start_lba;
         let mut byte_offset = 0usize;
