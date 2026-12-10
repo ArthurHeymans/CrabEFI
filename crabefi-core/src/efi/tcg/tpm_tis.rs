@@ -60,7 +60,7 @@ const TPM_RC_SUCCESS: u32 = 0x000;
 const TPM2_RC_TESTING: u32 = 0x90A;
 const TPM_RC_RETRY: u32 = 0x922;
 // Bounded exponential backoff for transient TPM_RC_RETRY / TPM2_RC_TESTING
-// responses, matching Linux tpm_transmit (20 ms doubling up to 2 s).
+// responses: 8 attempts with 7 sleeps (20..=1280 ms, 2540 ms total).
 const TPM_RETRY_MAX_ATTEMPTS: usize = 8;
 const TPM_RETRY_INITIAL_DELAY_MS: u64 = 20;
 const TPM_RETRY_MAX_DELAY_MS: u64 = 2_000;
@@ -580,14 +580,15 @@ impl<T: TpmTransport> Tpm2<T> {
         }
 
         let rc = u32::from_be_bytes([resp[6], resp[7], resp[8], resp[9]]);
-        if rc != TPM_RC_SUCCESS {
+        // Per PTP v1.07 §4.9, TPM2_RC_TESTING means background self-test started.
+        if rc != TPM_RC_SUCCESS && rc != TPM2_RC_TESTING {
             log::warn!(
                 "TPM2_SelfTest: rc={:#x}, resp={:02x?} (continuing)",
                 rc,
                 &resp[..n.min(16)]
             );
         } else {
-            log::debug!("TPM2_SelfTest(incremental) -> SUCCESS");
+            log::debug!("TPM2_SelfTest(incremental) -> rc={:#x}", rc);
         }
         Ok(())
     }
@@ -972,8 +973,19 @@ fn detect_family(transport: &mut impl TpmTransport) -> Result<TpmFamily, TcgErro
     classify_response_tag(u16::from_be_bytes([resp[0], resp[1]]))
 }
 
-fn is_retryable_rc(rc: u32) -> bool {
-    matches!(rc, TPM_RC_RETRY | TPM2_RC_TESTING)
+fn command_code(cmd: &[u8]) -> Option<u32> {
+    let bytes: [u8; 4] = cmd.get(6..10)?.try_into().ok()?;
+    Some(u32::from_be_bytes(bytes))
+}
+
+fn is_retryable_rc(cmd_code: Option<u32>, rc: u32) -> bool {
+    match rc {
+        TPM_RC_RETRY => true,
+        // Per PTP v1.07 §4.9, TPM2_SelfTest(NO) returning TPM2_RC_TESTING
+        // means background self-test started; do not resend it.
+        TPM2_RC_TESTING => cmd_code != Some(TPM2_CC_SELF_TEST),
+        _ => false,
+    }
 }
 
 fn send_command_with_retry(
@@ -981,13 +993,14 @@ fn send_command_with_retry(
     cmd: &[u8],
     response: &mut [u8],
 ) -> Result<usize, TcgError> {
+    let cmd_code = command_code(cmd);
     let mut delay_ms = TPM_RETRY_INITIAL_DELAY_MS;
     for attempt in 0..TPM_RETRY_MAX_ATTEMPTS {
         let n = transport.send_command(cmd, response)?;
         let Ok(rc) = response_code(&response[..n]) else {
             return Ok(n);
         };
-        if !is_retryable_rc(rc) || attempt + 1 == TPM_RETRY_MAX_ATTEMPTS {
+        if !is_retryable_rc(cmd_code, rc) || attempt + 1 == TPM_RETRY_MAX_ATTEMPTS {
             return Ok(n);
         }
         log::debug!(
