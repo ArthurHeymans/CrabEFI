@@ -200,16 +200,13 @@ pub(crate) fn detach_backend() {
 
 fn validate_backend(backend: &dyn StorageBackend) -> Result<(), VarStoreError> {
     let minimum = (edk2::FV_HEADER_LENGTH + edk2::VS_HEADER_LENGTH) as u32;
-    if backend.size() < minimum || backend.program_granularity() != 1 {
+    if backend.size() < minimum
+        || backend.program_granularity() != 1
+        || backend.erase_granularity() == 0
+    {
         return Err(VarStoreError::InvalidArgument);
     }
-    validate_range(
-        backend.size(),
-        0,
-        backend.size() as usize,
-        backend.erase_granularity(),
-    )
-    .map_err(|_| VarStoreError::InvalidArgument)
+    Ok(())
 }
 
 /// Default variable store base address in SPI flash

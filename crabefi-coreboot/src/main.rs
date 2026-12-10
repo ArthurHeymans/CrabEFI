@@ -107,7 +107,7 @@ pub extern "C" fn rust_main(coreboot_table_ptr: u64) -> ! {
         framebuffer::store_framebuffer_record(record);
     }
     #[cfg(not(feature = "native-only"))]
-    varstore::configure_pflash(&cb_info);
+    varstore::configure_spi(&cb_info);
 
     logging::init_serial(&cb_info);
     if cbmem_console_available {

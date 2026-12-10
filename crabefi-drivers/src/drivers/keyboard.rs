@@ -121,6 +121,7 @@ pub(crate) mod masks {
     // Status register bits
     pub const OUTPUT_FULL: u8 = 1 << 0;
     pub const AUX_DATA: u8 = 1 << 5;
+    pub const TIMEOUT_ERR: u8 = 1 << 6;
 
     // Config byte bits
     pub const KB_INT: u8 = 1 << 0;
@@ -185,6 +186,13 @@ impl Controller for PS2Ports {
 /// be ready to respond at all when we start.
 const BAT_SPINUP_TIMEOUT_MS: u64 = 5000;
 
+/// Maximum number of `RESET` retries after `RESEND` (0xFE) before giving up.
+///
+/// An i8042 controller with no PS/2 keyboard attached synthesizes `0xFE` with
+/// `TIMEOUT_ERR` set on every `RESET`; bounding retries avoids spamming `RESET`
+/// for the entire `BAT_SPINUP_TIMEOUT_MS` window.
+const MAX_BAT_RESET_RETRIES: u8 = 3;
+
 /// Two-phase initialization state for the PS/2 keyboard.
 ///
 /// Phase 1 (synchronous, in `init()`):
@@ -201,7 +209,7 @@ enum InitState {
     NotStarted,
     /// Controller self-test passed. RESET (0xFF) has been sent; waiting
     /// for ACK + BAT result (0xAA). Deadline is an absolute TSC value.
-    WaitingForBat { deadline: u64 },
+    WaitingForBat { deadline: u64, resends: u8 },
     /// Keyboard fully initialized and ready for scancodes.
     Ready,
     /// Initialization failed (controller absent, self-test failed, or
@@ -421,6 +429,7 @@ pub fn init() {
     let deadline = Timeout::from_ms(BAT_SPINUP_TIMEOUT_MS);
     kb.init_state = InitState::WaitingForBat {
         deadline: deadline.raw_deadline(),
+        resends: 0,
     };
     log::debug!("PS/2 keyboard RESET sent, waiting for BAT (deferred)");
 }
@@ -461,9 +470,43 @@ fn aux_init_allowed(state: InitState) -> bool {
 /// firmware-payload behaviour that "just configure and go" — if the controller
 /// passed self-test the keyboard is most likely functional regardless of whether
 /// the EC responded to RESET in time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatDecision {
+    /// Keep waiting for BAT completion.
+    KeepWaiting,
+    /// BAT passed (0xAA) — configure scanning and mark Ready.
+    Passed,
+    /// Retry RESET with updated resend counter.
+    RetryReset { next_resends: u8 },
+    /// Proceed to configure scanning without a BAT pass.
+    EnableWithoutBat,
+    /// Keyboard absent or BAT self-test failed — stop probing.
+    Failed,
+}
+
+fn classify_bat_response(status: u8, byte: u8, resends: u8, expired: bool) -> BatDecision {
+    match byte {
+        response::ACK => BatDecision::KeepWaiting,
+        response::SELF_TEST_PASS => BatDecision::Passed,
+        response::RESEND => {
+            let next_resends = resends.saturating_add(1);
+            if !expired && next_resends <= MAX_BAT_RESET_RETRIES {
+                BatDecision::RetryReset { next_resends }
+            } else if (status & masks::TIMEOUT_ERR) != 0 {
+                // Controller timed out waiting for a device on the PS/2 lines.
+                BatDecision::Failed
+            } else {
+                BatDecision::EnableWithoutBat
+            }
+        }
+        0xFC | 0xFD => BatDecision::Failed,
+        _ => BatDecision::KeepWaiting,
+    }
+}
+
 fn poll_bat_completion(kb: &mut KeyboardState) {
-    let raw_deadline = match kb.init_state {
-        InitState::WaitingForBat { deadline } => deadline,
+    let (raw_deadline, resends) = match kb.init_state {
+        InitState::WaitingForBat { deadline, resends } => (deadline, resends),
         _ => return,
     };
 
@@ -486,33 +529,43 @@ fn poll_bat_completion(kb: &mut KeyboardState) {
         }
 
         let byte = kb.ports.data.get();
-        match byte {
-            response::ACK => {
-                // ACK for the RESET command — still waiting for 0xAA.
+        match classify_bat_response(status, byte, resends, deadline.is_expired()) {
+            BatDecision::KeepWaiting => {
+                if byte != response::ACK {
+                    log::debug!("PS/2 BAT: ignoring spurious byte {:#x}", byte);
+                }
             }
-            response::SELF_TEST_PASS => {
-                // BAT passed (0xAA) — keyboard is ready.
+            BatDecision::Passed => {
                 finish_init(kb);
             }
-            response::RESEND => {
-                // Keyboard requests retransmission of RESET.
-                if !deadline.is_expired() && kb.wait_input_ready() {
+            BatDecision::RetryReset { next_resends } => {
+                if kb.wait_input_ready() {
+                    kb.init_state = InitState::WaitingForBat {
+                        deadline: raw_deadline,
+                        resends: next_resends,
+                    };
                     kb.ports.data.set(kb_cmd::RESET);
-                    log::debug!("PS/2 keyboard BAT: RESEND, retrying RESET");
+                    log::debug!(
+                        "PS/2 keyboard BAT: RESEND ({}/{}), retrying RESET",
+                        next_resends,
+                        MAX_BAT_RESET_RETRIES
+                    );
                 } else {
-                    // Deadline expired or controller busy — proceed without BAT.
-                    log::debug!("PS/2 keyboard BAT: RESEND past deadline, enabling anyway");
+                    log::debug!("PS/2 keyboard BAT: controller busy on RESEND, enabling anyway");
                     finish_init(kb);
                 }
             }
-            0xFC | 0xFD => {
-                // BAT self-test failed.
-                log::warn!("PS/2 keyboard BAT failed: {:#x}", byte);
-                kb.init_state = InitState::Failed;
+            BatDecision::EnableWithoutBat => {
+                log::debug!("PS/2 keyboard BAT: RESEND limit/deadline reached, enabling anyway");
+                finish_init(kb);
             }
-            _ => {
-                // Spurious byte (e.g. leftover scancode from before RESET).
-                log::debug!("PS/2 BAT: ignoring spurious byte {:#x}", byte);
+            BatDecision::Failed => {
+                if byte == response::RESEND {
+                    log::debug!("PS/2 keyboard BAT: no device responded (RESEND + timeout)");
+                } else {
+                    log::warn!("PS/2 keyboard BAT failed: {:#x}", byte);
+                }
+                kb.init_state = InitState::Failed;
             }
         }
         return;
@@ -1036,12 +1089,14 @@ mod tests {
     #[test]
     fn aux_discovery_must_not_consume_pending_reset_replies() {
         assert!(!aux_init_allowed(InitState::NotStarted));
-        assert!(!aux_init_allowed(InitState::WaitingForBat { deadline: 0 }));
+        assert!(!aux_init_allowed(InitState::WaitingForBat {
+            deadline: 0,
+            resends: 0,
+        }));
         assert!(aux_init_allowed(InitState::Ready));
         // A missing keyboard must not prevent an AUX-only device from probing.
         assert!(aux_init_allowed(InitState::Failed));
     }
-
     #[test]
     fn pause_break_e1_sequence_does_not_corrupt_ctrl_modifier() {
         let mut kb = KeyboardState::new();
@@ -1059,5 +1114,38 @@ mod tests {
         }
         assert_eq!(process_scancode(&mut kb, 0x9D), None);
         assert!(!kb.modifiers.ctrl);
+    }
+
+    #[test]
+    fn bat_resend_retries_are_bounded_and_timeout_fails_absent_keyboard() {
+        let timeout_status = masks::OUTPUT_FULL | masks::TIMEOUT_ERR;
+        for attempt in 0..MAX_BAT_RESET_RETRIES {
+            assert_eq!(
+                classify_bat_response(timeout_status, response::RESEND, attempt, false),
+                BatDecision::RetryReset {
+                    next_resends: attempt + 1,
+                }
+            );
+        }
+        // Once retries are exhausted with TIMEOUT_ERR, treat the port as empty.
+        assert_eq!(
+            classify_bat_response(
+                timeout_status,
+                response::RESEND,
+                MAX_BAT_RESET_RETRIES,
+                false
+            ),
+            BatDecision::Failed
+        );
+        // Without TIMEOUT_ERR, keep the fallback that tries to enable scanning.
+        assert_eq!(
+            classify_bat_response(
+                masks::OUTPUT_FULL,
+                response::RESEND,
+                MAX_BAT_RESET_RETRIES,
+                false
+            ),
+            BatDecision::EnableWithoutBat
+        );
     }
 }

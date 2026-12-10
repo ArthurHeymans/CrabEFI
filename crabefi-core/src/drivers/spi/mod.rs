@@ -9,9 +9,40 @@ pub mod qemu;
 use rflasher_internal::{
     HostAccess, MmioAccess, PciAddress as RflasherPciAddress, PciConfigAccess,
 };
+use spin::Mutex;
 
 use crate::drivers::{mmio::MmioRegion, pci};
 use crate::platform::{FirmwareStorage, FirmwareStorageRegion, StorageError};
+
+/// Verified erase geometry for the connected SPI flash chip.
+///
+/// Platforms such as coreboot (`CB_TAG_SPI_FLASH`) already probe the flash
+/// device and report the erase opcode and block size. Supplying this enables
+/// Intel software-sequencing erases (`swseq_erase_blocks`) on ICH7–PCH9
+/// chipsets without requiring `LVSCC`/`UVSCC` to be programmed for hardware
+/// sequencing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashEraseGeometry {
+    pub erase_opcode: u8,
+    pub block_size: u32,
+}
+
+static FLASH_ERASE_GEOMETRY: Mutex<Option<FlashEraseGeometry>> = Mutex::new(None);
+
+/// Record platform-verified SPI flash erase geometry before SPI initialization.
+pub fn configure_erase_geometry(erase_opcode: u8, block_size: u32) {
+    let geometry =
+        (erase_opcode != 0 && block_size.is_power_of_two()).then_some(FlashEraseGeometry {
+            erase_opcode,
+            block_size,
+        });
+    *FLASH_ERASE_GEOMETRY.lock() = geometry;
+}
+
+/// Return the configured platform SPI flash erase geometry, if any.
+pub fn configured_erase_geometry() -> Option<FlashEraseGeometry> {
+    *FLASH_ERASE_GEOMETRY.lock()
+}
 
 /// PCI access adapter backed by CrabEFI's selected PCI config-space backend.
 #[derive(Clone, Copy, Debug, Default)]
@@ -231,6 +262,17 @@ pub enum AnySpiController {
     Qemu(qemu::QemuPflashController),
 }
 
+impl AnySpiController {
+    pub fn erase_granularity(&self) -> u32 {
+        match self {
+            Self::Intel(c) if c.mode() == rflasher_internal::SpiMode::SoftwareSequencing => {
+                configured_erase_geometry().map_or(4096, |g| g.block_size)
+            }
+            _ => 4096,
+        }
+    }
+}
+
 impl FirmwareStorage for AnySpiController {
     fn name(&self) -> &str {
         SpiController::name(self)
@@ -357,7 +399,16 @@ impl SpiController for AnySpiController {
         use rflasher_internal::controller::Controller;
 
         match self {
-            Self::Intel(c) => c.controller_erase(addr, len).map_err(map_core_error),
+            Self::Intel(c) => {
+                if c.mode() == rflasher_internal::SpiMode::SoftwareSequencing
+                    && let Some(geom) = configured_erase_geometry()
+                {
+                    c.swseq_erase_blocks(geom.erase_opcode, geom.block_size, addr, len)
+                        .map_err(map_internal_error)
+                } else {
+                    c.controller_erase(addr, len).map_err(map_core_error)
+                }
+            }
             Self::Amd(c) => c.controller_erase(addr, len).map_err(map_core_error),
             Self::Qemu(c) => c.erase(addr, len),
         }
@@ -527,3 +578,39 @@ pub fn detect_and_init() -> Option<AnySpiController> {
 
 // Re-export delay functions from the calibrated time module for the QEMU backend.
 pub use crate::time::{delay_ms, delay_us};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configure_erase_geometry_validates_opcode_and_power_of_two_block_size() {
+        configure_erase_geometry(0x20, 4096);
+        assert_eq!(
+            configured_erase_geometry(),
+            Some(FlashEraseGeometry {
+                erase_opcode: 0x20,
+                block_size: 4096,
+            })
+        );
+
+        configure_erase_geometry(0xD8, 65536);
+        assert_eq!(
+            configured_erase_geometry(),
+            Some(FlashEraseGeometry {
+                erase_opcode: 0xD8,
+                block_size: 65536,
+            })
+        );
+
+        // Zero opcode or non-power-of-two block size clears invalid geometry.
+        configure_erase_geometry(0, 4096);
+        assert_eq!(configured_erase_geometry(), None);
+
+        configure_erase_geometry(0x20, 0);
+        assert_eq!(configured_erase_geometry(), None);
+
+        configure_erase_geometry(0x20, 3000);
+        assert_eq!(configured_erase_geometry(), None);
+    }
+}

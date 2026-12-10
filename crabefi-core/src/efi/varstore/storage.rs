@@ -210,7 +210,7 @@ impl StorageBackend for SpiStorageBackend {
         1
     }
     fn erase_granularity(&self) -> u32 {
-        4096
+        self.controller.erase_granularity()
     }
 
     fn name(&self) -> &str {

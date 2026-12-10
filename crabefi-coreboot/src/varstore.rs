@@ -2,7 +2,11 @@
 
 use crate::{fmap, tables};
 
-pub(crate) fn configure_pflash(cb_info: &tables::CorebootInfo) {
+pub(crate) fn configure_spi(cb_info: &tables::CorebootInfo) {
+    if let Some(ref spi_flash) = cb_info.spi_flash {
+        crabefi::drivers::spi::configure_erase_geometry(spi_flash.erase_cmd, spi_flash.sector_size);
+    }
+
     if let Some(ref spi_flash) = cb_info.spi_flash
         && let Some(window) = spi_flash.mmap_windows.first()
     {
