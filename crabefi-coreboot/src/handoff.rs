@@ -50,7 +50,7 @@ pub(crate) fn boot(
     };
 
     let reset = CorebootReset;
-    let hooks = CorebootHooks;
+    let hooks = CorebootHooks::new(cb_info.acpi_rsdp);
     let variable_store_locator = CorebootVariableStoreLocator::new(cb_info);
     let fdt_slice = discovery::fdt(cb_info);
     let firmware_info = cb_info.efi_fw_info.map(|fw_info| crabefi::FirmwareInfo {

@@ -47,7 +47,22 @@ pub(crate) struct CorebootReset;
 
 /// Coreboot-specific lifecycle callbacks injected into the generic core.
 #[cfg(not(feature = "native-only"))]
-pub(crate) struct CorebootHooks;
+pub(crate) struct CorebootHooks {
+    #[cfg(target_arch = "x86_64")]
+    acpi_rsdp: Option<u64>,
+}
+
+#[cfg(not(feature = "native-only"))]
+impl CorebootHooks {
+    pub(crate) const fn new(acpi_rsdp: Option<u64>) -> Self {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = acpi_rsdp;
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            acpi_rsdp,
+        }
+    }
+}
 
 #[cfg(not(feature = "native-only"))]
 impl crabefi::PlatformHooks for CorebootHooks {
@@ -61,6 +76,17 @@ impl crabefi::PlatformHooks for CorebootHooks {
 
         // CBMEM console is not runtime mapped; disable it before runtime use.
         cbmem_console::disable();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn on_tpm2_log_area_ready(&self, address: u64, size: usize) {
+        if let Some(rsdp) = self.acpi_rsdp {
+            // SAFETY: coreboot's ACPI tables are identity mapped RAM and
+            // exclusively accessible during boot services.
+            unsafe {
+                crate::acpi::publish_tpm2_log_area(rsdp, address, size);
+            }
+        }
     }
 
     fn firmware_settings_available(&self) -> bool {

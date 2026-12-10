@@ -586,6 +586,16 @@ pub trait PlatformHooks {
     /// CrabEFI shuts its own drivers down and clears PCI bus mastering.
     fn quiesce_dma(&self) {}
 
+    /// Called after TCG2 has initialized a platform-provided event log area
+    /// with a bound hardware TPM 2.0 (after copying any pre-existing log into
+    /// the area).
+    ///
+    /// Platforms that defer updating firmware tables (such as the ACPI `TPM2`
+    /// table's LASA/LAML pointer) until a replacement log is ready use this
+    /// hook to publish the new area, leaving the original table intact if TPM
+    /// binding fails.
+    fn on_tpm2_log_area_ready(&self, _address: u64, _size: usize) {}
+
     /// Return whether the platform exposes a firmware settings UI.
     fn firmware_settings_available(&self) -> bool {
         false
