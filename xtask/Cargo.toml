@@ -13,7 +13,7 @@ name = "crabefi-xtask"
 path = "src/main.rs"
 
 [features]
-femu = ["dep:femu-ahci", "dep:femu-bus", "dep:femu-pc", "dep:femu-pci", "dep:femu-sdhci", "dep:femu-usb"]
+femu = ["dep:femu-ahci", "dep:femu-amd", "dep:femu-bus", "dep:femu-i2c", "dep:femu-pc", "dep:femu-pci", "dep:femu-sdhci", "dep:femu-usb"]
 
 [dependencies]
 anyhow = "1"
@@ -26,9 +26,11 @@ serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
 object = { version = "0.40.0", features = ["read_core", "elf"] }
 tempfile = "3"
-femu-ahci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "ebc7bff4aafc79fb13c903e7d696f2c5f881296a", optional = true }
-femu-bus = { git = "https://github.com/ArthurHeymans/femu.git", rev = "ebc7bff4aafc79fb13c903e7d696f2c5f881296a", optional = true }
-femu-pc = { git = "https://github.com/ArthurHeymans/femu.git", rev = "ebc7bff4aafc79fb13c903e7d696f2c5f881296a", optional = true }
-femu-pci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "ebc7bff4aafc79fb13c903e7d696f2c5f881296a", optional = true }
-femu-sdhci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "ebc7bff4aafc79fb13c903e7d696f2c5f881296a", optional = true }
-femu-usb = { git = "https://github.com/ArthurHeymans/femu.git", rev = "ebc7bff4aafc79fb13c903e7d696f2c5f881296a", optional = true }
+femu-ahci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "e897291d54bdf777c07f5f21a09312a08f8d2110", optional = true }
+femu-amd = { git = "https://github.com/ArthurHeymans/femu.git", rev = "e897291d54bdf777c07f5f21a09312a08f8d2110", optional = true }
+femu-bus = { git = "https://github.com/ArthurHeymans/femu.git", rev = "e897291d54bdf777c07f5f21a09312a08f8d2110", optional = true }
+femu-i2c = { git = "https://github.com/ArthurHeymans/femu.git", rev = "e897291d54bdf777c07f5f21a09312a08f8d2110", optional = true }
+femu-pc = { git = "https://github.com/ArthurHeymans/femu.git", rev = "e897291d54bdf777c07f5f21a09312a08f8d2110", optional = true }
+femu-pci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "e897291d54bdf777c07f5f21a09312a08f8d2110", optional = true }
+femu-sdhci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "e897291d54bdf777c07f5f21a09312a08f8d2110", optional = true }
+femu-usb = { git = "https://github.com/ArthurHeymans/femu.git", rev = "e897291d54bdf777c07f5f21a09312a08f8d2110", optional = true }

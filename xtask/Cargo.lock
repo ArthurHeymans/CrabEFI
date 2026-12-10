@@ -229,16 +229,29 @@ checksum = "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be"
 [[package]]
 name = "femu-ahci"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=ebc7bff4aafc79fb13c903e7d696f2c5f881296a#ebc7bff4aafc79fb13c903e7d696f2c5f881296a"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=e897291d54bdf777c07f5f21a09312a08f8d2110#e897291d54bdf777c07f5f21a09312a08f8d2110"
 dependencies = [
  "femu-bus",
  "femu-pci",
 ]
 
 [[package]]
+name = "femu-amd"
+version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=e897291d54bdf777c07f5f21a09312a08f8d2110#e897291d54bdf777c07f5f21a09312a08f8d2110"
+dependencies = [
+ "femu-bus",
+ "femu-derive",
+ "femu-pc",
+ "femu-pci",
+ "miniz_oxide",
+ "tock-registers",
+]
+
+[[package]]
 name = "femu-bus"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=ebc7bff4aafc79fb13c903e7d696f2c5f881296a#ebc7bff4aafc79fb13c903e7d696f2c5f881296a"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=e897291d54bdf777c07f5f21a09312a08f8d2110#e897291d54bdf777c07f5f21a09312a08f8d2110"
 dependencies = [
  "femu-derive",
  "tock-registers",
@@ -247,7 +260,7 @@ dependencies = [
 [[package]]
 name = "femu-derive"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=ebc7bff4aafc79fb13c903e7d696f2c5f881296a#ebc7bff4aafc79fb13c903e7d696f2c5f881296a"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=e897291d54bdf777c07f5f21a09312a08f8d2110#e897291d54bdf777c07f5f21a09312a08f8d2110"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -255,9 +268,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "femu-i2c"
+version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=e897291d54bdf777c07f5f21a09312a08f8d2110#e897291d54bdf777c07f5f21a09312a08f8d2110"
+dependencies = [
+ "femu-bus",
+]
+
+[[package]]
 name = "femu-pc"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=ebc7bff4aafc79fb13c903e7d696f2c5f881296a#ebc7bff4aafc79fb13c903e7d696f2c5f881296a"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=e897291d54bdf777c07f5f21a09312a08f8d2110#e897291d54bdf777c07f5f21a09312a08f8d2110"
 dependencies = [
  "femu-bus",
  "femu-pci",
@@ -268,7 +289,7 @@ dependencies = [
 [[package]]
 name = "femu-pci"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=ebc7bff4aafc79fb13c903e7d696f2c5f881296a#ebc7bff4aafc79fb13c903e7d696f2c5f881296a"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=e897291d54bdf777c07f5f21a09312a08f8d2110#e897291d54bdf777c07f5f21a09312a08f8d2110"
 dependencies = [
  "femu-bus",
 ]
@@ -276,7 +297,7 @@ dependencies = [
 [[package]]
 name = "femu-sdhci"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=ebc7bff4aafc79fb13c903e7d696f2c5f881296a#ebc7bff4aafc79fb13c903e7d696f2c5f881296a"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=e897291d54bdf777c07f5f21a09312a08f8d2110#e897291d54bdf777c07f5f21a09312a08f8d2110"
 dependencies = [
  "femu-bus",
  "femu-pci",
@@ -285,7 +306,7 @@ dependencies = [
 [[package]]
 name = "femu-usb"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=ebc7bff4aafc79fb13c903e7d696f2c5f881296a#ebc7bff4aafc79fb13c903e7d696f2c5f881296a"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=e897291d54bdf777c07f5f21a09312a08f8d2110#e897291d54bdf777c07f5f21a09312a08f8d2110"
 dependencies = [
  "femu-bus",
  "femu-pc",
@@ -296,7 +317,7 @@ dependencies = [
 [[package]]
 name = "femu-x86"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=ebc7bff4aafc79fb13c903e7d696f2c5f881296a#ebc7bff4aafc79fb13c903e7d696f2c5f881296a"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=e897291d54bdf777c07f5f21a09312a08f8d2110#e897291d54bdf777c07f5f21a09312a08f8d2110"
 dependencies = [
  "femu-bus",
  "iced-x86",
@@ -674,7 +695,9 @@ dependencies = [
  "clap",
  "crabefi-runtime-abi",
  "femu-ahci",
+ "femu-amd",
  "femu-bus",
+ "femu-i2c",
  "femu-pc",
  "femu-pci",
  "femu-sdhci",
