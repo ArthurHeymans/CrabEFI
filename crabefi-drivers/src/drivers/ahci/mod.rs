@@ -15,11 +15,12 @@ use crate::time::{Timeout, wait_for};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr;
+use tock_registers::LocalRegisterCopy;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 
 use logic::{
-    AtaAddressing, SignatureKind, classify_signature, encode_read_fis, identify_geometry,
-    read_range_valid,
+    AtaAddressing, AtapiSense, AtapiSenseDisposition, SignatureKind, atapi_tfd_needs_request_sense,
+    classify_signature, encode_read_fis, identify_geometry, read_range_valid,
 };
 use regs::*;
 
@@ -340,8 +341,11 @@ pub enum AhciError {
     NoDevice,
     /// Port not ready
     PortNotReady,
-    /// Command failed
-    CommandFailed,
+    /// Device completed command with a task-file error (`PxTFD.STS.ERR`) and no
+    /// host-bus/interface transport fault.
+    DeviceError { tfd: u32 },
+    /// Host-bus, interface, overflow, or unexpected `BSY`/`DRQ` transport error.
+    TransportError { is: u32, tfd: u32 },
     /// Timeout
     Timeout,
     /// Allocation failed
@@ -367,7 +371,10 @@ impl core::fmt::Display for AhciError {
         match self {
             AhciError::NoDevice => write!(f, "no device on port"),
             AhciError::PortNotReady => write!(f, "port not ready"),
-            AhciError::CommandFailed => write!(f, "command failed"),
+            AhciError::DeviceError { tfd } => write!(f, "device error (TFD={:#x})", tfd),
+            AhciError::TransportError { is, tfd } => {
+                write!(f, "transport error (IS={:#x}, TFD={:#x})", is, tfd)
+            }
             AhciError::Timeout => write!(f, "timeout"),
             AhciError::AllocationFailed => write!(f, "allocation failed"),
             AhciError::InvalidParameter => write!(f, "invalid parameter"),
@@ -1057,8 +1064,123 @@ impl AhciController {
         Ok(())
     }
 
-    /// Read capacity from ATAPI device using SCSI READ CAPACITY(10)
+    /// Maximum immediate retries for ATAPI `UNIT ATTENTION` during capacity probe.
+    const ATAPI_MAX_UNIT_ATTENTION_RETRIES: u32 = 3;
+    /// Maximum delayed retries for ATAPI `NOT READY (04h/01h: becoming ready)`.
+    const ATAPI_MAX_BECOMING_READY_RETRIES: u32 = 20;
+    /// Delay between `NOT READY (04h/01h)` retries in microseconds (100 ms).
+    const ATAPI_BECOMING_READY_DELAY_US: u64 = 100_000;
+
+    /// Read capacity from ATAPI device using SCSI READ CAPACITY(10).
+    ///
+    /// On a device `CHECK CONDITION` with `NOT READY` or `UNIT ATTENTION` in
+    /// `PxTFD`, issues SCSI `REQUEST SENSE` to inspect Sense Key / ASC / ASCQ:
+    /// - `UNIT ATTENTION` (`0x06`): cleared by `REQUEST SENSE`, retry immediately.
+    /// - `NOT READY` (`0x02`, `04h/01h`): becoming ready, wait and retry.
+    /// - All other sense codes (including `3Ah` medium not present) and all
+    ///   transport errors fail immediately.
     fn read_capacity_atapi(&self, port: &mut AhciPort) -> Result<(), AhciError> {
+        let mut ua_retries = 0u32;
+        let mut not_ready_retries = 0u32;
+        loop {
+            match self.read_capacity_atapi_once(port) {
+                Ok(()) => return Ok(()),
+                Err(AhciError::DeviceError { tfd }) if atapi_tfd_needs_request_sense(tfd) => {
+                    let Some(sense) = self.request_sense_atapi(port)? else {
+                        return Err(AhciError::DeviceError { tfd });
+                    };
+                    match sense.disposition() {
+                        AtapiSenseDisposition::RetryImmediate
+                            if ua_retries < Self::ATAPI_MAX_UNIT_ATTENTION_RETRIES =>
+                        {
+                            ua_retries += 1;
+                            log::debug!(
+                                "AHCI Port {}: ATAPI READ CAPACITY(10) UNIT ATTENTION (SK={:#04x} ASC={:#04x} ASCQ={:#04x}), retry {}/{}",
+                                port.port_num,
+                                sense.sense_key,
+                                sense.asc,
+                                sense.ascq,
+                                ua_retries,
+                                Self::ATAPI_MAX_UNIT_ATTENTION_RETRIES
+                            );
+                        }
+                        AtapiSenseDisposition::RetryAfterDelay
+                            if not_ready_retries < Self::ATAPI_MAX_BECOMING_READY_RETRIES =>
+                        {
+                            not_ready_retries += 1;
+                            log::debug!(
+                                "AHCI Port {}: ATAPI READ CAPACITY(10) becoming ready (SK={:#04x} ASC={:#04x} ASCQ={:#04x}), retry {}/{}",
+                                port.port_num,
+                                sense.sense_key,
+                                sense.asc,
+                                sense.ascq,
+                                not_ready_retries,
+                                Self::ATAPI_MAX_BECOMING_READY_RETRIES
+                            );
+                            crate::time::delay_us(Self::ATAPI_BECOMING_READY_DELAY_US);
+                        }
+                        _ => {
+                            log::debug!(
+                                "AHCI Port {}: ATAPI READ CAPACITY(10) non-retryable sense (SK={:#04x} ASC={:#04x} ASCQ={:#04x})",
+                                port.port_num,
+                                sense.sense_key,
+                                sense.asc,
+                                sense.ascq
+                            );
+                            return Err(AhciError::DeviceError { tfd });
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Issue SCSI `REQUEST SENSE` (18 bytes) via ATAPI PACKET to read and clear
+    /// the current sense state.
+    fn request_sense_atapi(&self, port: &AhciPort) -> Result<Option<AtapiSense>, AhciError> {
+        const SENSE_LEN: u32 = 18;
+        let slot = self
+            .find_free_slot(port.port_num)
+            .ok_or(AhciError::PortNotReady)?;
+
+        let mut buffer = self.allocate_dma(SENSE_LEN as usize)?;
+        buffer.as_mut_slice().fill(0);
+        let buffer_addr = buffer.dma_address();
+        buffer
+            .sync_for_device(0..buffer.len(), DmaDirection::FromDevice)
+            .map_err(|_| AhciError::DmaError)?;
+
+        let header = unsafe { &mut *port.command_header_ptr(slot) };
+        header.init_atapi();
+
+        let table = unsafe { &mut *port.command_table_ptr(slot) };
+        *table = CommandTable::default();
+
+        let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
+        *fis = FisRegH2D::new();
+        fis.set_command(ATA_CMD_PACKET);
+        fis.feature_l = 1; // DMA mode (required for AHCI DMA transfers)
+        fis.lba1 = SENSE_LEN as u8;
+        fis.lba2 = 0;
+
+        table.acmd[0] = SCSI_CMD_REQUEST_SENSE;
+        table.acmd[4] = SENSE_LEN as u8;
+
+        table.prdt[0].set_address(buffer_addr);
+        table.prdt[0].set_byte_count(SENSE_LEN, true)?;
+
+        let result = self.issue_command_on_port_with_timeout(port.port_num, slot, 5000);
+        let buffer = Self::finish_dma_command(buffer, result)?;
+
+        buffer
+            .sync_for_cpu(0..buffer.len(), DmaDirection::FromDevice)
+            .map_err(|_| AhciError::DmaError)?;
+        Ok(AtapiSense::parse(&buffer.as_slice()[..SENSE_LEN as usize]))
+    }
+
+    /// Issue one SCSI READ CAPACITY(10) command via ATAPI PACKET.
+    fn read_capacity_atapi_once(&self, port: &mut AhciPort) -> Result<(), AhciError> {
         let slot = self
             .find_free_slot(port.port_num)
             .ok_or(AhciError::PortNotReady)?;
@@ -1215,6 +1337,40 @@ impl AhciController {
             match result {
                 Ok(()) => return Ok(()),
                 Err(AhciError::RecoveryFailed) => return Err(AhciError::RecoveryFailed),
+                Err(AhciError::DeviceError { tfd })
+                    if device_type == DeviceType::Satapi
+                        && atapi_tfd_needs_request_sense(tfd)
+                        && attempt < Self::MAX_RETRIES =>
+                {
+                    let Some(sense) = self
+                        .ports
+                        .get(port_index)
+                        .ok_or(AhciError::InvalidParameter)
+                        .and_then(|port| self.request_sense_atapi(port))?
+                    else {
+                        return Err(AhciError::DeviceError { tfd });
+                    };
+                    match sense.disposition() {
+                        AtapiSenseDisposition::RetryImmediate => {}
+                        AtapiSenseDisposition::RetryAfterDelay => {
+                            crate::time::delay_us(Self::ATAPI_BECOMING_READY_DELAY_US);
+                        }
+                        AtapiSenseDisposition::Fail => {
+                            return Err(AhciError::DeviceError { tfd });
+                        }
+                    }
+                    log::warn!(
+                        "AHCI port {}: ATAPI read LBA {} sense (SK={:#04x} ASC={:#04x} ASCQ={:#04x}), retry {}/{}",
+                        self.ports.get(port_index).map_or(0, |port| port.port_num),
+                        lba,
+                        sense.sense_key,
+                        sense.asc,
+                        sense.ascq,
+                        attempt,
+                        Self::MAX_RETRIES
+                    );
+                    attempt += 1;
+                }
                 Err(e) if attempt < Self::MAX_RETRIES => {
                     log::warn!(
                         "AHCI port {}: read LBA {} failed ({:?}), retry {}/{}",
@@ -1386,6 +1542,31 @@ impl AhciController {
         self.issue_command_on_port_with_timeout(port_num, slot, 30000)
     }
 
+    fn has_transport_fatal(is: LocalRegisterCopy<u32, PORT_IS::Register>) -> bool {
+        is.is_set(PORT_IS::HBFS)
+            || is.is_set(PORT_IS::HBDS)
+            || is.is_set(PORT_IS::IFS)
+            || is.is_set(PORT_IS::OFS)
+    }
+
+    fn classify_command_failure(
+        is: LocalRegisterCopy<u32, PORT_IS::Register>,
+        tfd: LocalRegisterCopy<u32, PORT_TFD::Register>,
+    ) -> AhciError {
+        if !Self::has_transport_fatal(is)
+            && tfd.is_set(PORT_TFD::STS_ERR)
+            && !tfd.is_set(PORT_TFD::STS_BSY)
+            && !tfd.is_set(PORT_TFD::STS_DRQ)
+        {
+            AhciError::DeviceError { tfd: tfd.get() }
+        } else {
+            AhciError::TransportError {
+                is: is.get(),
+                tfd: tfd.get(),
+            }
+        }
+    }
+
     fn issue_command_on_port_with_timeout(
         &self,
         port_num: u8,
@@ -1397,22 +1578,26 @@ impl AhciController {
         port_regs.is.set(u32::MAX);
         port_regs.serr.set(u32::MAX);
         port_regs.ci.set(1 << slot);
-        const FATAL_IS: u32 = (1 << 30) | (1 << 29) | (1 << 28) | (1 << 27) | (1 << 24);
         let timeout = Timeout::from_ms(timeout_ms);
         let mut failure = None;
         while !timeout.is_expired() {
-            let interrupt_status = port_regs.is.get();
-            if interrupt_status & FATAL_IS != 0 {
-                failure = Some(AhciError::CommandFailed);
+            let is = port_regs.is.extract();
+            if is.is_set(PORT_IS::TFES) || Self::has_transport_fatal(is) {
+                let tfd = port_regs.tfd.extract();
+                let combined_is = LocalRegisterCopy::new(is.get() | port_regs.is.get());
+                failure = Some(Self::classify_command_failure(combined_is, tfd));
                 break;
             }
             if port_regs.ci.get() & (1 << slot) == 0 {
-                if port_regs.tfd.is_set(PORT_TFD::STS_ERR)
-                    || port_regs.tfd.is_set(PORT_TFD::STS_BSY)
-                    || port_regs.tfd.is_set(PORT_TFD::STS_DRQ)
-                    || port_regs.is.get() & FATAL_IS != 0
+                let tfd = port_regs.tfd.extract();
+                let post_is = port_regs.is.extract();
+                if tfd.is_set(PORT_TFD::STS_ERR)
+                    || tfd.is_set(PORT_TFD::STS_BSY)
+                    || tfd.is_set(PORT_TFD::STS_DRQ)
+                    || post_is.is_set(PORT_IS::TFES)
+                    || Self::has_transport_fatal(post_is)
                 {
-                    failure = Some(AhciError::CommandFailed);
+                    failure = Some(Self::classify_command_failure(post_is, tfd));
                     break;
                 }
                 return Ok(());

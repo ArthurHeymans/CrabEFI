@@ -503,3 +503,6 @@ pub const SCSI_CMD_READ_CAPACITY_10: u8 = 0x25;
 
 /// Test Unit Ready
 pub const SCSI_CMD_TEST_UNIT_READY: u8 = 0x00;
+
+/// Request Sense - read SCSI sense data after CHECK CONDITION
+pub const SCSI_CMD_REQUEST_SENSE: u8 = 0x03;

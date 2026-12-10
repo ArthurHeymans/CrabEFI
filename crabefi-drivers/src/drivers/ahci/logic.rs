@@ -179,6 +179,88 @@ pub const fn encode_read_fis(addressing: AtaAddressing, lba: u64, count: u32) ->
     }
 }
 
+/// Return whether an ATAPI task-file error (`PxTFD`) reports a `CHECK CONDITION`
+/// whose high error nibble warrants issuing SCSI `REQUEST SENSE`
+/// (`0x02` = NOT READY, `0x06` = UNIT ATTENTION).
+pub const fn atapi_tfd_needs_request_sense(tfd: u32) -> bool {
+    let sts_err = (tfd & 0x01) != 0;
+    let sense_key = (tfd >> 12) & 0x0f;
+    sts_err && matches!(sense_key, 0x02 | 0x06)
+}
+
+/// Decoded SCSI sense tuple (`Sense Key`, `ASC`, `ASCQ`) from `REQUEST SENSE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtapiSense {
+    /// SCSI Sense Key (low 4 bits).
+    pub sense_key: u8,
+    /// Additional Sense Code.
+    pub asc: u8,
+    /// Additional Sense Code Qualifier.
+    pub ascq: u8,
+}
+
+/// Retry disposition for an ATAPI `CHECK CONDITION` after `REQUEST SENSE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtapiSenseDisposition {
+    /// `UNIT ATTENTION` was cleared by `REQUEST SENSE`; retry immediately.
+    RetryImmediate,
+    /// `NOT READY` (04h/01h: logical unit is in process of becoming ready);
+    /// wait before retrying.
+    RetryAfterDelay,
+    /// Permanent or non-retryable sense (e.g. `NOT READY` 3Ah medium not
+    /// present, `ILLEGAL REQUEST`, etc.); fail immediately.
+    Fail,
+}
+
+impl AtapiSense {
+    /// Parse a SCSI `REQUEST SENSE` response (fixed `0x70`/`0x71` or
+    /// descriptor `0x72`/`0x73` format).
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < 3 {
+            return None;
+        }
+        match data[0] & 0x7f {
+            0x70 | 0x71 => {
+                let valid_len = if data.len() >= 8 {
+                    data.len().min(usize::from(data[7]) + 8)
+                } else {
+                    data.len()
+                };
+                let asc = if valid_len >= 13 { data[12] } else { 0 };
+                let ascq = if valid_len >= 14 { data[13] } else { 0 };
+                Some(Self {
+                    sense_key: data[2] & 0x0f,
+                    asc,
+                    ascq,
+                })
+            }
+            0x72 | 0x73 => {
+                let asc = data.get(2).copied().unwrap_or(0);
+                let ascq = data.get(3).copied().unwrap_or(0);
+                Some(Self {
+                    sense_key: data[1] & 0x0f,
+                    asc,
+                    ascq,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Classify whether a failed ATAPI `READ CAPACITY(10)` should be retried.
+    pub const fn disposition(self) -> AtapiSenseDisposition {
+        match (self.sense_key, self.asc, self.ascq) {
+            // UNIT ATTENTION: cleared by REQUEST SENSE, retry immediately.
+            (0x06, _, _) => AtapiSenseDisposition::RetryImmediate,
+            // NOT READY - Logical unit is in process of becoming ready.
+            (0x02, 0x04, 0x01) => AtapiSenseDisposition::RetryAfterDelay,
+            // All other NOT READY codes (e.g. 3Ah/xxh Medium not present) and
+            // all other sense keys are non-retryable.
+            _ => AtapiSenseDisposition::Fail,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +357,87 @@ mod tests {
             (1 << 28) - 1,
             2
         ));
+    }
+
+    #[test]
+    fn atapi_sense_disposition_and_parsing() {
+        // UNIT ATTENTION (06h/29h/00h: power-on/reset) -> retry immediately
+        let mut ua = [0u8; 18];
+        ua[0] = 0x70;
+        ua[2] = 0x06;
+        ua[7] = 10;
+        ua[12] = 0x29;
+        ua[13] = 0x00;
+        let parsed_ua = AtapiSense::parse(&ua).expect("valid fixed-format sense");
+        assert_eq!(
+            parsed_ua,
+            AtapiSense {
+                sense_key: 0x06,
+                asc: 0x29,
+                ascq: 0x00,
+            }
+        );
+        assert_eq!(
+            parsed_ua.disposition(),
+            AtapiSenseDisposition::RetryImmediate
+        );
+
+        // NOT READY (02h/04h/01h: becoming ready) -> retry after delay
+        let mut becoming_ready = [0u8; 18];
+        becoming_ready[0] = 0x70;
+        becoming_ready[2] = 0x02;
+        becoming_ready[7] = 10;
+        becoming_ready[12] = 0x04;
+        becoming_ready[13] = 0x01;
+        let parsed_br = AtapiSense::parse(&becoming_ready).expect("valid fixed-format sense");
+        assert_eq!(
+            parsed_br.disposition(),
+            AtapiSenseDisposition::RetryAfterDelay
+        );
+
+        // NOT READY (02h/3Ah/00h: medium not present) -> fail immediately
+        let mut no_medium = [0u8; 18];
+        no_medium[0] = 0x70;
+        no_medium[2] = 0x02;
+        no_medium[7] = 10;
+        no_medium[12] = 0x3A;
+        no_medium[13] = 0x00;
+        let parsed_nm = AtapiSense::parse(&no_medium).expect("valid fixed-format sense");
+        assert_eq!(parsed_nm.disposition(), AtapiSenseDisposition::Fail);
+
+        // NOT READY with other ASC/ASCQ (02h/04h/00h) -> fail immediately
+        assert_eq!(
+            AtapiSense {
+                sense_key: 0x02,
+                asc: 0x04,
+                ascq: 0x00,
+            }
+            .disposition(),
+            AtapiSenseDisposition::Fail
+        );
+
+        // Non-retryable sense keys (ILLEGAL REQUEST 05h, MEDIUM ERROR 03h) -> fail
+        assert_eq!(
+            AtapiSense {
+                sense_key: 0x05,
+                asc: 0x20,
+                ascq: 0x00,
+            }
+            .disposition(),
+            AtapiSenseDisposition::Fail
+        );
+        assert_eq!(
+            AtapiSense {
+                sense_key: 0x03,
+                asc: 0x11,
+                ascq: 0x00,
+            }
+            .disposition(),
+            AtapiSenseDisposition::Fail
+        );
+
+        // Unrecognized response code or truncated buffer -> None
+        assert_eq!(AtapiSense::parse(&[0x70, 0x00]), None);
+        assert_eq!(AtapiSense::parse(&[0x00; 18]), None);
     }
 }
