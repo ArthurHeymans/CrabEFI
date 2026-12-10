@@ -197,7 +197,17 @@ jobs:
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
       - name: Build coreboot payload with Cargo-only runtime
-        run: cargo build -p crabefi-coreboot --release --target x86_64-unknown-none
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/coreboot-payload-build.log"
+          cargo build --locked -p crabefi-coreboot --release --target x86_64-unknown-none \
+            --color never --future-incompat-report 2>&1 | tee "$log"
+          # Cargo exits successfully for these warnings. Leave build-script notices alone.
+          if grep -q -e '^warning: unused dependency ' \
+            -e '^warning: the following packages contain code that will be rejected by a future version of Rust:' "$log"; then
+            echo '::error::The coreboot payload build reported unused dependencies or future Rust incompatibilities.'
+            exit 1
+          fi
       - name: Build release
         run: ./crabefi build --arch x86-64
       - name: Build and check both x86 entry variants
