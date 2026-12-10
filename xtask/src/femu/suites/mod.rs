@@ -4,5 +4,6 @@ pub(crate) mod ahci;
 pub(crate) mod i8042;
 pub(crate) mod nvme;
 pub(crate) mod pci;
+pub(crate) mod sdhci;
 pub(crate) mod serial;
 pub(crate) mod usb;
