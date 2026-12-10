@@ -274,10 +274,18 @@ fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBa
             prefetchable,
         },
         2 => {
-            // 64-bit memory (consumes two BARs)
+            // 64-bit memory consumes two BAR slots (indices 0..=4 only).
+            // BAR5 (offset 0x24) is followed by CardBus CIS (0x28), not a BAR.
+            if !access_rules::valid_bar64_index(bar_index) {
+                return PciBar::default();
+            }
             let bar_offset_hi = bar_offset + 4;
             let original_hi = access.read32(addr, bar_offset_hi);
-            let address = ((original_hi as u64) << 32) | ((original & 0xFFFFFFF0) as u64);
+            let Some(address) =
+                access_rules::decode_bar64_address(bar_index, original, original_hi)
+            else {
+                return PciBar::default();
+            };
 
             PciBar {
                 bar_type: BarType::Memory64,
@@ -287,6 +295,51 @@ fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBa
             }
         }
         _ => PciBar::default(),
+    }
+}
+
+/// Maximum total time to wait for a PCIe function returning CRS (vendor ID `0x0001`).
+///
+/// PCIe Base Specification §6.6.1 requires software to allow at least 1 s after
+/// Conventional Reset before concluding a function is unresponsive.
+const CRS_TIMEOUT_MS: u64 = 1_000;
+/// Initial backoff delay before re-reading a CRS function (milliseconds).
+const CRS_INITIAL_BACKOFF_MS: u64 = 1;
+/// Maximum single backoff step while polling a CRS function (milliseconds).
+const CRS_MAX_BACKOFF_MS: u64 = 100;
+
+/// Read a function's Vendor/Device ID, polling with bounded exponential backoff
+/// on PCIe Configuration Request Retry Status (vendor ID `0x0001`).
+fn read_valid_device_id(access: &impl PciAccess, addr: PciAddress) -> Option<(VendorId, DeviceId)> {
+    let header = PciHeader::new(addr);
+    let read_id = || {
+        let (vendor_id, device_id) = header.id(access);
+        let id = u32::from(vendor_id) | (u32::from(device_id) << 16);
+        (vendor_id, device_id, id)
+    };
+
+    let (vendor_id, device_id, id) = read_id();
+    if !access_rules::is_crs_id(vendor_id, device_id) {
+        return access_rules::valid_device_id(id).then_some((vendor_id, device_id));
+    }
+
+    let timeout = crate::time::Timeout::from_ms(CRS_TIMEOUT_MS);
+    let mut backoff_ms = CRS_INITIAL_BACKOFF_MS;
+    loop {
+        crate::time::delay_ms(backoff_ms);
+        let (vendor_id, device_id, id) = read_id();
+        if !access_rules::is_crs_id(vendor_id, device_id) {
+            return access_rules::valid_device_id(id).then_some((vendor_id, device_id));
+        }
+        if timeout.is_expired() {
+            log::warn!(
+                "PCI {}: timed out after {} ms waiting for CRS to clear",
+                addr,
+                CRS_TIMEOUT_MS
+            );
+            return None;
+        }
+        backoff_ms = backoff_ms.saturating_mul(2).min(CRS_MAX_BACKOFF_MS);
     }
 }
 
@@ -300,11 +353,7 @@ fn scan_device(
 ) -> Option<PciDevice> {
     let addr = PciAddress::new(segment, bus, device, function);
     let header = PciHeader::new(addr);
-    let (vendor_id, device_id) = header.id(access);
-    let id = u32::from(vendor_id) | (u32::from(device_id) << 16);
-    if !access_rules::valid_device_id(id) {
-        return None;
-    }
+    let (vendor_id, device_id) = read_valid_device_id(access, addr)?;
 
     let mut dev = PciDevice::new(addr);
     dev.vendor_id = vendor_id;
@@ -371,7 +420,11 @@ fn enable_device_with_access(
     access: &impl PciAccess,
     dev: &PciDevice,
 ) -> Result<(), ConfigAccessError> {
-    let original = CommandRegister::from_bits_retain(access.try_read16(dev.address, 0x04)?);
+    let raw = access.try_read16(dev.address, 0x04)?;
+    if raw == u16::MAX {
+        return Err(ConfigAccessError::Unavailable);
+    }
+    let original = CommandRegister::from_bits_retain(raw);
     let enabled = enabled_command(dev, original);
     // pci_types::update_command performs a dword RMW, acknowledging W1C
     // status in the upper half. Only write the command register itself.
@@ -634,6 +687,11 @@ fn disable_bus_mastering(access: &impl PciAccess, address: PciAddress) -> bool {
     let Ok(bits) = access.try_read16(address, 0x04) else {
         return false;
     };
+    // An all-ones Command response indicates an absent/unresponsive function;
+    // never write 0xfffb back to it.
+    if bits == u16::MAX {
+        return false;
+    }
     let command = CommandRegister::from_bits_retain(bits);
     if !command.contains(CommandRegister::BUS_MASTER_ENABLE) {
         return false;
@@ -1123,6 +1181,29 @@ mod tests {
         let bar = probe_bar(&AnyPciAccess::Unavailable, PciAddress::new(0, 0, 0, 0), 0);
         assert_eq!(bar.bar_type, BarType::default());
         assert_eq!(bar.address, 0);
+    }
+
+    #[test]
+    fn invalid_command_0xffff_never_writes_command_register() {
+        let access = CommandConfig {
+            command_status: core::cell::Cell::new(0x0000_ffff),
+            dword_writes: core::cell::Cell::new(0),
+            word_writes: core::cell::Cell::new(0),
+        };
+        let mut dev = PciDevice::new(PciAddress::new(0, 0, 9, 0));
+        dev.bars[0] = PciBar {
+            bar_type: BarType::Memory32,
+            address: 0xd000_0000,
+            ..PciBar::default()
+        };
+
+        assert_eq!(
+            enable_device_with_access(&access, &dev),
+            Err(ConfigAccessError::Unavailable)
+        );
+        assert!(!disable_bus_mastering(&access, dev.address));
+        assert_eq!(access.word_writes.get(), 0);
+        assert_eq!(access.dword_writes.get(), 0);
     }
 
     #[test]
