@@ -201,14 +201,20 @@ impl UsbHidKeyboard {
         }
         // Scroll Lock would be bit 2
 
-        let mut data = [led_byte];
+        let report_id = self.report.as_ref().and_then(|r| r.report_id);
+        let mut boot_data = [led_byte];
+        let mut id_data = [report_id.unwrap_or(0), led_byte];
+        let (w_value, payload): (u16, &mut [u8]) = match report_id {
+            Some(id) => (0x0200 | u16::from(id), &mut id_data),
+            None => (0x0200, &mut boot_data),
+        };
         controller.control_transfer(
             self.device_address,
             req_type::DIR_OUT | req_type::TYPE_CLASS | req_type::RCPT_INTERFACE,
             hid_request::SET_REPORT,
-            0x0200, // Report type = Output (2), Report ID = 0
+            w_value,
             self.interface_number as u16,
-            Some(&mut data),
+            Some(payload),
         )?;
         Ok(())
     }
@@ -779,7 +785,8 @@ impl UsbHidKeyboard {
             }
             Err(error) => {
                 if matches!(error, UsbError::Stall) {
-                    let _ = controller.clear_endpoint_halt(self.device_address, self.endpoint, true);
+                    let _ =
+                        controller.clear_endpoint_halt(self.device_address, self.endpoint, true);
                 }
                 self.error_count = self.error_count.saturating_add(1);
                 // Release held keys so an unresponsive keyboard cannot repeat forever.

@@ -36,8 +36,8 @@ struct LoadedElf {
 
 impl LoadedElf {
     fn load(path: &Path) -> Result<Self> {
-        let raw = fs::read(path)
-            .with_context(|| format!("reading CrabEFI ELF at {}", path.display()))?;
+        let raw =
+            fs::read(path).with_context(|| format!("reading CrabEFI ELF at {}", path.display()))?;
         let header = FileHeader64::<Endianness>::parse(raw.as_slice())
             .context("parsing CrabEFI ELF64 header")?;
         let endian = header.endian().context("reading ELF endianness")?;
@@ -155,11 +155,8 @@ fn build_xhci_intel_pch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         .attach(&PortPath::root(1), Box::new(hub))
         .unwrap();
 
-    let xhci = XhciController::with_shared_bus(
-        XhciConfig::intel_pch(4, 4),
-        clock.clone(),
-        shared.clone(),
-    );
+    let xhci =
+        XhciController::with_shared_bus(XhciConfig::intel_pch(4, 4), clock.clone(), shared.clone());
     let ehci = EhciController::with_shared_bus(EhciConfig::intel_pch(4), clock, shared);
     chipset.add_usb_host(Bdf::new(0, 0x14, 0), Box::new(xhci));
     chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
@@ -277,11 +274,8 @@ fn build_amd_ehci_ohci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile
         bus.attach(&PortPath::root(1), Box::new(kbd)).unwrap();
         bus.attach(&PortPath::root(2), Box::new(msc)).unwrap();
     }
-    let ehci = EhciController::with_shared_bus(
-        EhciConfig::amd_fch(4, 1),
-        clock.clone(),
-        shared.clone(),
-    );
+    let ehci =
+        EhciController::with_shared_bus(EhciConfig::amd_fch(4, 1), clock.clone(), shared.clone());
     let ohci = OhciController::amd_fch_companion(4, clock, shared, 0, 0);
     chipset.add_usb_host(Bdf::new(0, 0x12, 2), Box::new(ehci));
     chipset.add_usb_host(Bdf::new(0, 0x12, 0), Box::new(ohci));
@@ -368,7 +362,7 @@ fn build_xhci_active_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     }
 }
 
-/// End-to-end xHCI + EHCI boot of `boot-events-test.efi` through `ExitBootServices` + quiesce audit.
+/// End-to-end xHCI + EHCI boot of `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
 fn build_xhci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     let mut chipset = UsbTestChipset::new(RAM_BYTES);
     let shared = UsbBus::new_shared(8, true, PortOwner::Ehci);
@@ -378,11 +372,8 @@ fn build_xhci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
         .borrow_mut()
         .attach(&PortPath::root(5), Box::new(msc))
         .unwrap();
-    let xhci = XhciController::with_shared_bus(
-        XhciConfig::intel_pch(4, 4),
-        clock.clone(),
-        shared.clone(),
-    );
+    let xhci =
+        XhciController::with_shared_bus(XhciConfig::intel_pch(4, 4), clock.clone(), shared.clone());
     let ehci = EhciController::with_shared_bus(EhciConfig::intel_pch(4), clock, shared);
     chipset.add_usb_host(Bdf::new(0, 0x14, 0), Box::new(xhci));
     chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
@@ -435,11 +426,8 @@ fn build_amd_ehci_ohci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltPr
         bus.attach(&PortPath::root(1), Box::new(kbd)).unwrap();
         bus.attach(&PortPath::root(2), Box::new(msc)).unwrap();
     }
-    let ehci = EhciController::with_shared_bus(
-        EhciConfig::amd_fch(4, 1),
-        clock.clone(),
-        shared.clone(),
-    );
+    let ehci =
+        EhciController::with_shared_bus(EhciConfig::amd_fch(4, 1), clock.clone(), shared.clone());
     let ohci = OhciController::amd_fch_companion(4, clock, shared, 0, 0);
     chipset.add_usb_host(Bdf::new(0, 0x12, 2), Box::new(ehci));
     chipset.add_usb_host(Bdf::new(0, 0x12, 0), Box::new(ohci));
@@ -460,7 +448,7 @@ fn build_xhci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut chipset = UsbTestChipset::new(RAM_BYTES);
     let mut cfg = XhciConfig::amd_fch(4, 4);
     cfg.max_scratchpad = 4;
-    cfg.spurious_success = true;
+    cfg.short_tx_reports_success = true;
     cfg.bios_owned_handoff = true;
     cfg.ac64 = false;
     let xhci = XhciController::new(cfg, clock);
@@ -811,11 +799,7 @@ const PROFILES: &[Profile] = &[
         name: "ehci-hid-rmh-input",
         stop_mode: StopMode::InputInteraction,
         build: build_ehci_hid_rmh_input,
-        required_markers: &[
-            "USB hub",
-            "USB: attached keyboard",
-            "Esc/Q: Back",
-        ],
+        required_markers: &["USB hub", "USB: attached keyboard", "Esc/Q: Back"],
     },
     Profile {
         name: "xhci-handoff-quiesce",
@@ -827,7 +811,11 @@ const PROFILES: &[Profile] = &[
         name: "ehci-rmh-handoff-quiesce",
         stop_mode: StopMode::ExitBootServices,
         build: build_ehci_rmh_handoff_quiesce,
-        required_markers: &["USB hub", "USB: attached storage", "All image exit tests passed!"],
+        required_markers: &[
+            "USB hub",
+            "USB: attached storage",
+            "All image exit tests passed!",
+        ],
     },
     Profile {
         name: "amd-ehci-ohci-handoff-quiesce",
@@ -914,7 +902,9 @@ fn run_profile(
                                 .input_check
                                 .as_ref()
                                 .is_some_and(|ic| ic.led_reports.get() > 0);
-                            if led_seen || machine.system.instructions - input_phase_insns >= 600_000 {
+                            if led_seen
+                                || machine.system.instructions - input_phase_insns >= 600_000
+                            {
                                 if let Some(ic) = built.input_check.as_ref() {
                                     ic.bus.borrow_mut().inject_key(&ic.kbd_path, 0, 0x16); // 's'
                                 }

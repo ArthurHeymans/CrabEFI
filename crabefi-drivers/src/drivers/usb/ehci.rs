@@ -1937,7 +1937,7 @@ impl UsbController for EhciController {
             .get_device(device)
             .ok_or(UsbError::DeviceNotFound)?
             .clone();
-        dev_copy.reset_bulk_toggle(endpoint, is_in)?;
+        dev_copy.reset_endpoint_toggle(endpoint, is_in)?;
         let endpoint_address = endpoint | if is_in { 0x80 } else { 0 };
         self.control_transfer_internal(
             &dev_copy,
@@ -1949,7 +1949,7 @@ impl UsbController for EhciController {
         )?;
         self.get_device_mut(device)
             .ok_or(UsbError::DeviceNotFound)?
-            .reset_bulk_toggle(endpoint, is_in)
+            .reset_endpoint_toggle(endpoint, is_in)
     }
 
     fn bulk_transfer(

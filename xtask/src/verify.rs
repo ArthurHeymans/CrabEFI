@@ -45,7 +45,7 @@ pub(crate) enum VerifyCommand {
         /// Path to the CrabEFI x86-64 ELF (defaults to target/x86_64-unknown-none/release/crabefi)
         #[arg(long)]
         elf: Option<PathBuf>,
-        /// Path to a bootable EFI test app (defaults to boot-events-test.efi) for ExitBootServices quiesce profiles
+        /// Path to a bootable EFI test app (defaults to image-exit-test.efi) for ExitBootServices quiesce profiles
         #[arg(long)]
         efi_app: Option<PathBuf>,
         /// Run only a single named profile
@@ -249,12 +249,7 @@ pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
         } => {
             #[cfg(feature = "femu")]
             {
-                crate::usb_femu::run(
-                    root,
-                    elf.as_deref(),
-                    efi_app.as_deref(),
-                    profile.as_deref(),
-                )
+                crate::usb_femu::run(root, elf.as_deref(), efi_app.as_deref(), profile.as_deref())
             }
             #[cfg(not(feature = "femu"))]
             {

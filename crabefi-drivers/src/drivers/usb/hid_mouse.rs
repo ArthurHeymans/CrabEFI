@@ -80,16 +80,27 @@ impl UsbHidMouse {
         match controller.interrupt_transfer(self.device_address, self.endpoint, &mut self.buffer) {
             Ok(0) | Err(UsbError::Nak) => return,
             Ok(length) => {
+                self.stall_count = 0;
                 self.transfer_failed = false;
                 self.decode(length);
                 return;
             }
             Err(UsbError::NotSupported) => {}
             Err(error) => {
-                if matches!(error, UsbError::Stall) {
-                    let _ = controller.clear_endpoint_halt(self.device_address, self.endpoint, true);
+                self.stall_count = self.stall_count.saturating_add(1);
+                if matches!(error, UsbError::Stall) && self.stall_count < 5 {
+                    let _ =
+                        controller.clear_endpoint_halt(self.device_address, self.endpoint, true);
                 }
-                if !self.transfer_failed {
+                if self.stall_count >= 5 {
+                    log::warn!(
+                        "USB mouse {} EP {} repeatedly failed ({:?}); disabling until replug",
+                        self.device_address,
+                        self.endpoint,
+                        error
+                    );
+                    self.get_report_disabled = true;
+                } else if !self.transfer_failed {
                     log::warn!(
                         "USB mouse {} EP {} interrupt failed: {:?}",
                         self.device_address,

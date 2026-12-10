@@ -96,8 +96,15 @@ impl super::XhciController {
                 let mut poll = self.interrupt_polls.swap_remove(index);
                 if self.reset_endpoint(slot_id, in_dci as u8).is_ok() {
                     poll.td = 0;
+                    return Err(XhciError::StallError);
                 }
-                return Err(XhciError::StallError);
+                // Recovery failed: keep the bounce buffer leaked and the poll
+                // quarantined so a later call cannot re-queue or DMA into freed memory.
+                if let Some(bounce) = poll.bounce.take() {
+                    core::mem::forget(bounce);
+                }
+                self.interrupt_polls.push(poll);
+                return Err(XhciError::TransferFailed(event.completion_code()));
             }
             if !matches!(
                 event.completion_code(),

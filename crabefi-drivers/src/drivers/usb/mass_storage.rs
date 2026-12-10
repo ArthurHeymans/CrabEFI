@@ -308,10 +308,7 @@ impl UsbMassStorage {
             MassStorageError::PhaseError
                 | MassStorageError::InvalidCsw
                 | MassStorageError::Usb(
-                    UsbError::Stall
-                        | UsbError::Babble
-                        | UsbError::TransactionError
-                        | UsbError::Timeout
+                    UsbError::Stall | UsbError::Babble | UsbError::TransactionError
                 )
         )
     }
@@ -324,19 +321,22 @@ impl UsbMassStorage {
             self.bulk_out
         );
 
-        // A drive without media answers TUR with CHECK CONDITION. Only retry
-        // after it positively reports readiness/attention in REQUEST SENSE, or
-        // after a transient BOT transport error that already triggered recovery.
+        // A drive without media answers TUR with CHECK CONDITION. Retry while
+        // the device reports UNIT ATTENTION or 04h/01h ("in process of becoming
+        // ready"), or on transient BOT transport errors. Do not retry Timeout
+        // here so an unresponsive stick fails fast.
         for attempt in 0..5 {
             match self.test_unit_ready(transport).await {
                 Ok(()) => break,
                 Err(MassStorageError::CommandFailed) => {
                     match self.request_sense_with(transport).await {
-                        Ok(Some((0x02, 0x04, 0x00 | 0x01))) if attempt < 4 => {
-                            // SPC-4 04h/00h..01h: logical unit is becoming ready (spinning up).
+                        Ok(Some((0x02, 0x04, 0x01))) if attempt < 4 => {
+                            // SPC-4 04h/01h: logical unit is in process of becoming ready.
                             transport.pause(100).await;
                         }
-                        Ok(Some((0x02, _, _))) if matches!(transport, Transport::Discovery { .. }) => {
+                        Ok(Some((0x02, _, _)))
+                            if matches!(transport, Transport::Discovery { .. }) =>
+                        {
                             return Err(MassStorageError::NotReady);
                         }
                         Ok(Some((0x02 | 0x06, _, _))) if attempt < 4 => transport.pause(100).await,
@@ -727,15 +727,6 @@ impl UsbMassStorage {
                     cdb.first().copied().unwrap_or(0)
                 );
                 Err(MassStorageError::CommandFailed)
-            }
-            csw_status::PHASE_ERROR => {
-                log::debug!(
-                    "USB SCSI: Phase error for command {:#04x}",
-                    cdb.first().copied().unwrap_or(0)
-                );
-                // Phase error requires Reset Recovery per BOT spec
-                self.bot_reset_recovery_with(transport).await?;
-                Err(MassStorageError::PhaseError)
             }
             _ => {
                 log::debug!("USB SCSI: Unknown CSW status {}", csw_stat);

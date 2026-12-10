@@ -172,8 +172,9 @@ impl Keyboard {
                 .find_map(|field| match field {
                     Field::Array(field)
                         if usize::from(field.report_count) > 0
-                            && (1..=32)
-                                .contains(&(field.bits.len() / usize::from(field.report_count)))
+                            && (1..=32).contains(
+                                &(field.bits.len() / usize::from(field.report_count)),
+                            )
                             && field
                                 .collections
                                 .iter()
