@@ -20,7 +20,7 @@ use object::elf::{FileHeader64, PT_LOAD};
 use object::read::elf::{FileHeader, ProgramHeader};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
-const MAX_INSTRUCTIONS: u64 = 40_000_000;
+const MAX_INSTRUCTIONS: u64 = 120_000_000;
 
 struct OwnedSegment {
     paddr: u64,
@@ -70,6 +70,15 @@ impl LoadedElf {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopMode {
+    /// Stop once CrabEFI enters the boot menu and polls HID keyboard input.
+    BootMenu,
+    /// Boot `boot-events-test.efi` from USB Mass Storage through `ExitBootServices`
+    /// and verify `check_all_quiesced()` + post-handoff DMA trap on port `0xf4` exit.
+    ExitBootServices,
+}
+
 struct BuiltProfile {
     chipset: UsbTestChipset,
     msc_reads: Option<Rc<Cell<u64>>>,
@@ -78,25 +87,25 @@ struct BuiltProfile {
 
 struct Profile {
     name: &'static str,
-    build: fn(Clock) -> BuiltProfile,
+    stop_mode: StopMode,
+    build: fn(Clock, &[u8]) -> BuiltProfile,
     required_markers: &'static [&'static str],
 }
 
 fn non_zero_disk() -> Vec<u8> {
     let mut disk = vec![0u8; 64 * 1024];
-    // Non-zero MBR signature so sector 0 read returns real non-zero bytes.
     disk[510] = 0x55;
     disk[511] = 0xaa;
     disk
 }
 
 /// Intel 6/7-series PCH EHCI with PPC=1 and integrated HS Multi-TT RMH hub.
-fn build_ehci_intel_rmh(clock: Clock) -> BuiltProfile {
+fn build_ehci_intel_rmh(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut chipset = UsbTestChipset::new(RAM_BYTES);
     let ehci = EhciController::new(EhciConfig::intel_pch(4), clock);
     let mut rmh = Hub::new(HubKind::HighSpeedMultiTt, 4);
     let mut kbd = HidKeyboard::new(KeyboardProfile::default());
-    kbd.push_key(0, 0x0b); // 'h'
+    kbd.push_key(0, 0x0b);
     let kbd_delivered = kbd.delivered_counter();
     let msc = MassStorage::new(UsbSpeed::High, non_zero_disk());
     let msc_reads = msc.reads_counter();
@@ -115,8 +124,7 @@ fn build_ehci_intel_rmh(clock: Clock) -> BuiltProfile {
 }
 
 /// Intel 7/8-series PCH: xHCI + EHCI sharing one physical port bank (initially owned by EHCI).
-/// CrabEFI must switch shared ports via XUSB2PR/USB3_PSSEN so xHCI discovers the HS hub.
-fn build_xhci_intel_pch(clock: Clock) -> BuiltProfile {
+fn build_xhci_intel_pch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut chipset = UsbTestChipset::new(RAM_BYTES);
     let shared = UsbBus::new_shared(8, true, PortOwner::Ehci);
     let mut hub = Hub::new(HubKind::HighSpeedMultiTt, 4);
@@ -148,7 +156,7 @@ fn build_xhci_intel_pch(clock: Clock) -> BuiltProfile {
 }
 
 /// AMD Phoenix/Zen FCH xHCI (CSZ=1 64-byte contexts) + composite HID + SuperSpeed MSC w/ UA.
-fn build_xhci_amd_fch(clock: Clock) -> BuiltProfile {
+fn build_xhci_amd_fch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut chipset = UsbTestChipset::new(RAM_BYTES);
     let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
     let mut kbd = HidKeyboard::new(KeyboardProfile {
@@ -175,7 +183,7 @@ fn build_xhci_amd_fch(clock: Clock) -> BuiltProfile {
 }
 
 /// External PCIe Renesas uPD720201 behind a Type-1 PCIe bridge on bus 1.
-fn build_xhci_pcie_external(clock: Clock) -> BuiltProfile {
+fn build_xhci_pcie_external(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut chipset = UsbTestChipset::new(RAM_BYTES);
     chipset.add_pcie_bridge(Bdf::new(0, 0x1c, 0), 1, 1);
     let xhci = XhciController::new(XhciConfig::renesas_upd720201(2, 2), clock);
@@ -198,7 +206,7 @@ fn build_xhci_pcie_external(clock: Clock) -> BuiltProfile {
 }
 
 /// External PCIe ASMedia ASM2142 + VIA VL805 behind a bridge: late hotplug + report-protocol fallback.
-fn build_xhci_asmedia_via_faults(clock: Clock) -> BuiltProfile {
+fn build_xhci_asmedia_via_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut chipset = UsbTestChipset::new(RAM_BYTES);
     chipset.add_pcie_bridge(Bdf::new(0, 0x1c, 0), 1, 2);
     let asm = XhciController::new(XhciConfig::asmedia_asm2142(2, 2), clock.clone());
@@ -234,9 +242,7 @@ fn build_xhci_asmedia_via_faults(clock: Clock) -> BuiltProfile {
 }
 
 /// AMD FCH EHCI + OHCI companion sharing one physical port bank.
-/// EHCI must hand off Full-Speed keyboard on port 1 via PORTSC.PO=1 to OHCI,
-/// while keeping High-Speed mass storage on port 2.
-fn build_amd_ehci_ohci_companion(clock: Clock) -> BuiltProfile {
+fn build_amd_ehci_ohci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut chipset = UsbTestChipset::new(RAM_BYTES);
     let shared = UsbBus::new_shared(4, false, PortOwner::Companion(0));
     let mut kbd = HidKeyboard::new(KeyboardProfile {
@@ -268,8 +274,7 @@ fn build_amd_ehci_ohci_companion(clock: Clock) -> BuiltProfile {
 }
 
 /// Intel ICH9 EHCI + UHCI companion sharing one physical port bank.
-/// EHCI must release Full-Speed keyboard on port 1 to UHCI while keeping HS storage on port 2.
-fn build_ich9_ehci_uhci_companion(clock: Clock) -> BuiltProfile {
+fn build_ich9_ehci_uhci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut chipset = UsbTestChipset::new(RAM_BYTES);
     let shared = UsbBus::new_shared(2, false, PortOwner::Companion(0));
     let mut kbd = HidKeyboard::new(KeyboardProfile {
@@ -300,34 +305,161 @@ fn build_ich9_ehci_uhci_companion(clock: Clock) -> BuiltProfile {
     }
 }
 
+/// Active-fault xHCI profile: BOT STALL + BABBLE + UNIT_ATTENTION recovery,
+/// failing hub port-control requests (hub parking), and USB2->USB3 port migration.
+fn build_xhci_active_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
+    let mut chipset = UsbTestChipset::new(RAM_BYTES);
+    let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
+    let mut msc = MassStorage::new(UsbSpeed::Super, non_zero_disk());
+    msc.faults.unit_attention_count = 1;
+    msc.faults.stall_bulk_in_count = 1;
+    msc.faults.babble_bulk_in_count = 1;
+    let msc_reads = msc.reads_counter();
+
+    let mut flaky_hub = Hub::new(HubKind::HighSpeedSingleTt, 4);
+    flaky_hub.fail_port_control_count = 20;
+
+    let mut kbd = HidKeyboard::new(KeyboardProfile::default());
+    kbd.push_key(0, 0x0b);
+    let kbd_delivered = kbd.delivered_counter();
+
+    {
+        let mut bus = xhci.bus.borrow_mut();
+        bus.attach(&PortPath::root(1), Box::new(flaky_hub)).unwrap();
+        bus.attach(&PortPath::root(2), Box::new(kbd)).unwrap();
+        bus.attach(&PortPath::root(5), Box::new(msc)).unwrap();
+        // Migrate keyboard from port 2 to port 3 at 40 ms to exercise hot-unplug + re-attach.
+        bus.script_mut().schedule(
+            40_000_000,
+            FaultEvent::PortMigrate {
+                from: PortPath::root(2),
+                to: PortPath::root(3),
+                reattach_delay_ns: 20_000_000,
+            },
+        );
+    }
+    chipset.add_usb_host(Bdf::new(0, 0x10, 0), Box::new(xhci));
+    BuiltProfile {
+        chipset,
+        msc_reads: Some(msc_reads),
+        kbd_delivered: Some(kbd_delivered),
+    }
+}
+
+/// End-to-end xHCI + EHCI boot of `boot-events-test.efi` through `ExitBootServices` + quiesce audit.
+fn build_xhci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
+    let mut chipset = UsbTestChipset::new(RAM_BYTES);
+    let shared = UsbBus::new_shared(8, true, PortOwner::Ehci);
+    let msc = MassStorage::new(UsbSpeed::Super, esp_disk.to_vec());
+    let msc_reads = msc.reads_counter();
+    shared
+        .borrow_mut()
+        .attach(&PortPath::root(5), Box::new(msc))
+        .unwrap();
+    let xhci = XhciController::with_shared_bus(
+        XhciConfig::intel_pch(4, 4),
+        clock.clone(),
+        shared.clone(),
+    );
+    let ehci = EhciController::with_shared_bus(EhciConfig::intel_pch(4), clock, shared);
+    chipset.add_usb_host(Bdf::new(0, 0x14, 0), Box::new(xhci));
+    chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
+    BuiltProfile {
+        chipset,
+        msc_reads: Some(msc_reads),
+        kbd_delivered: None,
+    }
+}
+
+/// End-to-end EHCI + RMH hub + UHCI boot of `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
+fn build_ehci_rmh_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
+    let mut chipset = UsbTestChipset::new(RAM_BYTES);
+    let ehci = EhciController::new(EhciConfig::intel_pch(4), clock.clone());
+    let mut rmh = Hub::new(HubKind::HighSpeedMultiTt, 4);
+    let msc = MassStorage::new(UsbSpeed::High, esp_disk.to_vec());
+    let msc_reads = msc.reads_counter();
+    rmh.port_mut(1)
+        .unwrap()
+        .attach(Box::new(HidKeyboard::new(KeyboardProfile::default())));
+    rmh.port_mut(2).unwrap().attach(Box::new(msc));
+    ehci.bus
+        .borrow_mut()
+        .attach(&PortPath::root(1), Box::new(rmh))
+        .unwrap();
+    let uhci = UhciController::intel_ich9(clock);
+    chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
+    chipset.add_usb_host(Bdf::new(0, 0x1a, 0), Box::new(uhci));
+    BuiltProfile {
+        chipset,
+        msc_reads: Some(msc_reads),
+        kbd_delivered: None,
+    }
+}
+
+/// End-to-end AMD FCH EHCI + OHCI companion boot of `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
+fn build_amd_ehci_ohci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
+    let mut chipset = UsbTestChipset::new(RAM_BYTES);
+    let shared = UsbBus::new_shared(4, false, PortOwner::Companion(0));
+    let kbd = HidKeyboard::new(KeyboardProfile {
+        speed: UsbSpeed::Full,
+        ..KeyboardProfile::default()
+    });
+    let msc = MassStorage::new(UsbSpeed::High, esp_disk.to_vec());
+    let msc_reads = msc.reads_counter();
+    {
+        let mut bus = shared.borrow_mut();
+        bus.attach(&PortPath::root(1), Box::new(kbd)).unwrap();
+        bus.attach(&PortPath::root(2), Box::new(msc)).unwrap();
+    }
+    let ehci = EhciController::with_shared_bus(
+        EhciConfig::amd_fch(4, 1),
+        clock.clone(),
+        shared.clone(),
+    );
+    let ohci = OhciController::amd_fch_companion(4, clock, shared, 0, 0);
+    chipset.add_usb_host(Bdf::new(0, 0x12, 2), Box::new(ehci));
+    chipset.add_usb_host(Bdf::new(0, 0x12, 0), Box::new(ohci));
+    BuiltProfile {
+        chipset,
+        msc_reads: Some(msc_reads),
+        kbd_delivered: None,
+    }
+}
+
 const PROFILES: &[Profile] = &[
     Profile {
         name: "ehci-intel-rmh",
+        stop_mode: StopMode::BootMenu,
         build: build_ehci_intel_rmh,
         required_markers: &["USB hub", "USB: attached keyboard", "USB: attached storage"],
     },
     Profile {
         name: "xhci-intel-pch",
+        stop_mode: StopMode::BootMenu,
         build: build_xhci_intel_pch,
         required_markers: &["USB hub", "USB: attached keyboard", "USB: attached storage"],
     },
     Profile {
         name: "xhci-amd-fch",
+        stop_mode: StopMode::BootMenu,
         build: build_xhci_amd_fch,
         required_markers: &["USB: attached keyboard", "USB: attached storage"],
     },
     Profile {
         name: "xhci-pcie-external",
+        stop_mode: StopMode::BootMenu,
         build: build_xhci_pcie_external,
         required_markers: &["USB: attached keyboard", "USB: attached storage"],
     },
     Profile {
         name: "xhci-asmedia-via-faults",
+        stop_mode: StopMode::BootMenu,
         build: build_xhci_asmedia_via_faults,
         required_markers: &["USB: attached keyboard", "USB: attached storage"],
     },
     Profile {
         name: "amd-ehci-ohci-companion",
+        stop_mode: StopMode::BootMenu,
         build: build_amd_ehci_ohci_companion,
         required_markers: &[
             "releasing to companion",
@@ -337,6 +469,7 @@ const PROFILES: &[Profile] = &[
     },
     Profile {
         name: "ich9-ehci-uhci-companion",
+        stop_mode: StopMode::BootMenu,
         build: build_ich9_ehci_uhci_companion,
         required_markers: &[
             "releasing to companion",
@@ -344,12 +477,45 @@ const PROFILES: &[Profile] = &[
             "USB: attached storage",
         ],
     },
+    Profile {
+        name: "xhci-active-faults",
+        stop_mode: StopMode::BootMenu,
+        build: build_xhci_active_faults,
+        required_markers: &["USB: attached keyboard", "USB: attached storage"],
+    },
+    Profile {
+        name: "xhci-handoff-quiesce",
+        stop_mode: StopMode::ExitBootServices,
+        build: build_xhci_handoff_quiesce,
+        required_markers: &["USB: attached storage", "All image exit tests passed!"],
+    },
+    Profile {
+        name: "ehci-rmh-handoff-quiesce",
+        stop_mode: StopMode::ExitBootServices,
+        build: build_ehci_rmh_handoff_quiesce,
+        required_markers: &["USB hub", "USB: attached storage", "All image exit tests passed!"],
+    },
+    Profile {
+        name: "amd-ehci-ohci-handoff-quiesce",
+        stop_mode: StopMode::ExitBootServices,
+        build: build_amd_ehci_ohci_handoff_quiesce,
+        required_markers: &[
+            "releasing to companion",
+            "USB: attached storage",
+            "All image exit tests passed!",
+        ],
+    },
 ];
 
-fn run_profile(profile: &Profile, segments: &[LoadSegment<'_>], entry: u64) -> Result<()> {
+fn run_profile(
+    profile: &Profile,
+    segments: &[LoadSegment<'_>],
+    entry: u64,
+    esp_disk: &[u8],
+) -> Result<()> {
     let started = Instant::now();
     let clock = Clock::new();
-    let built = (profile.build)(clock.clone());
+    let built = (profile.build)(clock.clone(), esp_disk);
     let serial = built.chipset.serial.clone();
     let mut machine = build_coreboot_machine(
         built.chipset,
@@ -366,23 +532,51 @@ fn run_profile(profile: &Profile, segments: &[LoadSegment<'_>], entry: u64) -> R
             stop_reason = Some(stop);
             break;
         }
-        if machine.system.instructions.is_multiple_of(8192) {
-            let text = serial.text();
-            if text.contains("Showing boot menu") || text.contains("No bootable") {
-                // Step briefly inside the boot menu so HID keyboard polling drains queued reports.
-                for _ in 0..200_000 {
-                    if built.kbd_delivered.as_ref().is_some_and(|c| c.get() > 0) {
-                        break;
-                    }
-                    if let Err(stop) = machine.step() {
-                        stop_reason = Some(stop);
+        match profile.stop_mode {
+            StopMode::BootMenu => {
+                if machine.system.instructions.is_multiple_of(8192) {
+                    let text = serial.text();
+                    if text.contains("Showing boot menu") || text.contains("No bootable") {
+                        for _ in 0..200_000 {
+                            if built.kbd_delivered.as_ref().is_some_and(|c| c.get() > 0) {
+                                break;
+                            }
+                            if let Err(stop) = machine.step() {
+                                stop_reason = Some(stop);
+                                break;
+                            }
+                        }
+                        reached_milestone = true;
                         break;
                     }
                 }
-                reached_milestone = true;
-                break;
+            }
+            StopMode::ExitBootServices => {
+                if machine.system.chipset.debug_exit_code().is_some() {
+                    reached_milestone = true;
+                    break;
+                }
+                if machine.system.instructions.is_multiple_of(4096) {
+                    let text = serial.text();
+                    if text.contains("All image exit tests passed!")
+                        || text.contains("[FAIL] image_exit")
+                    {
+                        reached_milestone = text.contains("All image exit tests passed!");
+                        break;
+                    }
+                }
             }
         }
+    }
+
+    let mut quiesce_errors = Vec::new();
+    if profile.stop_mode == StopMode::ExitBootServices && reached_milestone {
+        if let Err(errs) = machine.system.chipset.check_all_quiesced() {
+            quiesce_errors.extend(errs);
+        }
+        // Enable post-handoff DMA trap and tick all controllers to verify zero DMA after ExitBootServices.
+        machine.system.chipset.set_all_handoff_quiesced(true);
+        femu_pc::Chipset::tick(&mut machine.system.chipset);
     }
 
     let violations = machine.system.chipset.take_all_violations();
@@ -404,29 +598,36 @@ fn run_profile(profile: &Profile, segments: &[LoadSegment<'_>], entry: u64) -> R
 
     if reached_milestone
         && violations.is_empty()
+        && quiesce_errors.is_empty()
         && missing.is_empty()
         && msc_ok
         && kbd_ok
         && stop_reason.is_none()
     {
         println!(
-            "[PASS] usb-femu {:24} wall={wall_ms}ms virt={virt_ms}ms reads={reads} kbd={kbd_reports} insns={insns}",
+            "[PASS] usb-femu {:26} wall={wall_ms}ms virt={virt_ms}ms reads={reads} kbd={kbd_reports} insns={insns}",
             profile.name
         );
         Ok(())
     } else {
         eprintln!(
-            "[FAIL] usb-femu {:24} wall={wall_ms}ms virt={virt_ms}ms milestone={reached_milestone} reads={reads} kbd={kbd_reports} stop={stop_reason:?}",
+            "[FAIL] usb-femu {:26} wall={wall_ms}ms virt={virt_ms}ms milestone={reached_milestone} reads={reads} kbd={kbd_reports} stop={stop_reason:?}",
             profile.name
         );
         for (bdf, v) in &violations {
             eprintln!("  VIOLATION {bdf}: {v}");
+        }
+        for e in &quiesce_errors {
+            eprintln!("  QUIESCE: {e}");
         }
         if !missing.is_empty() {
             eprintln!("  MISSING MARKERS: {missing:?}");
         }
         if !msc_ok {
             eprintln!("  MASS STORAGE: expected reads > 0, got 0");
+        }
+        if !kbd_ok {
+            eprintln!("  HID KEYBOARD: expected kbd > 0, got 0");
         }
         eprintln!("--- serial tail ---");
         for line in text
@@ -443,7 +644,12 @@ fn run_profile(profile: &Profile, segments: &[LoadSegment<'_>], entry: u64) -> R
     }
 }
 
-pub(crate) fn run(root: &Path, elf_override: Option<&Path>, only_profile: Option<&str>) -> Result<()> {
+pub(crate) fn run(
+    root: &Path,
+    elf_override: Option<&Path>,
+    efi_app_override: Option<&Path>,
+    only_profile: Option<&str>,
+) -> Result<()> {
     let default_elf = root.join("target/x86_64-unknown-none/release/crabefi");
     let elf_path = elf_override.unwrap_or(&default_elf);
     let elf = LoadedElf::load(elf_path)?;
@@ -457,6 +663,32 @@ pub(crate) fn run(root: &Path, elf_override: Option<&Path>, only_profile: Option
         bail!("unknown usb-femu profile: {}", only_profile.unwrap_or(""));
     }
 
+    let needs_esp = selected
+        .iter()
+        .any(|p| p.stop_mode == StopMode::ExitBootServices);
+    let esp_disk = if needs_esp {
+        let default_app = root.join(
+            "test-apps/image-exit-test/target/x86_64-unknown-uefi/release/image-exit-test.efi",
+        );
+        let app_path = efi_app_override.unwrap_or(&default_app);
+        if !app_path.exists() {
+            bail!(
+                "EFI test app not found at {} (build with `./crabefi build-test-app image-exit-test` or pass --efi-app)",
+                app_path.display()
+            );
+        }
+        let temp = tempfile::tempdir()?;
+        let disk_path = temp.path().join("esp.img");
+        crate::disk::create_test_disk(
+            disk_path.to_str().context("non-UTF8 temp path")?,
+            Some(app_path.to_str().context("non-UTF8 efi app path")?),
+            crate::Arch::X86_64,
+        )?;
+        fs::read(&disk_path)?
+    } else {
+        Vec::new()
+    };
+
     let total_start = Instant::now();
     let results: Vec<(&str, Result<()>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = selected
@@ -464,9 +696,10 @@ pub(crate) fn run(root: &Path, elf_override: Option<&Path>, only_profile: Option
             .map(|profile| {
                 let segs = &segments;
                 let entry = elf.entry;
+                let disk = &esp_disk;
                 (
                     profile.name,
-                    scope.spawn(move || run_profile(profile, segs, entry)),
+                    scope.spawn(move || run_profile(profile, segs, entry, disk)),
                 )
             })
             .collect();
