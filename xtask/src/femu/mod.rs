@@ -249,7 +249,11 @@ impl<T: MmioPeripheral + 'static> MmioPeripheral for SharedMmio<T> {
 }
 
 /// Registered validation suites.
-pub(crate) const SUITES: &[Suite] = &[suites::usb::SUITE, suites::serial::SUITE];
+pub(crate) const SUITES: &[Suite] = &[
+    suites::usb::SUITE,
+    suites::serial::SUITE,
+    suites::i8042::SUITE,
+];
 
 /// Entry point for `./crabefi verify femu`.
 pub(crate) fn run_femu_suites(opts: RunOptions<'_>) -> Result<()> {

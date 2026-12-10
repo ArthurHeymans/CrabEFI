@@ -1,4 +1,5 @@
 //! Registered `femu` validation suites.
 
+pub(crate) mod i8042;
 pub(crate) mod serial;
 pub(crate) mod usb;
