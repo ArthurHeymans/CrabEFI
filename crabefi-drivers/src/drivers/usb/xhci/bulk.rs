@@ -540,6 +540,7 @@ mod tests {
             offset: 0,
             len: 8,
             completion: None,
+            quarantined: false,
         };
         let completed = [
             0x1000,
