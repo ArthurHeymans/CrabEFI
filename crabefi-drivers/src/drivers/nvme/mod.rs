@@ -148,7 +148,9 @@ pub struct NvmeRegisters {
 
 /// NVMe admin commands
 mod admin_cmd {
+    pub const DELETE_SQ: u8 = 0x00;
     pub const CREATE_SQ: u8 = 0x01;
+    pub const DELETE_CQ: u8 = 0x04;
     pub const CREATE_CQ: u8 = 0x05;
     pub const IDENTIFY: u8 = 0x06;
     /// Security Send (for TCG Opal, IEEE 1667, etc.)
@@ -1789,8 +1791,45 @@ impl NvmeController {
         }
     }
 
+    fn delete_io_queues(&mut self) {
+        if self.dma_quarantined || self.io_sq_dma.is_none() || self.io_cq_dma.is_none() {
+            return;
+        }
+        // Delete I/O SQ 1 before I/O CQ 1 per NVMe Base Spec §5.5.
+        // Gate DELETE_CQ on successful DELETE_SQ so we never attempt to delete
+        // a completion queue that still has an associated submission queue.
+        let mut del_sq = SubmissionQueueEntry::new();
+        del_sq.set_opcode(admin_cmd::DELETE_SQ);
+        del_sq.cdw10 = 1;
+        let sq_deleted = self
+            .submit_admin_command(del_sq)
+            .and_then(|cid| self.wait_admin_completion(cid))
+            .is_ok();
+        if !sq_deleted || self.dma_quarantined {
+            log::warn!(
+                "NVMe {}: skipping I/O CQ 1 deletion after I/O SQ 1 deletion did not succeed",
+                self.pci_address
+            );
+            return;
+        }
+        let mut del_cq = SubmissionQueueEntry::new();
+        del_cq.set_opcode(admin_cmd::DELETE_CQ);
+        del_cq.cdw10 = 1;
+        if let Err(err) = self
+            .submit_admin_command(del_cq)
+            .and_then(|cid| self.wait_admin_completion(cid))
+        {
+            log::warn!(
+                "NVMe {}: failed to delete I/O CQ 1 before shutdown: {:?}",
+                self.pci_address,
+                err
+            );
+        }
+    }
+
     fn shutdown_controller(&mut self) {
         self.refresh_dma_quarantine();
+        self.delete_io_queues();
         let regs = unsafe { &*self.regs };
         let cc_before = regs.cc.get();
         let csts_before = regs.csts.get();
