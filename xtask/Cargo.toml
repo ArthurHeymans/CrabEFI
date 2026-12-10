@@ -23,3 +23,7 @@ serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
 object = { version = "0.40.0", features = ["read_core", "elf"] }
 tempfile = "3"
+femu-bus = { path = "../../femu-usb-ws/crates/bus" }
+femu-pc = { path = "../../femu-usb-ws/crates/pc" }
+femu-pci = { path = "../../femu-usb-ws/crates/pci" }
+femu-usb = { path = "../../femu-usb-ws/crates/usb" }

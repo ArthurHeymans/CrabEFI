@@ -21,6 +21,7 @@ mod disk;
 mod qemu;
 mod rom;
 mod runtime;
+mod usb_femu;
 mod verify;
 
 use anyhow::{Context, Result, bail};
