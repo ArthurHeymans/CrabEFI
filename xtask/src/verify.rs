@@ -240,7 +240,18 @@ pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
         VerifyCommand::Host => run_host(root),
         VerifyCommand::Fast => run_fast(root),
         VerifyCommand::UsbFemu { elf, profile } => {
-            crate::usb_femu::run(root, elf.as_deref(), profile.as_deref())
+            #[cfg(feature = "femu")]
+            {
+                crate::usb_femu::run(root, elf.as_deref(), profile.as_deref())
+            }
+            #[cfg(not(feature = "femu"))]
+            {
+                let _ = (elf, profile);
+                bail!(
+                    "usb-femu requires the optional `femu` feature: \
+                     cargo run --release --manifest-path xtask/Cargo.toml --features femu -- verify usb-femu"
+                )
+            }
         }
         VerifyCommand::Full { rebuild_bundle } => {
             run_fast(root)?;

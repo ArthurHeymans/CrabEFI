@@ -21,6 +21,7 @@ mod disk;
 mod qemu;
 mod rom;
 mod runtime;
+#[cfg(feature = "femu")]
 mod usb_femu;
 mod verify;
 
