@@ -181,6 +181,9 @@ const SHUTDOWN_TIMEOUT_MS: u64 = 5000;
 const IO_READ_MAX_RETRIES: u8 = 3;
 /// Cap on sequential `1..=NN` namespace scan when CNS `0x02` is unsupported.
 const MAX_SEQUENTIAL_NSID_SCAN: u32 = 1024;
+/// NVMe 1.1 `VS` register value; Identify CNS `0x02` (Active NSID List) was
+/// introduced in NVMe 1.1 (NVMe 1.0 Identify CDW10 only had a 1-bit CNS field).
+const NVME_VS_1_1: u32 = 0x0001_0100;
 
 /// NVMe Submission Queue Entry (64 bytes)
 #[repr(C, align(64))]
@@ -281,6 +284,16 @@ impl CompletionQueueEntry {
         // Retry Media/Data Integrity errors (SCT=2) and transient Internal
         // Errors (SCT=0, SC=0x06) when DNR=0.
         self.status_code_type() == 2 || (self.status_code_type() == 0 && self.status_code() == 0x06)
+    }
+
+    fn is_cns02_permanent_error(&self) -> bool {
+        if !self.is_error() {
+            return false;
+        }
+        // Treat DNR=1 or Generic Command Status Invalid Opcode (0x01) /
+        // Invalid Field in Command (0x02) as a permanent rejection of CNS 02h.
+        self.do_not_retry()
+            || (self.status_code_type() == 0 && matches!(self.status_code(), 0x01 | 0x02))
     }
 }
 
@@ -1333,24 +1346,48 @@ impl NvmeController {
             Ok(true)
         };
 
-        match walk_active_namespaces(self, Self::active_namespace_ids, visit_namespace) {
-            Ok(()) => {}
-            Err(NvmeError::CommandFailed(0, 0x02)) if self.num_namespaces > 0 => {
-                // NVMe 1.0 controllers and devices with Linux NVME_QUIRK_IDENTIFY_CNS
-                // reject Identify CNS 02h (Active NSID List). Fall back to scanning 1..=NN.
-                let limit = self.num_namespaces.min(MAX_SEQUENTIAL_NSID_SCAN);
-                log::info!(
-                    "NVMe {}: Identify CNS 02h unsupported; scanning NSIDs 1..={}",
-                    self.pci_address,
-                    limit
-                );
-                for nsid in 1..=limit {
-                    if !visit_namespace(self, nsid)? {
-                        break;
-                    }
+        let vs = self.nvme_version();
+        if vs < NVME_VS_1_1 {
+            // Pre-NVMe 1.1 Identify CDW10 only had a 1-bit CNS field, so do
+            // not send CNS 02h at all; scan 1..=NN directly.
+            log::info!(
+                "NVMe {}: version {:#010x} < 1.1; scanning NSIDs sequentially",
+                self.pci_address,
+                vs
+            );
+            self.scan_namespaces_sequentially(visit_namespace)?;
+        } else {
+            match self.active_namespace_ids_raw(0)? {
+                Ok(first_page) => {
+                    let mut first_page = Some(first_page);
+                    walk_active_namespaces(
+                        self,
+                        |controller, after| match first_page.take() {
+                            Some(page) if after == 0 => Ok(page),
+                            _ => controller.active_namespace_ids(after),
+                        },
+                        visit_namespace,
+                    )?;
+                }
+                Err(entry) if entry.is_cns02_permanent_error() && self.num_namespaces > 0 => {
+                    // Devices with Linux NVME_QUIRK_IDENTIFY_CNS reject the
+                    // initial Identify CNS 02h request; fall back to 1..=NN.
+                    log::info!(
+                        "NVMe {}: Identify CNS 02h rejected (SCT={}, SC={:#x}, DNR={}); falling back to sequential scan",
+                        self.pci_address,
+                        entry.status_code_type(),
+                        entry.status_code(),
+                        entry.do_not_retry() as u8
+                    );
+                    self.scan_namespaces_sequentially(visit_namespace)?;
+                }
+                Err(entry) => {
+                    return Err(NvmeError::CommandFailed(
+                        entry.status_code_type(),
+                        entry.status_code(),
+                    ));
                 }
             }
-            Err(e) => return Err(e),
         }
         if self.namespaces.is_empty() {
             return Err(NvmeError::NoNamespaces);
@@ -1372,11 +1409,34 @@ impl NvmeController {
         Ok(())
     }
 
-    /// Read one Identify CNS 02h page: the active NSIDs greater than `after`.
-    fn active_namespace_ids(
+    /// Scan NSIDs `1..=NN` sequentially, capped at [`MAX_SEQUENTIAL_NSID_SCAN`].
+    fn scan_namespaces_sequentially(
+        &mut self,
+        mut visit: impl FnMut(&mut Self, u32) -> Result<bool, NvmeError>,
+    ) -> Result<(), NvmeError> {
+        let limit = self.num_namespaces.min(MAX_SEQUENTIAL_NSID_SCAN);
+        if self.num_namespaces > MAX_SEQUENTIAL_NSID_SCAN {
+            log::warn!(
+                "NVMe {}: controller reports NN={} namespaces; truncating sequential scan to 1..={}",
+                self.pci_address,
+                self.num_namespaces,
+                limit
+            );
+        }
+        for nsid in 1..=limit {
+            if !visit(self, nsid)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Read one Identify CNS 02h page, returning the raw error CQE if the
+    /// controller rejected the command.
+    fn active_namespace_ids_raw(
         &mut self,
         after: u32,
-    ) -> Result<[u32; ACTIVE_NSID_LIST_ENTRIES], NvmeError> {
+    ) -> Result<Result<[u32; ACTIVE_NSID_LIST_ENTRIES], CompletionQueueEntry>, NvmeError> {
         self.identify.as_mut_slice().fill(0);
         self.identify
             .sync_for_device(0..self.identify.len(), DmaDirection::FromDevice)
@@ -1387,7 +1447,10 @@ impl NvmeController {
         cmd.prp1 = self.identify.dma_address();
         cmd.cdw10 = 0x02;
         let cid = self.submit_admin_command(cmd)?;
-        self.wait_admin_completion(cid)?;
+        let entry = self.wait_completion_raw(0, cid)?;
+        if entry.is_error() {
+            return Ok(Err(entry));
+        }
         self.identify
             .sync_for_cpu(0..self.identify.len(), DmaDirection::FromDevice)
             .map_err(|_| NvmeError::DmaError)?;
@@ -1398,7 +1461,17 @@ impl NvmeController {
                 ACTIVE_NSID_LIST_ENTRIES,
             )
         });
-        Ok(namespace_ids)
+        Ok(Ok(namespace_ids))
+    }
+
+    /// Read one Identify CNS 02h page: the active NSIDs greater than `after`.
+    fn active_namespace_ids(
+        &mut self,
+        after: u32,
+    ) -> Result<[u32; ACTIVE_NSID_LIST_ENTRIES], NvmeError> {
+        self.active_namespace_ids_raw(after)?.map_err(|entry| {
+            NvmeError::CommandFailed(entry.status_code_type(), entry.status_code())
+        })
     }
 
     /// Identify one active namespace; `None` if CrabEFI cannot use it.
@@ -1793,6 +1866,16 @@ impl NvmeController {
 
     fn delete_io_queues(&mut self) {
         if self.dma_quarantined || self.io_sq_dma.is_none() || self.io_cq_dma.is_none() {
+            return;
+        }
+        let regs = unsafe { &*self.regs };
+        let csts = regs.csts.extract();
+        if csts.read(CSTS::RDY) == 0 || csts.read(CSTS::CFS) != 0 || csts.read(CSTS::SHST) != 0 {
+            log::warn!(
+                "NVMe {}: skipping I/O queue deletion on non-ready controller (CSTS={:#x})",
+                self.pci_address,
+                csts.get()
+            );
             return;
         }
         // Delete I/O SQ 1 before I/O CQ 1 per NVMe Base Spec §5.5.
