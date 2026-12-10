@@ -94,7 +94,7 @@ fn bounds_and_alignment_reject_without_touching_media() {
 
 #[test]
 fn invalid_geometry_is_rejected_before_formatting() {
-    for (size, program_unit) in [(4095, 1), (4096, 4), (64, 1)] {
+    for (size, program_unit) in [(4096, 4), (64, 1)] {
         let mut backend = Region::new();
         backend.size = size;
         backend.program_unit = program_unit;
@@ -104,6 +104,16 @@ fn invalid_geometry_is_rejected_before_formatting() {
         );
         assert_eq!(backend.calls.load(Ordering::Relaxed), 0);
     }
+
+    // A store whose size is not a multiple of erase_granularity still mounts
+    // for reads/appends, but erase rejects it without touching media.
+    let mut unaligned = Region::new();
+    unaligned.size = 4095;
+    assert!(validate_backend(&unaligned).is_ok());
+    let calls = unaligned.calls.clone();
+    let mut storage = Storage::Platform(Box::leak(Box::new(unaligned)));
+    assert_eq!(storage.erase(0, 4095), Err(StorageError::InvalidArgument));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
