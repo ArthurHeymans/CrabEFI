@@ -8,8 +8,8 @@
 use heapless::String;
 
 /// Maximum length for various BLS entry fields
-const MAX_TITLE_LEN: usize = 64;
-const MAX_VERSION_LEN: usize = 32;
+const MAX_TITLE_LEN: usize = 96;
+const MAX_VERSION_LEN: usize = 128;
 const MAX_PATH_LEN: usize = 128;
 /// The most initrds an entry may load (e.g. microcode, then the initramfs).
 pub const MAX_INITRDS: usize = 4;
@@ -17,14 +17,15 @@ pub const MAX_INITRDS: usize = 4;
 pub type Initrds = heapless::Vec<String<MAX_PATH_LEN>, MAX_INITRDS>;
 const MAX_OPTIONS_LEN: usize = 512;
 const MAX_MACHINE_ID_LEN: usize = 33; // 32 hex chars + null
-const MAX_SORT_KEY_LEN: usize = 32;
+const MAX_SORT_KEY_LEN: usize = 64;
+const MAX_ENTRY_ID_LEN: usize = 128;
 
 /// A parsed BLS Type #1 entry
 #[derive(Debug, Clone)]
 pub struct BlsEntry {
     /// The entry ID: its file name without `.conf`, which `loader.conf`'s
     /// `default` names
-    pub id: String<MAX_TITLE_LEN>,
+    pub id: String<MAX_ENTRY_ID_LEN>,
     /// Display title for the menu
     pub title: String<MAX_TITLE_LEN>,
     /// Kernel version string
@@ -112,16 +113,13 @@ impl BlsEntry {
             if let Some((key, value)) = split_key_value(line) {
                 match key {
                     "title" => {
-                        entry.title.clear();
-                        let _ = entry.title.push_str(value);
+                        set_truncated(&mut entry.title, value);
                     }
                     "version" => {
-                        entry.version.clear();
-                        let _ = entry.version.push_str(value);
+                        set_truncated(&mut entry.version, value);
                     }
                     "linux" => {
-                        entry.linux.clear();
-                        let _ = entry.linux.push_str(normalize_path(value));
+                        set_truncated(&mut entry.linux, normalize_path(value));
                     }
                     "initrd" => {
                         // Each initrd line adds one, in order. An entry
@@ -136,24 +134,26 @@ impl BlsEntry {
                             .map_err(|_| BlsParseError::Initrd)?;
                     }
                     "options" => {
-                        entry.options.clear();
-                        let _ = entry.options.push_str(value);
+                        if !set_truncated(&mut entry.options, value) {
+                            log::warn!(
+                                "BLS: truncating kernel options to {} bytes",
+                                MAX_OPTIONS_LEN
+                            );
+                        }
                     }
                     "machine-id" => {
-                        entry.machine_id.clear();
-                        let _ = entry.machine_id.push_str(value);
+                        set_truncated(&mut entry.machine_id, value);
                     }
                     "sort-key" => {
-                        entry.sort_key.clear();
-                        let _ = entry.sort_key.push_str(value);
+                        set_truncated(&mut entry.sort_key, value);
                     }
                     "devicetree" => {
-                        entry.devicetree.clear();
-                        let _ = entry.devicetree.push_str(normalize_path(value));
+                        if !set_truncated(&mut entry.devicetree, normalize_path(value)) {
+                            log::warn!("BLS: truncating devicetree path to {} bytes", MAX_PATH_LEN);
+                        }
                     }
                     "architecture" => {
-                        entry.architecture.clear();
-                        let _ = entry.architecture.push_str(value);
+                        set_truncated(&mut entry.architecture, value);
                     }
                     _ => {
                         // Unknown key - ignore
@@ -205,11 +205,23 @@ fn normalize_path(path: &str) -> &str {
     path.trim_start_matches('/')
 }
 
+/// Copy `value` into `dst`, truncating at a UTF-8 character boundary if it
+/// does not fit. Returns `true` if the full value fit without truncation.
+pub(super) fn set_truncated<const N: usize>(dst: &mut String<N>, value: &str) -> bool {
+    dst.clear();
+    for ch in value.chars() {
+        if dst.push(ch).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
 /// BLS loader.conf settings
 #[derive(Debug, Clone)]
 pub struct LoaderConf {
     /// Default entry pattern (filename without .conf extension)
-    pub default: String<64>,
+    pub default: String<MAX_ENTRY_ID_LEN>,
     /// Timeout in seconds (0 = no timeout, empty = no timeout)
     pub timeout: Option<u32>,
     /// Console mode (keep, text, auto, max, etc.)
@@ -260,10 +272,9 @@ impl LoaderConf {
             if let Some((key, value)) = split_key_value(line) {
                 match key {
                     "default" => {
-                        conf.default.clear();
                         // Remove .conf extension if present
-                        let value = value.trim_end_matches(".conf");
-                        let _ = conf.default.push_str(value);
+                        let value = value.strip_suffix(".conf").unwrap_or(value);
+                        set_truncated(&mut conf.default, value);
                     }
                     "timeout" => {
                         if value == "menu-force" || value == "menu-hidden" {
@@ -320,5 +331,24 @@ mod tests {
         let long = format!("initrd /{}.img\n", "x".repeat(MAX_PATH_LEN));
         assert!(matches!(with(&long), Err(BlsParseError::Initrd)));
         assert!(with(&"initrd /a.img\n".repeat(MAX_INITRDS)).is_ok());
+    }
+
+    #[test]
+    fn overlong_fields_are_truncated_not_dropped() {
+        let version = "x".repeat(MAX_VERSION_LEN + 40);
+        let entry = BlsEntry::parse(&format!("title T\nlinux /k\nversion {version}\n")).unwrap();
+        assert_eq!(entry.version.len(), MAX_VERSION_LEN);
+        assert_eq!(entry.title.as_str(), "T");
+    }
+
+    #[test]
+    fn loader_conf_default_strips_only_conf_suffix() {
+        let conf = LoaderConf::parse("default nixos-generation-428-specialisation-foo.conf\n");
+        assert_eq!(
+            conf.default.as_str(),
+            "nixos-generation-428-specialisation-foo"
+        );
+        let conf = LoaderConf::parse("default nixos-generation-428-fn\n");
+        assert_eq!(conf.default.as_str(), "nixos-generation-428-fn");
     }
 }

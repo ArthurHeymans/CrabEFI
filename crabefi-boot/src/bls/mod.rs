@@ -206,9 +206,7 @@ fn try_load_entry(fs: &mut dyn BootFilesystem, path: &str) -> Option<BlsEntry> {
     match BlsEntry::parse(content) {
         Ok(mut entry) => {
             let name = path.rsplit('/').next().unwrap_or(path);
-            let _ = entry
-                .id
-                .push_str(name.strip_suffix(".conf").unwrap_or(name));
+            entry::set_truncated(&mut entry.id, name.strip_suffix(".conf").unwrap_or(name));
             log::debug!("Loaded BLS entry: {} ({})", entry.display_title(), path);
             Some(entry)
         }
