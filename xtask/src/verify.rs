@@ -40,17 +40,26 @@ pub(crate) enum VerifyCommand {
     Host,
     /// Run fast local checks: formatting, host tests, and host clippy
     Fast,
-    /// Run strict USB host controller validation against the real CrabEFI ELF in femu
-    UsbFemu {
+    /// Run strict hardware/driver validation suites against the real CrabEFI ELF in femu
+    Femu {
+        /// Validation suite(s) to run (repeatable; defaults to all registered suites)
+        #[arg(long)]
+        suite: Vec<String>,
+        /// Run only a single named profile (bare name or `suite/profile`)
+        #[arg(long)]
+        profile: Option<String>,
+        /// List available femu suites and profiles and exit
+        #[arg(long)]
+        list: bool,
         /// Path to the CrabEFI x86-64 ELF (defaults to target/x86_64-unknown-none/release/crabefi)
         #[arg(long)]
         elf: Option<PathBuf>,
         /// Path to a bootable EFI test app (defaults to image-exit-test.efi) for ExitBootServices quiesce profiles
         #[arg(long)]
         efi_app: Option<PathBuf>,
-        /// Run only a single named profile
-        #[arg(long)]
-        profile: Option<String>,
+        /// Maximum number of profiles to run in parallel
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
     },
     /// Run full verification: fast checks, Miri, Kani, and runtime bundle check
     Full {
@@ -242,21 +251,32 @@ pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
         VerifyCommand::FeatureTests => run_feature_tests(root),
         VerifyCommand::Host => run_host(root),
         VerifyCommand::Fast => run_fast(root),
-        VerifyCommand::UsbFemu {
+        VerifyCommand::Femu {
+            suite,
+            profile,
+            list,
             elf,
             efi_app,
-            profile,
+            jobs,
         } => {
             #[cfg(feature = "femu")]
             {
-                crate::usb_femu::run(root, elf.as_deref(), efi_app.as_deref(), profile.as_deref())
+                crate::femu::run_femu_suites(crate::femu::RunOptions {
+                    root,
+                    suites: &suite,
+                    profile: profile.as_deref(),
+                    list,
+                    elf: elf.as_deref(),
+                    efi_app: efi_app.as_deref(),
+                    jobs,
+                })
             }
             #[cfg(not(feature = "femu"))]
             {
-                let _ = (elf, efi_app, profile);
+                let _ = (suite, profile, list, elf, efi_app, jobs);
                 bail!(
-                    "usb-femu requires the optional `femu` feature: \
-                     cargo run --release --manifest-path xtask/Cargo.toml --features femu -- verify usb-femu"
+                    "femu requires the optional `femu` feature: \
+                     cargo run --release --manifest-path xtask/Cargo.toml --features femu -- verify femu"
                 )
             }
         }

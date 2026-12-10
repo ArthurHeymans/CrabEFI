@@ -1,0 +1,379 @@
+//! Bounded worker-pool execution engine for `femu` validation profiles.
+
+use std::cell::RefCell;
+use std::io::{self, Write};
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+use anyhow::{Result, bail, ensure};
+use femu_bus::Clock;
+use femu_pc::coreboot::{LoadSegment, build_coreboot_machine};
+use femu_pc::test_board::TestBoard;
+use femu_pc::uart::Uart;
+
+use super::elf::LoadedElf;
+use super::esp::EspCache;
+use super::report::{ProfileReport, Reporter};
+use super::{Milestone, Profile, StepAction, StepContext};
+
+const POST_HANDOFF_WINDOW_NS: u64 = 50_000_000;
+const POST_HANDOFF_MAX_STEPS: usize = 64;
+
+/// A selected `(suite_name, profile)` pair queued for execution.
+#[derive(Clone, Copy)]
+pub(crate) struct SelectedProfile {
+    pub(crate) suite: &'static str,
+    pub(crate) profile: &'static Profile,
+}
+
+/// Shared byte buffer wired directly to the board's COM1 [`Uart`] so serial
+/// output can be scanned incrementally without cloning a `String` on every poll.
+pub(crate) struct SerialWatcher {
+    buf: Rc<RefCell<Vec<u8>>>,
+}
+
+struct SerialWriter(Rc<RefCell<Vec<u8>>>);
+
+impl Write for SerialWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl SerialWatcher {
+    fn attach(board: &mut TestBoard) -> Self {
+        let buf = Rc::new(RefCell::new(Vec::new()));
+        board.uart = Uart::new(Box::new(SerialWriter(buf.clone())));
+        Self { buf }
+    }
+
+    /// Searches the captured serial bytes in place without allocating.
+    pub(crate) fn contains(&self, needle: &str) -> bool {
+        let bytes = self.buf.borrow();
+        contains_bytes(&bytes, needle.as_bytes())
+    }
+
+    /// Converts the complete captured serial log once at end-of-run.
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buf.borrow()).into_owned()
+    }
+}
+
+/// Cursor-tracked scanner over [`SerialWatcher`] that only inspects newly
+/// appended bytes (plus a small overlap so markers split across polls match).
+struct IncrementalScanner {
+    cursor: usize,
+}
+
+impl IncrementalScanner {
+    fn new() -> Self {
+        Self { cursor: 0 }
+    }
+
+    fn find_any<'a>(&mut self, watcher: &SerialWatcher, needles: &[&'a str]) -> Option<&'a str> {
+        let bytes = watcher.buf.borrow();
+        let len = bytes.len();
+        if len <= self.cursor {
+            return None;
+        }
+        let max_needle = needles.iter().map(|n| n.len()).max().unwrap_or(0);
+        let start = self.cursor.saturating_sub(max_needle.saturating_sub(1));
+        let window = &bytes[start..len];
+        let matched = needles
+            .iter()
+            .copied()
+            .find(|needle| contains_bytes(window, needle.as_bytes()));
+        self.cursor = len;
+        matched
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Runs all selected profiles across a bounded `std::thread::scope` pool.
+pub(crate) fn run_all(
+    selected: &[SelectedProfile],
+    elf: &LoadedElf,
+    esp_cache: &EspCache,
+    jobs: Option<usize>,
+) -> Result<()> {
+    if let Some(n) = jobs {
+        ensure!(n > 0, "--jobs must be at least 1");
+    }
+    let default_jobs = std::thread::available_parallelism().map_or(1, usize::from);
+    let worker_count = jobs.unwrap_or(default_jobs).min(selected.len().max(1));
+
+    let segments = elf.as_load_segments();
+    let entry = elf.entry();
+    let reporter = Reporter::new();
+    let next_idx = AtomicUsize::new(0);
+    let reports: Mutex<Vec<ProfileReport>> = Mutex::new(Vec::with_capacity(selected.len()));
+    let total_start = Instant::now();
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let segs = &segments;
+            let next = &next_idx;
+            let rep = &reporter;
+            let out = &reports;
+            handles.push(scope.spawn(move || -> Result<()> {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&item) = selected.get(idx) else {
+                        break;
+                    };
+                    let report = run_profile(item, segs, entry, esp_cache)?;
+                    rep.emit(&report);
+                    out.lock().expect("reports mutex poisoned").push(report);
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("femu worker thread panicked")?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    let reports = reports.into_inner().expect("reports mutex poisoned");
+    let total = reports.len();
+    let failed: Vec<String> = reports
+        .iter()
+        .filter(|r| !r.passed)
+        .map(|r| format!("{}/{}", r.suite, r.profile))
+        .collect();
+    let passed = total - failed.len();
+    println!(
+        "femu: {passed}/{total} passed in {}ms wall time",
+        total_start.elapsed().as_millis()
+    );
+    if !failed.is_empty() {
+        bail!("femu validation failed for: {}", failed.join(", "));
+    }
+    Ok(())
+}
+
+fn run_profile(
+    item: SelectedProfile,
+    segments: &[LoadSegment<'_>],
+    entry: u64,
+    esp_cache: &EspCache,
+) -> Result<ProfileReport> {
+    let profile = item.profile;
+    let esp_disk: &[u8] = if profile.needs_esp {
+        esp_cache.get()?
+    } else {
+        &[]
+    };
+
+    let started = Instant::now();
+    let clock = Clock::new();
+    let mut built = (profile.build)(clock.clone(), esp_disk);
+    let serial = SerialWatcher::attach(&mut built.board);
+    let mut machine = build_coreboot_machine(
+        built.board,
+        |board| &mut board.ram,
+        clock.clone(),
+        segments,
+        entry,
+    );
+
+    let mut scanner = IncrementalScanner::new();
+    let mut stop_reason: Option<String> = None;
+    let mut reached_milestone = false;
+    let mut check_errors = Vec::new();
+    let max_insns = profile.expect.max_instructions;
+
+    while machine.system.instructions < max_insns {
+        if let Err(stop) = machine.step() {
+            stop_reason = Some(format!("{stop:?}"));
+            break;
+        }
+        let insns = machine.system.instructions;
+        match profile.milestone {
+            Milestone::BootMenu => {
+                if insns.is_multiple_of(8192)
+                    && scanner
+                        .find_any(&serial, &["Showing boot menu", "No bootable"])
+                        .is_some()
+                {
+                    if let Some(settle) = built.milestone_settle.as_ref() {
+                        for _ in 0..settle.max_instructions {
+                            if (settle.ready)() {
+                                break;
+                            }
+                            if let Err(stop) = machine.step() {
+                                stop_reason = Some(format!("{stop:?}"));
+                                break;
+                            }
+                        }
+                    }
+                    reached_milestone = true;
+                    break;
+                }
+            }
+            Milestone::SerialMarkers { pass, fail } => {
+                if insns.is_multiple_of(4096) {
+                    if let Some(hit) = scanner.find_any(&serial, fail) {
+                        check_errors.push(format!("hit failure marker: {hit:?}"));
+                        break;
+                    }
+                    if scanner.find_any(&serial, pass).is_some() {
+                        reached_milestone = true;
+                        break;
+                    }
+                }
+            }
+            Milestone::DebugExit { expected } => {
+                if let Some(code) = machine.system.chipset.debug_exit_code() {
+                    if code == expected {
+                        reached_milestone = true;
+                    } else {
+                        check_errors.push(format!(
+                            "unexpected debug_exit code: got {code:#x}, expected {expected:#x}"
+                        ));
+                    }
+                    break;
+                }
+            }
+            Milestone::ExitBootServices {
+                pass_marker,
+                fail_marker,
+                expected_debug_exit,
+            } => {
+                if let Some(code) = machine.system.chipset.debug_exit_code() {
+                    match expected_debug_exit {
+                        Some(expected) if code != expected => {
+                            check_errors.push(format!(
+                                "unexpected debug_exit code: got {code:#x}, expected {expected:#x}"
+                            ));
+                        }
+                        _ => {
+                            reached_milestone = true;
+                        }
+                    }
+                    break;
+                }
+                if insns.is_multiple_of(4096)
+                    && let Some(hit) = scanner.find_any(&serial, &[pass_marker, fail_marker])
+                {
+                    reached_milestone = hit == pass_marker;
+                    break;
+                }
+            }
+            Milestone::Scripted => {
+                if insns.is_multiple_of(4096)
+                    && let Some(hook) = built.step_hook.as_mut()
+                {
+                    let ctx = StepContext {
+                        insns,
+                        serial: &serial,
+                    };
+                    match hook(&ctx) {
+                        StepAction::Continue => {}
+                        StepAction::Done => {
+                            reached_milestone = true;
+                            break;
+                        }
+                        StepAction::Fail(msg) => {
+                            check_errors.push(msg);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut violations: Vec<String> = machine
+        .system
+        .chipset
+        .take_violations()
+        .into_iter()
+        .map(|v| v.to_string())
+        .collect();
+    let mut quiesce_issues = Vec::new();
+    if profile.expect.post_handoff_audit && reached_milestone {
+        let handoff = machine
+            .system
+            .chipset
+            .audit_post_handoff(POST_HANDOFF_WINDOW_NS, POST_HANDOFF_MAX_STEPS);
+        quiesce_issues.extend(handoff.quiesce_issues.into_iter().map(|q| q.to_string()));
+        violations.extend(handoff.violations.into_iter().map(|v| v.to_string()));
+    }
+
+    let mut metrics = Vec::new();
+    if let Some(check) = built.check {
+        let outcome = check(&mut machine.system.chipset);
+        metrics.extend(outcome.metrics);
+        check_errors.extend(outcome.errors);
+    }
+
+    let text = serial.text();
+    let missing_markers: Vec<&'static str> = profile
+        .expect
+        .required_markers
+        .iter()
+        .copied()
+        .filter(|m| !text.contains(m))
+        .collect();
+    let forbidden_markers: Vec<&'static str> = profile
+        .expect
+        .forbidden_markers
+        .iter()
+        .copied()
+        .filter(|m| text.contains(m))
+        .collect();
+
+    let passed = reached_milestone
+        && violations.is_empty()
+        && quiesce_issues.is_empty()
+        && missing_markers.is_empty()
+        && forbidden_markers.is_empty()
+        && check_errors.is_empty()
+        && stop_reason.is_none();
+
+    let serial_tail = if passed {
+        Vec::new()
+    } else {
+        text.lines()
+            .rev()
+            .take(35)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(str::to_owned)
+            .collect()
+    };
+
+    Ok(ProfileReport {
+        suite: item.suite,
+        profile: profile.name,
+        passed,
+        wall_ms: started.elapsed().as_millis(),
+        virt_ms: clock.now() / 1_000_000,
+        insns: machine.system.instructions,
+        reached_milestone,
+        stop_reason,
+        metrics,
+        violations,
+        quiesce_issues,
+        missing_markers,
+        forbidden_markers,
+        check_errors,
+        serial_tail,
+    })
+}

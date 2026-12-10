@@ -18,11 +18,11 @@
 
 mod checks;
 mod disk;
+#[cfg(feature = "femu")]
+mod femu;
 mod qemu;
 mod rom;
 mod runtime;
-#[cfg(feature = "femu")]
-mod usb_femu;
 mod verify;
 
 use anyhow::{Context, Result, bail};
