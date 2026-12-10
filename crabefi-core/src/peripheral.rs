@@ -132,8 +132,21 @@ pub enum Peripheral {
     Mmio(MmioPeripheral),
 }
 
+impl Peripheral {
+    /// Whether this peripheral binds a TPM 2.0 driver in this build.
+    pub fn is_tpm2(&self) -> bool {
+        match self {
+            Self::I2c(device) => i2c_driver(device.ids.iter().map(String::as_str))
+                .is_some_and(|driver| driver.is_tpm2),
+            Self::Mmio(_) => false,
+        }
+    }
+}
+
 struct I2cDriver {
     ids: &'static [&'static str],
+    /// Whether this driver provides a TPM 2.0 device via [`provide_tpm`].
+    is_tpm2: bool,
     /// Takes ownership of the device; logs its own failures.
     bind: fn(I2cPeripheral),
 }
@@ -142,16 +155,19 @@ const I2C_DRIVERS: &[I2cDriver] = &[
     #[cfg(feature = "elan-i2c")]
     I2cDriver {
         ids: crate::drivers::elan::IDS,
+        is_tpm2: false,
         bind: crate::drivers::elan::bind,
     },
     #[cfg(feature = "hid-i2c")]
     I2cDriver {
         ids: crate::drivers::hid_i2c::IDS,
+        is_tpm2: false,
         bind: crate::drivers::hid_i2c::bind,
     },
     #[cfg(feature = "tpm")]
     I2cDriver {
         ids: crate::efi::tcg::gsc_i2c::IDS,
+        is_tpm2: true,
         bind: crate::efi::tcg::gsc_i2c::bind,
     },
 ];
