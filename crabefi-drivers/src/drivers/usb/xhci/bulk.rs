@@ -87,10 +87,18 @@ impl super::XhciController {
             let Some(raw) = poll.completion else {
                 return Ok(0);
             };
-            // Leave failed endpoints quarantined. Never reset an idle endpoint
-            // or repeatedly allocate buffers when a device is unplugged.
+            // Leave non-STALL failed endpoints quarantined so unplugged devices
+            // do not spin or allocate. A STALL on a live HID interrupt endpoint
+            // is recoverable via Reset Endpoint + Set TR Dequeue + CLEAR_FEATURE.
             let event =
                 event::TransferEvent::try_from(raw).map_err(|_| XhciError::InvalidParameter)?;
+            if event.completion_code() == Ok(event::CompletionCode::StallError) {
+                let mut poll = self.interrupt_polls.swap_remove(index);
+                if self.reset_endpoint(slot_id, in_dci as u8).is_ok() {
+                    poll.td = 0;
+                }
+                return Err(XhciError::StallError);
+            }
             if !matches!(
                 event.completion_code(),
                 Ok(event::CompletionCode::Success | event::CompletionCode::ShortPacket)

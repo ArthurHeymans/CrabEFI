@@ -86,6 +86,9 @@ impl UsbHidMouse {
             }
             Err(UsbError::NotSupported) => {}
             Err(error) => {
+                if matches!(error, UsbError::Stall) {
+                    let _ = controller.clear_endpoint_halt(self.device_address, self.endpoint, true);
+                }
                 if !self.transfer_failed {
                     log::warn!(
                         "USB mouse {} EP {} interrupt failed: {:?}",

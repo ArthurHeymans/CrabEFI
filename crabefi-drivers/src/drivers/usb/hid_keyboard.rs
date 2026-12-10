@@ -232,21 +232,21 @@ impl BootKeys {
 
         // Process each new keycode
         for keycode in new_keycodes {
+            // Handle lock keys before translation: Caps/Num Lock have no EFI keycode.
+            match keycode {
+                0x39 => {
+                    self.caps_lock = !self.caps_lock;
+                    continue;
+                }
+                0x53 => {
+                    self.num_lock = !self.num_lock;
+                    continue;
+                }
+                _ => {}
+            }
+
             if let Some(efi_key) = self.translate_keycode(keycode, report) {
                 self.enqueue_key(efi_key, self.efi_state_for(report.modifiers));
-
-                // Handle lock keys
-                match keycode {
-                    0x39 => {
-                        // Caps Lock
-                        self.caps_lock = !self.caps_lock;
-                    }
-                    0x53 => {
-                        // Num Lock
-                        self.num_lock = !self.num_lock;
-                    }
-                    _ => {}
-                }
 
                 // Set last key for repeat - start the initial delay timer
                 self.last_key = efi_key;
@@ -766,13 +766,21 @@ impl UsbHidKeyboard {
             Ok(length) => {
                 self.error_count = 0;
                 if let Some(report) = self.decode_report(length) {
+                    let prev_leds = (self.keys.num_lock, self.keys.caps_lock);
                     self.keys.process_report(&report);
+                    let next_leds = (self.keys.num_lock, self.keys.caps_lock);
+                    if next_leds != prev_leds {
+                        let _ = self.set_leds(controller);
+                    }
                 }
             }
             Err(UsbError::Nak) => {
                 self.error_count = 0;
             }
             Err(error) => {
+                if matches!(error, UsbError::Stall) {
+                    let _ = controller.clear_endpoint_halt(self.device_address, self.endpoint, true);
+                }
                 self.error_count = self.error_count.saturating_add(1);
                 // Release held keys so an unresponsive keyboard cannot repeat forever.
                 self.keys.process_report(&KeyboardReport::default());
