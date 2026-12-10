@@ -268,7 +268,7 @@ fn keyboard_polling_disables_and_releases_keys_after_repeated_errors() {
     }
     // Stopped after MAX_CONSECUTIVE_ERRORS (3) + the 1 initial success = 4 total calls.
     assert_eq!(controller.calls, 4);
-    assert!(keyboard.poll_disabled);
+    assert!(matches!(keyboard.poll_health, PollHealth::Disabled));
     assert!(!keyboard.keys.prev_report.is_key_pressed(4));
 }
 

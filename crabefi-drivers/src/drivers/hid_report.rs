@@ -154,13 +154,21 @@ enum KeyFields {
     Bitmap(Vec<(u8, VariableField)>),
 }
 
+/// Output report format for keyboard LEDs declared by a HID report descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedOutput {
+    /// Descriptor declares no LED output report.
+    None,
+    /// Unnumbered output report (no Report ID prefix byte).
+    Unnumbered,
+    /// Numbered output report prefixed with the given Report ID byte.
+    Numbered(u8),
+}
+
 /// Boot-keyboard-like or NKRO-bitmap fields of one input report.
 pub struct Keyboard {
     pub report_id: Option<u8>,
-    /// Output report ID for keyboard LEDs, if the descriptor declares an LED output report:
-    /// `Some(None)` = unnumbered output report, `Some(Some(id))` = numbered output report,
-    /// `None` = descriptor declares no LED output report.
-    pub led_output_report_id: Option<Option<u8>>,
+    pub led_output: LedOutput,
     pub size: usize,
     modifiers: Vec<(u8, VariableField)>,
     keys: KeyFields,
@@ -210,16 +218,23 @@ impl Keyboard {
                         .then(|| (1 << (id - 0xe0), field.clone()))
                 })
                 .collect();
-            let led_output_report_id = descriptor.output_reports().iter().find_map(|out| {
-                let has_leds = out.fields().iter().any(|field| match field {
-                    Field::Variable(v) => u16::from(v.usage.usage_page) == 0x08,
-                    _ => false,
-                });
-                has_leds.then(|| (*out.report_id()).map(u8::from))
-            });
+            let led_output = descriptor
+                .output_reports()
+                .iter()
+                .find_map(|out| {
+                    let has_leds = out.fields().iter().any(|field| match field {
+                        Field::Variable(v) => u16::from(v.usage.usage_page) == 0x08,
+                        _ => false,
+                    });
+                    has_leds.then(|| match (*out.report_id()).map(u8::from) {
+                        Some(id) => LedOutput::Numbered(id),
+                        None => LedOutput::Unnumbered,
+                    })
+                })
+                .unwrap_or(LedOutput::None);
             Some(Self {
                 report_id: (*report.report_id()).map(u8::from),
-                led_output_report_id,
+                led_output,
                 size: report.size_in_bytes(),
                 modifiers,
                 keys,
