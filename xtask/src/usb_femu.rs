@@ -11,9 +11,10 @@ use femu_bus::Clock;
 use femu_pc::coreboot::{LoadSegment, build_coreboot_machine};
 use femu_pci::Bdf;
 use femu_usb::{
-    EhciConfig, EhciController, FaultEvent, HidKeyboard, Hub, HubKind, KeyboardProfile,
-    MassStorage, OhciController, PortOwner, PortPath, UhciController, UsbBus, UsbSpeed,
-    UsbTestChipset, XhciConfig, XhciController,
+    EhciConfig, EhciController, FaultEvent, HidKeyboard, HidMouse, Hub, HubKind, KeyboardProfile,
+    KeyboardReportMode, MassStorage, MouseProfile, MouseReportMode, OhciController, PortOwner,
+    PortPath, SharedBus, UhciController, UsbBus, UsbSpeed, UsbTestChipset, XhciConfig,
+    XhciController,
 };
 use object::Endianness;
 use object::elf::{FileHeader64, PT_LOAD};
@@ -74,15 +75,28 @@ impl LoadedElf {
 enum StopMode {
     /// Stop once CrabEFI enters the boot menu and polls HID keyboard input.
     BootMenu,
-    /// Boot `boot-events-test.efi` from USB Mass Storage through `ExitBootServices`
-    /// and verify `check_all_quiesced()` + post-handoff DMA trap on port `0xf4` exit.
+    /// Wait for the boot menu (after idle NAK polling), inject live keystrokes
+    /// (Caps Lock + `'s'`), and assert guest-visible Secure Boot menu transition
+    /// plus LED `SET_REPORT` feedback.
+    InputInteraction,
+    /// Boot `image-exit-test.efi` from USB Mass Storage through `ExitBootServices`
+    /// and verify `check_all_quiesced()` + post-handoff DMA trap.
     ExitBootServices,
+}
+
+struct InputCheck {
+    bus: SharedBus,
+    kbd_path: PortPath,
+    expect_led: bool,
+    led_reports: Rc<Cell<u64>>,
+    last_led_mask: Rc<Cell<u8>>,
 }
 
 struct BuiltProfile {
     chipset: UsbTestChipset,
     msc_reads: Option<Rc<Cell<u64>>>,
     kbd_delivered: Option<Rc<Cell<u64>>>,
+    input_check: Option<InputCheck>,
 }
 
 struct Profile {
@@ -120,6 +134,7 @@ fn build_ehci_intel_rmh(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: Some(kbd_delivered),
+        input_check: None,
     }
 }
 
@@ -152,6 +167,7 @@ fn build_xhci_intel_pch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: Some(kbd_delivered),
+        input_check: None,
     }
 }
 
@@ -179,6 +195,7 @@ fn build_xhci_amd_fch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: Some(kbd_delivered),
+        input_check: None,
     }
 }
 
@@ -202,6 +219,7 @@ fn build_xhci_pcie_external(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: Some(kbd_delivered),
+        input_check: None,
     }
 }
 
@@ -238,6 +256,7 @@ fn build_xhci_asmedia_via_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: Some(kbd_delivered),
+        input_check: None,
     }
 }
 
@@ -270,6 +289,7 @@ fn build_amd_ehci_ohci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: Some(kbd_delivered),
+        input_check: None,
     }
 }
 
@@ -302,6 +322,7 @@ fn build_ich9_ehci_uhci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfil
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: Some(kbd_delivered),
+        input_check: None,
     }
 }
 
@@ -343,6 +364,7 @@ fn build_xhci_active_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: Some(kbd_delivered),
+        input_check: None,
     }
 }
 
@@ -368,6 +390,7 @@ fn build_xhci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: None,
+        input_check: None,
     }
 }
 
@@ -393,6 +416,7 @@ fn build_ehci_rmh_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: None,
+        input_check: None,
     }
 }
 
@@ -423,6 +447,7 @@ fn build_amd_ehci_ohci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltPr
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: None,
+        input_check: None,
     }
 }
 
@@ -442,10 +467,10 @@ fn build_xhci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
 
     let mut kbd = HidKeyboard::new(KeyboardProfile {
         speed: UsbSpeed::Full,
-        failing_extra_interface: false,
         stall_boot_protocol: true,
         stall_set_idle: true,
         ep0_mps_override: Some(8),
+        ..KeyboardProfile::default()
     });
     kbd.push_key(0, 0x0b);
     let kbd_delivered = kbd.delivered_counter();
@@ -489,6 +514,7 @@ fn build_xhci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: Some(kbd_delivered),
+        input_check: None,
     }
 }
 
@@ -501,10 +527,9 @@ fn build_ehci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
 
     let mut kbd = HidKeyboard::new(KeyboardProfile {
         speed: UsbSpeed::Full,
-        failing_extra_interface: false,
-        stall_boot_protocol: false,
         stall_set_idle: true,
         ep0_mps_override: Some(8),
+        ..KeyboardProfile::default()
     });
     kbd.push_key(0, 0x0b);
     let kbd_delivered = kbd.delivered_counter();
@@ -529,6 +554,167 @@ fn build_ehci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         chipset,
         msc_reads: Some(msc_reads),
         kbd_delivered: Some(kbd_delivered),
+        input_check: None,
+    }
+}
+
+/// Rigorous xHCI HID input profile:
+/// - Report-ID keyboard (non-zero interface 1 / EP 0x83, Boot STALL, interrupt-IN STALL,
+///   Phantom State rollover report, late Caps Lock + `'s'` injected after idle NAKs, LED SET_REPORT)
+/// - Report-ID wheel mouse (non-zero interface 1 / EP 0x82, SET_IDLE STALL)
+/// - Absolute pointer tablet (16-bit X/Y)
+fn build_xhci_hid_report_id_mouse(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
+    let mut chipset = UsbTestChipset::new(RAM_BYTES);
+    let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
+    let bus = xhci.bus.clone();
+
+    let mut kbd = HidKeyboard::new(KeyboardProfile {
+        speed: UsbSpeed::Full,
+        stall_boot_protocol: true,
+        stall_set_idle: true,
+        report_mode: KeyboardReportMode::ReportId { id: 1 },
+        non_zero_interface: true,
+        stall_interrupt_in_count: 1,
+        ..KeyboardProfile::default()
+    });
+    // Queue a Phantom State rollover report before any real key so we prove it is ignored.
+    kbd.push_rollover();
+    let kbd_delivered = kbd.delivered_counter();
+    let led_reports = kbd.led_reports_counter();
+    let last_led_mask = kbd.last_led_mask();
+
+    let mut wheel_mouse = HidMouse::new(MouseProfile {
+        speed: UsbSpeed::Full,
+        report_mode: MouseReportMode::ReportIdWheel { id: 2 },
+        stall_set_idle: true,
+        non_zero_interface: true,
+        ..MouseProfile::default()
+    });
+    wheel_mouse.push_move(1, 10, -5, 1);
+
+    let mut abs_mouse = HidMouse::new(MouseProfile {
+        speed: UsbSpeed::Full,
+        report_mode: MouseReportMode::Absolute { id: 3 },
+        ..MouseProfile::default()
+    });
+    abs_mouse.push_move(0, 16_384, 16_384, 0);
+
+    {
+        let mut b = bus.borrow_mut();
+        b.attach(&PortPath::root(1), Box::new(kbd)).unwrap();
+        b.attach(&PortPath::root(2), Box::new(wheel_mouse)).unwrap();
+        b.attach(&PortPath::root(3), Box::new(abs_mouse)).unwrap();
+    }
+    chipset.add_usb_host(Bdf::new(0, 0x10, 0), Box::new(xhci));
+    BuiltProfile {
+        chipset,
+        msc_reads: None,
+        kbd_delivered: Some(kbd_delivered),
+        input_check: Some(InputCheck {
+            bus,
+            kbd_path: PortPath::root(1),
+            expect_led: true,
+            led_reports,
+            last_led_mask,
+        }),
+    }
+}
+
+/// Rigorous xHCI NKRO bitmap keyboard (QMK/gaming style) + Boot mouse + hot-unplug during polling.
+fn build_xhci_hid_nkro_hotplug(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
+    let mut chipset = UsbTestChipset::new(RAM_BYTES);
+    let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
+    let bus = xhci.bus.clone();
+
+    let nkro = HidKeyboard::new(KeyboardProfile {
+        speed: UsbSpeed::Full,
+        stall_boot_protocol: true,
+        report_mode: KeyboardReportMode::NkroBitmap { id: 1 },
+        ..KeyboardProfile::default()
+    });
+    let kbd_delivered = nkro.delivered_counter();
+    let led_reports = nkro.led_reports_counter();
+    let last_led_mask = nkro.last_led_mask();
+
+    let extra_kbd = HidKeyboard::new(KeyboardProfile::default());
+    let mut boot_mouse = HidMouse::new(MouseProfile::default());
+    boot_mouse.push_move(1, 4, 4, 0);
+
+    {
+        let mut b = bus.borrow_mut();
+        b.attach(&PortPath::root(1), Box::new(nkro)).unwrap();
+        b.attach(&PortPath::root(2), Box::new(extra_kbd)).unwrap();
+        b.attach(&PortPath::root(3), Box::new(boot_mouse)).unwrap();
+        // Hot-unplug the secondary keyboard mid-boot and re-attach it later.
+        b.script_mut().schedule(
+            250_000_000,
+            FaultEvent::Detach {
+                path: PortPath::root(2),
+            },
+        );
+        b.script_mut().schedule(
+            350_000_000,
+            FaultEvent::Attach {
+                path: PortPath::root(2),
+                device: Box::new(HidKeyboard::new(KeyboardProfile::default())),
+            },
+        );
+    }
+    chipset.add_usb_host(Bdf::new(0, 0x10, 0), Box::new(xhci));
+    BuiltProfile {
+        chipset,
+        msc_reads: None,
+        kbd_delivered: Some(kbd_delivered),
+        input_check: Some(InputCheck {
+            bus,
+            kbd_path: PortPath::root(1),
+            expect_led: false,
+            led_reports,
+            last_led_mask,
+        }),
+    }
+}
+
+/// Rigorous EHCI + HS Multi-TT RMH hub HID input profile:
+/// Report-ID keyboard (Boot STALL + interrupt-IN STALL + Caps Lock LED + `'s'` menu transition)
+/// + Boot mouse behind an RMH hub.
+fn build_ehci_hid_rmh_input(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
+    let mut chipset = UsbTestChipset::new(RAM_BYTES);
+    let ehci = EhciController::new(EhciConfig::intel_pch(4), clock);
+    let bus = ehci.bus.clone();
+    let mut rmh = Hub::new(HubKind::HighSpeedMultiTt, 4);
+
+    let kbd = HidKeyboard::new(KeyboardProfile {
+        speed: UsbSpeed::Full,
+        stall_boot_protocol: true,
+        report_mode: KeyboardReportMode::ReportId { id: 1 },
+        stall_interrupt_in_count: 1,
+        ..KeyboardProfile::default()
+    });
+    let kbd_delivered = kbd.delivered_counter();
+    let led_reports = kbd.led_reports_counter();
+    let last_led_mask = kbd.last_led_mask();
+
+    let mut mouse = HidMouse::new(MouseProfile::default());
+    mouse.push_move(1, 5, 5, 0);
+
+    rmh.port_mut(1).unwrap().attach(Box::new(kbd));
+    rmh.port_mut(2).unwrap().attach(Box::new(mouse));
+    bus.borrow_mut()
+        .attach(&PortPath::root(1), Box::new(rmh))
+        .unwrap();
+    chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
+    BuiltProfile {
+        chipset,
+        msc_reads: None,
+        kbd_delivered: Some(kbd_delivered),
+        input_check: Some(InputCheck {
+            bus,
+            kbd_path: PortPath::from_slice(&[1, 1]),
+            expect_led: true,
+            led_reports,
+            last_led_mask,
+        }),
     }
 }
 
@@ -602,6 +788,36 @@ const PROFILES: &[Profile] = &[
         required_markers: &["USB hub", "USB: attached keyboard", "USB: attached storage"],
     },
     Profile {
+        name: "xhci-hid-report-id-mouse",
+        stop_mode: StopMode::InputInteraction,
+        build: build_xhci_hid_report_id_mouse,
+        required_markers: &[
+            "USB: attached keyboard",
+            "Found USB HID Mouse interface 1",
+            "Esc/Q: Back",
+        ],
+    },
+    Profile {
+        name: "xhci-hid-nkro-hotplug",
+        stop_mode: StopMode::InputInteraction,
+        build: build_xhci_hid_nkro_hotplug,
+        required_markers: &[
+            "USB: attached keyboard",
+            "Found USB HID Mouse interface 0",
+            "Esc/Q: Back",
+        ],
+    },
+    Profile {
+        name: "ehci-hid-rmh-input",
+        stop_mode: StopMode::InputInteraction,
+        build: build_ehci_hid_rmh_input,
+        required_markers: &[
+            "USB hub",
+            "USB: attached keyboard",
+            "Esc/Q: Back",
+        ],
+    },
+    Profile {
         name: "xhci-handoff-quiesce",
         stop_mode: StopMode::ExitBootServices,
         build: build_xhci_handoff_quiesce,
@@ -645,6 +861,8 @@ fn run_profile(
 
     let mut stop_reason = None;
     let mut reached_milestone = false;
+    let mut input_phase: u8 = 0; // 0=waiting for menu, 1=caps lock injected, 2='s' injected
+    let mut input_phase_insns: u64 = 0;
     while machine.system.instructions < MAX_INSTRUCTIONS {
         if let Err(stop) = machine.step() {
             stop_reason = Some(stop);
@@ -666,6 +884,54 @@ fn run_profile(
                         }
                         reached_milestone = true;
                         break;
+                    }
+                }
+            }
+            StopMode::InputInteraction => {
+                if machine.system.instructions.is_multiple_of(4096) {
+                    let text = serial.text();
+                    match input_phase {
+                        0 if text.contains("No bootable") || text.contains("Enter: Boot") => {
+                            // Let CrabEFI poll & NAK a few times first, then inject Caps Lock or 's'.
+                            if input_phase_insns == 0 {
+                                input_phase_insns = machine.system.instructions;
+                            } else if machine.system.instructions - input_phase_insns >= 150_000
+                                && let Some(ic) = built.input_check.as_ref()
+                            {
+                                if ic.expect_led {
+                                    ic.bus.borrow_mut().inject_key(&ic.kbd_path, 0, 0x39); // Caps Lock
+                                    input_phase = 1;
+                                    input_phase_insns = machine.system.instructions;
+                                } else {
+                                    ic.bus.borrow_mut().inject_key(&ic.kbd_path, 0, 0x16); // 's'
+                                    input_phase = 2;
+                                    input_phase_insns = machine.system.instructions;
+                                }
+                            }
+                        }
+                        1 => {
+                            let led_seen = built
+                                .input_check
+                                .as_ref()
+                                .is_some_and(|ic| ic.led_reports.get() > 0);
+                            if led_seen || machine.system.instructions - input_phase_insns >= 600_000 {
+                                if let Some(ic) = built.input_check.as_ref() {
+                                    ic.bus.borrow_mut().inject_key(&ic.kbd_path, 0, 0x16); // 's'
+                                }
+                                input_phase = 2;
+                                input_phase_insns = machine.system.instructions;
+                            }
+                        }
+                        2 => {
+                            if text.contains("Esc/Q: Back") {
+                                reached_milestone = true;
+                                break;
+                            }
+                            if machine.system.instructions - input_phase_insns >= 4_000_000 {
+                                break;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -709,6 +975,14 @@ fn run_profile(
     let msc_ok = built.msc_reads.is_none() || reads > 0;
     let kbd_reports = built.kbd_delivered.as_ref().map_or(0, |c| c.get());
     let kbd_ok = built.kbd_delivered.is_none() || kbd_reports > 0;
+    let (led_reports, led_mask, led_ok) = match built.input_check.as_ref() {
+        Some(ic) if ic.expect_led => {
+            let count = ic.led_reports.get();
+            let mask = ic.last_led_mask.get();
+            (count, mask, count > 0 && (mask & 0x02) != 0)
+        }
+        _ => (0, 0, true),
+    };
 
     let wall_ms = started.elapsed().as_millis();
     let virt_ms = clock.now() / 1_000_000;
@@ -720,6 +994,7 @@ fn run_profile(
         && missing.is_empty()
         && msc_ok
         && kbd_ok
+        && led_ok
         && stop_reason.is_none()
     {
         println!(
@@ -746,6 +1021,11 @@ fn run_profile(
         }
         if !kbd_ok {
             eprintln!("  HID KEYBOARD: expected kbd > 0, got 0");
+        }
+        if !led_ok {
+            eprintln!(
+                "  HID LED SET_REPORT: expected Caps Lock LED (bit 1), got reports={led_reports} mask={led_mask:#x}"
+            );
         }
         eprintln!("--- serial tail ---");
         for line in text
