@@ -55,6 +55,17 @@ pub enum SdhciMedia {
     Emmc,
 }
 
+/// Handoff quiesce state of an SDHCI controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownState {
+    /// Controller is active and has not been quiesced for OS handoff.
+    Active,
+    /// Interrupts, clock, and bus power were disabled and `RESET_ALL` completed.
+    Quiesced,
+    /// Interrupts, clock, bus power, and DMA enable were disabled, but `RESET_ALL` timed out.
+    ResetFailed,
+}
+
 /// SDHCI error type
 #[derive(Debug, Clone, Copy)]
 pub enum SdhciError {
@@ -122,6 +133,8 @@ pub struct SdhciController {
     card_present: bool,
     /// Card is initialized
     card_initialized: bool,
+    /// Handoff quiesce state
+    shutdown_state: ShutdownState,
     /// Relative Card Address (after initialization)
     rca: u16,
     /// Card is high capacity (SDHC/SDXC)
@@ -197,6 +210,7 @@ impl SdhciController {
             ocr_voltage: 0,
             card_present: false,
             card_initialized: false,
+            shutdown_state: ShutdownState::Active,
             rca: 0,
             high_capacity: false,
             num_blocks: 0,
@@ -209,7 +223,7 @@ impl SdhciController {
     }
 
     fn discard_unregistered(mut self) {
-        if let Err(error) = self.reset_all() {
+        if let Err(error) = self.shutdown() {
             log::error!("SDHCI: reset failed; retaining DMA buffer: {:?}", error);
             core::mem::forget(self);
         }
@@ -224,7 +238,16 @@ impl SdhciController {
             let vendor_version = regs.host_version.read(HOST_VERSION::VENDOR_VERSION);
             let capabilities = regs.capabilities.get();
             let capabilities_1 = regs.capabilities_1.get();
-            let base_clk = regs.capabilities.read(CAPABILITIES::BASE_CLK_FREQ);
+            let base_clk = {
+                let raw = regs.capabilities.read(CAPABILITIES::BASE_CLK_FREQ);
+                if version >= SDHCI_SPEC_300 {
+                    raw
+                } else {
+                    // SDHCI v1.0/v2.0 §2.2.24: base clock frequency is 6 bits
+                    // (bits [13:8]); bits [15:14] are reserved.
+                    raw & 0x3F
+                }
+            };
             (
                 version,
                 vendor_version,
@@ -270,6 +293,10 @@ impl SdhciController {
 
         // Reset the controller
         self.reset_all()?;
+
+        // Configure maximum data timeout counter (2^27 TMCLK cycles) so slower
+        // cards do not trigger spurious data timeouts.
+        self.regs().timeout_control.set(0x0E);
 
         // Select a bus voltage supported by the controller.
         self.set_power().await?;
@@ -396,51 +423,30 @@ impl SdhciController {
             return Ok(());
         }
 
-        // Calculate divider
-        let divider = if self.version >= SDHCI_SPEC_300 {
-            // Version 3.0+: 10-bit divider
-            let mut div = 0u16;
-            if clock < self.max_clock {
-                for d in (2..=SDHCI_MAX_DIV_SPEC_300 as u16).step_by(2) {
-                    if self.max_clock / d as u32 <= clock {
-                        div = d;
-                        break;
-                    }
-                }
-            }
-            div
-        } else {
-            // Version 2.0: 8-bit divider, powers of 2
-            let mut div = 1u16;
-            while div < SDHCI_MAX_DIV_SPEC_200 as u16 {
-                if self.max_clock / div as u32 <= clock {
-                    break;
-                }
-                div *= 2;
-            }
-            div / 2 // SDHCI 2.0 stores div/2
-        };
-
-        let actual_clock = if divider == 0 {
-            self.max_clock
-        } else {
-            self.max_clock / divider as u32
+        // Calculate and encode divider for SDHCI 2.0 or 3.0+
+        let Some((div_lo, div_hi, actual_clock)) =
+            logic::clock_divider_fields(self.version, self.max_clock, clock)
+        else {
+            log::error!(
+                "SDHCI: cannot derive {} Hz from {} Hz base clock (spec {}.0)",
+                clock,
+                self.max_clock,
+                self.version + 1
+            );
+            return Err(SdhciError::ClockFailed);
         };
 
         log::debug!(
-            "SDHCI: Setting clock to {} Hz (divider={}, actual={})",
+            "SDHCI: Setting clock to {} Hz (div_hi={}, div_lo={}, actual={})",
             clock,
-            divider,
+            div_hi,
+            div_lo,
             actual_clock
         );
 
-        // Encode divider into clock control register
-        let div_lo = (divider & 0xFF) >> 1;
-        let div_hi = ((divider >> 8) & 0x03) as u8;
-
         regs.clock_control.write(
             CLOCK_CONTROL::FREQ_SELECT.val(div_lo)
-                + CLOCK_CONTROL::FREQ_SELECT_HI.val(div_hi as u16)
+                + CLOCK_CONTROL::FREQ_SELECT_HI.val(div_hi)
                 + CLOCK_CONTROL::INTERNAL_CLK_EN::SET,
         );
 
@@ -1099,7 +1105,7 @@ impl SdhciController {
         count: u32,
         buffer: &mut [u8],
     ) -> Result<(), SdhciError> {
-        if !self.card_initialized {
+        if self.shutdown_state != ShutdownState::Active || !self.card_initialized {
             return Err(SdhciError::NotInitialized);
         }
 
@@ -1287,15 +1293,20 @@ impl SdhciController {
                         is_end_bit: status & INT_STATUS::DATA_END_BIT::SET.value != 0,
                         is_adma: status & INT_STATUS::ADMA::SET.value != 0,
                     }
-                } else if regs.int_status.is_set(INT_STATUS::DMA_INT) {
-                    // For SDMA, handle DMA interrupts if transfer crosses boundary
+                } else if status & INT_STATUS::TRANSFER_COMPLETE::SET.value != 0 {
+                    // Per SDHCI v2.0/v3.0 §3.7.2.2 steps 10-14, Transfer Complete
+                    // takes precedence over DMA Interrupt when both are set:
+                    // clear both bits and finish without restarting SDMA.
+                    regs.int_status
+                        .write(INT_STATUS::TRANSFER_COMPLETE::SET + INT_STATUS::DMA_INT::SET);
+                    DataResult::Complete
+                } else if status & INT_STATUS::DMA_INT::SET.value != 0 {
+                    // For SDMA, clear DMA_INT before rewriting SDMA_ADDR to resume
+                    // at the next buffer boundary without racing a subsequent IRQ.
+                    regs.int_status.write(INT_STATUS::DMA_INT::SET);
                     let current_addr = regs.sdma_addr.get();
                     regs.sdma_addr.set(current_addr);
-                    regs.int_status.write(INT_STATUS::DMA_INT::SET);
                     DataResult::Continue
-                } else if regs.int_status.is_set(INT_STATUS::TRANSFER_COMPLETE) {
-                    regs.int_status.write(INT_STATUS::TRANSFER_COMPLETE::SET);
-                    DataResult::Complete
                 } else if timeout.is_expired() {
                     DataResult::Timeout
                 } else {
@@ -1366,7 +1377,7 @@ impl SdhciController {
 
     /// Check if card is present and initialized
     pub fn is_ready(&self) -> bool {
-        self.card_present && self.card_initialized
+        self.shutdown_state == ShutdownState::Active && self.card_present && self.card_initialized
     }
 
     /// Get the PCI address of this controller, if it has one.
@@ -1385,6 +1396,62 @@ impl SdhciController {
     /// Return whether this controller's media is removable.
     pub fn removable(&self) -> bool {
         self.removable
+    }
+
+    /// Explicitly disable controller interrupts, DMA enable bits, clocks, and bus power.
+    fn disable_controller_io(&self) {
+        let regs = self.regs();
+        regs.signal_enable.set(0);
+        regs.int_enable.set(0);
+        regs.int_status.set(0xFFFF_FFFF);
+        regs.transfer_mode.modify(TRANSFER_MODE::DMA_ENABLE::CLEAR);
+        regs.host_control.modify(HOST_CONTROL::DMA_SELECT::SDMA);
+        regs.clock_control.set(0);
+        regs.power_control.set(0);
+    }
+
+    /// Quiesce the controller for OS handoff (idempotent).
+    ///
+    /// Disables interrupt signals and status enables, clears host DMA enable
+    /// bits, stops the SD/internal clocks and bus power, and resets the
+    /// controller so no command or DMA can remain active after
+    /// `ExitBootServices`. If `RESET_ALL` times out, the containment writes
+    /// are re-applied and `ShutdownState::ResetFailed` is recorded so no
+    /// further I/O is attempted and callers can report incomplete quiesce.
+    fn shutdown(&mut self) -> Result<(), SdhciError> {
+        match self.shutdown_state {
+            ShutdownState::Quiesced => return Ok(()),
+            ShutdownState::ResetFailed => return Err(SdhciError::ResetFailed),
+            ShutdownState::Active => {}
+        }
+
+        self.disable_controller_io();
+
+        self.card_initialized = false;
+        match self.reset_all() {
+            Ok(()) => {
+                self.shutdown_state = ShutdownState::Quiesced;
+                Ok(())
+            }
+            Err(error) => {
+                // Re-apply explicit containment writes after a failed reset so
+                // interrupts, clocks, bus power, and DMA enable remain disabled.
+                self.disable_controller_io();
+                self.shutdown_state = ShutdownState::ResetFailed;
+                let regs = self.regs();
+                log::error!(
+                    "SDHCI {:?}: handoff quiesce failed during RESET_ALL ({:?}; interrupts/clocks/power/DMA disabled; SW_RST={:#x} PRESENT={:#x} XFER={:#x} CLK={:#x} PWR={:#x})",
+                    self.identity,
+                    error,
+                    regs.software_reset.get(),
+                    regs.present_state.get(),
+                    regs.transfer_mode.get(),
+                    regs.clock_control.get(),
+                    regs.power_control.get(),
+                );
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1473,12 +1540,60 @@ pub fn bind_emmc(device: crate::platform::MmioPeripheral) {
     }
 }
 
-/// Shutdown all SDHCI controllers
+/// Quiesce SDHCI controllers matching `predicate` for OS handoff.
+fn shutdown_matching(
+    mut predicate: impl FnMut(&SdhciController) -> bool,
+) -> Result<(), SdhciError> {
+    let mut total = 0usize;
+    let mut quiesced = 0usize;
+    let mut first_error = None;
+
+    SDHCI_CONTROLLERS.for_each_mut(|controller| {
+        if !predicate(controller) {
+            return;
+        }
+        total += 1;
+        match controller.shutdown() {
+            Ok(()) => quiesced += 1,
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    });
+
+    if let Some(error) = first_error {
+        log::error!(
+            "SDHCI: {}/{} controllers quiesced for OS handoff ({} failed)",
+            quiesced,
+            total,
+            total - quiesced,
+        );
+        return Err(error);
+    }
+
+    if total > 0 {
+        log::info!("SDHCI: {} controllers quiesced for OS handoff", quiesced);
+    }
+
+    Ok(())
+}
+
+/// Quiesce PCI-bound SDHCI controllers for OS handoff.
+pub(crate) fn shutdown_pci() -> Result<(), SdhciError> {
+    shutdown_matching(|c| matches!(c.identity, SdhciIdentity::Pci(_)))
+}
+
+/// Quiesce platform MMIO-bound SDHCI/eMMC controllers for OS handoff.
+pub(crate) fn shutdown_mmio() -> Result<(), SdhciError> {
+    shutdown_matching(|c| matches!(c.identity, SdhciIdentity::Mmio { .. }))
+}
+
+/// Shutdown all SDHCI controllers.
 ///
-/// Called during ExitBootServices to prepare for OS handoff.
-/// Currently a placeholder — the OS will reset controllers during its own init.
+/// Called during ExitBootServices to quiesce clocks, bus power, interrupts,
+/// and DMA before OS handoff.
 pub fn shutdown() {
-    SDHCI_CONTROLLERS.shutdown_log();
+    let _ = shutdown_matching(|_| true);
 }
 
 /// Initialize SDHCI controllers (legacy entry point)
