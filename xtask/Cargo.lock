@@ -227,9 +227,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be"
 
 [[package]]
+name = "femu-ahci"
+version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=d4fd8a9c7892217ff20426e47572e94dd2e0d72b#d4fd8a9c7892217ff20426e47572e94dd2e0d72b"
+dependencies = [
+ "femu-bus",
+ "femu-pci",
+]
+
+[[package]]
 name = "femu-bus"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=49eb4c52befb6e88999300ebb386198b76847c62#49eb4c52befb6e88999300ebb386198b76847c62"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=d4fd8a9c7892217ff20426e47572e94dd2e0d72b#d4fd8a9c7892217ff20426e47572e94dd2e0d72b"
 dependencies = [
  "femu-derive",
  "tock-registers",
@@ -238,7 +247,7 @@ dependencies = [
 [[package]]
 name = "femu-derive"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=49eb4c52befb6e88999300ebb386198b76847c62#49eb4c52befb6e88999300ebb386198b76847c62"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=d4fd8a9c7892217ff20426e47572e94dd2e0d72b#d4fd8a9c7892217ff20426e47572e94dd2e0d72b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -248,7 +257,7 @@ dependencies = [
 [[package]]
 name = "femu-pc"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=49eb4c52befb6e88999300ebb386198b76847c62#49eb4c52befb6e88999300ebb386198b76847c62"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=d4fd8a9c7892217ff20426e47572e94dd2e0d72b#d4fd8a9c7892217ff20426e47572e94dd2e0d72b"
 dependencies = [
  "femu-bus",
  "femu-pci",
@@ -259,7 +268,7 @@ dependencies = [
 [[package]]
 name = "femu-pci"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=49eb4c52befb6e88999300ebb386198b76847c62#49eb4c52befb6e88999300ebb386198b76847c62"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=d4fd8a9c7892217ff20426e47572e94dd2e0d72b#d4fd8a9c7892217ff20426e47572e94dd2e0d72b"
 dependencies = [
  "femu-bus",
 ]
@@ -267,7 +276,7 @@ dependencies = [
 [[package]]
 name = "femu-usb"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=49eb4c52befb6e88999300ebb386198b76847c62#49eb4c52befb6e88999300ebb386198b76847c62"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=d4fd8a9c7892217ff20426e47572e94dd2e0d72b#d4fd8a9c7892217ff20426e47572e94dd2e0d72b"
 dependencies = [
  "femu-bus",
  "femu-pc",
@@ -278,7 +287,7 @@ dependencies = [
 [[package]]
 name = "femu-x86"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=49eb4c52befb6e88999300ebb386198b76847c62#49eb4c52befb6e88999300ebb386198b76847c62"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=d4fd8a9c7892217ff20426e47572e94dd2e0d72b#d4fd8a9c7892217ff20426e47572e94dd2e0d72b"
 dependencies = [
  "femu-bus",
  "iced-x86",
@@ -655,6 +664,7 @@ dependencies = [
  "capstone",
  "clap",
  "crabefi-runtime-abi",
+ "femu-ahci",
  "femu-bus",
  "femu-pc",
  "femu-pci",

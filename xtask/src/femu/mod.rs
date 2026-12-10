@@ -153,6 +153,7 @@ pub(crate) struct BuiltProfile {
     pub(crate) step_hook: Option<StepHook>,
     pub(crate) milestone_settle: Option<MilestoneSettle>,
     pub(crate) check: Option<ProfileCheck>,
+    pub(crate) init_error: Option<String>,
 }
 
 impl BuiltProfile {
@@ -164,6 +165,14 @@ impl BuiltProfile {
             step_hook: None,
             milestone_settle: None,
             check: None,
+            init_error: None,
+        }
+    }
+
+    pub(crate) fn error(clock: Clock, msg: String) -> Self {
+        Self {
+            init_error: Some(msg),
+            ..Self::new(TestBoard::new(4096, clock))
         }
     }
 }
@@ -254,6 +263,7 @@ pub(crate) const SUITES: &[Suite] = &[
     suites::serial::SUITE,
     suites::i8042::SUITE,
     suites::pci::SUITE,
+    suites::ahci::SUITE,
 ];
 
 /// Entry point for `./crabefi verify femu`.

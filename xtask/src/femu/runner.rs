@@ -228,6 +228,9 @@ fn run_profile(
     let started = Instant::now();
     let clock = Clock::new();
     let mut built = (profile.build)(clock.clone(), esp_disk);
+    if let Some(err) = built.init_error {
+        bail!("{}/{}: {err}", item.suite, profile.name);
+    }
     let serial = SerialWatcher::attach(&mut built.board, built.use_board_serial);
     let mut machine = match built.coreboot {
         Some(config) => build_coreboot_machine_with_config(

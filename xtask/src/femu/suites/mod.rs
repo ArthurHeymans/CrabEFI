@@ -1,5 +1,6 @@
 //! Registered `femu` validation suites.
 
+pub(crate) mod ahci;
 pub(crate) mod i8042;
 pub(crate) mod pci;
 pub(crate) mod serial;
