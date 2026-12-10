@@ -83,12 +83,16 @@ mod cmd {
     pub const WRITE_CONFIG: u8 = 0x60;
     /// Disable auxiliary (mouse) port
     pub const DISABLE_AUX: u8 = 0xA7;
+    /// Enable auxiliary (mouse) port
+    pub const ENABLE_AUX: u8 = 0xA8;
     /// Controller self-test
     pub const SELF_TEST: u8 = 0xAA;
     /// Test keyboard port
     pub const TEST_KB: u8 = 0xAB;
     /// Disable keyboard port
     pub const DISABLE_KB: u8 = 0xAD;
+    /// Enable keyboard port
+    pub const ENABLE_KB: u8 = 0xAE;
 }
 
 /// Keyboard commands (written to port 0x60)
@@ -226,6 +230,8 @@ struct KeyboardState {
     modifiers: Modifiers,
     /// Whether we're in an extended scancode sequence (0xE0 prefix)
     extended: bool,
+    /// Remaining payload bytes to skip for an 0xE1 (Pause/Break) sequence
+    pause_skip: u8,
     /// PS/2 port registers
     ports: PS2Ports,
 }
@@ -241,6 +247,7 @@ impl KeyboardState {
                 caps_lock: false,
             },
             extended: false,
+            pause_skip: 0,
             ports: PS2Ports::new(),
         }
     }
@@ -561,6 +568,13 @@ fn configure_keyboard(mut send: impl FnMut(u8) -> bool) -> bool {
 /// initialize the i8042 driver. Without this, the keyboard may not
 /// work after booting Linux.
 pub fn cleanup() {
+    // Capture whether AUX is enabled before taking KEYBOARD.lock() (preserving
+    // the MOUSE -> KEYBOARD lock order) and before inhibiting AUX with 0xA7.
+    #[cfg(feature = "ui")]
+    let restore_aux = super::mouse::is_available();
+    #[cfg(not(feature = "ui"))]
+    let restore_aux = false;
+
     let mut kb = KEYBOARD.lock();
 
     // Drive the BAT state machine one last time before handoff.
@@ -576,35 +590,87 @@ pub fn cleanup() {
 
     log::debug!("Cleaning up PS/2 keyboard controller for OS handoff");
 
-    // Read current controller configuration
-    if !kb.send_controller_cmd(cmd::READ_CONFIG) {
-        log::warn!("Failed to read PS/2 controller config during cleanup");
-        return;
+    if cleanup_controller(&kb.ports, restore_aux) {
+        log::debug!("PS/2 keyboard controller ready for OS (IRQ1 enabled)");
+    }
+}
+
+/// Inhibit both PS/2 ports and drain stale bytes before reading and updating
+/// the untagged controller configuration byte, always restoring the keyboard
+/// clock and the prior AUX clock state on every exit path.
+fn cleanup_controller(io: &impl Controller, restore_aux: bool) -> bool {
+    let mut kb_inhibited = false;
+    let mut aux_inhibited = false;
+
+    let updated = (|| {
+        // Even a timeout after writing DISABLE_KB/DISABLE_AUX can leave that
+        // interface inhibited, so mark each port before issuing its command.
+        kb_inhibited = true;
+        if !io.send_controller_cmd(cmd::DISABLE_KB) {
+            log::warn!("Failed to inhibit PS/2 keyboard during cleanup");
+            return false;
+        }
+        aux_inhibited = true;
+        if !io.send_controller_cmd(cmd::DISABLE_AUX) {
+            log::warn!("Failed to inhibit PS/2 AUX during cleanup");
+            return false;
+        }
+        if !io.flush_output() {
+            log::warn!("Failed to flush PS/2 output buffer during cleanup");
+            return false;
+        }
+
+        // Read current controller configuration
+        if !io.send_controller_cmd(cmd::READ_CONFIG) {
+            log::warn!("Failed to read PS/2 controller config during cleanup");
+            return false;
+        }
+
+        if !io.wait_output_ready() {
+            log::warn!("PS/2 controller config read timeout during cleanup");
+            return false;
+        }
+
+        let mut config_byte = io.read_data();
+
+        // Re-enable keyboard interrupt (IRQ1) and keyboard clock for the OS,
+        // and restore the prior AUX clock state rather than leaving AUX
+        // inhibited by our temporary DISABLE_AUX above.
+        // Keep translation enabled as most OSes expect scancode set 1.
+        config_byte = (config_byte | masks::KB_INT) & !masks::KB_DISABLE;
+        if restore_aux {
+            config_byte &= !masks::AUX_DISABLE;
+        } else {
+            config_byte |= masks::AUX_DISABLE;
+        }
+
+        if !io.send_controller_cmd(cmd::WRITE_CONFIG) {
+            log::warn!("Failed to write PS/2 controller config during cleanup");
+            return false;
+        }
+
+        if !io.wait_input_ready() {
+            return false;
+        }
+
+        io.write_data(config_byte);
+        if !io.wait_input_ready() {
+            return false;
+        }
+
+        kb_inhibited = false;
+        aux_inhibited = false;
+        true
+    })();
+
+    if kb_inhibited {
+        let _ = io.send_controller_cmd(cmd::ENABLE_KB);
+    }
+    if aux_inhibited && restore_aux {
+        let _ = io.send_controller_cmd(cmd::ENABLE_AUX);
     }
 
-    if !kb.wait_output_ready() {
-        log::warn!("PS/2 controller config read timeout during cleanup");
-        return;
-    }
-
-    let mut config_byte = kb.ports.data.get();
-
-    // Re-enable keyboard interrupt (IRQ1) for the OS
-    // Keep translation enabled as most OSes expect scancode set 1
-    config_byte |= masks::KB_INT;
-
-    if !kb.send_controller_cmd(cmd::WRITE_CONFIG) {
-        log::warn!("Failed to write PS/2 controller config during cleanup");
-        return;
-    }
-
-    if !kb.wait_input_ready() {
-        return;
-    }
-
-    kb.ports.data.set(config_byte);
-
-    log::debug!("PS/2 keyboard controller ready for OS (IRQ1 enabled)");
+    updated
 }
 
 /// EFI shift state flags (from UEFI spec Table 107)
@@ -695,6 +761,18 @@ fn try_read_key() -> Option<(u16, u16)> {
 
 /// Process a scancode and return the corresponding EFI key
 fn process_scancode(kb: &mut KeyboardState, scancode: u8) -> Option<(u16, u16)> {
+    // Consume the two payload bytes following an 0xE1 (Pause/Break) prefix
+    // without letting 0x1D/0x9D corrupt the Ctrl modifier state.
+    if kb.pause_skip > 0 {
+        kb.pause_skip -= 1;
+        return None;
+    }
+    if scancode == 0xE1 {
+        kb.pause_skip = 2;
+        kb.extended = false;
+        return None;
+    }
+
     // Extended scancode prefix
     if scancode == 0xE0 {
         kb.extended = true;
@@ -1002,5 +1080,149 @@ mod tests {
         assert!(aux_init_allowed(InitState::Ready));
         // A missing keyboard must not prevent an AUX-only device from probing.
         assert!(aux_init_allowed(InitState::Failed));
+    }
+
+    #[test]
+    fn pause_break_e1_sequence_does_not_corrupt_ctrl_modifier() {
+        let mut kb = KeyboardState::new();
+        // Pause/Break with Ctrl unpressed must not toggle Ctrl on.
+        for b in [0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5] {
+            assert_eq!(process_scancode(&mut kb, b), None);
+            assert!(!kb.modifiers.ctrl);
+        }
+        // Pause/Break while Left Ctrl is held must not release Ctrl.
+        assert_eq!(process_scancode(&mut kb, 0x1D), None);
+        assert!(kb.modifiers.ctrl);
+        for b in [0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5] {
+            assert_eq!(process_scancode(&mut kb, b), None);
+            assert!(kb.modifiers.ctrl);
+        }
+        assert_eq!(process_scancode(&mut kb, 0x9D), None);
+        assert!(!kb.modifiers.ctrl);
+    }
+
+    struct CleanupController {
+        now: core::cell::Cell<u64>,
+        config: core::cell::Cell<u8>,
+        writing_config: core::cell::Cell<bool>,
+        reply_to_config: bool,
+        always_output_full: bool,
+        output: core::cell::RefCell<alloc::collections::VecDeque<u8>>,
+        commands: core::cell::RefCell<alloc::vec::Vec<u8>>,
+    }
+
+    impl CleanupController {
+        fn new(initial_config: u8) -> Self {
+            Self {
+                now: core::cell::Cell::new(0),
+                config: core::cell::Cell::new(initial_config),
+                writing_config: core::cell::Cell::new(false),
+                reply_to_config: true,
+                always_output_full: false,
+                output: core::cell::RefCell::new(alloc::collections::VecDeque::new()),
+                commands: core::cell::RefCell::new(alloc::vec::Vec::new()),
+            }
+        }
+    }
+
+    impl Controller for CleanupController {
+        fn status(&self) -> u8 {
+            if self.always_output_full || !self.output.borrow().is_empty() {
+                masks::OUTPUT_FULL
+            } else {
+                0
+            }
+        }
+
+        fn read_data(&self) -> u8 {
+            self.output.borrow_mut().pop_front().unwrap_or(0xFF)
+        }
+
+        fn write_data(&self, byte: u8) {
+            if self.writing_config.replace(false) {
+                self.config.set(byte);
+            }
+        }
+
+        fn write_command(&self, byte: u8) {
+            self.commands.borrow_mut().push(byte);
+            match byte {
+                cmd::DISABLE_KB => self.config.set(self.config.get() | masks::KB_DISABLE),
+                cmd::ENABLE_KB => self.config.set(self.config.get() & !masks::KB_DISABLE),
+                cmd::DISABLE_AUX => self.config.set(self.config.get() | masks::AUX_DISABLE),
+                cmd::ENABLE_AUX => self.config.set(self.config.get() & !masks::AUX_DISABLE),
+                cmd::READ_CONFIG if self.reply_to_config => {
+                    self.output.borrow_mut().push_back(self.config.get());
+                }
+                cmd::WRITE_CONFIG => self.writing_config.set(true),
+                _ => {}
+            }
+        }
+
+        fn now_us(&self) -> u64 {
+            self.now.get()
+        }
+
+        fn delay(&self) {
+            self.now.set(self.now.get() + 50);
+        }
+    }
+
+    #[test]
+    fn cleanup_restores_kb_and_original_aux_state() {
+        // AUX initially enabled (AUX_DISABLE clear), with a stale scancode queued.
+        let io = CleanupController::new(masks::TRANSLATION | masks::SYSTEM);
+        io.output.borrow_mut().push_back(0x1E);
+        assert!(cleanup_controller(&io, true));
+        assert_eq!(
+            io.config.get(),
+            masks::TRANSLATION | masks::SYSTEM | masks::KB_INT
+        );
+
+        // AUX initially disabled (AUX_DISABLE set) must remain disabled.
+        let io = CleanupController::new(masks::TRANSLATION | masks::SYSTEM | masks::AUX_DISABLE);
+        assert!(cleanup_controller(&io, false));
+        assert_eq!(
+            io.config.get(),
+            masks::TRANSLATION | masks::SYSTEM | masks::AUX_DISABLE | masks::KB_INT
+        );
+    }
+
+    #[test]
+    fn cleanup_restores_ports_on_flush_or_read_config_failure() {
+        // Stuck output buffer causes flush_output() to fail; both KB and AUX must be restored.
+        let mut io = CleanupController::new(masks::TRANSLATION | masks::SYSTEM);
+        io.always_output_full = true;
+        assert!(!cleanup_controller(&io, true));
+        assert_eq!(
+            io.config.get() & (masks::KB_DISABLE | masks::AUX_DISABLE),
+            0
+        );
+        assert_eq!(
+            *io.commands.borrow(),
+            alloc::vec![
+                cmd::DISABLE_KB,
+                cmd::DISABLE_AUX,
+                cmd::ENABLE_KB,
+                cmd::ENABLE_AUX
+            ]
+        );
+
+        // READ_CONFIG timeout with AUX originally disabled restores KB only.
+        let mut io =
+            CleanupController::new(masks::TRANSLATION | masks::SYSTEM | masks::AUX_DISABLE);
+        io.reply_to_config = false;
+        assert!(!cleanup_controller(&io, false));
+        assert_eq!(io.config.get() & masks::KB_DISABLE, 0);
+        assert_ne!(io.config.get() & masks::AUX_DISABLE, 0);
+        assert_eq!(
+            *io.commands.borrow(),
+            alloc::vec![
+                cmd::DISABLE_KB,
+                cmd::DISABLE_AUX,
+                cmd::READ_CONFIG,
+                cmd::ENABLE_KB
+            ]
+        );
     }
 }
