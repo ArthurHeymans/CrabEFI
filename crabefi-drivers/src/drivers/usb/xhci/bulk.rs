@@ -25,6 +25,7 @@ pub(super) struct InterruptPoll {
     offset: usize,
     len: usize,
     completion: Option<super::RawTrb>,
+    quarantined: bool,
 }
 
 impl InterruptPoll {
@@ -92,17 +93,21 @@ impl super::XhciController {
             // is recoverable via Reset Endpoint + Set TR Dequeue + CLEAR_FEATURE.
             let event =
                 event::TransferEvent::try_from(raw).map_err(|_| XhciError::InvalidParameter)?;
+            if poll.quarantined {
+                return Err(XhciError::TransferFailed(event.completion_code()));
+            }
             if event.completion_code() == Ok(event::CompletionCode::StallError) {
                 let mut poll = self.interrupt_polls.swap_remove(index);
                 if self.reset_endpoint(slot_id, in_dci as u8).is_ok() {
                     poll.td = 0;
                     return Err(XhciError::StallError);
                 }
-                // Recovery failed: keep the bounce buffer leaked and the poll
-                // quarantined so a later call cannot re-queue or DMA into freed memory.
+                // Recovery failed: leak the bounce buffer and quarantine the poll
+                // so a later call cannot re-issue Reset Endpoint or DMA into freed memory.
                 if let Some(bounce) = poll.bounce.take() {
                     core::mem::forget(bounce);
                 }
+                poll.quarantined = true;
                 self.interrupt_polls.push(poll);
                 return Err(XhciError::TransferFailed(event.completion_code()));
             }
@@ -148,6 +153,7 @@ impl super::XhciController {
                 offset,
                 len: data.len(),
                 completion: None,
+                quarantined: false,
             }
         };
         let bounce = poll.bounce.as_ref().ok_or(XhciError::NotReady)?;

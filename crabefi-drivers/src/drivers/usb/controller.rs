@@ -1002,29 +1002,6 @@ impl UsbDevice {
         Err(UsbError::InvalidParameter)
     }
 
-    /// Reset one configured bulk endpoint's software toggle to DATA0.
-    pub fn reset_bulk_toggle(&mut self, endpoint: u8, is_in: bool) -> Result<(), UsbError> {
-        let configured = if is_in {
-            self.bulk_in.as_ref()
-        } else {
-            self.bulk_out.as_ref()
-        }
-        .ok_or(UsbError::InvalidParameter)?;
-
-        if configured.number != endpoint
-            || configured.direction != if is_in { Direction::In } else { Direction::Out }
-        {
-            return Err(UsbError::InvalidParameter);
-        }
-
-        if is_in {
-            self.bulk_in_toggle = false;
-        } else {
-            self.bulk_out_toggle = false;
-        }
-        Ok(())
-    }
-
     /// Get DeviceInfo for this device
     pub fn device_info(&self) -> DeviceInfo {
         DeviceInfo {

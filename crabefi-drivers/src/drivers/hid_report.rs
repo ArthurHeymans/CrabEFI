@@ -157,6 +157,10 @@ enum KeyFields {
 /// Boot-keyboard-like or NKRO-bitmap fields of one input report.
 pub struct Keyboard {
     pub report_id: Option<u8>,
+    /// Output report ID for keyboard LEDs, if the descriptor declares an LED output report:
+    /// `Some(None)` = unnumbered output report, `Some(Some(id))` = numbered output report,
+    /// `None` = descriptor declares no LED output report.
+    pub led_output_report_id: Option<Option<u8>>,
     pub size: usize,
     modifiers: Vec<(u8, VariableField)>,
     keys: KeyFields,
@@ -206,8 +210,16 @@ impl Keyboard {
                         .then(|| (1 << (id - 0xe0), field.clone()))
                 })
                 .collect();
+            let led_output_report_id = descriptor.output_reports().iter().find_map(|out| {
+                let has_leds = out.fields().iter().any(|field| match field {
+                    Field::Variable(v) => u16::from(v.usage.usage_page) == 0x08,
+                    _ => false,
+                });
+                has_leds.then(|| (*out.report_id()).map(u8::from))
+            });
             Some(Self {
                 report_id: (*report.report_id()).map(u8::from),
+                led_output_report_id,
                 size: report.size_in_bytes(),
                 modifiers,
                 keys,

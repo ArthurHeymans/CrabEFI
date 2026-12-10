@@ -201,7 +201,13 @@ impl UsbHidKeyboard {
         }
         // Scroll Lock would be bit 2
 
-        let report_id = self.report.as_ref().and_then(|r| r.report_id);
+        let report_id = match &self.report {
+            Some(report) => match report.led_output_report_id {
+                Some(id) => id,
+                None => return Ok(()),
+            },
+            None => None,
+        };
         let mut boot_data = [led_byte];
         let mut id_data = [report_id.unwrap_or(0), led_byte];
         let (w_value, payload): (u16, &mut [u8]) = match report_id {
@@ -752,23 +758,31 @@ impl UsbHidKeyboard {
             .as_ref()
             .and_then(|report| report.report_id)
             .map_or(0, u16::from);
+        let mut used_interrupt = true;
         let result = match controller.interrupt_transfer(
             self.device_address,
             self.endpoint,
             &mut self.report_buffer,
         ) {
-            Err(UsbError::NotSupported) => controller.control_transfer(
-                self.device_address,
-                req_type::DIR_IN | req_type::TYPE_CLASS | req_type::RCPT_INTERFACE,
-                hid_request::GET_REPORT,
-                0x0100 | report_id,
-                self.interface_number as u16,
-                Some(&mut self.report_buffer),
-            ),
+            Err(UsbError::NotSupported) => {
+                used_interrupt = false;
+                controller.control_transfer(
+                    self.device_address,
+                    req_type::DIR_IN | req_type::TYPE_CLASS | req_type::RCPT_INTERFACE,
+                    hid_request::GET_REPORT,
+                    0x0100 | report_id,
+                    self.interface_number as u16,
+                    Some(&mut self.report_buffer),
+                )
+            }
             result => result,
         };
 
         match result {
+            Ok(0) => {
+                // Pending xHCI interrupt TD submission: do not clear error_count so a
+                // perpetually stalling keyboard still hits MAX_CONSECUTIVE_ERRORS.
+            }
             Ok(length) => {
                 self.error_count = 0;
                 if let Some(report) = self.decode_report(length) {
@@ -784,7 +798,7 @@ impl UsbHidKeyboard {
                 self.error_count = 0;
             }
             Err(error) => {
-                if matches!(error, UsbError::Stall) {
+                if used_interrupt && matches!(error, UsbError::Stall) {
                     let _ =
                         controller.clear_endpoint_halt(self.device_address, self.endpoint, true);
                 }
