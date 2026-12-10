@@ -97,7 +97,6 @@ x86_64 = "0.15"
 fdt = "0.1.5"
 
 [build-dependencies]
-cc = "1"
 crabefi-runtime-abi = { path = "../crabefi-runtime-abi" }
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"], optional = true }
 object = { workspace = true, optional = true }
