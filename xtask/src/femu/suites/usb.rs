@@ -54,21 +54,18 @@ fn finish_boot_menu(
         }
     });
     BuiltProfile {
-        board: chipset.board,
-        step_hook: None,
         milestone_settle: settle,
         check: Some(Box::new(move |_| {
             usb_outcome(msc_reads, kbd_delivered, None)
         })),
+        ..BuiltProfile::new(chipset.board)
     }
 }
 
 fn finish_handoff(chipset: UsbTestChipset, msc_reads: Rc<Cell<u64>>) -> BuiltProfile {
     BuiltProfile {
-        board: chipset.board,
-        step_hook: None,
-        milestone_settle: None,
         check: Some(Box::new(move |_| usb_outcome(Some(msc_reads), None, None))),
+        ..BuiltProfile::new(chipset.board)
     }
 }
 
@@ -125,12 +122,11 @@ fn finish_input(
     });
 
     BuiltProfile {
-        board: chipset.board,
         step_hook: Some(step_hook),
-        milestone_settle: None,
         check: Some(Box::new(move |_| {
             usb_outcome(None, Some(kbd_delivered), Some(&input))
         })),
+        ..BuiltProfile::new(chipset.board)
     }
 }
 

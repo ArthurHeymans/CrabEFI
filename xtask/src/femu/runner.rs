@@ -9,8 +9,8 @@ use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 use femu_bus::Clock;
-use femu_pc::coreboot::{LoadSegment, build_coreboot_machine};
-use femu_pc::test_board::TestBoard;
+use femu_pc::coreboot::{LoadSegment, build_coreboot_machine, build_coreboot_machine_with_config};
+use femu_pc::test_board::{SerialCapture, TestBoard};
 use femu_pc::uart::Uart;
 
 use super::elf::LoadedElf;
@@ -28,10 +28,15 @@ pub(crate) struct SelectedProfile {
     pub(crate) profile: &'static Profile,
 }
 
-/// Shared byte buffer wired directly to the board's COM1 [`Uart`] so serial
-/// output can be scanned incrementally without cloning a `String` on every poll.
+enum SerialBacking {
+    Buffer(Rc<RefCell<Vec<u8>>>),
+    Capture(SerialCapture),
+}
+
+/// Shared byte buffer wired to either the board's COM1 [`Uart`] or its
+/// [`SerialCapture`] so serial output can be scanned incrementally.
 pub(crate) struct SerialWatcher {
-    buf: Rc<RefCell<Vec<u8>>>,
+    backing: SerialBacking,
 }
 
 struct SerialWriter(Rc<RefCell<Vec<u8>>>);
@@ -48,21 +53,61 @@ impl Write for SerialWriter {
 }
 
 impl SerialWatcher {
-    fn attach(board: &mut TestBoard) -> Self {
+    fn attach(board: &mut TestBoard, use_board_serial: bool) -> Self {
+        if use_board_serial {
+            return Self {
+                backing: SerialBacking::Capture(board.serial.clone()),
+            };
+        }
         let buf = Rc::new(RefCell::new(Vec::new()));
         board.uart = Uart::new(Box::new(SerialWriter(buf.clone())));
-        Self { buf }
+        Self {
+            backing: SerialBacking::Buffer(buf),
+        }
     }
 
-    /// Searches the captured serial bytes in place without allocating.
+    fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        match &self.backing {
+            SerialBacking::Buffer(buf) => f(&buf.borrow()),
+            SerialBacking::Capture(cap) => {
+                let bytes = cap.bytes();
+                f(&bytes)
+            }
+        }
+    }
+
+    /// Searches the captured serial bytes for `needle`.
     pub(crate) fn contains(&self, needle: &str) -> bool {
-        let bytes = self.buf.borrow();
-        contains_bytes(&bytes, needle.as_bytes())
+        self.with_bytes(|bytes| contains_bytes(bytes, needle.as_bytes()))
+    }
+
+    /// Counts non-overlapping occurrences of `needle` in the captured serial log.
+    pub(crate) fn count(&self, needle: &str) -> usize {
+        if needle.is_empty() {
+            return 0;
+        }
+        let pat = needle.as_bytes();
+        self.with_bytes(|bytes| {
+            let mut count = 0usize;
+            let mut i = 0usize;
+            while i + pat.len() <= bytes.len() {
+                if &bytes[i..i + pat.len()] == pat {
+                    count += 1;
+                    i += pat.len();
+                } else {
+                    i += 1;
+                }
+            }
+            count
+        })
     }
 
     /// Converts the complete captured serial log once at end-of-run.
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.buf.borrow()).into_owned()
+        match &self.backing {
+            SerialBacking::Buffer(buf) => String::from_utf8_lossy(&buf.borrow()).into_owned(),
+            SerialBacking::Capture(cap) => cap.text(),
+        }
     }
 }
 
@@ -78,20 +123,21 @@ impl IncrementalScanner {
     }
 
     fn find_any<'a>(&mut self, watcher: &SerialWatcher, needles: &[&'a str]) -> Option<&'a str> {
-        let bytes = watcher.buf.borrow();
-        let len = bytes.len();
-        if len <= self.cursor {
-            return None;
-        }
-        let max_needle = needles.iter().map(|n| n.len()).max().unwrap_or(0);
-        let start = self.cursor.saturating_sub(max_needle.saturating_sub(1));
-        let window = &bytes[start..len];
-        let matched = needles
-            .iter()
-            .copied()
-            .find(|needle| contains_bytes(window, needle.as_bytes()));
-        self.cursor = len;
-        matched
+        watcher.with_bytes(|bytes| {
+            let len = bytes.len();
+            if len <= self.cursor {
+                return None;
+            }
+            let max_needle = needles.iter().map(|n| n.len()).max().unwrap_or(0);
+            let start = self.cursor.saturating_sub(max_needle.saturating_sub(1));
+            let window = &bytes[start..len];
+            let matched = needles
+                .iter()
+                .copied()
+                .find(|needle| contains_bytes(window, needle.as_bytes()));
+            self.cursor = len;
+            matched
+        })
     }
 }
 
@@ -182,14 +228,24 @@ fn run_profile(
     let started = Instant::now();
     let clock = Clock::new();
     let mut built = (profile.build)(clock.clone(), esp_disk);
-    let serial = SerialWatcher::attach(&mut built.board);
-    let mut machine = build_coreboot_machine(
-        built.board,
-        |board| &mut board.ram,
-        clock.clone(),
-        segments,
-        entry,
-    );
+    let serial = SerialWatcher::attach(&mut built.board, built.use_board_serial);
+    let mut machine = match built.coreboot {
+        Some(config) => build_coreboot_machine_with_config(
+            built.board,
+            |board| &mut board.ram,
+            clock.clone(),
+            segments,
+            entry,
+            &config,
+        )?,
+        None => build_coreboot_machine(
+            built.board,
+            |board| &mut board.ram,
+            clock.clone(),
+            segments,
+            entry,
+        ),
+    };
 
     let mut scanner = IncrementalScanner::new();
     let mut stop_reason: Option<String> = None;
@@ -280,6 +336,7 @@ fn run_profile(
                 {
                     let ctx = StepContext {
                         insns,
+                        now_ns: clock.now(),
                         serial: &serial,
                     };
                     match hook(&ctx) {

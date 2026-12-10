@@ -6,11 +6,15 @@ pub(crate) mod report;
 pub(crate) mod runner;
 pub(crate) mod suites;
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
 use anyhow::{Result, bail};
-use femu_bus::Clock;
-use femu_pc::test_board::TestBoard;
+use femu_bus::{Clock, Device, Width};
+use femu_pc::coreboot::CorebootConfig;
+use femu_pc::test_board::{IoPeripheral, MmioPeripheral, TestBoard};
+use femu_pci::{DeviceViolation, PciDma};
 
 use self::elf::LoadedElf;
 use self::esp::EspCache;
@@ -92,6 +96,11 @@ impl Expect {
         self.forbidden_markers = forbidden_markers;
         self
     }
+
+    pub(crate) const fn with_max_instructions(mut self, max_instructions: u64) -> Self {
+        self.max_instructions = max_instructions;
+        self
+    }
 }
 
 /// Static descriptor for a single `femu` validation profile.
@@ -112,6 +121,7 @@ pub(crate) struct MilestoneSettle {
 /// Context passed to [`BuiltProfile::step_hook`] during [`Milestone::Scripted`] runs.
 pub(crate) struct StepContext<'a> {
     pub(crate) insns: u64,
+    pub(crate) now_ns: u64,
     pub(crate) serial: &'a SerialWatcher,
 }
 
@@ -138,13 +148,108 @@ pub(crate) type ProfileCheck = Box<dyn FnOnce(&mut TestBoard) -> ProfileOutcome>
 /// Non-`Send` per-worker board and hooks constructed by [`Profile::build`].
 pub(crate) struct BuiltProfile {
     pub(crate) board: TestBoard,
+    pub(crate) coreboot: Option<CorebootConfig>,
+    pub(crate) use_board_serial: bool,
     pub(crate) step_hook: Option<StepHook>,
     pub(crate) milestone_settle: Option<MilestoneSettle>,
     pub(crate) check: Option<ProfileCheck>,
 }
 
+impl BuiltProfile {
+    pub(crate) fn new(board: TestBoard) -> Self {
+        Self {
+            board,
+            coreboot: None,
+            use_board_serial: false,
+            step_hook: None,
+            milestone_settle: None,
+            check: None,
+        }
+    }
+}
+
+/// Shared adapter letting a suite keep an `Rc<RefCell<T>>` handle to a PIO peripheral
+/// mounted on [`TestBoard`].
+pub(crate) struct SharedIo<T>(pub(crate) Rc<RefCell<T>>);
+
+impl<T: Device> Device for SharedIo<T> {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.0.borrow_mut().read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        self.0.borrow_mut().write(offset, width, value);
+    }
+}
+
+impl<T: IoPeripheral + 'static> IoPeripheral for SharedIo<T> {
+    fn label(&self) -> &'static str {
+        self.0.borrow().label()
+    }
+
+    fn tick(&mut self, dma: &mut PciDma<'_>) {
+        self.0.borrow_mut().tick(dma);
+    }
+
+    fn next_event_ns(&self) -> Option<u64> {
+        self.0.borrow().next_event_ns()
+    }
+
+    fn take_violations(&mut self) -> Vec<Box<dyn DeviceViolation>> {
+        self.0.borrow_mut().take_violations()
+    }
+
+    fn arm_handoff(&mut self) {
+        self.0.borrow_mut().arm_handoff();
+    }
+
+    fn check_quiesced(&mut self) -> Vec<String> {
+        self.0.borrow_mut().check_quiesced()
+    }
+}
+
+/// Shared adapter letting a suite keep an `Rc<RefCell<T>>` handle to an MMIO peripheral
+/// mounted on [`TestBoard`].
+pub(crate) struct SharedMmio<T>(pub(crate) Rc<RefCell<T>>);
+
+impl<T: Device> Device for SharedMmio<T> {
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        self.0.borrow_mut().read(offset, width)
+    }
+
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        self.0.borrow_mut().write(offset, width, value);
+    }
+}
+
+impl<T: MmioPeripheral + 'static> MmioPeripheral for SharedMmio<T> {
+    fn label(&self) -> &'static str {
+        self.0.borrow().label()
+    }
+
+    fn tick(&mut self, dma: &mut PciDma<'_>) {
+        self.0.borrow_mut().tick(dma);
+    }
+
+    fn next_event_ns(&self) -> Option<u64> {
+        self.0.borrow().next_event_ns()
+    }
+
+    fn take_violations(&mut self) -> Vec<Box<dyn DeviceViolation>> {
+        self.0.borrow_mut().take_violations()
+    }
+
+    fn arm_handoff(&mut self) {
+        self.0.borrow_mut().arm_handoff();
+    }
+
+    fn check_quiesced(&mut self) -> Vec<String> {
+        self.0.borrow_mut().check_quiesced()
+    }
+}
+
 /// Registered validation suites.
-pub(crate) const SUITES: &[Suite] = &[suites::usb::SUITE];
+pub(crate) const SUITES: &[Suite] = &[suites::usb::SUITE, suites::serial::SUITE];
 
 /// Entry point for `./crabefi verify femu`.
 pub(crate) fn run_femu_suites(opts: RunOptions<'_>) -> Result<()> {
