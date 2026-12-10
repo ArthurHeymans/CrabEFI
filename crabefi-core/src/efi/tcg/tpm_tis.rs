@@ -57,6 +57,13 @@ const STS_CANCEL: u8 = 1;
 
 // TPM response codes
 const TPM_RC_SUCCESS: u32 = 0x000;
+const TPM2_RC_TESTING: u32 = 0x90A;
+const TPM_RC_RETRY: u32 = 0x922;
+// Bounded exponential backoff for transient TPM_RC_RETRY / TPM2_RC_TESTING
+// responses, matching Linux tpm_transmit (20 ms doubling up to 2 s).
+const TPM_RETRY_MAX_ATTEMPTS: usize = 8;
+const TPM_RETRY_INITIAL_DELAY_MS: u64 = 20;
+const TPM_RETRY_MAX_DELAY_MS: u64 = 2_000;
 
 // TPM 1.2 command and response constants. TPM 1.2 and TPM 2.0 share the
 // TIS FIFO transport, but use disjoint command/response tag spaces.
@@ -511,9 +518,10 @@ impl<T: TpmTransport> Tpm2<T> {
         Ok(tpm)
     }
 
-    /// Send a raw TPM command and receive the response.
+    /// Send a raw TPM command and receive the response, retrying transient
+    /// `TPM_RC_RETRY` and `TPM2_RC_TESTING` responses with bounded backoff.
     pub fn send_command(&mut self, cmd: &[u8], response: &mut [u8]) -> Result<usize, TcgError> {
-        self.transport.send_command(cmd, response)
+        send_command_with_retry(&mut self.transport, cmd, response)
     }
 
     #[cfg(test)]
@@ -957,11 +965,43 @@ fn detect_family(transport: &mut impl TpmTransport) -> Result<TpmFamily, TcgErro
     cmd[18..22].copy_from_slice(&1u32.to_be_bytes());
 
     let mut resp = [0u8; 64];
-    let n = transport.send_command(&cmd, &mut resp)?;
+    let n = send_command_with_retry(transport, &cmd, &mut resp)?;
     if n < 10 {
         return Err(TcgError::InternalError);
     }
     classify_response_tag(u16::from_be_bytes([resp[0], resp[1]]))
+}
+
+fn is_retryable_rc(rc: u32) -> bool {
+    matches!(rc, TPM_RC_RETRY | TPM2_RC_TESTING)
+}
+
+fn send_command_with_retry(
+    transport: &mut impl TpmTransport,
+    cmd: &[u8],
+    response: &mut [u8],
+) -> Result<usize, TcgError> {
+    let mut delay_ms = TPM_RETRY_INITIAL_DELAY_MS;
+    for attempt in 0..TPM_RETRY_MAX_ATTEMPTS {
+        let n = transport.send_command(cmd, response)?;
+        let Ok(rc) = response_code(&response[..n]) else {
+            return Ok(n);
+        };
+        if !is_retryable_rc(rc) || attempt + 1 == TPM_RETRY_MAX_ATTEMPTS {
+            return Ok(n);
+        }
+        log::debug!(
+            "TPM returned retryable rc={:#x} (attempt {}/{}), retrying after {} ms",
+            rc,
+            attempt + 1,
+            TPM_RETRY_MAX_ATTEMPTS,
+            delay_ms
+        );
+        #[cfg(not(test))]
+        crate::time::delay_ms(delay_ms);
+        delay_ms = delay_ms.saturating_mul(2).min(TPM_RETRY_MAX_DELAY_MS);
+    }
+    unreachable!()
 }
 
 fn response_code(response: &[u8]) -> Result<u32, TcgError> {
