@@ -379,7 +379,11 @@ fn enable_device_with_access(
     access: &impl PciAccess,
     dev: &PciDevice,
 ) -> Result<(), ConfigAccessError> {
-    let original = CommandRegister::from_bits_retain(access.try_read16(dev.address, 0x04)?);
+    let raw = access.try_read16(dev.address, 0x04)?;
+    if raw == u16::MAX {
+        return Err(ConfigAccessError::Unavailable);
+    }
+    let original = CommandRegister::from_bits_retain(raw);
     let enabled = enabled_command(dev, original);
     // pci_types::update_command performs a dword RMW, acknowledging W1C
     // status in the upper half. Only write the command register itself.
@@ -642,6 +646,11 @@ fn disable_bus_mastering(access: &impl PciAccess, address: PciAddress) -> bool {
     let Ok(bits) = access.try_read16(address, 0x04) else {
         return false;
     };
+    // An all-ones Command response indicates an absent/unresponsive function;
+    // never write 0xfffb back to it.
+    if bits == u16::MAX {
+        return false;
+    }
     let command = CommandRegister::from_bits_retain(bits);
     if !command.contains(CommandRegister::BUS_MASTER_ENABLE) {
         return false;
@@ -1131,6 +1140,29 @@ mod tests {
         let bar = probe_bar(&AnyPciAccess::Unavailable, PciAddress::new(0, 0, 0, 0), 0);
         assert_eq!(bar.bar_type, BarType::default());
         assert_eq!(bar.address, 0);
+    }
+
+    #[test]
+    fn invalid_command_0xffff_never_writes_command_register() {
+        let access = CommandConfig {
+            command_status: core::cell::Cell::new(0x0000_ffff),
+            dword_writes: core::cell::Cell::new(0),
+            word_writes: core::cell::Cell::new(0),
+        };
+        let mut dev = PciDevice::new(PciAddress::new(0, 0, 9, 0));
+        dev.bars[0] = PciBar {
+            bar_type: BarType::Memory32,
+            address: 0xd000_0000,
+            ..PciBar::default()
+        };
+
+        assert_eq!(
+            enable_device_with_access(&access, &dev),
+            Err(ConfigAccessError::Unavailable)
+        );
+        assert!(!disable_bus_mastering(&access, dev.address));
+        assert_eq!(access.word_writes.get(), 0);
+        assert_eq!(access.dword_writes.get(), 0);
     }
 
     #[test]
