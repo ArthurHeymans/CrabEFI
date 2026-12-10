@@ -109,17 +109,52 @@ impl Uart16550Backend {
             },
         }
     }
+    /// Read `LSR` (Line Status Register).
+    #[inline]
+    fn read_lsr(&self) -> u8 {
+        match self {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Uart16550Backend::PortIo { base } => Uart16550Regs::new(*base).lsr().get(),
+            Uart16550Backend::Mmio { .. } => self.read(offsets::LSR),
+        }
+    }
+
+    /// Read `RBR` (Receive Buffer Register).
+    #[inline]
+    fn read_data(&self) -> u8 {
+        match self {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Uart16550Backend::PortIo { base } => Uart16550Regs::new(*base).data().get(),
+            Uart16550Backend::Mmio { .. } => self.read(offsets::DATA),
+        }
+    }
+
+    /// Write `THR` (Transmit Holding Register).
+    #[inline]
+    fn write_data(&self, byte: u8) {
+        match self {
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Uart16550Backend::PortIo { base } => Uart16550Regs::new(*base).data().set(byte),
+            Uart16550Backend::Mmio { .. } => self.write(offsets::DATA, byte),
+        }
+    }
 }
 
 // Register offsets for the MMIO fallback path (no tock-registers for MMIO 16550)
 mod offsets {
     pub const DATA: usize = 0;
     pub const IER: usize = 1;
+    pub const IIR: usize = 2;
     pub const FCR: usize = 2;
     pub const LCR: usize = 3;
     pub const MCR: usize = 4;
     pub const LSR: usize = 5;
+    /// DesignWare 8250 UART Status Register (byte offset `0x7C` at 4-byte stride).
+    pub const USR: usize = 31;
 }
+
+/// DesignWare 8250 `IIR[3:0]` Busy Detect interrupt ID (cleared by reading `USR`).
+const IIR_BUSY_DETECT: u8 = 0x07;
 
 /// LSR bit: Data Ready (MMIO fallback)
 const LSR_DATA_READY: u8 = 0x01;
@@ -168,14 +203,16 @@ fn compute_divisor(baud: u32, input_hertz: u32) -> Option<u32> {
 /// Single LSR + RBR status-and-read loop bounded to one 16550 FIFO depth.
 ///
 /// Discards bytes flagged with `PE`/`FE`/`BI` while preserving valid head bytes
-/// when only `LSR.OE` is set.
+/// when only `LSR.OE` is set. A real 16550 with an errored FIFO head, `OE`, and
+/// idle TX can legitimately return `LSR == 0xFF`, so `0xFF` is drained as an
+/// errored RX byte rather than suppressing RX.
 fn read_next_valid_byte_from(
     mut read_lsr: impl FnMut() -> u8,
     mut read_data: impl FnMut() -> u8,
 ) -> Option<u8> {
     for _ in 0..16 {
         let lsr = read_lsr();
-        if lsr == 0xFF || (lsr & LSR_DATA_READY) == 0 {
+        if (lsr & LSR_DATA_READY) == 0 {
             return None;
         }
         let byte = read_data();
@@ -187,6 +224,30 @@ fn read_next_valid_byte_from(
     None
 }
 
+/// Write an MMIO `LCR` value and verify it took effect via readback, retrying
+/// up to a bounded limit and acknowledging DesignWare 8250 Busy Detect
+/// (`IIR[3:0] == 0x07`) via `USR` when needed.
+fn write_lcr_verified_with(
+    value: u8,
+    max_retries: u32,
+    mut write_lcr: impl FnMut(u8),
+    mut read_lcr: impl FnMut() -> u8,
+    mut read_iir: impl FnMut() -> u8,
+    mut ack_dw_usr: impl FnMut(),
+) -> bool {
+    for _ in 0..max_retries {
+        write_lcr(value);
+        if read_lcr() == value {
+            return true;
+        }
+        if (read_iir() & 0x0F) == IIR_BUSY_DETECT {
+            ack_dw_usr();
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
 /// A 16550-compatible serial port
 pub struct SerialPort {
     pub(crate) backend: Uart16550Backend,
@@ -196,31 +257,63 @@ pub struct SerialPort {
     /// (which are read-to-clear in hardware) are never lost between a readiness
     /// poll and [`Self::try_read_byte`].
     peeked_byte: Option<u8>,
+    /// Read-to-clear `LSR` RX error bits (`PE`/`FE`/`BI`) observed during
+    /// non-RX `LSR` polls (such as TX readiness checks) and merged into the
+    /// next RX read so an errored byte is never delivered as clean input.
+    saved_lsr_errors: u8,
 }
 
 impl SerialPort {
+    /// Read `LSR` and preserve any read-to-clear RX error bits (`PE`/`FE`/`BI`)
+    /// for the RX path.
     #[inline]
-    fn read_lsr(&self) -> u8 {
-        match self.backend {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Uart16550Backend::PortIo { base } => Uart16550Regs::new(base).lsr().get(),
-            Uart16550Backend::Mmio { .. } => self.backend.read(offsets::LSR),
-        }
+    fn read_lsr(&mut self) -> u8 {
+        let lsr = self.backend.read_lsr();
+        self.saved_lsr_errors |= lsr & LSR_RX_ERROR_MASK;
+        lsr
     }
 
-    #[inline]
-    fn read_data(&self) -> u8 {
-        match self.backend {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Uart16550Backend::PortIo { base } => Uart16550Regs::new(base).data().get(),
-            Uart16550Backend::Mmio { .. } => self.backend.read(offsets::DATA),
-        }
+    fn read_next_valid_byte(&mut self) -> Option<u8> {
+        let backend = self.backend;
+        let saved_errors = &mut self.saved_lsr_errors;
+        read_next_valid_byte_from(
+            || {
+                let lsr = backend.read_lsr();
+                if (lsr & LSR_DATA_READY) != 0 {
+                    lsr | core::mem::take(saved_errors)
+                } else {
+                    *saved_errors |= lsr & LSR_RX_ERROR_MASK;
+                    lsr
+                }
+            },
+            || backend.read_data(),
+        )
+    }
+
+    fn write_mmio_lcr_verified(&self, value: u8) -> bool {
+        let backend = self.backend;
+        let has_dw_usr = matches!(
+            backend,
+            Uart16550Backend::Mmio { reg_stride, .. } if reg_stride >= 4
+        );
+        write_lcr_verified_with(
+            value,
+            TX_TIMEOUT_ITERATIONS,
+            |v| backend.write(offsets::LCR, v),
+            || backend.read(offsets::LCR),
+            || backend.read(offsets::IIR),
+            || {
+                if has_dw_usr {
+                    let _ = backend.read(offsets::USR);
+                }
+            },
+        )
     }
 
     /// Check if a serial port exists at this address
     ///
     /// Uses the scratch register test: write a value, read it back.
-    fn detect(&self) -> bool {
+    fn detect(&mut self) -> bool {
         match self.backend {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => {
@@ -235,11 +328,11 @@ impl SerialPort {
                     return false;
                 }
                 // Check that LSR doesn't return 0xFF (unpopulated port)
-                regs.lsr().get() != 0xFF
+                self.read_lsr() != 0xFF
             }
             Uart16550Backend::Mmio { .. } => {
                 // An unpopulated/floating MMIO UART bus reads all-ones (0xFF).
-                self.backend.read(offsets::LSR) != 0xFF
+                self.read_lsr() != 0xFF
             }
         }
     }
@@ -268,6 +361,7 @@ impl SerialPort {
         mmio_policy: MmioInitPolicy,
     ) -> bool {
         self.peeked_byte = None;
+        self.saved_lsr_errors = 0;
         if !self.detect() {
             self.functional = false;
             return false;
@@ -281,6 +375,9 @@ impl SerialPort {
                     return false;
                 };
                 let regs = Uart16550Regs::new(base);
+
+                // Clear DLAB before writing IER so pre-existing DLAB cannot clobber DLM.
+                regs.lcr().write(LCR::WLS::Bits8);
 
                 // Disable interrupts
                 regs.ier().set(0);
@@ -302,6 +399,7 @@ impl SerialPort {
                         + FCR::XFIFOR::SET
                         + FCR::RCVR_TRIGGER::Bytes14,
                 );
+                self.saved_lsr_errors = 0;
 
                 // DTR + RTS + OUT2 (enables IRQs)
                 regs.mcr()
@@ -344,13 +442,26 @@ impl SerialPort {
                         }
                         core::hint::spin_loop();
                     }
+                    // Clear DLAB with readback verification BEFORE writing IER so a
+                    // pre-existing DLAB cannot clobber DLM.
+                    if !self.write_mmio_lcr_verified(0x03) {
+                        self.functional = false;
+                        return false;
+                    }
                     self.backend.write(offsets::IER, 0x00);
-                    self.backend.write(offsets::LCR, LCR_DLAB);
+                    if !self.write_mmio_lcr_verified(LCR_DLAB) {
+                        self.functional = false;
+                        return false;
+                    }
                     self.backend.write(offsets::DATA, (divisor & 0xFF) as u8);
                     self.backend
                         .write(offsets::IER, ((divisor >> 8) & 0xFF) as u8);
-                    self.backend.write(offsets::LCR, 0x03);
+                    if !self.write_mmio_lcr_verified(0x03) {
+                        self.functional = false;
+                        return false;
+                    }
                     self.backend.write(offsets::FCR, 0xC7);
+                    self.saved_lsr_errors = 0;
                     self.backend.write(offsets::MCR, 0x0B);
                 }
             },
@@ -366,6 +477,7 @@ impl SerialPort {
     /// We just need to verify it's there and start using it.
     pub fn init_pl011(&mut self) -> bool {
         self.peeked_byte = None;
+        self.saved_lsr_errors = 0;
         self.functional = true;
         true
     }
@@ -376,51 +488,24 @@ impl SerialPort {
             return;
         }
 
-        match self.backend {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Uart16550Backend::PortIo { base } => {
-                let regs = Uart16550Regs::new(base);
-                // Wait for transmit buffer to be empty, with timeout
-                let mut timeout = TX_TIMEOUT_ITERATIONS;
-                loop {
-                    let lsr = regs.lsr().get();
-                    if lsr == 0xFF {
-                        self.functional = false;
-                        return;
-                    }
-                    if (lsr & LSR_TX_EMPTY) != 0 {
-                        break;
-                    }
-                    timeout -= 1;
-                    if timeout == 0 {
-                        self.functional = false;
-                        return;
-                    }
-                    core::hint::spin_loop();
-                }
-                regs.data().set(byte);
+        // Wait for transmit buffer to be empty, with timeout.
+        // Do not disable `functional` on a single runtime `LSR == 0xFF` sample:
+        // a real 16550 with an errored RX FIFO head, OE, and idle TX legitimately
+        // returns 0xFF, and `read_lsr()` preserves its RX error bits for RX.
+        let mut timeout = TX_TIMEOUT_ITERATIONS;
+        loop {
+            let lsr = self.read_lsr();
+            if (lsr & LSR_TX_EMPTY) != 0 {
+                break;
             }
-            Uart16550Backend::Mmio { .. } => {
-                let mut timeout = TX_TIMEOUT_ITERATIONS;
-                loop {
-                    let lsr = self.backend.read(offsets::LSR);
-                    if lsr == 0xFF {
-                        self.functional = false;
-                        return;
-                    }
-                    if (lsr & LSR_TX_EMPTY) != 0 {
-                        break;
-                    }
-                    timeout -= 1;
-                    if timeout == 0 {
-                        self.functional = false;
-                        return;
-                    }
-                    core::hint::spin_loop();
-                }
-                self.backend.write(offsets::DATA, byte);
+            timeout -= 1;
+            if timeout == 0 {
+                self.functional = false;
+                return;
             }
+            core::hint::spin_loop();
         }
+        self.backend.write_data(byte);
     }
 
     /// Try to read a byte from the serial port (non-blocking)
@@ -431,7 +516,7 @@ impl SerialPort {
         if let Some(byte) = self.peeked_byte.take() {
             return Some(byte);
         }
-        read_next_valid_byte_from(|| self.read_lsr(), || self.read_data())
+        self.read_next_valid_byte()
     }
 
     /// Check if the serial port has a valid received byte ready.
@@ -446,17 +531,16 @@ impl SerialPort {
         if self.peeked_byte.is_some() {
             return true;
         }
-        self.peeked_byte = read_next_valid_byte_from(|| self.read_lsr(), || self.read_data());
+        self.peeked_byte = self.read_next_valid_byte();
         self.peeked_byte.is_some()
     }
 
     /// Check if the serial port is ready to send data
-    pub fn can_send(&self) -> bool {
+    pub fn can_send(&mut self) -> bool {
         if !self.functional {
             return false;
         }
-        let lsr = self.read_lsr();
-        lsr != 0xFF && (lsr & LSR_TX_EMPTY) != 0
+        (self.read_lsr() & LSR_TX_EMPTY) != 0
     }
 }
 
@@ -726,6 +810,7 @@ pub fn init_from_config(info: &SerialConfig) {
             },
             functional: false,
             peeked_byte: None,
+            saved_lsr_errors: 0,
         };
         if serial.init_16550_with_policy(info.baud, info.input_hertz, info.mmio_init_policy) {
             let _ = serial.write_str("\r\n[CrabEFI] MMIO serial initialized\r\n");
@@ -741,6 +826,7 @@ pub fn init_from_config(info: &SerialConfig) {
                 },
                 functional: false,
                 peeked_byte: None,
+                saved_lsr_errors: 0,
             };
             if serial.init_16550(info.baud, info.input_hertz) {
                 let _ = serial.write_str("\r\n[CrabEFI] Serial initialized\r\n");
@@ -873,6 +959,7 @@ mod tests {
             },
             functional: false,
             peeked_byte: None,
+            saved_lsr_errors: 0,
         }
     }
 
@@ -988,6 +1075,7 @@ mod tests {
             },
             functional: true,
             peeked_byte: None,
+            saved_lsr_errors: 0,
         };
 
         assert!(port.can_receive());
@@ -1000,5 +1088,137 @@ mod tests {
 
         assert_eq!(port.try_read_byte(), Some(b'A'));
         assert_eq!(port.try_read_byte(), None);
+    }
+
+    #[test]
+    fn runtime_lsr_ff_keeps_port_functional_and_drains_errored_rx() {
+        let mut regs = [0u32; 8];
+        regs[offsets::LSR] = 0xFF; // DR|OE|PE|FE|BI|THRE|TEMT|FIFO_ERR
+        regs[offsets::DATA] = u32::from(b'X');
+        let base = regs.as_mut_ptr();
+        let mut port = SerialPort {
+            backend: Uart16550Backend::Mmio {
+                base: base as u64,
+                reg_stride: 4,
+            },
+            functional: true,
+            peeked_byte: None,
+            saved_lsr_errors: 0,
+        };
+
+        // TX poll seeing 0xFF must NOT kill `functional` and must preserve RX errors.
+        assert!(port.can_send());
+        port.write_byte(b'T');
+        assert!(port.functional);
+        assert_eq!(port.saved_lsr_errors, LSR_RX_ERROR_MASK);
+
+        // RX path drains a 0xFF sample as an errored byte rather than suppressing RX.
+        let mut fifo = [(0xFFu8, 0x00u8), (LSR_DATA_READY, b'Z')].into_iter();
+        let current = core::cell::Cell::new(0u8);
+        let got = read_next_valid_byte_from(
+            || match fifo.next() {
+                Some((lsr, byte)) => {
+                    current.set(byte);
+                    lsr
+                }
+                None => 0,
+            },
+            || current.get(),
+        );
+        assert_eq!(got, Some(b'Z'));
+    }
+
+    #[test]
+    fn tx_lsr_poll_preserves_rx_errors_for_subsequent_read() {
+        let mut regs = [0u32; 8];
+        // Errored RX byte (FE) present while TX is idle.
+        regs[offsets::LSR] = u32::from(LSR_TEMT | LSR_TX_EMPTY | LSR_DATA_READY | 0x08);
+        regs[offsets::DATA] = u32::from(b'!');
+        let base = regs.as_mut_ptr();
+        let mut port = SerialPort {
+            backend: Uart16550Backend::Mmio {
+                base: base as u64,
+                reg_stride: 4,
+            },
+            functional: true,
+            peeked_byte: None,
+            saved_lsr_errors: 0,
+        };
+
+        // TX poll reads LSR (which clears hardware FE in a real 16550).
+        port.write_byte(b'O');
+        unsafe {
+            // Hardware cleared FE on the LSR read above, leaving only DR set.
+            core::ptr::write_volatile(
+                base.add(offsets::LSR),
+                u32::from(LSR_TEMT | LSR_TX_EMPTY | LSR_DATA_READY),
+            );
+            core::ptr::write_volatile(base.add(offsets::DATA), u32::from(b'!'));
+        }
+
+        // First RX iteration must see the saved FE and discard the errored byte.
+        // Because regs[LSR] still has DR set in this flat array, clear DR after
+        // verifying saved_lsr_errors was merged: test via try_read_byte() after
+        // switching LSR to clean empty once the errored byte is discarded.
+        assert_eq!(port.saved_lsr_errors, 0x08);
+        // Simulate hardware with 1 errored byte followed by 1 clean byte using a
+        // fresh read_next_valid_byte call after clearing DR on the second poll.
+        let calls = core::cell::Cell::new(0usize);
+        let saved = &mut port.saved_lsr_errors;
+        let got = read_next_valid_byte_from(
+            || {
+                calls.set(calls.get() + 1);
+                let lsr = LSR_DATA_READY; // hardware already cleared FE on TX poll
+                lsr | core::mem::take(saved)
+            },
+            || if calls.get() == 1 { b'!' } else { b'K' },
+        );
+        assert_eq!(got, Some(b'K'));
+        assert_eq!(port.saved_lsr_errors, 0);
+    }
+
+    #[test]
+    fn lcr_verified_retries_and_acknowledges_dw_usr_busy() {
+        let lcr = core::cell::Cell::new(LCR_DLAB | 0x03);
+        let busy_attempts = core::cell::Cell::new(2u32);
+        let usr_acks = core::cell::Cell::new(0u32);
+
+        let ok = write_lcr_verified_with(
+            0x03,
+            10,
+            |v| {
+                if busy_attempts.get() == 0 {
+                    lcr.set(v);
+                }
+            },
+            || lcr.get(),
+            || {
+                if busy_attempts.get() > 0 {
+                    IIR_BUSY_DETECT
+                } else {
+                    0x01
+                }
+            },
+            || {
+                usr_acks.set(usr_acks.get() + 1);
+                busy_attempts.set(busy_attempts.get().saturating_sub(1));
+            },
+        );
+        assert!(ok);
+        assert_eq!(lcr.get(), 0x03);
+        assert_eq!(usr_acks.get(), 2);
+
+        // Stuck LCR that never matches must fail after bounded retries.
+        let mut attempts = 0u32;
+        let failed = write_lcr_verified_with(
+            0x03,
+            5,
+            |_| attempts += 1,
+            || LCR_DLAB,
+            || 0x01,
+            || panic!("USR must not be read when IIR is not Busy Detect"),
+        );
+        assert!(!failed);
+        assert_eq!(attempts, 5);
     }
 }
