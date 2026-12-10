@@ -226,6 +226,8 @@ struct KeyboardState {
     modifiers: Modifiers,
     /// Whether we're in an extended scancode sequence (0xE0 prefix)
     extended: bool,
+    /// Remaining payload bytes to skip for an 0xE1 (Pause/Break) sequence
+    pause_skip: u8,
     /// PS/2 port registers
     ports: PS2Ports,
 }
@@ -241,6 +243,7 @@ impl KeyboardState {
                 caps_lock: false,
             },
             extended: false,
+            pause_skip: 0,
             ports: PS2Ports::new(),
         }
     }
@@ -576,35 +579,58 @@ pub fn cleanup() {
 
     log::debug!("Cleaning up PS/2 keyboard controller for OS handoff");
 
-    // Read current controller configuration
-    if !kb.send_controller_cmd(cmd::READ_CONFIG) {
+    let Some(mut config_byte) = read_config_byte_stable(&kb) else {
         log::warn!("Failed to read PS/2 controller config during cleanup");
         return;
-    }
+    };
 
-    if !kb.wait_output_ready() {
-        log::warn!("PS/2 controller config read timeout during cleanup");
-        return;
-    }
+    // Re-enable keyboard interrupt (IRQ1) and keyboard clock for the OS,
+    // preserving the real hardware AUX_DISABLE bit and scancode translation.
+    config_byte = (config_byte | masks::KB_INT) & !masks::KB_DISABLE;
 
-    let mut config_byte = kb.ports.data.get();
-
-    // Re-enable keyboard interrupt (IRQ1) for the OS
-    // Keep translation enabled as most OSes expect scancode set 1
-    config_byte |= masks::KB_INT;
-
-    if !kb.send_controller_cmd(cmd::WRITE_CONFIG) {
+    if !kb.send_controller_cmd(cmd::WRITE_CONFIG) || !kb.wait_input_ready() {
         log::warn!("Failed to write PS/2 controller config during cleanup");
         return;
     }
 
-    if !kb.wait_input_ready() {
-        return;
-    }
-
     kb.ports.data.set(config_byte);
+    let _ = kb.wait_input_ready();
 
     log::debug!("PS/2 keyboard controller ready for OS (IRQ1 enabled)");
+}
+
+/// Read the controller configuration byte using Linux's two-agreeing-reads
+/// pattern (`i8042_controller_init`) without inhibiting either PS/2 port.
+///
+/// Avoiding `DISABLE_KB` (`0xAD`) / `DISABLE_AUX` (`0xA7`) preserves the real
+/// hardware `AUX_DISABLE` bit and avoids clearing Peppy ChromeEC's internal
+/// `keystroke_enabled` flag at OS handoff.
+fn read_config_byte_stable(kb: &KeyboardState) -> Option<u8> {
+    let mut prev: Option<u8> = None;
+    for _ in 0..10 {
+        if !kb.flush_output() || !kb.send_controller_cmd(cmd::READ_CONFIG) {
+            return None;
+        }
+        // Controller replies have AUX_DATA clear; skip concurrent AUX bytes.
+        let mut reply = None;
+        for _ in 0..128 {
+            if !kb.wait_output_ready() {
+                return None;
+            }
+            let status = kb.ports.status_cmd.get();
+            let byte = kb.ports.data.get();
+            if (status & masks::AUX_DATA) == 0 {
+                reply = Some(byte);
+                break;
+            }
+        }
+        let byte = reply?;
+        if prev == Some(byte) {
+            return Some(byte);
+        }
+        prev = Some(byte);
+    }
+    None
 }
 
 /// EFI shift state flags (from UEFI spec Table 107)
@@ -695,6 +721,18 @@ fn try_read_key() -> Option<(u16, u16)> {
 
 /// Process a scancode and return the corresponding EFI key
 fn process_scancode(kb: &mut KeyboardState, scancode: u8) -> Option<(u16, u16)> {
+    // Consume the two payload bytes following an 0xE1 (Pause/Break) prefix
+    // without letting 0x1D/0x9D corrupt the Ctrl modifier state.
+    if kb.pause_skip > 0 {
+        kb.pause_skip -= 1;
+        return None;
+    }
+    if scancode == 0xE1 {
+        kb.pause_skip = 2;
+        kb.extended = false;
+        return None;
+    }
+
     // Extended scancode prefix
     if scancode == 0xE0 {
         kb.extended = true;
@@ -1002,5 +1040,24 @@ mod tests {
         assert!(aux_init_allowed(InitState::Ready));
         // A missing keyboard must not prevent an AUX-only device from probing.
         assert!(aux_init_allowed(InitState::Failed));
+    }
+
+    #[test]
+    fn pause_break_e1_sequence_does_not_corrupt_ctrl_modifier() {
+        let mut kb = KeyboardState::new();
+        // Pause/Break with Ctrl unpressed must not toggle Ctrl on.
+        for b in [0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5] {
+            assert_eq!(process_scancode(&mut kb, b), None);
+            assert!(!kb.modifiers.ctrl);
+        }
+        // Pause/Break while Left Ctrl is held must not release Ctrl.
+        assert_eq!(process_scancode(&mut kb, 0x1D), None);
+        assert!(kb.modifiers.ctrl);
+        for b in [0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5] {
+            assert_eq!(process_scancode(&mut kb, b), None);
+            assert!(kb.modifiers.ctrl);
+        }
+        assert_eq!(process_scancode(&mut kb, 0x9D), None);
+        assert!(!kb.modifiers.ctrl);
     }
 }

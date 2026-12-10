@@ -49,6 +49,7 @@ mod mouse_cmd {
     pub const ENABLE: u8 = 0xF4;
     pub const DISABLE: u8 = 0xF5;
     pub const SET_DEFAULTS: u8 = 0xF6;
+    pub const RESET: u8 = 0xFF;
 }
 
 mod aux_cmd {
@@ -59,8 +60,15 @@ mod aux_cmd {
 /// response after 4× SET_RESOLUTION 0. (From synaptics.c `synaptics_detect`.)
 const SYN_ID_MAGIC: u8 = 0x47;
 
-/// Synaptics capability bit 5 — pass-through port present.
-const SYN_CAP_PASS_THROUGH_BIT: u8 = 1 << 5;
+/// Synaptics capability byte 0 bit 7 — extended capability bits present
+/// (`SYN_CAP_EXTENDED(c)` = `(c) & BIT(23)` in Linux `synaptics.h`).
+const SYN_CAP_EXTENDED_BIT: u8 = 1 << 7;
+
+/// Synaptics capability byte 2 bit 7 — pass-through port present
+/// (`SYN_CAP_PASS_THROUGH(c)` = `(c) & BIT(7)` in Linux `synaptics.h`, where
+/// `c = (cap[0] << 16) | (cap[1] << 8) | cap[2]`). Valid only when
+/// `SYN_CAP_EXTENDED_BIT` is set in `cap[0]`.
+const SYN_CAP_PASS_THROUGH_BIT: u8 = 1 << 7;
 
 /// Synaptics mode byte bits.
 ///
@@ -99,6 +107,8 @@ const SYN_MOTION_SCALE: i32 = 8;
 enum MouseProtocol {
     /// Standard PS/2 mouse — 3-byte packets.
     Standard,
+    /// Microsoft IntelliMouse — 4-byte packets with scroll wheel.
+    IntelliMouse,
     /// Synaptics touchpad in absolute mode — 6-byte packets.
     /// Pass-through (TrackPoint) packets are embedded inside these.
     SynapticsAbsolute,
@@ -108,6 +118,7 @@ impl MouseProtocol {
     fn packet_size(self) -> usize {
         match self {
             MouseProtocol::Standard => 3,
+            MouseProtocol::IntelliMouse => 4,
             MouseProtocol::SynapticsAbsolute => 6,
         }
     }
@@ -279,8 +290,10 @@ impl MouseState {
     ///   If byte[1] == 0x47 → Synaptics confirmed.
     ///
     /// Capability query (`SYN_QUE_CAPABILITIES = 0x02`):
-    ///   sliced_cmd(0x02)  +  STATUS_REQUEST → read 3 bytes.
-    ///   Byte[0] bit 5 = pass-through port present.
+    ///   sliced_cmd(0x02)  +  STATUS_REQUEST → read 3 bytes (`cap[0..3]`).
+    ///   `cap[0]` bit 7 = extended capability bits present (`SYN_CAP_EXTENDED`).
+    ///   `cap[2]` bit 7 = pass-through port present (valid only when
+    ///   `SYN_CAP_EXTENDED` is set).
     fn detect_synaptics(&mut self) -> Option<bool> {
         // ── Identify ──────────────────────────────────────────────────────────
         if !self.synaptics_sliced_cmd(0x00) {
@@ -308,12 +321,14 @@ impl MouseState {
             return None;
         }
         let cap = self.read_aux_bytes::<3>()?;
-        let has_pt = (cap[0] & SYN_CAP_PASS_THROUGH_BIT) != 0;
-        // Extended capability 0x0c, when at least four extended queries are
-        // supported (SYN_EXT_CAP_REQUESTS >= 4): bit 20 = 1-button ClickPad.
+        let has_pt = synaptics_has_pass_through(cap);
+        // Extended capability 0x0c, when SYN_CAP_EXTENDED is set and at least
+        // four extended queries are supported (SYN_EXT_CAP_REQUESTS >= 4):
+        // bit 20 = 1-button ClickPad.
         // Reference: `synaptics_capability()` and SYN_CAP_CLICKPAD in Linux.
         self.clickpad = false;
-        if (cap[0] & 0x70) >> 4 >= 4
+        if (cap[0] & SYN_CAP_EXTENDED_BIT) != 0
+            && (cap[0] & 0x70) >> 4 >= 4
             && self.synaptics_sliced_cmd(0x0c)
             && self.send_mouse_byte(mouse_cmd::STATUS_REQUEST)
             && let Some(ext) = self.read_aux_bytes::<3>()
@@ -321,9 +336,10 @@ impl MouseState {
             self.clickpad = ext[0] & 0x10 != 0;
         }
         log::info!(
-            "Synaptics caps={:#010b} ext={:#x} pass-through={} clickpad={}",
+            "Synaptics caps={:#010b},{:#x},{:#x} pass-through={} clickpad={}",
             cap[0],
             cap[1],
+            cap[2],
             has_pt,
             self.clickpad
         );
@@ -418,7 +434,7 @@ impl MouseState {
             //   because (byte & 0xC0) == 0x80.
             let valid = match self.protocol {
                 MouseProtocol::SynapticsAbsolute => (byte & 0xC0) == 0x80,
-                _ => (byte & 0x08) != 0,
+                MouseProtocol::Standard | MouseProtocol::IntelliMouse => (byte & 0x08) != 0,
             };
             if !valid {
                 return;
@@ -438,6 +454,12 @@ impl MouseState {
         match self.protocol {
             MouseProtocol::Standard => {
                 self.decode_standard_packet();
+            }
+            MouseProtocol::IntelliMouse => {
+                self.decode_standard_packet();
+                // IntelliMouse (ID 0x03) carries a full signed 8-bit wheel delta
+                // in byte 3, matching Linux `psmouse-base.c`.
+                self.rel_z += i32::from(self.packet_buf[3] as i8);
             }
             MouseProtocol::SynapticsAbsolute => {
                 self.decode_synaptics_packet();
@@ -589,6 +611,62 @@ pub fn init() {
     }
 }
 
+/// Returns whether the 3-byte `SYN_QUE_CAPABILITIES` response reports a
+/// pass-through port (`SYN_CAP_EXTENDED` in `cap[0]` bit 7 and
+/// `SYN_CAP_PASS_THROUGH` in `cap[2]` bit 7).
+fn synaptics_has_pass_through(cap: [u8; 3]) -> bool {
+    (cap[0] & SYN_CAP_EXTENDED_BIT) != 0 && (cap[2] & SYN_CAP_PASS_THROUGH_BIT) != 0
+}
+
+/// Negotiate IntelliMouse 4-byte wheel mode after `SET_DEFAULTS`, selecting
+/// packet framing strictly from the `GET_DEVICE_ID` response. If a partial
+/// wheel knock fails or returns an unexpected ID, recover with a full PS/2
+/// `RESET` (`0xFF`) and wait for `0xAA 0x00` before assuming 3-byte framing.
+fn negotiate_relative_protocol(
+    mut send_byte: impl FnMut(u8) -> bool,
+    mut send_cmd_data: impl FnMut(u8, u8) -> bool,
+    mut read_byte: impl FnMut() -> Option<u8>,
+) -> Option<MouseProtocol> {
+    if !send_byte(mouse_cmd::SET_DEFAULTS) {
+        log::warn!("Failed to set mouse defaults");
+        return None;
+    }
+
+    let knocked_id = if send_cmd_data(mouse_cmd::SET_SAMPLE_RATE, 200)
+        && send_cmd_data(mouse_cmd::SET_SAMPLE_RATE, 100)
+        && send_cmd_data(mouse_cmd::SET_SAMPLE_RATE, 80)
+        && send_byte(mouse_cmd::GET_DEVICE_ID)
+    {
+        read_byte()
+    } else {
+        None
+    };
+
+    match knocked_id {
+        Some(0x03) => Some(MouseProtocol::IntelliMouse),
+        Some(0x00) => Some(MouseProtocol::Standard),
+        _ => {
+            if !send_byte(mouse_cmd::RESET) {
+                log::warn!("Failed to reset mouse after wheel probe");
+                return None;
+            }
+            let bat = read_byte();
+            let id = if bat == Some(0xAA) { read_byte() } else { None };
+            match (bat, id) {
+                (Some(0xAA), Some(0x00)) => Some(MouseProtocol::Standard),
+                _ => {
+                    log::warn!(
+                        "Unexpected mouse reset response after wheel probe: bat={:?} id={:?}",
+                        bat,
+                        id
+                    );
+                    None
+                }
+            }
+        }
+    }
+}
+
 /// Called after the AUX port test, with the keyboard inhibited for the entire
 /// AUX device command exchange.
 fn init_device(mouse: &mut MouseState) -> bool {
@@ -606,18 +684,24 @@ fn init_device(mouse: &mut MouseState) -> bool {
         return false;
     }
     let id = mouse.read_aux_byte();
-    if id != Some(0x00) {
+    if id != Some(0x00) && id != Some(0x03) {
         log::debug!("Unexpected device ID: {:?}", id);
         return false;
     }
 
     // Synaptics reports ID 0 in basic mode too. Try its absolute protocol
-    // (including TrackPoint pass-through), then fall back to relative mode.
-    if !mouse.try_synaptics_init() {
-        mouse.protocol = MouseProtocol::Standard;
-        if !mouse.send_mouse_byte(mouse_cmd::SET_DEFAULTS)
-            || !mouse.send_mouse_byte(mouse_cmd::ENABLE)
-        {
+    // (including TrackPoint pass-through), then fall back to IntelliMouse
+    // wheel detection or standard 3-byte relative mode.
+    if id != Some(0x00) || !mouse.try_synaptics_init() {
+        let Some(protocol) = negotiate_relative_protocol(
+            |byte| mouse.send_mouse_byte(byte),
+            |cmd, data| mouse.send_mouse_cmd_data(cmd, data),
+            || mouse.read_aux_byte(),
+        ) else {
+            return false;
+        };
+        mouse.protocol = protocol;
+        if !mouse.send_mouse_byte(mouse_cmd::ENABLE) {
             log::warn!("Failed to enable mouse data reporting");
             return false;
         }
@@ -752,5 +836,61 @@ mod click_tests {
         mouse.protocol = MouseProtocol::SynapticsAbsolute;
         feed(&mut mouse, &[0x80, 0, 0, 0xc1, 0, 0]);
         assert_eq!(mouse.take_buttons(), 4, "reported as middle, not left");
+    }
+
+    #[test]
+    fn synaptics_pass_through_requires_extended_cap_and_cap2_bit7() {
+        assert!(synaptics_has_pass_through([0x80, 0x00, 0x80]));
+        assert!(!synaptics_has_pass_through([0x00, 0x00, 0x80]));
+        assert!(!synaptics_has_pass_through([0x80, 0x00, 0x00]));
+        assert!(!synaptics_has_pass_through([0x20, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn intellimouse_decodes_signed_8bit_scroll_wheel() {
+        let mut mouse = MouseState::new();
+        mouse.protocol = MouseProtocol::IntelliMouse;
+        feed(&mut mouse, &[0x29, 4, 0xfe, 0xff]); // left down, dx=+4, dy=-2 (screen +2), dz=-1
+        assert_eq!((mouse.rel_x, mouse.rel_y, mouse.rel_z), (4, 2, -1));
+        assert_eq!(mouse.take_buttons(), 1);
+        feed(&mut mouse, &[0x08, 0, 0, 0x10]); // left up, full signed i8 dz=+16
+        assert_eq!(mouse.rel_z, 15);
+        assert_eq!(mouse.take_buttons(), 0);
+        feed(&mut mouse, &[0x08, 0, 0, 0xf8]); // full signed i8 dz=-8
+        assert_eq!(mouse.rel_z, 7);
+    }
+
+    #[test]
+    fn negotiate_relative_protocol_uses_final_id_and_resets_partial_knock() {
+        // IntelliMouse knock succeeds and reports ID 0x03.
+        let mut rates = alloc::vec::Vec::new();
+        let proto = negotiate_relative_protocol(
+            |_| true,
+            |cmd, rate| {
+                assert_eq!(cmd, mouse_cmd::SET_SAMPLE_RATE);
+                rates.push(rate);
+                true
+            },
+            || Some(0x03),
+        );
+        assert_eq!(proto, Some(MouseProtocol::IntelliMouse));
+        assert_eq!(rates, alloc::vec![200, 100, 80]);
+
+        // Partial knock failure triggers full PS/2 RESET (0xFF) and waits for 0xAA 0x00.
+        let mut single_cmds = alloc::vec::Vec::new();
+        let mut reset_replies = [0xAA, 0x00].into_iter();
+        let proto = negotiate_relative_protocol(
+            |cmd| {
+                single_cmds.push(cmd);
+                true
+            },
+            |_cmd, rate| rate != 100,
+            || reset_replies.next(),
+        );
+        assert_eq!(proto, Some(MouseProtocol::Standard));
+        assert_eq!(
+            single_cmds,
+            alloc::vec![mouse_cmd::SET_DEFAULTS, mouse_cmd::RESET]
+        );
     }
 }
