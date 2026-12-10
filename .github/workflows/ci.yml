@@ -11,6 +11,8 @@ env:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+# Use Ubuntu 24.04 for x86 firmware tests and their asset jobs. Some 26.04
+# runners did not index the Ubuntu archives, so apt could not find QEMU.
 jobs:
   fmt:
     name: Format
@@ -197,7 +199,17 @@ jobs:
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
       - name: Build coreboot payload with Cargo-only runtime
-        run: cargo build -p crabefi-coreboot --release --target x86_64-unknown-none
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/coreboot-payload-build.log"
+          cargo build --locked -p crabefi-coreboot --release --target x86_64-unknown-none \
+            --color never --future-incompat-report 2>&1 | tee "$log"
+          # Cargo exits successfully for these warnings. Leave build-script notices alone.
+          if grep -q -e '^warning: unused dependency ' \
+            -e '^warning: the following packages contain code that will be rejected by a future version of Rust:' "$log"; then
+            echo '::error::The coreboot payload build reported unused dependencies or future Rust incompatibilities.'
+            exit 1
+          fi
       - name: Build release
         run: ./crabefi build --arch x86-64
       - name: Build and check both x86 entry variants
@@ -230,7 +242,7 @@ jobs:
   # x86_64 Integration tests with QEMU
   test-usb:
     name: Test x86_64 (USB Storage)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -263,7 +275,7 @@ jobs:
           ./crabefi test --app directory-test --disable-kvm --timeout 180
   test-usb-hotplug:
     name: Test x86_64 (USB Hotplug)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -285,7 +297,7 @@ jobs:
         run: ./crabefi test --app usb-hotplug-test --disable-kvm --timeout 120
   test-debug-assertions:
     name: Test x86_64 (payload debug assertions)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -306,7 +318,7 @@ jobs:
         run: ./crabefi test --app image-exit-test --disable-kvm --timeout 180
   test-runtime-image:
     name: Test x86_64 (separate runtime image)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -327,7 +339,7 @@ jobs:
         run: ./crabefi test --app boot-policy-test --disable-kvm --timeout 120
   test-payload-mm:
     name: Test x86_64 (payload MM)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs: build
     env:
@@ -369,7 +381,7 @@ jobs:
         run: ./crabefi test --app secure-boot-test --disable-kvm --timeout 180
   test-ahci:
     name: Test x86_64 (AHCI Storage)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -394,7 +406,7 @@ jobs:
           ./crabefi test --app directory-test --ahci --disable-kvm --timeout 180
   test-nvme:
     name: Test x86_64 (NVMe Storage)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -426,7 +438,7 @@ jobs:
           ./crabefi test --app directory-test --nvme --disable-kvm --timeout 180
   test-sdhci:
     name: Test x86_64 (SD Card Storage)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -448,7 +460,7 @@ jobs:
         run: ./crabefi test --app hello --sdhci --disable-kvm --timeout 120
   test-rng:
     name: Test x86_64 (Protocol tests)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -472,7 +484,7 @@ jobs:
         run: ./crabefi test --app protocol-notify-test --disable-kvm --timeout 120
   test-capsule:
     name: Test x86_64 (Capsule Update)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -494,7 +506,7 @@ jobs:
         run: ./crabefi test --app capsule-test --disable-kvm --timeout 120
   test-tcg:
     name: Test x86_64 (TCG Protocol)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -519,7 +531,7 @@ jobs:
         run: CRABEFI_TPM=crb ./crabefi test --app tcg-test --disable-kvm --timeout 120
   test-secure-boot:
     name: Test x86_64 (Secure Boot test app)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -543,7 +555,7 @@ jobs:
         run: ./crabefi test --app secure-boot-auth-test --disable-kvm --timeout 300
   test-device-path:
     name: Test x86_64 (Device Path test app)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -565,7 +577,7 @@ jobs:
         run: ./crabefi test --app device-path-test --disable-kvm --timeout 120
   test-storage-security:
     name: Test x86_64 (Storage security test app)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
     steps:
@@ -593,7 +605,7 @@ jobs:
   # ── UEFI SCT smoke subset ─────────────────────────────────────────────
   build-sct-assets-x86_64:
     name: Build SCT Assets x86_64
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -621,7 +633,7 @@ jobs:
           retention-days: 7
   test-uefi-sct-smoke:
     name: Test x86_64 (UEFI SCT smoke)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     needs: [build, build-sct-assets-x86_64]
     steps:
@@ -659,7 +671,7 @@ jobs:
   # documented in docs/UEFI_CONFORMANCE.md and characterization sequences.
   test-uefi-sct-profiles:
     name: Test x86_64 (SCT ${{ matrix.profile }})
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: [build, build-sct-assets-x86_64]
     timeout-minutes: 30
     strategy:
@@ -710,7 +722,7 @@ jobs:
   # fork PRs even when the job that populated them is not run for PRs).
   test-windows-boot-smoke:
     name: Test x86_64 (Windows boot smoke)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: [build]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && vars.ENABLE_WINDOWS_SMOKE == 'true'
@@ -761,7 +773,7 @@ jobs:
   # ── GRUB + Linux boot-chain ─────────────────────────────────────────
   build-boot-assets-x86_64:
     name: Build Boot Assets x86_64 (GRUB + Linux)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -829,7 +841,7 @@ jobs:
           retention-days: 7
   test-grub-linux:
     name: Test x86_64 (GRUB + Linux)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: [build, build-boot-assets-x86_64]
     steps:

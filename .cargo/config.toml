@@ -21,6 +21,8 @@ rustflags = [
 rustflags = [
     "-C", "relocation-model=pic",
     "-C", "code-model=kernel",
+    # The target does not support SSE. Do not compile the SHA-NI backend.
+    "--cfg", "sha1_backend=\"soft\"",
     "--cfg", "sha2_backend=\"soft\"",
     "--cfg", "sha2_backend_soft=\"compact\"",
 ]
