@@ -298,6 +298,48 @@ fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBa
     }
 }
 
+/// Maximum total time to wait for a PCIe function returning CRS (`0xffff_0001`).
+const CRS_TIMEOUT_MS: u64 = 100;
+/// Initial backoff delay before re-reading a CRS function (microseconds).
+const CRS_INITIAL_BACKOFF_US: u64 = 100;
+/// Maximum single backoff step while polling a CRS function (microseconds).
+const CRS_MAX_BACKOFF_US: u64 = 10_000;
+
+/// Read a function's Vendor/Device ID, polling with bounded exponential backoff
+/// on PCIe Configuration Request Retry Status (`0xffff_0001`).
+fn read_valid_device_id(access: &impl PciAccess, addr: PciAddress) -> Option<(VendorId, DeviceId)> {
+    let header = PciHeader::new(addr);
+    let read_id = || {
+        let (vendor_id, device_id) = header.id(access);
+        let id = u32::from(vendor_id) | (u32::from(device_id) << 16);
+        (vendor_id, device_id, id)
+    };
+
+    let (vendor_id, device_id, id) = read_id();
+    if !access_rules::is_crs_id(id) {
+        return access_rules::valid_device_id(id).then_some((vendor_id, device_id));
+    }
+
+    let timeout = crate::time::Timeout::from_ms(CRS_TIMEOUT_MS);
+    let mut backoff_us = CRS_INITIAL_BACKOFF_US;
+    loop {
+        crate::time::delay_us(backoff_us);
+        let (vendor_id, device_id, id) = read_id();
+        if !access_rules::is_crs_id(id) {
+            return access_rules::valid_device_id(id).then_some((vendor_id, device_id));
+        }
+        if timeout.is_expired() {
+            log::warn!(
+                "PCI {}: timed out after {} ms waiting for CRS to clear",
+                addr,
+                CRS_TIMEOUT_MS
+            );
+            return None;
+        }
+        backoff_us = backoff_us.saturating_mul(2).min(CRS_MAX_BACKOFF_US);
+    }
+}
+
 /// Scan a single device/function and add to device list if valid
 fn scan_device(
     access: &AnyPciAccess,
@@ -308,11 +350,7 @@ fn scan_device(
 ) -> Option<PciDevice> {
     let addr = PciAddress::new(segment, bus, device, function);
     let header = PciHeader::new(addr);
-    let (vendor_id, device_id) = header.id(access);
-    let id = u32::from(vendor_id) | (u32::from(device_id) << 16);
-    if !access_rules::valid_device_id(id) {
-        return None;
-    }
+    let (vendor_id, device_id) = read_valid_device_id(access, addr)?;
 
     let mut dev = PciDevice::new(addr);
     dev.vendor_id = vendor_id;

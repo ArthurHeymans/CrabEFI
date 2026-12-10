@@ -8,9 +8,21 @@ pub const fn valid_config_access(max_offset: u16, offset: u16, width: u16) -> bo
     matches!(offset.checked_add(width - 1), Some(last) if last <= max_offset)
 }
 
-/// Reject standard absent/error PCI vendor/device ID responses.
+/// PCIe Configuration Request Retry Status (CRS) Software Visibility sentinel.
+///
+/// Returned on Vendor/Device ID (`0x00`) reads while a PCIe function is still
+/// completing initialization (e.g. after reset).
+pub const PCI_CRS_ID: u32 = 0xffff_0001;
+
+/// Check whether a 32-bit Vendor/Device ID read is the PCIe CRS sentinel.
+pub const fn is_crs_id(id: u32) -> bool {
+    id == PCI_CRS_ID
+}
+
+/// Reject standard absent/error/CRS PCI vendor/device ID responses.
 pub const fn valid_device_id(id: u32) -> bool {
-    !matches!(id, 0xffff_ffff | 0x0000_0000 | 0x0000_ffff | 0xffff_0000)
+    let vendor = (id & 0xffff) as u16;
+    vendor != 0xffff && vendor != 0x0000 && !is_crs_id(id)
 }
 
 /// Whether `bar_index` can start a 64-bit BAR in a Type 0 header.
@@ -88,6 +100,11 @@ mod tests {
         assert!(!valid_device_id(0x0000_0000));
         assert!(!valid_device_id(0x0000_ffff));
         assert!(!valid_device_id(0xffff_0000));
+        assert!(!valid_device_id(0x1234_ffff));
+        assert!(!valid_device_id(0x1234_0000));
+        assert!(!valid_device_id(PCI_CRS_ID));
+        assert!(is_crs_id(PCI_CRS_ID));
+        assert!(!is_crs_id(0x1234_8086));
         assert!(valid_device_id(0x1234_8086));
     }
 
