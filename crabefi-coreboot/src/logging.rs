@@ -10,6 +10,7 @@ pub(crate) fn init_serial(cb_info: &tables::CorebootInfo) {
             baud: serial.baud,
             regwidth: serial.regwidth,
             input_hertz: serial.input_hertz,
+            mmio_init_policy: crabefi::drivers::serial::MmioInitPolicy::Inherit,
         });
     }
 }

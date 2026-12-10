@@ -86,10 +86,7 @@ extern "efiapi" fn text_input_ex_reset(
 ) -> Status {
     log::debug!("SimpleTextInputEx.Reset()");
     console::with_state_mut(|console| {
-        console.input.pending_key = None;
-        console.input.queued_key = None;
-        console.input.in_escape = false;
-        console.input.escape_len = 0;
+        console.input.reset();
     });
     Status::SUCCESS
 }

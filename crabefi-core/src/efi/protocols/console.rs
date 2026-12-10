@@ -107,19 +107,52 @@ impl Default for ConsoleState {
     }
 }
 
-/// Maximum size of the escape sequence buffer
-pub const ESCAPE_BUF_SIZE: usize = 8;
+/// Maximum size of the escape sequence parameter/final buffer (excluding `ESC`
+/// and introducer).
+pub const ESCAPE_BUF_SIZE: usize = 16;
+
+/// Inter-byte escape sequence timeout in milliseconds.
+///
+/// Long enough for slow serial links (e.g. 9600 baud or BMC SOL) to deliver
+/// consecutive bytes without splitting arrow/function keys, while still
+/// responsive for a standalone `ESC` press.
+const ESCAPE_TIMEOUT_MS: u64 = 250;
+
+/// Introducer kind for an in-progress ANSI/VT escape sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SequenceKind {
+    /// Control Sequence Introducer (`ESC [`).
+    Csi,
+    /// Single Shift 3 (`ESC O`).
+    Ss3,
+}
+
+/// State machine for serial ANSI/VT escape sequence parsing.
+enum EscapeState {
+    /// Not inside an escape sequence.
+    Idle,
+    /// A follow-up key deferred when bare `ESC` was followed immediately by a
+    /// non-introducer byte (e.g. `ESC` then `q`).
+    Queued((u16, u16)),
+    /// Received `ESC` (`0x1B`); waiting for `[` / `O` or inter-byte timeout.
+    Esc { deadline: crate::time::Timeout },
+    /// Collecting bytes after `ESC [` (CSI) or `ESC O` (SS3).
+    Sequence {
+        kind: SequenceKind,
+        buf: [u8; ESCAPE_BUF_SIZE],
+        len: usize,
+        deadline: crate::time::Timeout,
+    },
+    /// Discarding the remainder of an overlong CSI/SS3 sequence (exceeding
+    /// `ESCAPE_BUF_SIZE`) until its final byte (`0x40..=0x7E`), a fresh `ESC`,
+    /// or inter-byte timeout.
+    DiscardCsi { deadline: crate::time::Timeout },
+}
 
 /// Input state for escape sequence parsing
 pub struct InputState {
-    /// Buffer for escape sequence bytes
-    pub escape_buf: [u8; ESCAPE_BUF_SIZE],
-    /// Number of bytes in the escape buffer
-    pub escape_len: usize,
-    /// Whether we're currently in an escape sequence
-    pub in_escape: bool,
-    /// Queued key to return (scan_code, unicode_char)
-    pub queued_key: Option<(u16, u16)>,
+    /// Escape sequence parser state
+    escape: EscapeState,
     /// Key read-ahead by CheckEvent/WaitForEvent to confirm real input
     /// This prevents false "keyboard ready" signals from modifier-only
     /// or mouse data in the PS/2 output buffer.
@@ -135,11 +168,28 @@ impl Default for InputState {
 impl InputState {
     pub const fn new() -> Self {
         Self {
-            escape_buf: [0; ESCAPE_BUF_SIZE],
-            escape_len: 0,
-            in_escape: false,
-            queued_key: None,
+            escape: EscapeState::Idle,
             pending_key: None,
+        }
+    }
+
+    /// Reset all buffered input and escape sequence state.
+    pub fn reset(&mut self) {
+        self.pending_key = None;
+        self.escape = EscapeState::Idle;
+    }
+
+    fn has_queued_key(&self) -> bool {
+        matches!(self.escape, EscapeState::Queued(_))
+    }
+
+    fn take_queued_key(&mut self) -> Option<(u16, u16)> {
+        match self.escape {
+            EscapeState::Queued(key) => {
+                self.escape = EscapeState::Idle;
+                Some(key)
+            }
+            _ => None,
         }
     }
 }
@@ -433,10 +483,7 @@ extern "efiapi" fn text_input_reset(
 ) -> Status {
     log::debug!("ConIn.Reset()");
     with_state_mut(|console| {
-        console.input.pending_key = None;
-        console.input.queued_key = None;
-        console.input.in_escape = false;
-        console.input.escape_len = 0;
+        console.input.reset();
     });
     Status::SUCCESS
 }
@@ -486,7 +533,7 @@ pub(crate) fn try_read_key(input_state: &mut InputState) -> Option<(u16, u16)> {
     }
 
     // Check queued key from previous escape sequence parsing
-    if let Some((scan_code, unicode_char)) = input_state.queued_key.take() {
+    if let Some((scan_code, unicode_char)) = input_state.take_queued_key() {
         return Some((scan_code, unicode_char));
     }
 
@@ -495,197 +542,322 @@ pub(crate) fn try_read_key(input_state: &mut InputState) -> Option<(u16, u16)> {
         return Some((scan_code, unicode_char));
     }
 
-    // Try serial port
-    if let Some(byte) = serial::try_read() {
-        let (scan_code, unicode_char) = process_serial_byte(input_state, byte);
-        if scan_code != 0 || unicode_char != 0 {
-            return Some((scan_code, unicode_char));
-        }
-        // Still collecting escape sequence
-        return None;
+    // Try serial port with timed escape sequence parsing.
+    poll_serial_efi_key(input_state, serial::try_read)
+}
+
+/// Poll serial bytes into `input_state`, honoring inter-byte escape deadlines.
+///
+/// Pending FIFO bytes are always drained BEFORE checking the deadline so busy
+/// firmware or slow BMC SOL links never split a buffered escape sequence into
+/// bare `ESC` plus literal characters.
+fn poll_serial_efi_key(
+    input_state: &mut InputState,
+    mut next: impl FnMut() -> Option<u8>,
+) -> Option<(u16, u16)> {
+    if let Some(key) = input_state.take_queued_key() {
+        return Some(key);
     }
 
-    // Check escape sequence timeout
-    if input_state.in_escape
-        && input_state.escape_len > 0
-        && let Some((scan_code, unicode_char)) = finalize_escape_sequence(input_state)
-    {
-        return Some((scan_code, unicode_char));
+    // Drain up to 16 bytes per poll to assemble multi-byte escape sequences.
+    let mut drained_any = false;
+    for _ in 0..16 {
+        let Some(byte) = next() else {
+            break;
+        };
+        drained_any = true;
+        if let Some(key) = process_serial_byte(input_state, byte) {
+            return Some(key);
+        }
+    }
+
+    // Only expire an incomplete escape sequence when no bytes are pending.
+    if !drained_any {
+        return expire_escape_if_due(input_state);
     }
 
     None
 }
 
-/// Process a serial byte, handling escape sequences
+/// Process a serial byte, advancing the escape sequence state machine.
 ///
-/// Returns (scan_code, unicode_char) if a key is ready, or (0, 0) if still collecting
-/// an escape sequence.
-fn process_serial_byte(input_state: &mut InputState, byte: u8) -> (u16, u16) {
-    if input_state.in_escape {
-        // We're collecting an escape sequence
-        if input_state.escape_len < ESCAPE_BUF_SIZE {
-            input_state.escape_buf[input_state.escape_len] = byte;
-            input_state.escape_len += 1;
-        }
+/// Returns `Some((scan_code, unicode_char))` when a key is ready, or `None`
+/// while collecting or dropping an escape sequence.
+fn process_serial_byte(input_state: &mut InputState, byte: u8) -> Option<(u16, u16)> {
+    let fresh_deadline = || crate::time::Timeout::from_ms(ESCAPE_TIMEOUT_MS);
 
-        // Try to match the escape sequence
-        if let Some(key) = match_escape_sequence(&input_state.escape_buf[..input_state.escape_len])
-        {
-            // Found a match
-            input_state.in_escape = false;
-            input_state.escape_len = 0;
-            return key;
+    match core::mem::replace(&mut input_state.escape, EscapeState::Idle) {
+        EscapeState::Idle => {
+            if byte == 0x1B {
+                input_state.escape = EscapeState::Esc {
+                    deadline: fresh_deadline(),
+                };
+                None
+            } else {
+                convert_byte_to_efi_key(byte)
+            }
         }
-
-        // Check if the sequence is definitely not going to match
-        if input_state.escape_len >= 5
-            || !could_be_escape_sequence(&input_state.escape_buf[..input_state.escape_len])
-        {
-            // Give up on this escape sequence, return ESC and queue the rest
-            let result = finalize_escape_sequence(input_state);
-            return result.unwrap_or((0, 0));
+        EscapeState::Queued(key) => {
+            input_state.escape = EscapeState::Queued(key);
+            None
         }
+        EscapeState::Esc { .. } => match byte {
+            // A second ESC delivers the first as bare ESC and starts a fresh ESC.
+            0x1B => {
+                input_state.escape = EscapeState::Esc {
+                    deadline: fresh_deadline(),
+                };
+                Some((scan_codes::SCAN_ESC, 0))
+            }
+            b'[' => {
+                input_state.escape = EscapeState::Sequence {
+                    kind: SequenceKind::Csi,
+                    buf: [0; ESCAPE_BUF_SIZE],
+                    len: 0,
+                    deadline: fresh_deadline(),
+                };
+                None
+            }
+            b'O' => {
+                input_state.escape = EscapeState::Sequence {
+                    kind: SequenceKind::Ss3,
+                    buf: [0; ESCAPE_BUF_SIZE],
+                    len: 0,
+                    deadline: fresh_deadline(),
+                };
+                None
+            }
+            // Bare ESC followed by an ordinary key (e.g. ESC then 'q').
+            _ => {
+                if let Some(key) = convert_byte_to_efi_key(byte) {
+                    input_state.escape = EscapeState::Queued(key);
+                }
+                Some((scan_codes::SCAN_ESC, 0))
+            }
+        },
+        EscapeState::Sequence {
+            kind,
+            mut buf,
+            mut len,
+            ..
+        } => {
+            // A fresh ESC abandons the incomplete sequence and starts a new one.
+            if byte == 0x1B {
+                input_state.escape = EscapeState::Esc {
+                    deadline: fresh_deadline(),
+                };
+                return None;
+            }
 
-        // Still collecting, no key ready yet
-        return (0, 0);
+            if len < ESCAPE_BUF_SIZE {
+                buf[len] = byte;
+                len += 1;
+            }
+
+            if let Some(key) = match_escape_sequence(kind, &buf[..len]) {
+                return Some(key);
+            }
+
+            // Final byte of an unknown CSI/SS3 sequence (0x40..=0x7E): consume
+            // and drop the unsupported sequence without leaking bytes.
+            let is_final = match kind {
+                SequenceKind::Ss3 => (0x40..=0x7E).contains(&byte),
+                SequenceKind::Csi => (0x40..=0x7E).contains(&byte) && !(len == 1 && byte == b'['),
+            };
+            if is_final {
+                return None;
+            }
+
+            // Parameter/intermediate buffer full before a final byte arrived:
+            // keep discarding until a final byte (0x40..=0x7E), fresh ESC, or
+            // timeout so trailing bytes are not leaked as ordinary keys.
+            if len >= ESCAPE_BUF_SIZE {
+                input_state.escape = EscapeState::DiscardCsi {
+                    deadline: fresh_deadline(),
+                };
+                return None;
+            }
+
+            input_state.escape = EscapeState::Sequence {
+                kind,
+                buf,
+                len,
+                deadline: fresh_deadline(),
+            };
+            None
+        }
+        EscapeState::DiscardCsi { .. } => {
+            if byte == 0x1B {
+                input_state.escape = EscapeState::Esc {
+                    deadline: fresh_deadline(),
+                };
+            } else if !(0x40..=0x7E).contains(&byte) {
+                input_state.escape = EscapeState::DiscardCsi {
+                    deadline: fresh_deadline(),
+                };
+            }
+            None
+        }
     }
-
-    // Not in an escape sequence - check if this starts one
-    if byte == 0x1B {
-        // Start of escape sequence
-        input_state.in_escape = true;
-        input_state.escape_len = 0;
-        // Return (0, 0) to indicate we need more input
-        // But first check if there's more data available immediately
-        if !serial::has_input() {
-            // No more data immediately available, this might be a standalone ESC
-            // We'll let the next call to read_key_stroke handle the timeout
-            return (0, 0);
-        }
-        return (0, 0);
-    }
-
-    // Regular character - convert directly
-    convert_byte_to_efi_key(byte)
 }
 
-/// Convert a single byte to EFI key (non-escape sequence)
-fn convert_byte_to_efi_key(byte: u8) -> (u16, u16) {
+/// Convert a single byte to an EFI key (non-escape sequence).
+///
+/// Returns `None` for bare NUL (`0x00`) so `ReadKeyStroke` never yields a
+/// phantom `(0, 0)` key.
+fn convert_byte_to_efi_key(byte: u8) -> Option<(u16, u16)> {
     match byte {
+        // Ignore bare NUL
+        0x00 => None,
+
         // Enter key
-        b'\r' | b'\n' => (0, 0x000D), // CHAR_CARRIAGE_RETURN
+        b'\r' | b'\n' => Some((0, 0x000D)), // CHAR_CARRIAGE_RETURN
 
         // Backspace
-        0x7F | 0x08 => (0, 0x0008), // CHAR_BACKSPACE
+        0x7F | 0x08 => Some((0, 0x0008)), // CHAR_BACKSPACE
 
         // Tab
-        b'\t' => (0, 0x0009), // CHAR_TAB
+        b'\t' => Some((0, 0x0009)), // CHAR_TAB
 
-        // Regular printable ASCII
-        0x20..=0x7E => (0, byte as u16),
-
-        // Other control characters
-        _ => (0, byte as u16),
+        // Regular printable ASCII and other control characters
+        _ => Some((0, u16::from(byte))),
     }
 }
 
-/// Try to match an escape sequence buffer to a known sequence
-///
-/// Returns Some((scan_code, unicode_char)) if matched, None if not yet matched
-fn match_escape_sequence(buf: &[u8]) -> Option<(u16, u16)> {
+/// Parse a non-empty ASCII decimal CSI parameter as `u16`.
+fn parse_csi_u16(bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    core::str::from_utf8(bytes).ok()?.parse::<u16>().ok()
+}
+
+/// Try to match an escape sequence payload (bytes after `ESC [` or `ESC O`) to
+/// an EFI key.
+fn match_escape_sequence(kind: SequenceKind, buf: &[u8]) -> Option<(u16, u16)> {
     use scan_codes::*;
 
-    // ANSI escape sequences (CSI sequences starting with ESC [)
-    // Arrow keys: ESC [ A/B/C/D
-    // Home/End: ESC [ H/F or ESC [ 1 ~/ESC [ 4 ~
-    // Page Up/Down: ESC [ 5 ~/ESC [ 6 ~
-    // Insert/Delete: ESC [ 2 ~/ESC [ 3 ~
-    // Function keys: ESC O P/Q/R/S (F1-F4) or ESC [ 15 ~ etc.
+    match (kind, buf) {
+        // Function keys F1-F4 (VT SS3 style: ESC O P/Q/R/S)
+        (SequenceKind::Ss3, [b'P']) => Some((SCAN_F1, 0)),
+        (SequenceKind::Ss3, [b'Q']) => Some((SCAN_F2, 0)),
+        (SequenceKind::Ss3, [b'R']) => Some((SCAN_F3, 0)),
+        (SequenceKind::Ss3, [b'S']) => Some((SCAN_F4, 0)),
 
-    match buf {
-        // Arrow keys
-        [b'[', b'A'] => Some((SCAN_UP, 0)),
-        [b'[', b'B'] => Some((SCAN_DOWN, 0)),
-        [b'[', b'C'] => Some((SCAN_RIGHT, 0)),
-        [b'[', b'D'] => Some((SCAN_LEFT, 0)),
+        // Arrow keys (CSI: ESC [ A/B/C/D)
+        (SequenceKind::Csi, [b'A']) => Some((SCAN_UP, 0)),
+        (SequenceKind::Csi, [b'B']) => Some((SCAN_DOWN, 0)),
+        (SequenceKind::Csi, [b'C']) => Some((SCAN_RIGHT, 0)),
+        (SequenceKind::Csi, [b'D']) => Some((SCAN_LEFT, 0)),
 
         // Home/End (VT style)
-        [b'[', b'H'] => Some((SCAN_HOME, 0)),
-        [b'[', b'F'] => Some((SCAN_END, 0)),
+        (SequenceKind::Csi, [b'H']) => Some((SCAN_HOME, 0)),
+        (SequenceKind::Csi, [b'F']) => Some((SCAN_END, 0)),
 
         // Home/End (alternate style)
-        [b'[', b'1', b'~'] => Some((SCAN_HOME, 0)),
-        [b'[', b'4', b'~'] => Some((SCAN_END, 0)),
+        (SequenceKind::Csi, [b'1', b'~']) => Some((SCAN_HOME, 0)),
+        (SequenceKind::Csi, [b'4', b'~']) => Some((SCAN_END, 0)),
 
         // Insert/Delete
-        [b'[', b'2', b'~'] => Some((SCAN_INSERT, 0)),
-        [b'[', b'3', b'~'] => Some((SCAN_DELETE, 0)),
+        (SequenceKind::Csi, [b'2', b'~']) => Some((SCAN_INSERT, 0)),
+        (SequenceKind::Csi, [b'3', b'~']) => Some((SCAN_DELETE, 0)),
 
         // Page Up/Down
-        [b'[', b'5', b'~'] => Some((SCAN_PAGE_UP, 0)),
-        [b'[', b'6', b'~'] => Some((SCAN_PAGE_DOWN, 0)),
+        (SequenceKind::Csi, [b'5', b'~']) => Some((SCAN_PAGE_UP, 0)),
+        (SequenceKind::Csi, [b'6', b'~']) => Some((SCAN_PAGE_DOWN, 0)),
 
-        // Function keys F1-F4 (VT style)
-        [b'O', b'P'] => Some((SCAN_F1, 0)),
-        [b'O', b'Q'] => Some((SCAN_F2, 0)),
-        [b'O', b'R'] => Some((SCAN_F3, 0)),
-        [b'O', b'S'] => Some((SCAN_F4, 0)),
-
-        // Function keys F1-F4 (alternate xterm style)
-        [b'[', b'[', b'A'] => Some((SCAN_F1, 0)),
-        [b'[', b'[', b'B'] => Some((SCAN_F2, 0)),
-        [b'[', b'[', b'C'] => Some((SCAN_F3, 0)),
-        [b'[', b'[', b'D'] => Some((SCAN_F4, 0)),
-        [b'[', b'[', b'E'] => Some((SCAN_F5, 0)),
+        // Function keys F1-F5 (alternate Linux console / xterm style: ESC [ [ A..E)
+        (SequenceKind::Csi, [b'[', b'A']) => Some((SCAN_F1, 0)),
+        (SequenceKind::Csi, [b'[', b'B']) => Some((SCAN_F2, 0)),
+        (SequenceKind::Csi, [b'[', b'C']) => Some((SCAN_F3, 0)),
+        (SequenceKind::Csi, [b'[', b'D']) => Some((SCAN_F4, 0)),
+        (SequenceKind::Csi, [b'[', b'E']) => Some((SCAN_F5, 0)),
 
         // Function keys F5-F12 (VT style)
-        [b'[', b'1', b'5', b'~'] => Some((SCAN_F5, 0)),
-        [b'[', b'1', b'7', b'~'] => Some((SCAN_F6, 0)),
-        [b'[', b'1', b'8', b'~'] => Some((SCAN_F7, 0)),
-        [b'[', b'1', b'9', b'~'] => Some((SCAN_F8, 0)),
-        [b'[', b'2', b'0', b'~'] => Some((SCAN_F9, 0)),
-        [b'[', b'2', b'1', b'~'] => Some((SCAN_F10, 0)),
-        [b'[', b'2', b'3', b'~'] => Some((SCAN_F11, 0)),
-        [b'[', b'2', b'4', b'~'] => Some((SCAN_F12, 0)),
+        (SequenceKind::Csi, [b'1', b'5', b'~']) => Some((SCAN_F5, 0)),
+        (SequenceKind::Csi, [b'1', b'7', b'~']) => Some((SCAN_F6, 0)),
+        (SequenceKind::Csi, [b'1', b'8', b'~']) => Some((SCAN_F7, 0)),
+        (SequenceKind::Csi, [b'1', b'9', b'~']) => Some((SCAN_F8, 0)),
+        (SequenceKind::Csi, [b'2', b'0', b'~']) => Some((SCAN_F9, 0)),
+        (SequenceKind::Csi, [b'2', b'1', b'~']) => Some((SCAN_F10, 0)),
+        (SequenceKind::Csi, [b'2', b'3', b'~']) => Some((SCAN_F11, 0)),
+        (SequenceKind::Csi, [b'2', b'4', b'~']) => Some((SCAN_F12, 0)),
+
+        // Modified CSI sequences in standard xterm form:
+        // - `1 ; <mod> <final>` with `<mod>` in `2..=8` (Shift/Alt/Ctrl bitmask + 1)
+        // - `<n> ; <mod> ~` with `<mod>` in `2..=8`
+        //
+        // Arbitrary two-parameter CSI sequences such as cursor position reports
+        // (`ESC [ 24 ; 80 R`) are rejected so they are never misread as F3.
+        // Note: `ESC [ 1 ; <mod> R` (for `<mod>` in `2..=8`) is structurally
+        // identical to a CPR for row 1, col 2..=8; CrabEFI never issues DSR
+        // (`CSI 6 n`), so that form is accepted as modified F3.
+        (SequenceKind::Csi, rest) if rest.len() >= 2 => {
+            let (&final_byte, params) = rest.split_last()?;
+            if !(0x40..=0x7E).contains(&final_byte) {
+                return None;
+            }
+            let mut parts = params.split(|&b| b == b';');
+            let primary = parse_csi_u16(parts.next()?)?;
+            let modifier = parse_csi_u16(parts.next()?)?;
+            if parts.next().is_some() || !(2..=8).contains(&modifier) {
+                return None;
+            }
+            match final_byte {
+                b'A' if primary == 1 => Some((SCAN_UP, 0)),
+                b'B' if primary == 1 => Some((SCAN_DOWN, 0)),
+                b'C' if primary == 1 => Some((SCAN_RIGHT, 0)),
+                b'D' if primary == 1 => Some((SCAN_LEFT, 0)),
+                b'H' if primary == 1 => Some((SCAN_HOME, 0)),
+                b'F' if primary == 1 => Some((SCAN_END, 0)),
+                b'P' if primary == 1 => Some((SCAN_F1, 0)),
+                b'Q' if primary == 1 => Some((SCAN_F2, 0)),
+                b'R' if primary == 1 => Some((SCAN_F3, 0)),
+                b'S' if primary == 1 => Some((SCAN_F4, 0)),
+                b'~' => match primary {
+                    1 | 7 => Some((SCAN_HOME, 0)),
+                    2 => Some((SCAN_INSERT, 0)),
+                    3 => Some((SCAN_DELETE, 0)),
+                    4 | 8 => Some((SCAN_END, 0)),
+                    5 => Some((SCAN_PAGE_UP, 0)),
+                    6 => Some((SCAN_PAGE_DOWN, 0)),
+                    15 => Some((SCAN_F5, 0)),
+                    17 => Some((SCAN_F6, 0)),
+                    18 => Some((SCAN_F7, 0)),
+                    19 => Some((SCAN_F8, 0)),
+                    20 => Some((SCAN_F9, 0)),
+                    21 => Some((SCAN_F10, 0)),
+                    23 => Some((SCAN_F11, 0)),
+                    24 => Some((SCAN_F12, 0)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
 
         _ => None,
     }
 }
 
-/// Check if the buffer could potentially be a valid escape sequence prefix
-fn could_be_escape_sequence(buf: &[u8]) -> bool {
-    // All valid escape sequences start with '[' or 'O'
-    if buf.is_empty() {
-        return true;
-    }
-
-    matches!(buf[0], b'[' | b'O')
-}
-
-/// Finalize an incomplete escape sequence
+/// Expire an incomplete escape sequence once its inter-byte deadline passes.
 ///
-/// Returns the ESC key and queues remaining bytes to be returned as separate keys
-fn finalize_escape_sequence(input_state: &mut InputState) -> Option<(u16, u16)> {
-    use scan_codes::*;
-
-    input_state.in_escape = false;
-
-    if input_state.escape_len == 0 {
-        // Just ESC with no following characters
-        input_state.escape_len = 0;
-        return Some((SCAN_ESC, 0));
+/// A lone `ESC` yields `SCAN_ESC`. An abandoned CSI/SS3 prefix (including an
+/// overlong sequence being discarded) is dropped cleanly so subsequent
+/// ordinary input is never wedged or reinterpreted.
+fn expire_escape_if_due(input_state: &mut InputState) -> Option<(u16, u16)> {
+    match input_state.escape {
+        EscapeState::Esc { deadline } if deadline.is_expired() => {
+            input_state.escape = EscapeState::Idle;
+            Some((scan_codes::SCAN_ESC, 0))
+        }
+        EscapeState::Sequence { deadline, .. } | EscapeState::DiscardCsi { deadline }
+            if deadline.is_expired() =>
+        {
+            input_state.escape = EscapeState::Idle;
+            None
+        }
+        _ => None,
     }
-
-    // We have bytes that didn't form a valid sequence
-    // Return ESC and queue the first remaining byte
-    // (Ideally we'd queue all of them, but for simplicity just queue one)
-    if input_state.escape_len > 0 {
-        let first_byte = input_state.escape_buf[0];
-        input_state.queued_key = Some(convert_byte_to_efi_key(first_byte));
-    }
-
-    input_state.escape_len = 0;
-    Some((SCAN_ESC, 0))
 }
 
 // ============================================================================
@@ -1084,7 +1256,7 @@ pub(crate) fn keyboard_check_ready() -> bool {
         let input = &mut console.input;
 
         // Already have a pending key from a previous check
-        if input.pending_key.is_some() || input.queued_key.is_some() {
+        if input.pending_key.is_some() || input.has_queued_key() {
             return true;
         }
 
@@ -1126,5 +1298,247 @@ pub fn console_print(s: &str) {
                 serial::write_byte(byte);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod escape_tests {
+    use super::*;
+    use scan_codes::*;
+
+    fn expire_state(state: &mut InputState) {
+        let expired = crate::time::Timeout::from_ms(0);
+        match &mut state.escape {
+            EscapeState::Esc { deadline }
+            | EscapeState::Sequence { deadline, .. }
+            | EscapeState::DiscardCsi { deadline } => {
+                *deadline = expired;
+            }
+            _ => panic!("expected Esc, Sequence, or DiscardCsi state"),
+        }
+    }
+
+    #[test]
+    fn split_csi_and_ss3_sequences_survive_empty_polls_before_timeout() {
+        let mut state = InputState::new();
+        let cases: &[(&[u8], u16)] = &[
+            (b"\x1b[A", SCAN_UP),
+            (b"\x1b[B", SCAN_DOWN),
+            (b"\x1b[C", SCAN_RIGHT),
+            (b"\x1b[D", SCAN_LEFT),
+            (b"\x1b[H", SCAN_HOME),
+            (b"\x1b[F", SCAN_END),
+            (b"\x1b[3~", SCAN_DELETE),
+            (b"\x1bOP", SCAN_F1),
+            (b"\x1bOS", SCAN_F4),
+            (b"\x1b[[A", SCAN_F1),
+            (b"\x1b[15~", SCAN_F5),
+            (b"\x1b[24~", SCAN_F12),
+            (b"\x1b[1;5C", SCAN_RIGHT),
+            (b"\x1b[3;5~", SCAN_DELETE),
+        ];
+
+        for &(seq, expected_scan) in cases {
+            let mut got = None;
+            for (i, &byte) in seq.iter().enumerate() {
+                let mut one = Some(byte);
+                let res = poll_serial_efi_key(&mut state, || one.take());
+                if i + 1 < seq.len() {
+                    assert_eq!(res, None, "premature decode on {seq:?}");
+                    // An empty poll before the deadline expires must NOT abort the sequence.
+                    assert_eq!(poll_serial_efi_key(&mut state, || None), None);
+                } else {
+                    got = res;
+                }
+            }
+            assert_eq!(got, Some((expected_scan, 0)), "failed on {seq:?}");
+            assert!(matches!(state.escape, EscapeState::Idle));
+        }
+    }
+
+    #[test]
+    fn pending_fifo_bytes_complete_sequence_even_after_deadline_passed() {
+        let mut state = InputState::new();
+        let mut esc = Some(0x1Bu8);
+        assert_eq!(poll_serial_efi_key(&mut state, || esc.take()), None);
+        assert!(matches!(state.escape, EscapeState::Esc { .. }));
+
+        // Simulate firmware stall past the deadline while `[A` buffered in FIFO.
+        expire_state(&mut state);
+        let mut rest = b"[A".iter().copied();
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || rest.next()),
+            Some((SCAN_UP, 0))
+        );
+        assert!(matches!(state.escape, EscapeState::Idle));
+    }
+
+    #[test]
+    fn inter_byte_deadline_refreshes_on_each_received_byte() {
+        let mut state = InputState::new();
+        let mut esc = Some(0x1Bu8);
+        assert_eq!(poll_serial_efi_key(&mut state, || esc.take()), None);
+
+        // Expire the first deadline, then receive '[' — deadline must refresh.
+        expire_state(&mut state);
+        let mut bracket = Some(b'[');
+        assert_eq!(poll_serial_efi_key(&mut state, || bracket.take()), None);
+        assert!(matches!(
+            state.escape,
+            EscapeState::Sequence {
+                kind: SequenceKind::Csi,
+                ..
+            }
+        ));
+
+        // An empty poll right after receiving '[' must NOT expire the sequence.
+        assert_eq!(poll_serial_efi_key(&mut state, || None), None);
+
+        let mut tail = b"1;5C".iter().copied();
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || tail.next()),
+            Some((SCAN_RIGHT, 0))
+        );
+        assert!(matches!(state.escape, EscapeState::Idle));
+    }
+
+    #[test]
+    fn bare_esc_expires_when_fifo_empty_without_swallowing_next_key() {
+        let mut state = InputState::new();
+        let mut esc = Some(0x1Bu8);
+        assert_eq!(poll_serial_efi_key(&mut state, || esc.take()), None);
+        assert!(matches!(state.escape, EscapeState::Esc { .. }));
+
+        expire_state(&mut state);
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || None),
+            Some((SCAN_ESC, 0))
+        );
+        assert!(matches!(state.escape, EscapeState::Idle));
+
+        let mut next = Some(b's');
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || next.take()),
+            Some((0, u16::from(b's')))
+        );
+    }
+
+    #[test]
+    fn bare_esc_followed_by_ordinary_key_queues_second_key() {
+        let mut state = InputState::new();
+        let mut bytes = b"\x1bq".iter().copied();
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || bytes.next()),
+            Some((SCAN_ESC, 0))
+        );
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || bytes.next()),
+            Some((0, u16::from(b'q')))
+        );
+        assert!(matches!(state.escape, EscapeState::Idle));
+    }
+
+    #[test]
+    fn stale_incomplete_csi_expires_cleanly_without_wedging() {
+        let mut state = InputState::new();
+        let mut prefix = b"\x1b[".iter().copied();
+        assert_eq!(poll_serial_efi_key(&mut state, || prefix.next()), None);
+        assert!(matches!(state.escape, EscapeState::Sequence { .. }));
+
+        // Empty poll after deadline drops the incomplete CSI cleanly.
+        expire_state(&mut state);
+        assert_eq!(poll_serial_efi_key(&mut state, || None), None);
+        assert!(matches!(state.escape, EscapeState::Idle));
+
+        // Subsequent byte is decoded as ordinary input.
+        let mut next = Some(b'A');
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || next.take()),
+            Some((0, u16::from(b'A')))
+        );
+    }
+
+    #[test]
+    fn overlong_csi_discards_until_final_byte_esc_or_timeout() {
+        let mut state = InputState::new();
+        // 20 parameter bytes (> ESCAPE_BUF_SIZE = 16) followed by final byte 's' and ordinary 'x'.
+        let mut bytes = b"\x1b[1;2;3;4;5;6;7;8;9;0s".iter().copied();
+        assert_eq!(poll_serial_efi_key(&mut state, || bytes.next()), None);
+        // Drain remaining bytes in second poll (first poll drained 16 bytes).
+        assert_eq!(poll_serial_efi_key(&mut state, || bytes.next()), None);
+        assert!(matches!(state.escape, EscapeState::Idle));
+
+        let mut next = Some(b'x');
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || next.take()),
+            Some((0, u16::from(b'x')))
+        );
+
+        // Fresh ESC during DiscardCsi starts a new sequence cleanly.
+        let mut overlong_then_up = b"\x1b[012345678901234567\x1b[A".iter().copied();
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || overlong_then_up.next()),
+            None
+        );
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || overlong_then_up.next()),
+            Some((SCAN_UP, 0))
+        );
+
+        // Timeout during DiscardCsi returns cleanly to Idle.
+        let mut stalled = b"\x1b[012345678901234567".iter().copied();
+        assert_eq!(poll_serial_efi_key(&mut state, || stalled.next()), None);
+        assert_eq!(poll_serial_efi_key(&mut state, || stalled.next()), None);
+        assert!(matches!(state.escape, EscapeState::DiscardCsi { .. }));
+        expire_state(&mut state);
+        assert_eq!(poll_serial_efi_key(&mut state, || None), None);
+        assert!(matches!(state.escape, EscapeState::Idle));
+    }
+
+    #[test]
+    fn bare_nul_and_esc_nul_do_not_yield_phantom_zero_key() {
+        let mut state = InputState::new();
+        let mut nul = Some(0x00u8);
+        assert_eq!(poll_serial_efi_key(&mut state, || nul.take()), None);
+        assert!(matches!(state.escape, EscapeState::Idle));
+
+        let mut esc_nul = b"\x1b\x00".iter().copied();
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || esc_nul.next()),
+            Some((SCAN_ESC, 0))
+        );
+        assert_eq!(poll_serial_efi_key(&mut state, || None), None);
+        assert!(matches!(state.escape, EscapeState::Idle));
+    }
+
+    #[test]
+    fn modified_csi_rejects_cpr_and_invalid_modifiers() {
+        let mut state = InputState::new();
+        let rejected: &[&[u8]] = &[
+            b"\x1b[24;80R", // Cursor Position Report (must not map to F3)
+            b"\x1b[1;80R",  // Out-of-range modifier
+            b"\x1b[2;5R",   // Primary != 1 for letter final
+            b"\x1b[1;1C",   // Modifier < 2
+            b"\x1b[1;9C",   // Modifier > 8
+            b"\x1b[1;5;2C", // Extra parameter
+            b"\x1b[3;9~",   // Out-of-range modifier for tilde form
+            b"\x1b[?1;5C",  // Private-mode prefix
+        ];
+        for &seq in rejected {
+            let mut it = seq.iter().copied();
+            assert_eq!(
+                poll_serial_efi_key(&mut state, || it.next()),
+                None,
+                "should reject {seq:?}"
+            );
+            assert!(matches!(state.escape, EscapeState::Idle));
+        }
+
+        // Valid standard xterm modified keys still decode.
+        let mut f3 = b"\x1b[1;2R".iter().copied();
+        assert_eq!(
+            poll_serial_efi_key(&mut state, || f3.next()),
+            Some((SCAN_F3, 0))
+        );
     }
 }

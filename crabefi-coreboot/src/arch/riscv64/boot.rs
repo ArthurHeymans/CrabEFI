@@ -139,6 +139,7 @@ fn riscv_fdt_only_boot(fdt_ptr: u64, fdt_size: u32) -> ! {
         baud: 115200,
         regwidth: 1,
         input_hertz: 0,
+        mmio_init_policy: crabefi::drivers::serial::MmioInitPolicy::Program,
     });
     crabefi::logger::init();
 
