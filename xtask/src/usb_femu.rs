@@ -162,7 +162,7 @@ fn build_xhci_amd_fch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut kbd = HidKeyboard::new(KeyboardProfile {
         speed: UsbSpeed::Full,
         failing_extra_interface: true,
-        stall_boot_protocol: false,
+        ..KeyboardProfile::default()
     });
     kbd.push_key(0, 0x0b);
     let kbd_delivered = kbd.delivered_counter();
@@ -212,8 +212,8 @@ fn build_xhci_asmedia_via_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile
     let asm = XhciController::new(XhciConfig::asmedia_asm2142(2, 2), clock.clone());
     let mut kbd = HidKeyboard::new(KeyboardProfile {
         speed: UsbSpeed::Full,
-        failing_extra_interface: false,
         stall_boot_protocol: true,
+        ..KeyboardProfile::default()
     });
     kbd.push_key(0, 0x0b);
     let kbd_delivered = kbd.delivered_counter();
@@ -426,6 +426,112 @@ fn build_amd_ehci_ohci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltPr
     }
 }
 
+/// Linux xHCI + USB core + usb-storage quirk gauntlet:
+/// - xHCI: MaxScratchpad=4 (DCBAA[0] check), XHCI_SPURIOUS_SUCCESS, USBLEGSUP BIOS_OWNED, AC64=0
+/// - HID: Full-Speed bMaxPacketSize0=8, SET_IDLE STALL, SET_PROTOCOL(Boot) STALL, connect bounce
+/// - MSC: non-zero interface (if=1, ep 0x83/0x04), GET_MAX_LUN STALL, US_FL_NO_WP_DETECT
+///   (MODE SENSE fail), delayed NOT_READY (2x 0x02), READ(10) PHASE_ERROR, and short-read cap (2 sectors)
+fn build_xhci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
+    let mut chipset = UsbTestChipset::new(RAM_BYTES);
+    let mut cfg = XhciConfig::amd_fch(4, 4);
+    cfg.max_scratchpad = 4;
+    cfg.spurious_success = true;
+    cfg.bios_owned_handoff = true;
+    cfg.ac64 = false;
+    let xhci = XhciController::new(cfg, clock);
+
+    let mut kbd = HidKeyboard::new(KeyboardProfile {
+        speed: UsbSpeed::Full,
+        failing_extra_interface: false,
+        stall_boot_protocol: true,
+        stall_set_idle: true,
+        ep0_mps_override: Some(8),
+    });
+    kbd.push_key(0, 0x0b);
+    let kbd_delivered = kbd.delivered_counter();
+
+    let mut msc = MassStorage::new(UsbSpeed::Super, non_zero_disk());
+    msc.faults.non_zero_interface = true;
+    msc.faults.stall_get_max_lun = true;
+    msc.faults.fail_mode_sense = true;
+    msc.faults.not_ready_count = 2;
+    msc.faults.phase_error_on_read_count = 1;
+    msc.faults.max_read_sectors = Some(2);
+    let msc_reads = msc.reads_counter();
+
+    {
+        let mut bus = xhci.bus.borrow_mut();
+        // Connect bounce on port 1: attach @ 10 ms, detach @ 25 ms, re-attach @ 45 ms.
+        bus.script_mut().schedule(
+            10_000_000,
+            FaultEvent::Attach {
+                path: PortPath::root(1),
+                device: Box::new(HidKeyboard::new(KeyboardProfile::default())),
+            },
+        );
+        bus.script_mut().schedule(
+            25_000_000,
+            FaultEvent::Detach {
+                path: PortPath::root(1),
+            },
+        );
+        bus.script_mut().schedule(
+            45_000_000,
+            FaultEvent::Attach {
+                path: PortPath::root(1),
+                device: Box::new(kbd),
+            },
+        );
+        bus.attach(&PortPath::root(5), Box::new(msc)).unwrap();
+    }
+    chipset.add_usb_host(Bdf::new(0, 0x10, 0), Box::new(xhci));
+    BuiltProfile {
+        chipset,
+        msc_reads: Some(msc_reads),
+        kbd_delivered: Some(kbd_delivered),
+    }
+}
+
+/// Linux EHCI + RMH + usb-storage quirk gauntlet:
+/// Full-Speed bMaxPacketSize0=8 + SET_IDLE STALL keyboard and unusual_devs MSC behind an RMH hub.
+fn build_ehci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
+    let mut chipset = UsbTestChipset::new(RAM_BYTES);
+    let ehci = EhciController::new(EhciConfig::intel_pch(4), clock);
+    let mut rmh = Hub::new(HubKind::HighSpeedMultiTt, 4);
+
+    let mut kbd = HidKeyboard::new(KeyboardProfile {
+        speed: UsbSpeed::Full,
+        failing_extra_interface: false,
+        stall_boot_protocol: false,
+        stall_set_idle: true,
+        ep0_mps_override: Some(8),
+    });
+    kbd.push_key(0, 0x0b);
+    let kbd_delivered = kbd.delivered_counter();
+
+    let mut msc = MassStorage::new(UsbSpeed::High, non_zero_disk());
+    msc.faults.non_zero_interface = true;
+    msc.faults.stall_get_max_lun = true;
+    msc.faults.fail_mode_sense = true;
+    msc.faults.not_ready_count = 2;
+    msc.faults.phase_error_on_read_count = 1;
+    msc.faults.max_read_sectors = Some(2);
+    let msc_reads = msc.reads_counter();
+
+    rmh.port_mut(1).unwrap().attach(Box::new(kbd));
+    rmh.port_mut(2).unwrap().attach(Box::new(msc));
+    ehci.bus
+        .borrow_mut()
+        .attach(&PortPath::root(1), Box::new(rmh))
+        .unwrap();
+    chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
+    BuiltProfile {
+        chipset,
+        msc_reads: Some(msc_reads),
+        kbd_delivered: Some(kbd_delivered),
+    }
+}
+
 const PROFILES: &[Profile] = &[
     Profile {
         name: "ehci-intel-rmh",
@@ -482,6 +588,18 @@ const PROFILES: &[Profile] = &[
         stop_mode: StopMode::BootMenu,
         build: build_xhci_active_faults,
         required_markers: &["USB: attached keyboard", "USB: attached storage"],
+    },
+    Profile {
+        name: "xhci-linux-quirks",
+        stop_mode: StopMode::BootMenu,
+        build: build_xhci_linux_quirks,
+        required_markers: &["USB: attached keyboard", "USB: attached storage"],
+    },
+    Profile {
+        name: "ehci-linux-quirks",
+        stop_mode: StopMode::BootMenu,
+        build: build_ehci_linux_quirks,
+        required_markers: &["USB hub", "USB: attached keyboard", "USB: attached storage"],
     },
     Profile {
         name: "xhci-handoff-quiesce",
