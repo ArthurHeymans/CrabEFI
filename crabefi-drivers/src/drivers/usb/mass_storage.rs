@@ -302,6 +302,20 @@ impl UsbMassStorage {
         })
     }
 
+    fn is_retryable_bot_error(error: &MassStorageError) -> bool {
+        matches!(
+            error,
+            MassStorageError::PhaseError
+                | MassStorageError::InvalidCsw
+                | MassStorageError::Usb(
+                    UsbError::Stall
+                        | UsbError::Babble
+                        | UsbError::TransactionError
+                        | UsbError::Timeout
+                )
+        )
+    }
+
     async fn init(&mut self, transport: &mut Transport<'_>) -> Result<(), MassStorageError> {
         log::debug!(
             "USB Mass Storage: init device={} bulk_in={} bulk_out={}",
@@ -311,34 +325,58 @@ impl UsbMassStorage {
         );
 
         // A drive without media answers TUR with CHECK CONDITION. Only retry
-        // after it positively reports readiness/attention in REQUEST SENSE.
+        // after it positively reports readiness/attention in REQUEST SENSE, or
+        // after a transient BOT transport error that already triggered recovery.
         for attempt in 0..5 {
             match self.test_unit_ready(transport).await {
                 Ok(()) => break,
                 Err(MassStorageError::CommandFailed) => {
-                    match self.request_sense_with(transport).await? {
-                        Some(0x02) if matches!(transport, Transport::Discovery { .. }) => {
+                    match self.request_sense_with(transport).await {
+                        Ok(Some(0x02)) if matches!(transport, Transport::Discovery { .. }) => {
                             return Err(MassStorageError::NotReady);
                         }
-                        Some(0x02 | 0x06) if attempt < 4 => transport.pause(100).await,
-                        Some(0x02) => return Err(MassStorageError::NotReady),
-                        _ => return Err(MassStorageError::CommandFailed),
+                        Ok(Some(0x02 | 0x06)) if attempt < 4 => transport.pause(100).await,
+                        Ok(Some(0x02)) => return Err(MassStorageError::NotReady),
+                        Ok(_) => return Err(MassStorageError::CommandFailed),
+                        Err(error) if Self::is_retryable_bot_error(&error) && attempt < 4 => {
+                            transport.pause(10).await;
+                        }
+                        Err(error) => return Err(error),
                     }
+                }
+                Err(error) if Self::is_retryable_bot_error(&error) && attempt < 4 => {
+                    transport.pause(10).await;
                 }
                 Err(error) => return Err(error),
             }
         }
 
-        // Inquiry
+        // Inquiry (retry transient BOT transport errors after reset recovery)
         log::debug!("USB Mass Storage: sending INQUIRY");
-        self.inquiry(transport).await?;
+        for attempt in 0..3 {
+            match self.inquiry(transport).await {
+                Ok(()) => break,
+                Err(error) if Self::is_retryable_bot_error(&error) && attempt < 2 => {
+                    transport.pause(10).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         log::debug!(
             "USB Mass Storage: INQUIRY succeeded, vendor={:?}",
             core::str::from_utf8(&self.vendor).unwrap_or("?").trim()
         );
 
         log::debug!("USB Mass Storage: sending READ_CAPACITY");
-        self.read_capacity(transport).await?;
+        for attempt in 0..3 {
+            match self.read_capacity(transport).await {
+                Ok(()) => break,
+                Err(error) if Self::is_retryable_bot_error(&error) && attempt < 2 => {
+                    transport.pause(10).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         log::debug!(
             "USB Mass Storage: READ_CAPACITY succeeded, blocks={} size={}",
             self.num_blocks,
