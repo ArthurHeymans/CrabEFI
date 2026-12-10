@@ -175,7 +175,7 @@ fn riscv_fdt_only_boot(fdt_ptr: u64, fdt_size: u32) -> ! {
         freq_hz: crabefi::time::counter_frequency(),
     };
     let reset = CorebootReset;
-    let hooks = CorebootHooks;
+    let hooks = CorebootHooks::new(None);
 
     // SAFETY: fdt_ptr is non-null and OpenSBI keeps the header's advertised
     // fdt_size bytes mapped and readable through handoff.

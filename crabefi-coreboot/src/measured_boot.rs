@@ -168,17 +168,31 @@ pub(crate) fn discover_tpm(
         }
     }
 
-    // Linux reads the TPM2 table's log area before the EFI log. Preserve any
-    // pre-populated log area rather than overwriting it.
+    // Linux reads the TPM2 table's log area before the EFI log. Fall back to
+    // any pre-populated ACPI TPM2 log when CBMEM CBT2 is absent, then allocate
+    // a replacement AcpiMemoryNvs buffer without modifying the ACPI TPM2 table
+    // until a hardware TPM 2.0 actually binds and populates it.
     let has_tpm2 = discovered.as_ref().is_some_and(DiscoveredTpm::is_tpm2);
     if let Some(ref mut tpm) = config.tpm_event_log
         && (has_tpm2 || tpm.tpm2_device.is_some())
-        && tpm.log_area.is_none()
     {
-        // SAFETY: coreboot's ACPI tables are identity mapped RAM.
-        tpm.log_area = unsafe {
-            acpi::take_tpm2_log_area(rsdp, crabefi::efi::tcg::event_log::DEFAULT_EVENT_LOG_SIZE)
+        if tpm.existing_log.is_none()
+            && tpm.format != crabefi::TpmLogFormat::Sha1Only
+            // SAFETY: coreboot maps the TPM2 table and its log for the boot.
+            && let Some(log) = unsafe { acpi::find_tpm2_event_log(rsdp) }
+        {
+            tpm.existing_log = Some(log);
+            tpm.format = crabefi::TpmLogFormat::CryptoAgile;
         }
-        .map(|area| crabefi::PlatformEventLog { area, used: 0 });
+        if tpm.log_area.is_none() {
+            // SAFETY: coreboot's ACPI tables are identity mapped RAM.
+            tpm.log_area = unsafe {
+                acpi::allocate_tpm2_log_area(
+                    rsdp,
+                    crabefi::efi::tcg::event_log::DEFAULT_EVENT_LOG_SIZE,
+                )
+            }
+            .map(|area| crabefi::PlatformEventLog { area, used: 0 });
+        }
     }
 }

@@ -245,6 +245,7 @@ fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
         let tpm2_device = core::mem::replace(&mut config.tpm2_device, Tpm2DeviceConfig::None);
         let has_hardware_tpm = tpm2_device.is_some();
         let mut area = log_area.take().map(|log| log.area);
+        let area_span = area.as_ref().map(|buf| (buf.as_ptr() as u64, buf.len()));
         let had_area = area.is_some();
         let tcg2_result = match tpm2_device {
             Tpm2DeviceConfig::None => init_tcg2_protocol(existing_log, area.take(), enable_sha1),
@@ -272,6 +273,14 @@ fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
                 init_tcg2_protocol_platform_tpm(existing_log, area.take(), driver, enable_sha1)
             }
         };
+
+        if tcg2_result.is_ok()
+            && has_hardware_tpm
+            && let Some((address, size)) = area_span
+            && let Some(hooks) = crate::handoff::callbacks().hooks
+        {
+            hooks.on_tpm2_log_area_ready(address, size);
+        }
 
         if let Err(e) = tcg2_result {
             // If a requested hardware TPM is unavailable, keep the event log
