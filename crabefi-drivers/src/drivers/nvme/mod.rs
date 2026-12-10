@@ -175,6 +175,10 @@ const ACTIVE_NSID_LIST_ENTRIES: usize = 1024;
 const FIRST_INVALID_NSID_CURSOR: u32 = 0xFFFF_FFFE;
 const COMMAND_TIMEOUT_MS: u64 = 5000;
 const SHUTDOWN_TIMEOUT_MS: u64 = 5000;
+/// Maximum retries for I/O reads that fail with `DNR=0` (retryable error).
+const IO_READ_MAX_RETRIES: u8 = 3;
+/// Cap on sequential `1..=NN` namespace scan when CNS `0x02` is unsupported.
+const MAX_SEQUENTIAL_NSID_SCAN: u32 = 1024;
 
 /// NVMe Submission Queue Entry (64 bytes)
 #[repr(C, align(64))]
@@ -261,6 +265,20 @@ impl CompletionQueueEntry {
 
     fn is_error(&self) -> bool {
         self.status_code() != 0 || self.status_code_type() != 0
+    }
+
+    fn do_not_retry(&self) -> bool {
+        // DW3 bit 31 = DNR (Do Not Retry, NVMe Base Spec §4.6.1.2).
+        (self.status_cid & (1 << 31)) != 0
+    }
+
+    fn is_retryable_io_error(&self) -> bool {
+        if !self.is_error() || self.do_not_retry() {
+            return false;
+        }
+        // Retry Media/Data Integrity errors (SCT=2) and transient Internal
+        // Errors (SCT=0, SC=0x06) when DNR=0.
+        self.status_code_type() == 2 || (self.status_code_type() == 0 && self.status_code() == 0x06)
     }
 }
 
@@ -483,6 +501,8 @@ pub struct NvmeController {
     controller_page_size: usize,
     /// Controller-imposed Maximum Data Transfer Size from Identify Controller `MDTS`, if nonzero.
     max_transfer_bytes: Option<usize>,
+    /// Number of namespaces (`NN`) reported by Identify Controller.
+    num_namespaces: u32,
     /// Page-backed staging area sized for the largest accepted logical block.
     staging: Option<DmaBuffer>,
     /// One page containing PRP-list entries for transfers over two pages.
@@ -791,6 +811,7 @@ impl NvmeController {
             identify,
             controller_page_size: CONTROLLER_PAGE_SIZE,
             max_transfer_bytes: None,
+            num_namespaces: 0,
             staging: None,
             prp_list,
             dma_quarantined: false,
@@ -1112,7 +1133,7 @@ impl NvmeController {
             .any(|pending| pending.timed_out);
     }
 
-    fn wait_completion(
+    fn wait_completion_raw(
         &mut self,
         queue_id: u16,
         cid: u16,
@@ -1144,14 +1165,7 @@ impl NvmeController {
                 return Err(NvmeError::MalformedCompletion);
             }
             if let Some(entry) = entry {
-                return if entry.is_error() {
-                    Err(NvmeError::CommandFailed(
-                        entry.status_code_type(),
-                        entry.status_code(),
-                    ))
-                } else {
-                    Ok(entry)
-                };
+                return Ok(entry);
             }
             core::hint::spin_loop();
         }
@@ -1191,12 +1205,24 @@ impl NvmeController {
         Err(NvmeError::Timeout)
     }
 
-    fn wait_admin_completion(&mut self, cid: u16) -> Result<CompletionQueueEntry, NvmeError> {
-        self.wait_completion(0, cid)
+    fn wait_completion(
+        &mut self,
+        queue_id: u16,
+        cid: u16,
+    ) -> Result<CompletionQueueEntry, NvmeError> {
+        let entry = self.wait_completion_raw(queue_id, cid)?;
+        if entry.is_error() {
+            Err(NvmeError::CommandFailed(
+                entry.status_code_type(),
+                entry.status_code(),
+            ))
+        } else {
+            Ok(entry)
+        }
     }
 
-    fn wait_io_completion(&mut self, cid: u16) -> Result<CompletionQueueEntry, NvmeError> {
-        self.wait_completion(1, cid)
+    fn wait_admin_completion(&mut self, cid: u16) -> Result<CompletionQueueEntry, NvmeError> {
+        self.wait_completion(0, cid)
     }
 
     /// Identify the controller
@@ -1221,6 +1247,11 @@ impl NvmeController {
             .checked_shl(min_mps)
             .unwrap_or(CONTROLLER_PAGE_SIZE);
         self.max_transfer_bytes = max_data_transfer_bytes(ctrl.mdts, min_page_size);
+        let identify_bytes = self.identify.as_slice();
+        self.num_namespaces = identify_bytes
+            .get(516..520)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(0, u32::from_le_bytes);
         let model = core::str::from_utf8(&ctrl.mn).unwrap_or("Unknown").trim();
         let serial = core::str::from_utf8(&ctrl.sn).unwrap_or("Unknown").trim();
         let firmware = core::str::from_utf8(&ctrl.fr).unwrap_or("Unknown").trim();
@@ -1285,7 +1316,7 @@ impl NvmeController {
 
     /// Identify namespaces
     fn identify_namespaces(&mut self) -> Result<(), NvmeError> {
-        walk_active_namespaces(self, Self::active_namespace_ids, |controller, nsid| {
+        let visit_namespace = |controller: &mut Self, nsid: u32| -> Result<bool, NvmeError> {
             let Some(namespace) = controller.identify_namespace(nsid)? else {
                 return Ok(true);
             };
@@ -1298,7 +1329,27 @@ impl NvmeController {
             }
             controller.namespaces.push(namespace);
             Ok(true)
-        })?;
+        };
+
+        match walk_active_namespaces(self, Self::active_namespace_ids, visit_namespace) {
+            Ok(()) => {}
+            Err(NvmeError::CommandFailed(0, 0x02)) if self.num_namespaces > 0 => {
+                // NVMe 1.0 controllers and devices with Linux NVME_QUIRK_IDENTIFY_CNS
+                // reject Identify CNS 02h (Active NSID List). Fall back to scanning 1..=NN.
+                let limit = self.num_namespaces.min(MAX_SEQUENTIAL_NSID_SCAN);
+                log::info!(
+                    "NVMe {}: Identify CNS 02h unsupported; scanning NSIDs 1..={}",
+                    self.pci_address,
+                    limit
+                );
+                for nsid in 1..=limit {
+                    if !visit_namespace(self, nsid)? {
+                        break;
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
         if self.namespaces.is_empty() {
             return Err(NvmeError::NoNamespaces);
         }
@@ -1544,8 +1595,30 @@ impl NvmeController {
         cmd.cdw11 = (start_lba >> 32) as u32;
         cmd.cdw12 = num_sectors - 1;
 
-        let cid = self.submit_io_command(cmd)?;
-        self.wait_io_completion(cid)?;
+        for attempt in 0..=IO_READ_MAX_RETRIES {
+            let cid = self.submit_io_command(cmd)?;
+            let entry = self.wait_completion_raw(1, cid)?;
+            if !entry.is_error() {
+                break;
+            }
+            if entry.is_retryable_io_error() && attempt < IO_READ_MAX_RETRIES {
+                log::warn!(
+                    "NVMe {}: retryable read error (SCT={}, SC={:#x}) on NSID {} LBA {}, retrying ({}/{})",
+                    self.pci_address,
+                    entry.status_code_type(),
+                    entry.status_code(),
+                    nsid,
+                    start_lba,
+                    attempt + 1,
+                    IO_READ_MAX_RETRIES
+                );
+                continue;
+            }
+            return Err(NvmeError::CommandFailed(
+                entry.status_code_type(),
+                entry.status_code(),
+            ));
+        }
         let staging = self.staging.as_ref().ok_or(NvmeError::NotReady)?;
         staging
             .sync_for_cpu(0..staging.len(), DmaDirection::FromDevice)
