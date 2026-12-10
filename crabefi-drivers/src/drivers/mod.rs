@@ -227,7 +227,13 @@ pub fn quiesce_dma_for_os_handoff() {
         usb::shutdown();
     }
     // PCI-bound SDHCI controllers are quiesced by SdhciPciDriver::shutdown();
-    // quiesce platform MMIO-bound eMMC controllers here.
-    let _ = sdhci::shutdown_mmio();
+    // quiesce platform MMIO-bound eMMC controllers here. Unlike PCI devices,
+    // platform MMIO controllers have no PCI bus-mastering safety net.
+    if let Err(error) = sdhci::shutdown_mmio() {
+        log::error!(
+            "OS handoff: MMIO SDHCI quiesce incomplete ({:?}); interrupts, clocks, bus power, and DMA enable were cleared, but RESET_ALL did not complete",
+            error,
+        );
+    }
     pci::disable_all_bus_mastering_for_handoff();
 }

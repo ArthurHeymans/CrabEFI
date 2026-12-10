@@ -62,7 +62,7 @@ enum ShutdownState {
     Active,
     /// Interrupts, clock, and bus power were disabled and `RESET_ALL` completed.
     Quiesced,
-    /// Interrupts, clock, and bus power were disabled, but `RESET_ALL` timed out.
+    /// Interrupts, clock, bus power, and DMA enable were disabled, but `RESET_ALL` timed out.
     ResetFailed,
 }
 
@@ -238,7 +238,16 @@ impl SdhciController {
             let vendor_version = regs.host_version.read(HOST_VERSION::VENDOR_VERSION);
             let capabilities = regs.capabilities.get();
             let capabilities_1 = regs.capabilities_1.get();
-            let base_clk = regs.capabilities.read(CAPABILITIES::BASE_CLK_FREQ);
+            let base_clk = {
+                let raw = regs.capabilities.read(CAPABILITIES::BASE_CLK_FREQ);
+                if version >= SDHCI_SPEC_300 {
+                    raw
+                } else {
+                    // SDHCI v1.0/v2.0 §2.2.24: base clock frequency is 6 bits
+                    // (bits [13:8]); bits [15:14] are reserved.
+                    raw & 0x3F
+                }
+            };
             (
                 version,
                 vendor_version,
@@ -285,7 +294,7 @@ impl SdhciController {
         // Reset the controller
         self.reset_all()?;
 
-        // Configure maximum data timeout counter (TMCLK * 2^27) so slower
+        // Configure maximum data timeout counter (2^27 TMCLK cycles) so slower
         // cards do not trigger spurious data timeouts.
         self.regs().timeout_control.set(0x0E);
 
@@ -1284,6 +1293,13 @@ impl SdhciController {
                         is_end_bit: status & INT_STATUS::DATA_END_BIT::SET.value != 0,
                         is_adma: status & INT_STATUS::ADMA::SET.value != 0,
                     }
+                } else if status & INT_STATUS::TRANSFER_COMPLETE::SET.value != 0 {
+                    // Per SDHCI v2.0/v3.0 §3.7.2.2 steps 10-14, Transfer Complete
+                    // takes precedence over DMA Interrupt when both are set:
+                    // clear both bits and finish without restarting SDMA.
+                    regs.int_status
+                        .write(INT_STATUS::TRANSFER_COMPLETE::SET + INT_STATUS::DMA_INT::SET);
+                    DataResult::Complete
                 } else if status & INT_STATUS::DMA_INT::SET.value != 0 {
                     // For SDMA, clear DMA_INT before rewriting SDMA_ADDR to resume
                     // at the next buffer boundary without racing a subsequent IRQ.
@@ -1291,9 +1307,6 @@ impl SdhciController {
                     let current_addr = regs.sdma_addr.get();
                     regs.sdma_addr.set(current_addr);
                     DataResult::Continue
-                } else if status & INT_STATUS::TRANSFER_COMPLETE::SET.value != 0 {
-                    regs.int_status.write(INT_STATUS::TRANSFER_COMPLETE::SET);
-                    DataResult::Complete
                 } else if timeout.is_expired() {
                     DataResult::Timeout
                 } else {
@@ -1385,12 +1398,26 @@ impl SdhciController {
         self.removable
     }
 
+    /// Explicitly disable controller interrupts, DMA enable bits, clocks, and bus power.
+    fn disable_controller_io(&self) {
+        let regs = self.regs();
+        regs.signal_enable.set(0);
+        regs.int_enable.set(0);
+        regs.int_status.set(0xFFFF_FFFF);
+        regs.transfer_mode.modify(TRANSFER_MODE::DMA_ENABLE::CLEAR);
+        regs.host_control.modify(HOST_CONTROL::DMA_SELECT::SDMA);
+        regs.clock_control.set(0);
+        regs.power_control.set(0);
+    }
+
     /// Quiesce the controller for OS handoff (idempotent).
     ///
-    /// Disables interrupt signals and status enables, stops the SD clock and
-    /// bus power, and resets the controller so no command or DMA can remain
-    /// active after `ExitBootServices`. Records whether `RESET_ALL` succeeded
-    /// or failed so callers can observe and report incomplete quiesce.
+    /// Disables interrupt signals and status enables, clears host DMA enable
+    /// bits, stops the SD/internal clocks and bus power, and resets the
+    /// controller so no command or DMA can remain active after
+    /// `ExitBootServices`. If `RESET_ALL` times out, the containment writes
+    /// are re-applied and `ShutdownState::ResetFailed` is recorded so no
+    /// further I/O is attempted and callers can report incomplete quiesce.
     fn shutdown(&mut self) -> Result<(), SdhciError> {
         match self.shutdown_state {
             ShutdownState::Quiesced => return Ok(()),
@@ -1398,14 +1425,7 @@ impl SdhciController {
             ShutdownState::Active => {}
         }
 
-        {
-            let regs = self.regs();
-            regs.signal_enable.set(0);
-            regs.int_enable.set(0);
-            regs.int_status.set(0xFFFF_FFFF);
-            regs.clock_control.set(0);
-            regs.power_control.set(0);
-        }
+        self.disable_controller_io();
 
         self.card_initialized = false;
         match self.reset_all() {
@@ -1414,14 +1434,18 @@ impl SdhciController {
                 Ok(())
             }
             Err(error) => {
+                // Re-apply explicit containment writes after a failed reset so
+                // interrupts, clocks, bus power, and DMA enable remain disabled.
+                self.disable_controller_io();
                 self.shutdown_state = ShutdownState::ResetFailed;
                 let regs = self.regs();
                 log::error!(
-                    "SDHCI {:?}: handoff quiesce failed during RESET_ALL ({:?}; SW_RST={:#x} PRESENT={:#x} CLK={:#x} PWR={:#x})",
+                    "SDHCI {:?}: handoff quiesce failed during RESET_ALL ({:?}; interrupts/clocks/power/DMA disabled; SW_RST={:#x} PRESENT={:#x} XFER={:#x} CLK={:#x} PWR={:#x})",
                     self.identity,
                     error,
                     regs.software_reset.get(),
                     regs.present_state.get(),
+                    regs.transfer_mode.get(),
                     regs.clock_control.get(),
                     regs.power_control.get(),
                 );
