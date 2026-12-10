@@ -26,7 +26,7 @@ serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
 object = { version = "0.40.0", features = ["read_core", "elf"] }
 tempfile = "3"
-femu-bus = { git = "https://github.com/ArthurHeymans/femu.git", rev = "36e1441f92712ee14f7d4fd4e38b4ae69d67944c", optional = true }
-femu-pc = { git = "https://github.com/ArthurHeymans/femu.git", rev = "36e1441f92712ee14f7d4fd4e38b4ae69d67944c", optional = true }
-femu-pci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "36e1441f92712ee14f7d4fd4e38b4ae69d67944c", optional = true }
-femu-usb = { git = "https://github.com/ArthurHeymans/femu.git", rev = "36e1441f92712ee14f7d4fd4e38b4ae69d67944c", optional = true }
+femu-bus = { git = "https://github.com/ArthurHeymans/femu.git", rev = "49eb4c52befb6e88999300ebb386198b76847c62", optional = true }
+femu-pc = { git = "https://github.com/ArthurHeymans/femu.git", rev = "49eb4c52befb6e88999300ebb386198b76847c62", optional = true }
+femu-pci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "49eb4c52befb6e88999300ebb386198b76847c62", optional = true }
+femu-usb = { git = "https://github.com/ArthurHeymans/femu.git", rev = "49eb4c52befb6e88999300ebb386198b76847c62", optional = true }
