@@ -176,6 +176,21 @@ pub const fn max_prp_transfer(page_size: usize) -> Option<usize> {
     page_size.checked_mul(1 + page_size / 8)
 }
 
+/// Decode Identify Controller `MDTS` into a maximum data transfer size in bytes.
+///
+/// `MDTS == 0` indicates no controller-imposed limit (`None`). Otherwise the
+/// limit is `2^mdts * min_page_size` (NVMe Base Spec §5.15.2.2), saturated to
+/// `usize::MAX` if the product overflows `usize`.
+pub const fn max_data_transfer_bytes(mdts: u8, min_page_size: usize) -> Option<usize> {
+    if mdts == 0 || min_page_size == 0 {
+        return None;
+    }
+    let Some(multiplier) = 1usize.checked_shl(mdts as u32) else {
+        return Some(usize::MAX);
+    };
+    Some(min_page_size.saturating_mul(multiplier))
+}
+
 /// Return a progressing sector chunk bounded by the staging allocation and NLB field.
 pub const fn sectors_per_chunk(block_size: usize, staging_len: usize) -> Option<u32> {
     if block_size == 0 || staging_len < block_size {
@@ -361,5 +376,17 @@ mod tests {
         assert_eq!(cap_timeout_ms(4), 2000);
         assert_eq!(ready_timeout_ms(4, Some(8)), 4000);
         assert_eq!(ready_timeout_ms(4, Some(1)), 2000);
+    }
+
+    #[test]
+    fn mdts_decoding_handles_zero_small_and_huge_exponents() {
+        assert_eq!(max_data_transfer_bytes(0, 4096), None);
+        assert_eq!(max_data_transfer_bytes(1, 0), None);
+        assert_eq!(max_data_transfer_bytes(1, 4096), Some(8192));
+        assert_eq!(max_data_transfer_bytes(5, 4096), Some(131072));
+        // On 64-bit targets, 4096usize.checked_shl(52) would yield Some(0).
+        // Huge MDTS values must saturate rather than wrap or zero out.
+        assert_eq!(max_data_transfer_bytes(52, 4096), Some(usize::MAX));
+        assert_eq!(max_data_transfer_bytes(255, 4096), Some(usize::MAX));
     }
 }
