@@ -36,12 +36,15 @@ fn registration<C: 'static>(
 pub enum DriverError {
     /// Device initialization failed
     InitFailed,
+    /// Device shutdown failed
+    ShutdownFailed,
 }
 
 impl core::fmt::Display for DriverError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InitFailed => write!(f, "initialization failed"),
+            Self::ShutdownFailed => write!(f, "shutdown failed"),
         }
     }
 }
@@ -289,8 +292,7 @@ impl PciDriver for SdhciPciDriver {
     }
 
     fn shutdown(&self) -> Result<(), DriverError> {
-        sdhci::shutdown();
-        Ok(())
+        sdhci::shutdown_pci().map_err(|_| DriverError::ShutdownFailed)
     }
 }
 

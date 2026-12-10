@@ -214,9 +214,9 @@ pub mod usb;
 /// operating system.
 ///
 /// Driver shutdown handles controller-specific teardown (including MMIO-bound
-/// USB controllers). Clearing PCI bus mastering afterwards is the final safety
-/// net for devices without complete shutdown coverage or for controllers that
-/// failed to quiesce cleanly.
+/// USB and SDHCI/eMMC controllers). Clearing PCI bus mastering afterwards is
+/// the final safety net for devices without complete shutdown coverage or for
+/// controllers that failed to quiesce cleanly.
 ///
 /// Embedding firmware with platform-owned DMA engines should quiesce those
 /// before calling this function.
@@ -226,5 +226,8 @@ pub fn quiesce_dma_for_os_handoff() {
     if usb::controller_count() > 0 {
         usb::shutdown();
     }
+    // PCI-bound SDHCI controllers are quiesced by SdhciPciDriver::shutdown();
+    // quiesce platform MMIO-bound eMMC controllers here.
+    let _ = sdhci::shutdown_mmio();
     pci::disable_all_bus_mastering_for_handoff();
 }

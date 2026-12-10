@@ -55,6 +55,17 @@ pub enum SdhciMedia {
     Emmc,
 }
 
+/// Handoff quiesce state of an SDHCI controller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShutdownState {
+    /// Controller is active and has not been quiesced for OS handoff.
+    Active,
+    /// Interrupts, clock, and bus power were disabled and `RESET_ALL` completed.
+    Quiesced,
+    /// Interrupts, clock, and bus power were disabled, but `RESET_ALL` timed out.
+    ResetFailed,
+}
+
 /// SDHCI error type
 #[derive(Debug, Clone, Copy)]
 pub enum SdhciError {
@@ -122,6 +133,8 @@ pub struct SdhciController {
     card_present: bool,
     /// Card is initialized
     card_initialized: bool,
+    /// Handoff quiesce state
+    shutdown_state: ShutdownState,
     /// Relative Card Address (after initialization)
     rca: u16,
     /// Card is high capacity (SDHC/SDXC)
@@ -197,6 +210,7 @@ impl SdhciController {
             ocr_voltage: 0,
             card_present: false,
             card_initialized: false,
+            shutdown_state: ShutdownState::Active,
             rca: 0,
             high_capacity: false,
             num_blocks: 0,
@@ -209,7 +223,7 @@ impl SdhciController {
     }
 
     fn discard_unregistered(mut self) {
-        if let Err(error) = self.reset_all() {
+        if let Err(error) = self.shutdown() {
             log::error!("SDHCI: reset failed; retaining DMA buffer: {:?}", error);
             core::mem::forget(self);
         }
@@ -1082,7 +1096,7 @@ impl SdhciController {
         count: u32,
         buffer: &mut [u8],
     ) -> Result<(), SdhciError> {
-        if !self.card_initialized {
+        if self.shutdown_state != ShutdownState::Active || !self.card_initialized {
             return Err(SdhciError::NotInitialized);
         }
 
@@ -1350,7 +1364,7 @@ impl SdhciController {
 
     /// Check if card is present and initialized
     pub fn is_ready(&self) -> bool {
-        self.card_present && self.card_initialized
+        self.shutdown_state == ShutdownState::Active && self.card_present && self.card_initialized
     }
 
     /// Get the PCI address of this controller, if it has one.
@@ -1369,6 +1383,51 @@ impl SdhciController {
     /// Return whether this controller's media is removable.
     pub fn removable(&self) -> bool {
         self.removable
+    }
+
+    /// Quiesce the controller for OS handoff (idempotent).
+    ///
+    /// Disables interrupt signals and status enables, stops the SD clock and
+    /// bus power, and resets the controller so no command or DMA can remain
+    /// active after `ExitBootServices`. Records whether `RESET_ALL` succeeded
+    /// or failed so callers can observe and report incomplete quiesce.
+    fn shutdown(&mut self) -> Result<(), SdhciError> {
+        match self.shutdown_state {
+            ShutdownState::Quiesced => return Ok(()),
+            ShutdownState::ResetFailed => return Err(SdhciError::ResetFailed),
+            ShutdownState::Active => {}
+        }
+
+        {
+            let regs = self.regs();
+            regs.signal_enable.set(0);
+            regs.int_enable.set(0);
+            regs.int_status.set(0xFFFF_FFFF);
+            regs.clock_control.set(0);
+            regs.power_control.set(0);
+        }
+
+        self.card_initialized = false;
+        match self.reset_all() {
+            Ok(()) => {
+                self.shutdown_state = ShutdownState::Quiesced;
+                Ok(())
+            }
+            Err(error) => {
+                self.shutdown_state = ShutdownState::ResetFailed;
+                let regs = self.regs();
+                log::error!(
+                    "SDHCI {:?}: handoff quiesce failed during RESET_ALL ({:?}; SW_RST={:#x} PRESENT={:#x} CLK={:#x} PWR={:#x})",
+                    self.identity,
+                    error,
+                    regs.software_reset.get(),
+                    regs.present_state.get(),
+                    regs.clock_control.get(),
+                    regs.power_control.get(),
+                );
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1457,12 +1516,60 @@ pub fn bind_emmc(device: crate::platform::MmioPeripheral) {
     }
 }
 
-/// Shutdown all SDHCI controllers
+/// Quiesce SDHCI controllers matching `predicate` for OS handoff.
+fn shutdown_matching(
+    mut predicate: impl FnMut(&SdhciController) -> bool,
+) -> Result<(), SdhciError> {
+    let mut total = 0usize;
+    let mut quiesced = 0usize;
+    let mut first_error = None;
+
+    SDHCI_CONTROLLERS.for_each_mut(|controller| {
+        if !predicate(controller) {
+            return;
+        }
+        total += 1;
+        match controller.shutdown() {
+            Ok(()) => quiesced += 1,
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    });
+
+    if let Some(error) = first_error {
+        log::error!(
+            "SDHCI: {}/{} controllers quiesced for OS handoff ({} failed)",
+            quiesced,
+            total,
+            total - quiesced,
+        );
+        return Err(error);
+    }
+
+    if total > 0 {
+        log::info!("SDHCI: {} controllers quiesced for OS handoff", quiesced);
+    }
+
+    Ok(())
+}
+
+/// Quiesce PCI-bound SDHCI controllers for OS handoff.
+pub(crate) fn shutdown_pci() -> Result<(), SdhciError> {
+    shutdown_matching(|c| matches!(c.identity, SdhciIdentity::Pci(_)))
+}
+
+/// Quiesce platform MMIO-bound SDHCI/eMMC controllers for OS handoff.
+pub(crate) fn shutdown_mmio() -> Result<(), SdhciError> {
+    shutdown_matching(|c| matches!(c.identity, SdhciIdentity::Mmio { .. }))
+}
+
+/// Shutdown all SDHCI controllers.
 ///
-/// Called during ExitBootServices to prepare for OS handoff.
-/// Currently a placeholder — the OS will reset controllers during its own init.
+/// Called during ExitBootServices to quiesce clocks, bus power, interrupts,
+/// and DMA before OS handoff.
 pub fn shutdown() {
-    SDHCI_CONTROLLERS.shutdown_log();
+    let _ = shutdown_matching(|_| true);
 }
 
 /// Initialize SDHCI controllers (legacy entry point)
