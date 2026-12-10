@@ -229,6 +229,7 @@ checksum = "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be"
 [[package]]
 name = "femu-bus"
 version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=badda36a9b7054f16d5f7889f3a0a79f93c51635#badda36a9b7054f16d5f7889f3a0a79f93c51635"
 dependencies = [
  "femu-derive",
  "tock-registers",
@@ -237,6 +238,7 @@ dependencies = [
 [[package]]
 name = "femu-derive"
 version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=badda36a9b7054f16d5f7889f3a0a79f93c51635#badda36a9b7054f16d5f7889f3a0a79f93c51635"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -246,6 +248,7 @@ dependencies = [
 [[package]]
 name = "femu-pc"
 version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=badda36a9b7054f16d5f7889f3a0a79f93c51635#badda36a9b7054f16d5f7889f3a0a79f93c51635"
 dependencies = [
  "femu-bus",
  "femu-pci",
@@ -256,6 +259,7 @@ dependencies = [
 [[package]]
 name = "femu-pci"
 version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=badda36a9b7054f16d5f7889f3a0a79f93c51635#badda36a9b7054f16d5f7889f3a0a79f93c51635"
 dependencies = [
  "femu-bus",
 ]
@@ -263,6 +267,7 @@ dependencies = [
 [[package]]
 name = "femu-usb"
 version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=badda36a9b7054f16d5f7889f3a0a79f93c51635#badda36a9b7054f16d5f7889f3a0a79f93c51635"
 dependencies = [
  "femu-bus",
  "femu-pc",
@@ -273,6 +278,7 @@ dependencies = [
 [[package]]
 name = "femu-x86"
 version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=badda36a9b7054f16d5f7889f3a0a79f93c51635#badda36a9b7054f16d5f7889f3a0a79f93c51635"
 dependencies = [
  "femu-bus",
  "iced-x86",
