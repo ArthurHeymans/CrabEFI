@@ -1337,6 +1337,40 @@ impl AhciController {
             match result {
                 Ok(()) => return Ok(()),
                 Err(AhciError::RecoveryFailed) => return Err(AhciError::RecoveryFailed),
+                Err(AhciError::DeviceError { tfd })
+                    if device_type == DeviceType::Satapi
+                        && atapi_tfd_needs_request_sense(tfd)
+                        && attempt < Self::MAX_RETRIES =>
+                {
+                    let Some(sense) = self
+                        .ports
+                        .get(port_index)
+                        .ok_or(AhciError::InvalidParameter)
+                        .and_then(|port| self.request_sense_atapi(port))?
+                    else {
+                        return Err(AhciError::DeviceError { tfd });
+                    };
+                    match sense.disposition() {
+                        AtapiSenseDisposition::RetryImmediate => {}
+                        AtapiSenseDisposition::RetryAfterDelay => {
+                            crate::time::delay_us(Self::ATAPI_BECOMING_READY_DELAY_US);
+                        }
+                        AtapiSenseDisposition::Fail => {
+                            return Err(AhciError::DeviceError { tfd });
+                        }
+                    }
+                    log::warn!(
+                        "AHCI port {}: ATAPI read LBA {} sense (SK={:#04x} ASC={:#04x} ASCQ={:#04x}), retry {}/{}",
+                        self.ports.get(port_index).map_or(0, |port| port.port_num),
+                        lba,
+                        sense.sense_key,
+                        sense.asc,
+                        sense.ascq,
+                        attempt,
+                        Self::MAX_RETRIES
+                    );
+                    attempt += 1;
+                }
                 Err(e) if attempt < Self::MAX_RETRIES => {
                     log::warn!(
                         "AHCI port {}: read LBA {} failed ({:?}), retry {}/{}",
