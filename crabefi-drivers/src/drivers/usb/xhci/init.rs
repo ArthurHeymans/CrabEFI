@@ -25,6 +25,32 @@ fn scratchpad_address(base: u64, page_size: u32) -> u64 {
     (base + mask) & !mask
 }
 
+const INTEL_VID: u16 = 0x8086;
+const SONY_VID: u16 = 0x104d;
+const SONY_VAIO_T_SUBSYS_DID: u16 = 0x90a8;
+const PCI_SUBSYSTEM_VENDOR_ID: u16 = 0x2c;
+const USB_INTEL_XUSB2PR: u16 = 0xd0;
+const USB_INTEL_USB2PRM: u16 = 0xd4;
+const USB_INTEL_USB3_PSSEN: u16 = 0xd8;
+const USB_INTEL_USB3PRM: u16 = 0xdc;
+
+fn intel_port_switch_applies(
+    vendor_id: u16,
+    subsys_vid: Option<u16>,
+    subsys_did: Option<u16>,
+    devices: impl IntoIterator<Item = (u16, u8, u8, u8)>,
+) -> bool {
+    if vendor_id != INTEL_VID {
+        return false;
+    }
+    if subsys_vid == Some(SONY_VID) && subsys_did == Some(SONY_VAIO_T_SUBSYS_DID) {
+        return false;
+    }
+    devices.into_iter().any(|(vid, class, subclass, prog_if)| {
+        vid == INTEL_VID && class == 0x0c && subclass == 0x03 && prog_if == 0x20
+    })
+}
+
 impl super::XhciController {
     fn usb3_protocols(
         mmio_base: u64,
@@ -126,6 +152,60 @@ impl super::XhciController {
         }
     }
 
+    /// Switch shared USB 2.0 / SuperSpeed ports from Intel EHCI companions to xHCI.
+    ///
+    /// Intel 7/8/9-series PCHs (Panther Point, Lynx Point, Wildcat Point) share
+    /// ports between EHCI and xHCI via PCI config registers 0xD0..0xDF on the
+    /// xHCI function. Mirrors Linux's `usb_enable_intel_xhci_ports()`.
+    ///
+    /// Must run before the first `.await` in `new()` so xHCI switches shared
+    /// ports before concurrent EHCI init is first polled.
+    fn enable_intel_xhci_ports(pci_dev: &PciDevice) -> bool {
+        let (subsys_vid, subsys_did) =
+            match pci::try_read_config_u32(pci_dev.address, PCI_SUBSYSTEM_VENDOR_ID) {
+                Ok(subsys) => (Some((subsys & 0xffff) as u16), Some((subsys >> 16) as u16)),
+                Err(_) => (None, None),
+            };
+        let applies = pci::with_devices(|devices| {
+            intel_port_switch_applies(
+                pci_dev.vendor_id,
+                subsys_vid,
+                subsys_did,
+                devices
+                    .iter()
+                    .map(|dev| (dev.vendor_id, dev.class_code, dev.subclass, dev.prog_if)),
+            )
+        });
+        if !applies {
+            return false;
+        }
+
+        // Enable SuperSpeed terminations before switching USB 2.0 wires so
+        // USB 3.0 devices connect at SuperSpeed rather than falling back to USB 2.0.
+        if let Ok(usb3_mask) = pci::try_read_config_u32(pci_dev.address, USB_INTEL_USB3PRM)
+            && usb3_mask != 0xffff_ffff
+        {
+            let _ = pci::try_write_config_u32(pci_dev.address, USB_INTEL_USB3_PSSEN, usb3_mask);
+            let actual =
+                pci::try_read_config_u32(pci_dev.address, USB_INTEL_USB3_PSSEN).unwrap_or(0);
+            log::debug!("xHCI: Intel USB3_PSSEN={actual:#x} (mask={usb3_mask:#x})");
+        }
+        if let Ok(usb2_mask) = pci::try_read_config_u32(pci_dev.address, USB_INTEL_USB2PRM)
+            && usb2_mask != 0xffff_ffff
+        {
+            let _ = pci::try_write_config_u32(pci_dev.address, USB_INTEL_XUSB2PR, usb2_mask);
+            let actual = pci::try_read_config_u32(pci_dev.address, USB_INTEL_XUSB2PR).unwrap_or(0);
+            log::debug!("xHCI: Intel XUSB2PR={actual:#x} (mask={usb2_mask:#x})");
+        }
+        true
+    }
+
+    /// Route shared Intel ports back to EHCI if xHCI initialization fails.
+    fn disable_intel_xhci_ports(pci_addr: pci::PciAddress) {
+        let _ = pci::try_write_config_u32(pci_addr, USB_INTEL_USB3_PSSEN, 0);
+        let _ = pci::try_write_config_u32(pci_addr, USB_INTEL_XUSB2PR, 0);
+    }
+
     /// Create a new xHCI controller from a PCI device
     pub async fn new(pci_dev: &PciDevice) -> Result<Self, XhciError> {
         let mmio_base = pci_dev.mmio_base().ok_or(XhciError::NotReady)?;
@@ -152,65 +232,76 @@ impl super::XhciController {
         let context_size = if hccparams1.context_size() { 64 } else { 32 };
         let num_scratchpad_bufs = hcsparams2.max_scratchpad_buffers() as u16;
         Self::take_bios_ownership(mmio_base, hccparams1);
+        let switched_intel_ports = Self::enable_intel_xhci_ports(pci_dev);
 
-        let num_ports = hcsparams1.number_of_ports();
-        let max_slots = hcsparams1.number_of_device_slots() as usize;
+        let result = async {
+            let num_ports = hcsparams1.number_of_ports();
+            let max_slots = hcsparams1.number_of_device_slots() as usize;
 
-        log::info!(
-            "xHCI version: {}.{}.{}, ports: {}, slots: {}",
-            (hciversion >> 8) & 0xFF,
-            (hciversion >> 4) & 0xF,
-            hciversion & 0xF,
-            num_ports,
-            max_slots,
-        );
+            log::info!(
+                "xHCI version: {}.{}.{}, ports: {}, slots: {}",
+                (hciversion >> 8) & 0xFF,
+                (hciversion >> 4) & 0xF,
+                hciversion & 0xF,
+                num_ports,
+                max_slots,
+            );
 
-        let page_size = scratchpad_page_size(registers.operational.pagesize.read_volatile().get())
-            .ok_or(XhciError::NotReady)?;
+            let page_size =
+                scratchpad_page_size(registers.operational.pagesize.read_volatile().get())
+                    .ok_or(XhciError::NotReady)?;
 
-        log::debug!(
-            "xHCI: context_size={}, scratchpad_bufs={}",
-            context_size,
-            num_scratchpad_bufs
-        );
+            log::debug!(
+                "xHCI: context_size={}, scratchpad_bufs={}",
+                context_size,
+                num_scratchpad_bufs
+            );
 
-        // Slot IDs are one-based; include the highest advertised slot.
-        let mut slots = alloc::vec::Vec::new();
-        slots
-            .try_reserve_exact(max_slots + 1)
-            .map_err(|_| XhciError::AllocationFailed)?;
-        slots.resize_with(max_slots + 1, || None);
-        let mut pending_parents = alloc::vec::Vec::new();
-        pending_parents
-            .try_reserve_exact(max_slots + 1)
-            .map_err(|_| XhciError::AllocationFailed)?;
-        pending_parents.resize(max_slots + 1, None);
+            // Slot IDs are one-based; include the highest advertised slot.
+            let mut slots = alloc::vec::Vec::new();
+            slots
+                .try_reserve_exact(max_slots + 1)
+                .map_err(|_| XhciError::AllocationFailed)?;
+            slots.resize_with(max_slots + 1, || None);
+            let mut pending_parents = alloc::vec::Vec::new();
+            pending_parents
+                .try_reserve_exact(max_slots + 1)
+                .map_err(|_| XhciError::AllocationFailed)?;
+            pending_parents.resize(max_slots + 1, None);
 
-        let mut controller = Self {
-            pci_address: pci_dev.address,
-            mmio,
-            registers,
-            num_ports,
-            usb3_protocols: Self::usb3_protocols(mmio_base, hccparams1),
-            page_size,
-            context_size,
-            dcbaa: 0,
-            num_scratchpad_bufs,
-            cmd_ring: TrbRing::empty(), // Will be initialized in init()
-            erst: 0,
-            event_ring: TrbRing::empty(), // Will be initialized in init()
-            control_buffer: None,
-            slots,
-            pending_parents,
-            interrupt_polls: alloc::vec::Vec::new(),
-        };
+            let mut controller = Self {
+                pci_address: pci_dev.address,
+                mmio,
+                registers,
+                hci_version: hciversion,
+                num_ports,
+                usb3_protocols: Self::usb3_protocols(mmio_base, hccparams1),
+                page_size,
+                context_size,
+                dcbaa: 0,
+                num_scratchpad_bufs,
+                cmd_ring: TrbRing::empty(), // Will be initialized in init()
+                erst: 0,
+                event_ring: TrbRing::empty(), // Will be initialized in init()
+                control_buffer: None,
+                slots,
+                pending_parents,
+                interrupt_polls: alloc::vec::Vec::new(),
+            };
 
-        controller.init().await?;
+            controller.init().await?;
 
-        // Give USB devices time to connect and be detected
-        exec::sleep_ms(50).await;
+            // Give USB devices time to connect and be detected
+            exec::sleep_ms(50).await;
 
-        Ok(controller)
+            Ok(controller)
+        }
+        .await;
+
+        if result.is_err() && switched_intel_ports {
+            Self::disable_intel_xhci_ports(pci_dev.address);
+        }
+        result
     }
 
     #[inline]
@@ -532,7 +623,38 @@ impl super::XhciController {
 
 #[cfg(test)]
 mod tests {
-    use super::{scratchpad_address, scratchpad_page_size};
+    use super::{
+        INTEL_VID, SONY_VAIO_T_SUBSYS_DID, SONY_VID, intel_port_switch_applies, scratchpad_address,
+        scratchpad_page_size,
+    };
+
+    #[test]
+    fn intel_port_switch_checks_vendor_quirk_and_ehci_companion() {
+        let intel_ehci = [(INTEL_VID, 0x0c, 0x03, 0x20)];
+        let other_ehci = [(0x1022, 0x0c, 0x03, 0x20)];
+        let intel_xhci = [(INTEL_VID, 0x0c, 0x03, 0x30)];
+
+        assert!(!intel_port_switch_applies(0x1022, None, None, intel_ehci));
+        assert!(!intel_port_switch_applies(
+            INTEL_VID,
+            Some(SONY_VID),
+            Some(SONY_VAIO_T_SUBSYS_DID),
+            intel_ehci
+        ));
+        assert!(!intel_port_switch_applies(INTEL_VID, None, None, []));
+        assert!(!intel_port_switch_applies(
+            INTEL_VID, None, None, other_ehci
+        ));
+        assert!(!intel_port_switch_applies(
+            INTEL_VID, None, None, intel_xhci
+        ));
+        assert!(intel_port_switch_applies(
+            INTEL_VID,
+            Some(0x1849),
+            Some(0x8cb1),
+            intel_ehci
+        ));
+    }
 
     #[test]
     fn pagesize_selects_smallest_supported_page() {

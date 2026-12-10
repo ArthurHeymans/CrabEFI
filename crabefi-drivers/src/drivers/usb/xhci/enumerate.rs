@@ -123,7 +123,7 @@ pub(in crate::drivers::usb) async fn attach(
         });
     }
     port::note_startup_progress();
-    exec::sleep_ms(2).await; // SET_ADDRESS recovery
+    exec::sleep_ms(10).await; // SET_ADDRESS recovery (USB 2.0 §9.2.6.3 min 2 ms; 10 ms matches Linux)
     let pipe = Pipe {
         controller: index,
         address,
@@ -352,6 +352,7 @@ pub(in crate::drivers::usb) async fn configure_hub(
     pipe: Pipe,
     hub: HubGeometry,
     count: u8,
+    tt_think_time: u8,
 ) -> Result<(), UsbError> {
     let sublinks = if hub.superspeed && hub.bcd_usb >= 0x0310 {
         hub_sublink_speeds(pipe).await?
@@ -372,7 +373,7 @@ pub(in crate::drivers::usb) async fn configure_hub(
     }
     port::transfer().await;
     controller(pipe.controller, |host| {
-        host.evaluate_hub_context(pipe.address, count)?;
+        host.configure_hub_context(pipe.address, count, tt_think_time)?;
         host.get_slot_mut(pipe.address)
             .ok_or(XhciError::DeviceNotFound)?
             .sublinks = sublinks;
@@ -439,27 +440,137 @@ pub(in crate::drivers::usb) async fn superspeed_hub_port_speed(
     })
 }
 
+fn use_configure_endpoint_for_hub(hci_version: u16) -> bool {
+    // Per xHCI 1.0 §4.6.6 / §4.6.7 (and Linux `xhci_update_hub_device`),
+    // controllers newer than 0.95 require Configure Endpoint to apply Hub,
+    // Number of Ports, MTT, and TTT; 0.95 uses Evaluate Context.
+    hci_version > 0x0095
+}
+
+/// Populate `input` with a hub slot-context update copied from `device_context`.
+///
+/// # Safety
+/// `input` must point to a zeroable input context buffer of
+/// `XhciController::input_context_len(context_size)` bytes, and
+/// `device_context` must point to a valid output device context buffer.
+unsafe fn build_hub_input_context(
+    input: *mut u8,
+    device_context: *const u8,
+    context_size: u8,
+    count: u8,
+    is_high_speed: bool,
+    tt_think_time: u8,
+) {
+    unsafe { core::ptr::write_bytes(input, 0, XhciController::input_context_len(context_size)) };
+    XhciController::input_control_context(input, context_size).set_add_context_flag(0);
+    XhciController::copy_device_slot_context(input, device_context, context_size);
+    let slot_ctx = XhciController::input_slot_context(input, context_size);
+    slot_ctx.set_context_entries(slot_ctx.context_entries().max(1));
+    slot_ctx.set_hub();
+    slot_ctx.set_number_of_ports(count);
+    // Hubs stay on altsetting 0 (single-TT), so MTT remains 0.
+    if is_high_speed {
+        slot_ctx.set_tt_think_time(tt_think_time & 0x03);
+    }
+}
+
 impl XhciController {
-    /// Inform the controller of the hub flag and downstream routing limits.
-    fn evaluate_hub_context(&mut self, address: u8, count: u8) -> Result<(), XhciError> {
+    /// Configure the slot as a hub with its port count and (for HS hubs) TT think time.
+    fn configure_hub_context(
+        &mut self,
+        address: u8,
+        count: u8,
+        tt_think_time: u8,
+    ) -> Result<(), XhciError> {
         let slot = self.get_slot(address).ok_or(XhciError::DeviceNotFound)?;
+        let is_high_speed = !slot.is_superspeed && slot.speed == 3;
         let input = slot.input_context;
-        unsafe { core::ptr::write_bytes(input, 0, Self::input_context_len(self.context_size)) };
-        Self::input_control_context(input, self.context_size).set_add_context_flag(0);
-        Self::copy_device_slot_context(input, slot.device_context, self.context_size);
-        let slot_ctx = Self::input_slot_context(input, self.context_size);
-        slot_ctx.set_hub();
-        slot_ctx.set_number_of_ports(count);
-        let mut command = command::EvaluateContext::new();
-        command
-            .set_input_context_pointer(input as u64)
-            .set_slot_id(address);
-        self.cmd_ring.enqueue(command, false);
+        unsafe {
+            build_hub_input_context(
+                input,
+                slot.device_context,
+                self.context_size,
+                count,
+                is_high_speed,
+                tt_think_time,
+            );
+        }
+        if use_configure_endpoint_for_hub(self.hci_version) {
+            let mut command = command::ConfigureEndpoint::new();
+            command
+                .set_input_context_pointer(input as u64)
+                .set_slot_id(address);
+            self.cmd_ring.enqueue(command, false);
+        } else {
+            let mut command = command::EvaluateContext::new();
+            command
+                .set_input_context_pointer(input as u64)
+                .set_slot_id(address);
+            self.cmd_ring.enqueue(command, false);
+        }
         barrier::mmio_write();
         self.ring_doorbell(0, 0);
         self.wait_command_completion()?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hub_input_context_and_command_selection_follow_xhci_spec() {
+    use xhci::context::SlotHandler;
+
+    assert!(!use_configure_endpoint_for_hub(0x0095));
+    assert!(use_configure_endpoint_for_hub(0x0096));
+    assert!(use_configure_endpoint_for_hub(0x0100));
+
+    #[repr(align(64))]
+    struct AlignedPage([u8; 4096]);
+
+    let mut device = AlignedPage([0u8; 4096]);
+    let mut input = AlignedPage([0u8; 4096]);
+    let context_size = 32;
+
+    // Seed output device slot context with Context Entries = 3.
+    let dev_slot = unsafe { &mut *(device.0.as_mut_ptr() as *mut xhci::context::Slot32Byte) };
+    dev_slot.set_context_entries(3);
+
+    unsafe {
+        build_hub_input_context(
+            input.0.as_mut_ptr(),
+            device.0.as_ptr(),
+            context_size,
+            7,
+            true,
+            0b10,
+        );
+    }
+    let ctrl = XhciController::input_control_context(input.0.as_mut_ptr(), context_size);
+    assert!(ctrl.add_context_flag(0));
+    assert!(!ctrl.add_context_flag(1));
+    let slot_ctx = XhciController::input_slot_context(input.0.as_mut_ptr(), context_size);
+    assert!(slot_ctx.hub());
+    assert_eq!(slot_ctx.number_of_ports(), 7);
+    assert_eq!(slot_ctx.tt_think_time(), 0b10);
+    assert_eq!(slot_ctx.context_entries(), 3);
+
+    // Non-high-speed hubs must leave TTT at 0 and clamp Context Entries >= 1.
+    device.0.fill(0);
+    unsafe {
+        build_hub_input_context(
+            input.0.as_mut_ptr(),
+            device.0.as_ptr(),
+            context_size,
+            4,
+            false,
+            0b11,
+        );
+    }
+    let slot_ctx = XhciController::input_slot_context(input.0.as_mut_ptr(), context_size);
+    assert!(slot_ctx.hub());
+    assert_eq!(slot_ctx.number_of_ports(), 4);
+    assert_eq!(slot_ctx.tt_think_time(), 0);
+    assert_eq!(slot_ctx.context_entries(), 1);
 }
 
 #[cfg(test)]
