@@ -179,6 +179,14 @@ pub const fn encode_read_fis(addressing: AtaAddressing, lba: u64, count: u32) ->
     }
 }
 
+/// Return whether an ATAPI task-file error (`PxTFD`) carries a retryable SCSI
+/// sense key (`0x02` = NOT READY, `0x06` = UNIT ATTENTION).
+pub const fn atapi_tfd_retryable(tfd: u32) -> bool {
+    let sts_err = (tfd & 0x01) != 0;
+    let sense_key = (tfd >> 12) & 0x0f;
+    sts_err && matches!(sense_key, 0x02 | 0x06)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +283,17 @@ mod tests {
             (1 << 28) - 1,
             2
         ));
+    }
+
+    #[test]
+    fn atapi_retryable_sense_keys() {
+        // UNIT ATTENTION (sense key 0x06, ABRT, DRDY|ERR)
+        assert!(atapi_tfd_retryable(0x6441));
+        // NOT READY (sense key 0x02, DRDY|ERR)
+        assert!(atapi_tfd_retryable(0x2441));
+        // ILLEGAL REQUEST (sense key 0x05) is not retryable
+        assert!(!atapi_tfd_retryable(0x5441));
+        // No ERR bit set
+        assert!(!atapi_tfd_retryable(0x6440));
     }
 }

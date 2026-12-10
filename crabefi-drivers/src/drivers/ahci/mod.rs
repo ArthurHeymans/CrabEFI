@@ -18,8 +18,8 @@ use core::ptr;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 
 use logic::{
-    AtaAddressing, SignatureKind, classify_signature, encode_read_fis, identify_geometry,
-    read_range_valid,
+    AtaAddressing, SignatureKind, atapi_tfd_retryable, classify_signature, encode_read_fis,
+    identify_geometry, read_range_valid,
 };
 use regs::*;
 
@@ -340,8 +340,8 @@ pub enum AhciError {
     NoDevice,
     /// Port not ready
     PortNotReady,
-    /// Command failed
-    CommandFailed,
+    /// Command failed (carries the pre-recovery `PxTFD` snapshot)
+    CommandFailed(u32),
     /// Timeout
     Timeout,
     /// Allocation failed
@@ -367,7 +367,7 @@ impl core::fmt::Display for AhciError {
         match self {
             AhciError::NoDevice => write!(f, "no device on port"),
             AhciError::PortNotReady => write!(f, "port not ready"),
-            AhciError::CommandFailed => write!(f, "command failed"),
+            AhciError::CommandFailed(tfd) => write!(f, "command failed (TFD={:#x})", tfd),
             AhciError::Timeout => write!(f, "timeout"),
             AhciError::AllocationFailed => write!(f, "allocation failed"),
             AhciError::InvalidParameter => write!(f, "invalid parameter"),
@@ -1058,7 +1058,34 @@ impl AhciController {
     }
 
     /// Read capacity from ATAPI device using SCSI READ CAPACITY(10)
+    ///
+    /// Retries on retryable ATAPI sense codes (`UNIT ATTENTION` / `NOT READY`),
+    /// which optical drives commonly report right after reset or media change.
     fn read_capacity_atapi(&self, port: &mut AhciPort) -> Result<(), AhciError> {
+        let mut attempt = 0u32;
+        loop {
+            match self.read_capacity_atapi_once(port) {
+                Ok(()) => return Ok(()),
+                Err(AhciError::CommandFailed(tfd))
+                    if attempt < Self::MAX_RETRIES && atapi_tfd_retryable(tfd) =>
+                {
+                    attempt += 1;
+                    log::debug!(
+                        "AHCI Port {}: ATAPI READ CAPACITY(10) retryable sense (TFD={:#x}), retry {}/{}",
+                        port.port_num,
+                        tfd,
+                        attempt,
+                        Self::MAX_RETRIES
+                    );
+                    crate::time::delay_us(10_000);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Issue one SCSI READ CAPACITY(10) command via ATAPI PACKET.
+    fn read_capacity_atapi_once(&self, port: &mut AhciPort) -> Result<(), AhciError> {
         let slot = self
             .find_free_slot(port.port_num)
             .ok_or(AhciError::PortNotReady)?;
@@ -1403,16 +1430,17 @@ impl AhciController {
         while !timeout.is_expired() {
             let interrupt_status = port_regs.is.get();
             if interrupt_status & FATAL_IS != 0 {
-                failure = Some(AhciError::CommandFailed);
+                failure = Some(AhciError::CommandFailed(port_regs.tfd.get()));
                 break;
             }
             if port_regs.ci.get() & (1 << slot) == 0 {
-                if port_regs.tfd.is_set(PORT_TFD::STS_ERR)
-                    || port_regs.tfd.is_set(PORT_TFD::STS_BSY)
-                    || port_regs.tfd.is_set(PORT_TFD::STS_DRQ)
+                let tfd = port_regs.tfd.extract();
+                if tfd.is_set(PORT_TFD::STS_ERR)
+                    || tfd.is_set(PORT_TFD::STS_BSY)
+                    || tfd.is_set(PORT_TFD::STS_DRQ)
                     || port_regs.is.get() & FATAL_IS != 0
                 {
-                    failure = Some(AhciError::CommandFailed);
+                    failure = Some(AhciError::CommandFailed(tfd.get()));
                     break;
                 }
                 return Ok(());
