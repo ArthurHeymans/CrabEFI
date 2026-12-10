@@ -298,15 +298,18 @@ fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBa
     }
 }
 
-/// Maximum total time to wait for a PCIe function returning CRS (`0xffff_0001`).
-const CRS_TIMEOUT_MS: u64 = 100;
-/// Initial backoff delay before re-reading a CRS function (microseconds).
-const CRS_INITIAL_BACKOFF_US: u64 = 100;
-/// Maximum single backoff step while polling a CRS function (microseconds).
-const CRS_MAX_BACKOFF_US: u64 = 10_000;
+/// Maximum total time to wait for a PCIe function returning CRS (vendor ID `0x0001`).
+///
+/// PCIe Base Specification §6.6.1 requires software to allow at least 1 s after
+/// Conventional Reset before concluding a function is unresponsive.
+const CRS_TIMEOUT_MS: u64 = 1_000;
+/// Initial backoff delay before re-reading a CRS function (milliseconds).
+const CRS_INITIAL_BACKOFF_MS: u64 = 1;
+/// Maximum single backoff step while polling a CRS function (milliseconds).
+const CRS_MAX_BACKOFF_MS: u64 = 100;
 
 /// Read a function's Vendor/Device ID, polling with bounded exponential backoff
-/// on PCIe Configuration Request Retry Status (`0xffff_0001`).
+/// on PCIe Configuration Request Retry Status (vendor ID `0x0001`).
 fn read_valid_device_id(access: &impl PciAccess, addr: PciAddress) -> Option<(VendorId, DeviceId)> {
     let header = PciHeader::new(addr);
     let read_id = || {
@@ -316,16 +319,16 @@ fn read_valid_device_id(access: &impl PciAccess, addr: PciAddress) -> Option<(Ve
     };
 
     let (vendor_id, device_id, id) = read_id();
-    if !access_rules::is_crs_id(id) {
+    if !access_rules::is_crs_id(vendor_id, device_id) {
         return access_rules::valid_device_id(id).then_some((vendor_id, device_id));
     }
 
     let timeout = crate::time::Timeout::from_ms(CRS_TIMEOUT_MS);
-    let mut backoff_us = CRS_INITIAL_BACKOFF_US;
+    let mut backoff_ms = CRS_INITIAL_BACKOFF_MS;
     loop {
-        crate::time::delay_us(backoff_us);
+        crate::time::delay_ms(backoff_ms);
         let (vendor_id, device_id, id) = read_id();
-        if !access_rules::is_crs_id(id) {
+        if !access_rules::is_crs_id(vendor_id, device_id) {
             return access_rules::valid_device_id(id).then_some((vendor_id, device_id));
         }
         if timeout.is_expired() {
@@ -336,7 +339,7 @@ fn read_valid_device_id(access: &impl PciAccess, addr: PciAddress) -> Option<(Ve
             );
             return None;
         }
-        backoff_us = backoff_us.saturating_mul(2).min(CRS_MAX_BACKOFF_US);
+        backoff_ms = backoff_ms.saturating_mul(2).min(CRS_MAX_BACKOFF_MS);
     }
 }
 
