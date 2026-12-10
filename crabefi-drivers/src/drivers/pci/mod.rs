@@ -274,10 +274,18 @@ fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBa
             prefetchable,
         },
         2 => {
-            // 64-bit memory (consumes two BARs)
+            // 64-bit memory consumes two BAR slots (indices 0..=4 only).
+            // BAR5 (offset 0x24) is followed by CardBus CIS (0x28), not a BAR.
+            if !access_rules::valid_bar64_index(bar_index) {
+                return PciBar::default();
+            }
             let bar_offset_hi = bar_offset + 4;
             let original_hi = access.read32(addr, bar_offset_hi);
-            let address = ((original_hi as u64) << 32) | ((original & 0xFFFFFFF0) as u64);
+            let Some(address) =
+                access_rules::decode_bar64_address(bar_index, original, original_hi)
+            else {
+                return PciBar::default();
+            };
 
             PciBar {
                 bar_type: BarType::Memory64,

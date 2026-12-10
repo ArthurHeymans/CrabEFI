@@ -13,6 +13,29 @@ pub const fn valid_device_id(id: u32) -> bool {
     !matches!(id, 0xffff_ffff | 0x0000_0000 | 0x0000_ffff | 0xffff_0000)
 }
 
+/// Whether `bar_index` can start a 64-bit BAR in a Type 0 header.
+///
+/// Type 0 headers have 6 BAR slots (`0..=5`); BAR5 (`0x24`) is followed by the
+/// CardBus CIS pointer (`0x28`), so only slots `0..=4` can hold a 64-bit BAR.
+pub const fn valid_bar64_index(bar_index: usize) -> bool {
+    bar_index < 5
+}
+
+/// Decode a 64-bit memory BAR address from its low and high dwords.
+///
+/// Rejects BAR5 (where `0x28` is CardBus CIS, not a BAR upper half) and
+/// all-ones address fields (`0xffff_ffff_ffff_fff0`).
+pub const fn decode_bar64_address(bar_index: usize, lo: u32, hi: u32) -> Option<u64> {
+    if !valid_bar64_index(bar_index) {
+        return None;
+    }
+    let lo_addr = lo & 0xffff_fff0;
+    if hi == u32::MAX && lo_addr == 0xffff_fff0 {
+        return None;
+    }
+    Some(((hi as u64) << 32) | (lo_addr as u64))
+}
+
 /// Calculate an ECAM byte offset relative to a region's physical base.
 // Parameters mirror the ECAM address components; grouping them would hide the
 // 1:1 mapping with the PCI address layout validated here.
@@ -81,5 +104,24 @@ mod tests {
         assert_eq!(ecam_offset(7, 0x40, 0x4f, 0, 0x40, 0, 0, 0, 4), None);
         assert_eq!(ecam_offset(7, 0x40, 0x4f, 7, 0x3f, 0, 0, 0, 4), None);
         assert_eq!(ecam_offset(7, 0x40, 0x4f, 7, 0x50, 0, 0, 0, 4), None);
+    }
+
+    #[test]
+    fn bar64_rejects_bar5_and_all_ones() {
+        assert!(valid_bar64_index(0));
+        assert!(valid_bar64_index(4));
+        assert!(!valid_bar64_index(5));
+        assert!(!valid_bar64_index(6));
+
+        assert_eq!(
+            decode_bar64_address(4, 0xd000_0004, 0x0000_0001),
+            Some(0x0000_0001_d000_0000)
+        );
+        assert_eq!(decode_bar64_address(5, 0xd000_0004, 0x0000_0001), None);
+        assert_eq!(decode_bar64_address(0, 0xffff_fff4, 0xffff_ffff), None);
+        assert_eq!(
+            decode_bar64_address(0, 0xffff_fff4, 0x0000_0000),
+            Some(0xffff_fff0)
+        );
     }
 }
