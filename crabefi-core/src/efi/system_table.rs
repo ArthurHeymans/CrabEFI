@@ -182,6 +182,8 @@ pub fn install_configuration_table(guid: &Guid, table: *mut c_void) -> efi::Stat
     }
 }
 
+const MAX_ACPI_REGIONS: usize = 32;
+
 /// An ACPI memory region (page-aligned)
 #[derive(Clone, Copy)]
 struct AcpiRegion {
