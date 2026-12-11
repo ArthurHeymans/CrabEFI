@@ -66,6 +66,12 @@ impl CorebootHooks {
 
 #[cfg(not(feature = "native-only"))]
 impl crabefi::PlatformHooks for CorebootHooks {
+    // OpenSBI may restrict access to the high PCI window on this platform.
+    #[cfg(target_arch = "riscv64")]
+    fn pci_window_accessible(&self, window: &crabefi::fdt::PciWindow) -> bool {
+        window.kind != crabefi::fdt::PciWindowKind::Mmio64
+    }
+
     fn on_exit_boot_services(&self) {
         // Invalidate the coreboot framebuffer record to prevent a race between
         // Linux simplefb (coreboot) and efifb (EFI GOP).

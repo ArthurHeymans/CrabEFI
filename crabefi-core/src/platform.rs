@@ -572,6 +572,11 @@ pub trait CapsuleBackend {
 /// library must not know about (for example invalidating platform handoff data
 /// or disabling non-runtime debug buffers before the OS takes over).
 pub trait PlatformHooks {
+    /// Whether firmware can expose this host bridge window in the EFI map.
+    fn pci_window_accessible(&self, _window: &crate::fdt::PciWindow) -> bool {
+        true
+    }
+
     /// Called after `ExitBootServices()` succeeds, before the system table's
     /// Boot Services pointer is cleared.
     ///
