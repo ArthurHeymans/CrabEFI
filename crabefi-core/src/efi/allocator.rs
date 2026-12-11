@@ -277,6 +277,11 @@ pub(crate) fn exit_in_progress() -> bool {
     ALLOCATOR.borrow().boot_services_exiting()
 }
 
+pub(crate) fn boot_services_active() -> bool {
+    let map = ALLOCATOR.borrow();
+    !map.boot_services_exiting() && !map.boot_services_exited()
+}
+
 /// Drop a firmware-owned BootServicesData allocation. During handoff its
 /// pages stay typed until commit, which reclaims them without editing the
 /// loader's accepted map while DMA is still active.
