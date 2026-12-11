@@ -253,8 +253,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -286,8 +285,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -307,8 +305,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       # Release firmware drops the check that no firmware borrow is live
       # across a foreign call. Keep it in the payload for nested StartImage,
       # LoadImage from disk and an image's ExitBootServices console output.
@@ -329,8 +326,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Validate runtime image boundary and variable services
         run: ./crabefi test --app runtime-image-test --disable-kvm --timeout 120
       - name: Replay applies an interrupted authenticated append once
@@ -354,8 +350,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils openssl
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils openssl
       - name: Check the mandatory payload MM ELF audit
         run: cargo test --locked --manifest-path xtask/Cargo.toml --test payload_mm_audit -- --ignored
       - name: Clippy on the payload MM build
@@ -392,8 +387,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -417,8 +411,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -449,8 +442,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -471,8 +463,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -495,8 +486,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -517,8 +507,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils swtpm
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils swtpm
           swtpm --version
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -542,8 +531,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils sbsigntool
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils sbsigntool
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -566,8 +554,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -588,8 +575,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -620,8 +606,7 @@ jobs:
       - name: Install SCT asset dependencies
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y curl p7zip-full
+          bash ci/install-ubuntu-packages.sh curl p7zip-full
       - name: Build SCT assets
         if: steps.cache.outputs.cache-hit != 'true'
         run: ci/build-sct-assets.sh --arch x86_64
@@ -644,8 +629,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -693,8 +677,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -736,8 +719,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -793,8 +775,7 @@ jobs:
       - name: Install kernel build dependencies
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bc flex bison libelf-dev \
+          bash ci/install-ubuntu-packages.sh build-essential bc flex bison libelf-dev \
               curl xz-utils grub-common grub-efi-amd64-bin
       - name: Build boot assets
         if: steps.cache.outputs.cache-hit != 'true'
@@ -827,8 +808,7 @@ jobs:
       - name: Install kernel build dependencies
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bc flex bison libelf-dev \
+          bash ci/install-ubuntu-packages.sh build-essential bc flex bison libelf-dev \
               curl xz-utils grub-common gcc-aarch64-linux-gnu
       - name: Build boot assets
         if: steps.cache.outputs.cache-hit != 'true'
@@ -852,8 +832,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd \
+          bash ci/install-ubuntu-packages.sh qemu-system-x86 mtools dosfstools zstd \
             coreboot-utils e2fsprogs busybox-static cpio
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
@@ -890,8 +869,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-arm mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-arm mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF (aarch64)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -968,8 +946,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-arm mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-arm mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF (aarch64)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -990,8 +967,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-arm mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-arm mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF (aarch64)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -1033,8 +1009,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-arm mtools dosfstools zstd coreboot-utils
+          bash ci/install-ubuntu-packages.sh qemu-system-arm mtools dosfstools zstd coreboot-utils
       - name: Download CrabEFI ELF (aarch64-virt)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -1138,8 +1113,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-riscv mtools dosfstools zstd \
+          bash ci/install-ubuntu-packages.sh qemu-system-riscv mtools dosfstools zstd \
             coreboot-utils binutils-riscv64-linux-gnu
           qemu-system-riscv64 --version
       - name: Download CrabEFI ELF (riscv64)
@@ -1171,8 +1145,7 @@ jobs:
       - name: Install kernel build dependencies
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential bc flex bison libelf-dev \
+          bash ci/install-ubuntu-packages.sh build-essential bc flex bison libelf-dev \
               curl xz-utils grub-common gcc-riscv64-linux-gnu
       - name: Build boot assets
         if: steps.cache.outputs.cache-hit != 'true'
@@ -1196,8 +1169,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Install test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-riscv mtools dosfstools zstd \
+          bash ci/install-ubuntu-packages.sh qemu-system-riscv mtools dosfstools zstd \
             coreboot-utils binutils-riscv64-linux-gnu
           qemu-system-riscv64 --version
       - name: Download CrabEFI ELF (riscv64)
