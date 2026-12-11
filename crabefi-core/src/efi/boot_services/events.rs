@@ -122,6 +122,7 @@ pub(super) extern "efiapi" fn create_event(
             return Status::INVALID_PARAMETER;
         }
         Some(EventNotifyHandler {
+            pending: false,
             tpl: notify_tpl,
             function,
             context: notify_context,
@@ -221,20 +222,18 @@ pub(super) extern "efiapi" fn set_timer(
 }
 
 fn notify_wait_event(event: efi::Event) {
-    let notify_fn = with_tables_mut(|efi_state| {
+    with_tables_mut(|state| {
         // A timer callback may have closed this event and reused its slot.
-        let event_id = dynamic_event_id_for_handle(&efi_state.events, event)?;
-        let entry = efi_state.events[event_id].as_live()?;
-        if !entry.signaled && entry.event_type & EVT_NOTIFY_WAIT != 0 {
-            entry.notify.filter(|h| h.tpl > super::CURRENT_TPL.get())
-        } else {
-            None
+        if let Some(id) = dynamic_event_id_for_handle(&state.events, event)
+            && let Some(entry) = state.events[id].as_live_mut()
+            && !entry.signaled
+            && entry.event_type & EVT_NOTIFY_WAIT != 0
+            && let Some(handler) = &mut entry.notify
+        {
+            handler.pending = true;
         }
     });
-
-    if let Some(handler) = notify_fn {
-        dispatch(event, handler);
-    }
+    drain_notifications();
 }
 
 pub(super) extern "efiapi" fn wait_for_event(
@@ -244,6 +243,9 @@ pub(super) extern "efiapi" fn wait_for_event(
 ) -> Status {
     log::debug!("BS.WaitForEvent(count={})", number_of_events);
 
+    if super::CURRENT_TPL.get() != efi::TPL_APPLICATION {
+        return Status::UNSUPPORTED;
+    }
     if number_of_events == 0 || event.is_null() || index.is_null() {
         return Status::INVALID_PARAMETER;
     }
@@ -275,11 +277,40 @@ pub(super) extern "efiapi" fn wait_for_event(
     }
 }
 
-/// Pending notify callback extracted when signaling an event.
-fn dispatch(event: efi::Event, handler: EventNotifyHandler) {
-    let _priority = super::CURRENT_TPL.scoped_set(handler.tpl.max(super::CURRENT_TPL.get()));
-    // SAFETY: the callback and context are registered on this live event.
-    super::with_image_callback(|| unsafe { (handler.function)(event, handler.context) });
+/// Re-scan live slots after each foreign call: it may close or reuse any slot.
+/// A handler can signal itself, so deliver at most once per slot in this pass.
+fn drain_notifications() {
+    let mut dispatched = [false; MAX_EVENTS];
+    while let Some((event, handler)) = with_tables_mut(|state| {
+        let current = super::CURRENT_TPL.get();
+        let (id, entry) = state
+            .events
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(id, slot)| {
+                let entry = slot.as_live_mut()?;
+                let h = entry.notify?;
+                (!dispatched[id] && h.pending && h.tpl > current).then_some((id, entry))
+            })
+            .max_by_key(|(id, entry)| (entry.notify.map(|h| h.tpl), core::cmp::Reverse(*id)))?;
+        let handler = entry.notify.as_mut()?;
+        handler.pending = false;
+        dispatched[id] = true;
+        Some((event_handle(id, entry.generation), *handler))
+    }) {
+        let _priority = super::CURRENT_TPL.scoped_set(handler.tpl);
+        // SAFETY: this live event owns the callback and context. No table borrow remains.
+        super::with_image_callback(|| unsafe { (handler.function)(event, handler.context) });
+    }
+}
+
+fn queue_signal(entry: &mut LiveEvent) {
+    entry.signaled = true;
+    if entry.event_type & EVT_NOTIFY_SIGNAL != 0
+        && let Some(handler) = &mut entry.notify
+    {
+        handler.pending = true;
+    }
 }
 
 /// Mark an event signaled and extract its pending `EVT_NOTIFY_SIGNAL` callback.
@@ -297,13 +328,14 @@ fn signal_event_entry(
     let Some(event_id) = event_id_for_handle(events, event) else {
         return Err(Status::INVALID_PARAMETER);
     };
-    events[event_id].set_signaled(true);
-    let notify_fn = events[event_id].as_live().and_then(|entry| {
-        (entry.event_type & EVT_NOTIFY_SIGNAL != 0)
-            .then_some(entry.notify)
-            .flatten()
-    });
-    Ok((event_id, notify_fn))
+    let slot = &mut events[event_id];
+    if let Some(entry) = slot.as_live_mut() {
+        queue_signal(entry);
+        Ok((event_id, entry.notify.filter(|h| h.pending)))
+    } else {
+        slot.set_signaled(true);
+        Ok((event_id, None))
+    }
 }
 
 pub(super) extern "efiapi" fn signal_event(event: efi::Event) -> Status {
@@ -311,15 +343,10 @@ pub(super) extern "efiapi" fn signal_event(event: efi::Event) -> Status {
 
     let notify = with_tables_mut(|efi_state| signal_event_entry(&mut efi_state.events, event));
 
-    let (event_id, notify_fn) = match notify {
-        Ok(result) => result,
-        Err(status) => return status,
-    };
-    if let Some(handler) = notify_fn {
-        log::debug!("  -> Calling notify function for event {}", event_id);
-        dispatch(event, handler);
+    if let Err(status) = notify {
+        return status;
     }
-
+    drain_notifications();
     Status::SUCCESS
 }
 
@@ -396,31 +423,18 @@ fn consume_event_signal(events: &mut [EventSlot], event: efi::Event, ready: bool
     }
 }
 
-/// A callback can close or rearm any event. Resume at the next slot with
-/// a fresh borrow so a zero-period timer fires at most once per poll.
+/// Advance each schedule once before running callbacks, including zero-period timers.
 pub(super) fn advance_timers() {
-    let mut next = FIRST_DYNAMIC_EVENT_ID;
-    while let Some(event) = with_tables_mut(|state| {
-        for (id, slot) in state.events.iter_mut().enumerate().skip(next) {
-            let Some(entry) = slot.as_live_mut() else {
-                continue;
-            };
-            if entry.event_type & EVT_NOTIFY_SIGNAL != 0
-                && entry
-                    .notify
-                    .is_some_and(|h| h.tpl <= super::CURRENT_TPL.get())
-            {
-                continue;
+    if !super::super::allocator::exit_in_progress() {
+        with_tables_mut(|state| {
+            for entry in state.events.iter_mut().filter_map(EventSlot::as_live_mut) {
+                if advance_timer(&mut entry.timer) {
+                    queue_signal(entry);
+                }
             }
-            if advance_timer(&mut entry.timer) {
-                next = id + 1;
-                return Some(event_handle(id, entry.generation));
-            }
-        }
-        None
-    }) {
-        signal_event(event);
+        });
     }
+    drain_notifications();
 }
 
 fn advance_timer(timer: &mut TimerSchedule) -> bool {
@@ -448,50 +462,35 @@ const EFI_EVENT_GROUP_READY_TO_BOOT: Guid = Guid::from_fields(
     &[0xA8, 0xD8, 0xDE, 0xE5, 0x0D, 0x2B],
 );
 
-/// Signal all events belonging to a specific event group
 pub(super) fn signal_event_group(group_guid: &Guid) {
-    // Collect events to signal (must not hold a state borrow during callbacks)
-    let mut events_to_signal: heapless::Vec<
-        (usize, Option<efi::EventNotify>, *mut c_void),
-        MAX_EVENTS,
-    > = heapless::Vec::new();
+    signal_matching(|entry| entry.event_group == Some(*group_guid));
+}
 
-    with_tables_mut(|efi_state| {
-        for (i, slot) in efi_state.events.iter_mut().enumerate() {
-            if let Some(entry) = slot.as_live_mut()
-                && entry.event_group == Some(*group_guid)
-            {
-                entry.signaled = true;
-                let notify = (entry.event_type & EVT_NOTIFY_SIGNAL != 0)
-                    .then_some(entry.notify.map(|h| (h.function, h.context)))
-                    .flatten();
-                let _ = events_to_signal.push((
-                    event_handle(i, entry.generation) as usize,
-                    notify.map(|(f, _)| f),
-                    notify.map(|(_, c)| c).unwrap_or(core::ptr::null_mut()),
-                ));
+pub(super) fn signal_exit_events(group_guid: &Guid) {
+    with_tables_mut(|state| {
+        for entry in state.events.iter_mut().filter_map(EventSlot::as_live_mut) {
+            if entry.event_type & EVT_TIMER != 0 {
+                entry.timer = TimerSchedule::Cancelled;
+                if let Some(handler) = &mut entry.notify {
+                    handler.pending = false;
+                }
             }
         }
     });
+    signal_matching(|entry| {
+        entry.event_group == Some(*group_guid) || entry.event_type == EVT_SIGNAL_EXIT_BOOT_SERVICES
+    });
+}
 
-    // Call notify functions outside the state borrow
-    for (event_handle, notify_fn, context) in &events_to_signal {
-        if let Some(func) = notify_fn {
-            log::debug!(
-                "signal_event_group: calling notify for event {:#x}",
-                event_handle
-            );
-            // SAFETY: the callback and context were copied from a live event.
-            super::with_image_callback(|| unsafe { func(*event_handle as efi::Event, *context) });
+fn signal_matching(matches: impl Fn(&LiveEvent) -> bool) {
+    with_tables_mut(|state| {
+        for entry in state.events.iter_mut().filter_map(EventSlot::as_live_mut) {
+            if matches(entry) {
+                queue_signal(entry);
+            }
         }
-    }
-
-    if !events_to_signal.is_empty() {
-        log::info!(
-            "signal_event_group: signaled {} events",
-            events_to_signal.len()
-        );
-    }
+    });
+    drain_notifications();
 }
 
 /// Measure the beginning of an EFI boot application attempt.
@@ -751,6 +750,7 @@ mod tests {
             event_type: EVT_NOTIFY_SIGNAL,
             signaled: false,
             notify: Some(EventNotifyHandler {
+                pending: false,
                 tpl: efi::TPL_CALLBACK,
                 function: notify,
                 context: core::ptr::null_mut(),
