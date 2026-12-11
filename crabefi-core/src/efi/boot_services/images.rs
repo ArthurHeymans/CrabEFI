@@ -12,13 +12,10 @@ use super::super::runtime_image::RuntimeImageClient;
 use super::super::system_table;
 #[cfg(feature = "tpm")]
 use super::super::tables::DeferredImageMeasurement;
-use super::super::tables::{
-    ImageTrust, LoadedImageEntry, MAX_EVENTS, Tables, tables, with_tables_mut,
-};
+use super::super::tables::{ImageTrust, LoadedImageEntry, Tables, tables, with_tables_mut};
 use super::events::signal_event_group;
 use super::events::{
-    EVT_SIGNAL_EXIT_BOOT_SERVICES, dynamic_event_id_for_handle, event_handle,
-    measure_efi_application_return, measure_efi_application_start,
+    measure_efi_application_return, measure_efi_application_start, signal_exit_events,
 };
 use super::protocol_open_blocks_removal;
 use crate::pe;
@@ -1108,38 +1105,7 @@ fn notify_exit_boot_services() {
     // The key has been accepted and the map frozen, but firmware memory
     // has not been reclaimed yet. Exit handlers may not allocate or free.
     crate::exec::stop_background();
-    signal_event_group(&EFI_EVENT_GROUP_EXIT_BOOT_SERVICES);
-
-    // Also signal any legacy EVT_SIGNAL_EXIT_BOOT_SERVICES events
-    {
-        let mut legacy_events: heapless::Vec<usize, MAX_EVENTS> = heapless::Vec::new();
-        with_tables_mut(|efi_state| {
-            for (i, slot) in efi_state.events.iter_mut().enumerate() {
-                if let Some(event) = slot.as_live_mut()
-                    && event.event_type == EVT_SIGNAL_EXIT_BOOT_SERVICES
-                {
-                    event.signaled = true;
-                    let _ = legacy_events.push(event_handle(i, event.generation) as usize);
-                }
-            }
-        });
-        for handle in &legacy_events {
-            let notify_fn = {
-                let efi_state = tables();
-                dynamic_event_id_for_handle(&efi_state.events, *handle as efi::Event).and_then(
-                    |event_id| {
-                        efi_state.events[event_id]
-                            .as_live()
-                            .and_then(|entry| entry.notify.map(|h| (h.function, h.context)))
-                    },
-                )
-            };
-            if let Some((func, context)) = notify_fn {
-                // SAFETY: the callback and context belong to this live event.
-                super::with_image_callback(|| unsafe { func(*handle as efi::Event, context) });
-            }
-        }
-    }
+    signal_exit_events(&EFI_EVENT_GROUP_EXIT_BOOT_SERVICES);
 }
 
 fn prepare_boot_handoff() -> Result<RuntimeImageClient, Status> {
@@ -1321,12 +1287,20 @@ fn measure_pe_image_for_tcg(
 #[cfg(test)]
 mod exit_notification_tests {
     use super::*;
-    use crate::efi::boot_services::{events::create_event_ex, memory};
+    use crate::efi::boot_services::{
+        events::{create_event, create_event_ex, set_timer},
+        memory, raise_tpl, restore_tpl,
+    };
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
     const RAM: u64 = 0x10_0000;
     static BEFORE_CALLS: AtomicUsize = AtomicUsize::new(0);
     static EXIT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static TIMER_FIRED: AtomicBool = AtomicBool::new(false);
+
+    extern "efiapi" fn timer(_event: efi::Event, _context: *mut c_void) {
+        TIMER_FIRED.store(true, Relaxed);
+    }
     static EXIT_BLOCKED_CHANGES: AtomicBool = AtomicBool::new(false);
 
     extern "efiapi" fn before(_event: efi::Event, _context: *mut c_void) {
@@ -1342,6 +1316,8 @@ mod exit_notification_tests {
 
     extern "efiapi" fn exit(_event: efi::Event, _context: *mut c_void) {
         EXIT_CALLS.fetch_add(1, Relaxed);
+        let prior = raise_tpl(efi::TPL_NOTIFY);
+        restore_tpl(prior);
         let mut address = 0;
         let mut pool = core::ptr::null_mut();
         let rejected = memory::allocate_pages(
@@ -1354,7 +1330,7 @@ mod exit_notification_tests {
             && memory::allocate_pool(efi::BOOT_SERVICES_DATA, 32, &mut pool) == Status::UNSUPPORTED
             && attempt_exit_boot_services(allocator::get_map_key(), || Ok(()), || {}, |()| {})
                 == Err(Status::INVALID_PARAMETER);
-        EXIT_BLOCKED_CHANGES.store(rejected, Relaxed);
+        EXIT_BLOCKED_CHANGES.store(rejected && prior == efi::TPL_CALLBACK, Relaxed);
     }
 
     #[test]
@@ -1426,6 +1402,19 @@ mod exit_notification_tests {
             let fresh = allocator::get_map_key();
             assert_eq!(fresh, initial + 1);
 
+            let mut handle = core::ptr::null_mut();
+            TIMER_FIRED.store(false, Relaxed);
+            assert_eq!(
+                create_event(
+                    efi::EVT_TIMER | efi::EVT_NOTIFY_SIGNAL,
+                    efi::TPL_NOTIFY,
+                    Some(timer),
+                    core::ptr::null_mut(),
+                    &mut handle
+                ),
+                Status::SUCCESS
+            );
+            assert_eq!(set_timer(handle, efi::TIMER_RELATIVE, 0), Status::SUCCESS);
             let quiesced = core::cell::Cell::new(false);
             assert_eq!(
                 attempt_exit_boot_services(
@@ -1439,6 +1428,7 @@ mod exit_notification_tests {
                     || {
                         assert_eq!(EXIT_CALLS.load(Relaxed), 1);
                         assert!(EXIT_BLOCKED_CHANGES.load(Relaxed));
+                        assert!(!TIMER_FIRED.load(Relaxed));
                         assert!(allocator::exit_in_progress());
                         assert_eq!(allocator::get_map_key(), fresh);
                         assert_eq!(
