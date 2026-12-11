@@ -321,6 +321,30 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTable) -> 
         print_line(st, "NET-TEST FAIL: re-Initialize() after Shutdown() failed");
         return Status::DEVICE_ERROR;
     }
+    // Exercise live TX/RX after non-reset Shutdown -> Initialize before calling Reset().
+    let restart_status = unsafe {
+        ((*proto).transmit)(
+            proto,
+            0,
+            raw_frame.len(),
+            raw_frame.as_mut_ptr().cast(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
+    };
+    if restart_status != Status::SUCCESS
+        || !wait_for_tx_recycle(bs, proto, raw_frame.as_mut_ptr().cast())
+        || !poll_arp_reply(bs, proto)
+    {
+        print_line(
+            st,
+            "NET-TEST FAIL: TX/RX after non-reset re-Initialize() failed",
+        );
+        return Status::DEVICE_ERROR;
+    }
+    print_line(st, "NET-TEST: non-reset Shutdown -> Initialize TX/RX OK");
+
     if unsafe { ((*proto).reset)(proto, Boolean::FALSE) } != Status::SUCCESS {
         print_line(st, "NET-TEST FAIL: Reset() failed");
         return Status::DEVICE_ERROR;

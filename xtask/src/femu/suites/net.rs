@@ -1,0 +1,359 @@
+//! Strict Intel GbE (82573L discrete + ICH8/ICH9/PCH/PCH2/LPT/SPT) validation
+//! suite running the real CrabEFI ELF + `net-test.efi` in `femu`.
+
+use std::collections::VecDeque;
+
+use femu_bus::Clock;
+use femu_net::{
+    IntelGbE, IntelGbEConfig, LinkMode, MacFamily, MeMode, NvmBank, UlpBoot, WireBackend,
+};
+use femu_pc::nvme::{Nvme, NvmeConfig, NvmeNamespaceConfig};
+use femu_pc::test_board::TestBoard;
+use femu_pci::Bdf;
+
+use crate::femu::{BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
+
+const RAM_BYTES: usize = 128 * 1024 * 1024;
+const NET_MAX_INSTRUCTIONS: u64 = 180_000_000;
+const TEST_MAC: [u8; 6] = [0x00, 0x16, 0x3E, 0x52, 0x54, 0x01];
+const GATEWAY_MAC: [u8; 6] = [0x52, 0x55, 0x0A, 0x00, 0x02, 0x02];
+const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
+
+pub(crate) const DEFAULT_EFI_APP: &str =
+    "test-apps/net-test/target/x86_64-unknown-uefi/release/net-test.efi";
+
+pub(crate) const SUITE: Suite = Suite {
+    name: "net",
+    description: "Intel GbE (82573L + ICH8/ICH9/PCH/PCH2/LPT/SPT, flash fallback, 10/100/1000M, ULP, AMT block)",
+    profiles: PROFILES,
+};
+
+/// Virtual Ethernet peer that answers IPv4 ARP requests for `10.0.2.2`.
+struct ArpResponderWire {
+    rx: VecDeque<Vec<u8>>,
+}
+
+impl ArpResponderWire {
+    fn new() -> Self {
+        Self {
+            rx: VecDeque::new(),
+        }
+    }
+}
+
+impl WireBackend for ArpResponderWire {
+    fn link_up(&self) -> bool {
+        true
+    }
+
+    fn on_tx(&mut self, frame: &[u8]) {
+        if frame.len() < 42 || frame[12..14] != [0x08, 0x06] {
+            return;
+        }
+        let arp = &frame[14..42];
+        if arp[0..8] != [0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01] {
+            return;
+        }
+        if arp[24..28] != GATEWAY_IP {
+            return;
+        }
+        let sender_mac = &arp[8..14];
+        let sender_ip = &arp[14..18];
+
+        let mut reply = Vec::with_capacity(60);
+        reply.extend_from_slice(sender_mac);
+        reply.extend_from_slice(&GATEWAY_MAC);
+        reply.extend_from_slice(&[0x08, 0x06]);
+        reply.extend_from_slice(&[0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x02]);
+        reply.extend_from_slice(&GATEWAY_MAC);
+        reply.extend_from_slice(&GATEWAY_IP);
+        reply.extend_from_slice(sender_mac);
+        reply.extend_from_slice(sender_ip);
+        reply.resize(60, 0);
+        self.rx.push_back(reply);
+    }
+
+    fn poll_rx(&mut self) -> Option<Vec<u8>> {
+        self.rx.pop_front()
+    }
+}
+
+fn build_net_profile(clock: Clock, esp: &[u8], config: IntelGbEConfig) -> BuiltProfile {
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
+
+    let nvme = Nvme::with_config(
+        NvmeConfig::strict(),
+        vec![NvmeNamespaceConfig::new_512(1, esp.to_vec())],
+        Some(clock),
+    );
+    board.pci.add_endpoint(Bdf::new(0, 0x04, 0), Box::new(nvme));
+
+    let nic_bdf = Bdf::new(0, 0x19, 0);
+    let nic = IntelGbE::new(config, Box::new(ArpResponderWire::new()));
+    board.pci.add_endpoint(nic_bdf, Box::new(nic));
+
+    BuiltProfile {
+        check: Some(Box::new(move |board| {
+            let mut errors = Vec::new();
+            let mut tx = 0u64;
+            let mut rx = 0u64;
+            let mut resets = 0u64;
+
+            match board
+                .pci
+                .endpoint(nic_bdf)
+                .and_then(|ep| ep.as_any().downcast_ref::<IntelGbE>())
+            {
+                Some(gbe) => {
+                    tx = gbe.tx_frames();
+                    rx = gbe.rx_frames();
+                    resets = gbe.resets();
+                    // 1 initial ARP + 20 wraparound + 1 post-restart ARP = 22 TX frames.
+                    if tx < 22 {
+                        errors.push(format!("expected >= 22 TX frames, got {tx}"));
+                    }
+                    if rx < 2 {
+                        errors.push(format!("expected >= 2 RX frames (ARP replies), got {rx}"));
+                    }
+                    if gbe.ulp_active() {
+                        errors.push("expected SPT ULP inactive after bring-up".into());
+                    }
+                    if let Err(issues) = gbe.check_quiesced() {
+                        for issue in issues {
+                            errors.push(format!("NIC not quiesced after Stop(): {issue}"));
+                        }
+                    }
+                }
+                None => errors.push(format!("missing IntelGbE endpoint at {nic_bdf}")),
+            }
+
+            ProfileOutcome {
+                metrics: vec![
+                    ("tx", tx.to_string()),
+                    ("rx", rx.to_string()),
+                    ("resets", resets.to_string()),
+                ],
+                errors,
+            }
+        })),
+        ..BuiltProfile::new(board)
+    }
+}
+
+fn build_82573l(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Discrete82573L).with_mac(TEST_MAC),
+    )
+}
+
+fn build_82566mm(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Ich8).with_mac(TEST_MAC),
+    )
+}
+
+fn build_82567lm(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Ich9).with_mac(TEST_MAC),
+    )
+}
+
+fn build_82567lm_flash_bank1(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Ich9)
+            .with_mac(TEST_MAC)
+            .with_ral0_preloaded(false)
+            .with_active_nvm_bank(NvmBank::Bank1),
+    )
+}
+
+fn build_82577lm(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Pch).with_mac(TEST_MAC),
+    )
+}
+
+fn build_82579lm(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Pch2).with_mac(TEST_MAC),
+    )
+}
+
+fn build_82579lm_100m(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Pch2)
+            .with_mac(TEST_MAC)
+            .with_link(LinkMode::Speed100Full),
+    )
+}
+
+fn build_82579lm_10m(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Pch2)
+            .with_mac(TEST_MAC)
+            .with_link(LinkMode::Speed10Full),
+    )
+}
+
+fn build_82579lm_amt_block(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Pch2)
+            .with_mac(TEST_MAC)
+            .with_fwsm_rspciphy(false),
+    )
+}
+
+fn build_i217lm(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Lpt).with_mac(TEST_MAC),
+    )
+}
+
+fn build_i219lm_ulp(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Spt {
+            ulp: UlpBoot::Active,
+            me: MeMode::Absent,
+        })
+        .with_device_id(0x156F)
+        .with_mac(TEST_MAC)
+        .with_ral0_preloaded(false)
+        .with_active_nvm_bank(NvmBank::Bank1),
+    )
+}
+
+fn build_i219v_me_ulp(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    build_net_profile(
+        clock,
+        esp,
+        IntelGbEConfig::new(MacFamily::Spt {
+            ulp: UlpBoot::Active,
+            me: MeMode::Present,
+        })
+        .with_device_id(0x1570)
+        .with_mac(TEST_MAC),
+    )
+}
+
+const NET_MILESTONE: Milestone = Milestone::SerialMarkers {
+    pass: &["NET-TEST PASS: all SNP checks passed"],
+    fail: &["NET-TEST FAIL", "PANIC"],
+};
+
+const NET_EXPECT: Expect = Expect::markers(&[
+    "NET-TEST: header_size=14 ARP round-trip OK",
+    "NET-TEST: header_size=0 + 20-frame TX wraparound OK",
+    "NET-TEST: non-reset Shutdown -> Initialize TX/RX OK",
+    "NET-TEST PASS: all SNP checks passed",
+])
+.with_forbidden(&["NET-TEST FAIL", "PANIC"])
+.with_max_instructions(NET_MAX_INSTRUCTIONS);
+
+const PROFILES: &[Profile] = &[
+    Profile {
+        name: "discrete-82573l",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_82573l,
+    },
+    Profile {
+        name: "ich8-82566mm",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_82566mm,
+    },
+    Profile {
+        name: "ich9-82567lm",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_82567lm,
+    },
+    Profile {
+        name: "ich9-82567lm-flash-bank1",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_82567lm_flash_bank1,
+    },
+    Profile {
+        name: "pch-82577lm",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_82577lm,
+    },
+    Profile {
+        name: "pch2-82579lm",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_82579lm,
+    },
+    Profile {
+        name: "pch2-82579lm-100m",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_82579lm_100m,
+    },
+    Profile {
+        name: "pch2-82579lm-10m",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_82579lm_10m,
+    },
+    Profile {
+        name: "pch2-82579lm-amt-block",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_82579lm_amt_block,
+    },
+    Profile {
+        name: "lpt-i217lm",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_i217lm,
+    },
+    Profile {
+        name: "spt-i219lm-ulp-flash-bank1",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_i219lm_ulp,
+    },
+    Profile {
+        name: "spt-i219v-me-ulp",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_i219v_me_ulp,
+    },
+];

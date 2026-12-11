@@ -1,24 +1,22 @@
-//! Unified polled Intel 1G PCIe Ethernet driver (`e1000`, `e1000e`, `igb`).
+//! Unified polled Intel 1G PCIe Ethernet driver.
 //!
-//! Covers discrete copper Intel controllers found across QEMU and server/bench
-//! hardware:
-//! - Legacy / `e1000` / `e1000e`: 82540EM (QEMU `e1000`), 82574L (QEMU `e1000e`),
-//!   82573L (ThinkPad X60)
-//! - Modern `igb`: 82576 (QEMU `igb`), I210 copper (MJ11-EC1, Tyan S8030/S8040),
-//!   I211 copper, I350 copper
+//! Covers discrete and ICH/PCH-integrated copper Intel controllers:
+//! - Legacy / discrete 8254x and 8257x: 82540EM, 82574L, 82573L (ThinkPad X60/T60)
+//! - ICH/PCH-integrated GbE: 82566MM (ThinkPad X61/T61), 82567LM
+//!   (ThinkPad X200/T400), 82577LM (ThinkPad X201), 82579LM (ThinkPad X220),
+//!   I217-LM/V (LPT), I219-LM/V (Lenovo M900 Tiny, ThinkPad T480)
+//! - Modern 82576 / I210 / I211 / I350 copper controllers
 //!
-//! PCH-integrated GbE (I219/82567) and `igc` (I225/I226) are intentionally
-//! omitted until their dedicated reset/SWFLAG/ULP and advanced-TX paths are
-//! implemented and verified on hardware.
+//! I225/I226 is omitted until its advanced-TX path is verified on hardware.
 
+pub mod ich;
+pub mod nvm;
+pub mod phy;
 pub mod regs;
 
 use alloc::boxed::Box;
 use core::mem::{self, MaybeUninit};
 use core::ptr;
-
-use bitflags::bitflags;
-use tock_registers::LocalRegisterCopy;
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaCoherency, DmaDomain, DmaMask};
@@ -30,13 +28,16 @@ use crate::drivers::net::{
 use crate::drivers::pci::{self, BarType, PciAddress, PciDevice};
 use crate::time;
 
+pub use ich::PchGen;
+use nvm::Nvm;
+use phy::SwFlagGuard;
 use regs::{
-    ADV_RXD_ERR_RXE, AdvRxDescRead, AdvRxDescWb, CTRL, EECD, EERD_8254X, EERD_MODERN, LegacyRxDesc,
-    LegacyTxDesc, MDIC, MTA_ENTRIES, Q_DBAH, Q_DBAL, Q_DCTL, Q_DH, Q_DLEN, Q_DT, Q_SRRCTL, QDCTL,
-    RAH, RCTL, REG_CTRL, REG_EECD, REG_EERD, REG_ICR, REG_IMC, REG_MDIC, REG_MTA, REG_RAH0,
-    REG_RAL0, REG_RCTL, REG_RLPML, REG_STATUS, REG_TCTL, RXD_STAT_DD, RXD_STAT_EOP,
-    RXQ_BASE_LEGACY, RXQ_BASE_MODERN, SRRCTL, STATUS, TCTL, TXD_CMD_EOP, TXD_CMD_IFCS, TXD_CMD_RS,
-    TXD_STAT_DD, TXQ_BASE_LEGACY, TXQ_BASE_MODERN,
+    ADV_RXD_ERR_RXE, AdvRxDescRead, AdvRxDescWb, CTRL, EECD, LegacyRxDesc, LegacyTxDesc,
+    MTA_ENTRIES, Q_DBAH, Q_DBAL, Q_DCTL, Q_DH, Q_DLEN, Q_DT, Q_SRRCTL, QDCTL, RAH, RCTL, REG_CTRL,
+    REG_EECD, REG_ICR, REG_IMC, REG_MTA, REG_RAH0, REG_RAL0, REG_RCTL, REG_RLPML, REG_STATUS,
+    REG_TCTL, RXD_STAT_DD, RXD_STAT_EOP, RXQ_BASE_LEGACY, RXQ_BASE_MODERN, SPT_FLASH_BASE, SRRCTL,
+    STATUS, TCTL, TXD_CMD_EOP, TXD_CMD_IFCS, TXD_CMD_RS, TXD_STAT_DD, TXQ_BASE_LEGACY,
+    TXQ_BASE_MODERN, modify_reg, poll_until, read_reg, write_reg,
 };
 
 /// Intel PCI Vendor ID.
@@ -57,36 +58,58 @@ const TX_RING_BYTES: usize = NUM_TX_DESC * TX_DESC_SIZE;
 const RX_BUFS_BYTES: usize = NUM_RX_DESC * PACKET_BUF_SIZE;
 const TX_BUFS_BYTES: usize = NUM_TX_DESC * PACKET_BUF_SIZE;
 
-/// Minimum MMIO BAR0 size required for legacy (`e1000`/`e1000e`) registers.
+/// Minimum MMIO BAR0 size required for legacy register blocks (`0x0000..0x8000`).
 const MIN_MMIO_LEGACY: usize = 0x8000;
-/// Minimum MMIO BAR0 size required for modern (`igb`) queue registers (`0xE000+`).
-const MIN_MMIO_MODERN: usize = 0x10000;
+/// Minimum MMIO BAR0 size required for modern queues and SPT in-BAR0 flash (`0xE000+`).
+const MIN_MMIO_EXTENDED: usize = 0x10000;
 
-/// IEEE 802.3 Clause 22 MII register addresses.
-const MII_BMCR: u32 = 0;
-const MII_BMSR: u32 = 1;
-/// BMCR: Full Duplex (0x0100) | Restart AN (0x0200) | Enable AN (0x1000).
-const BMCR_AN_RESTART: u16 = 0x1300;
-/// BMCR: Autonegotiation Enable (0x1000).
-const BMCR_AN_ENABLE: u16 = 0x1000;
-/// BMSR: Link Status (bit 2).
-const BMSR_LINK_STATUS: u16 = 1 << 2;
-/// BMSR: Autonegotiation Complete (bit 5).
-const BMSR_AN_COMPLETE: u16 = 1 << 5;
+/// Hardware family governing reset, semaphore, NVM, PHY, and queue layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntelFamily {
+    /// Legacy 8254x (`82540EM`): 8254x EERD, no PCIe GIO master disable.
+    Legacy8254x,
+    /// Discrete PCIe GbE (`82573L`, `82574L`): modern EERD, PCIe GIO.
+    DiscretePcie,
+    /// Modern 82576/I210/I211/I350: modern queues (`0xC000`/`0xE000`),
+    /// `AdvOneBuf` RX descriptors, `RXDCTL`/`TXDCTL.ENABLE`, PCIe GIO.
+    ModernIgb { has_eerd: bool },
+    /// ICH/PCH-integrated GbE (`82566`/`82567`/`82577`/`82579`/`I217`/`I219`):
+    /// `EXTCNF_CTRL.SWFLAG` semaphore, flash NVM, paged PHY, PCIe GIO.
+    IchPch(PchGen),
+}
 
-bitflags! {
-    /// Per-family hardware quirks for supported discrete copper Intel NICs.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct IntelQuirks: u32 {
-        /// Uses `igb` queue bases (`0xC000`/`0xE000`), `SRRCTL` with
-        /// `AdvOneBuf` RX descriptors, and `RXDCTL.ENABLE`/`TXDCTL.ENABLE`.
-        const MODERN_QUEUES = 1 << 0;
-        /// Uses 8254x `EERD` bit layout (`DONE=bit 4`, `ADDR=bits 15:8`).
-        const EERD_8254X    = 1 << 1;
-        /// Uses modern `EERD` bit layout (`DONE=bit 1`, `ADDR=bits 15:2`).
-        const EERD_MODERN   = 1 << 2;
-        /// Supports PCIe `CTRL.GIO_MASTER_DISABLE` / `STATUS.GIO_MASTER_EN`.
-        const PCIE_GIO      = 1 << 3;
+impl IntelFamily {
+    pub const fn uses_modern_queues(self) -> bool {
+        matches!(self, Self::ModernIgb { .. })
+    }
+
+    pub const fn has_pcie_gio(self) -> bool {
+        !matches!(self, Self::Legacy8254x)
+    }
+
+    pub const fn is_ich_pch(self) -> bool {
+        matches!(self, Self::IchPch(_))
+    }
+
+    pub const fn pch_gen(self) -> Option<PchGen> {
+        match self {
+            Self::IchPch(pch) => Some(pch),
+            _ => None,
+        }
+    }
+
+    pub const fn phy_addr(self) -> u32 {
+        match self {
+            Self::IchPch(pch) => pch.phy_addr(),
+            _ => 1,
+        }
+    }
+
+    const fn min_bar0_size(self) -> usize {
+        match self {
+            Self::ModernIgb { .. } | Self::IchPch(PchGen::Spt) => MIN_MMIO_EXTENDED,
+            _ => MIN_MMIO_LEGACY,
+        }
     }
 }
 
@@ -95,58 +118,188 @@ bitflags! {
 pub struct IntelDeviceInfo {
     pub device_id: u16,
     pub name: &'static str,
-    pub quirks: IntelQuirks,
+    pub family: IntelFamily,
 }
 
-/// Supported discrete copper Intel 1G Ethernet PCI device IDs.
+/// Supported Intel 1G Ethernet PCI device IDs (discrete copper + ICH/PCH-integrated).
 pub const SUPPORTED_DEVICES: &[IntelDeviceInfo] = &[
-    // QEMU / discrete e1000 & e1000e
+    // Legacy & discrete PCIe GbE
     IntelDeviceInfo {
         device_id: 0x100e,
-        name: "Intel 82540EM (e1000)",
-        quirks: IntelQuirks::EERD_8254X,
+        name: "Intel 82540EM",
+        family: IntelFamily::Legacy8254x,
     },
     IntelDeviceInfo {
         device_id: 0x10d3,
-        name: "Intel 82574L (e1000e)",
-        quirks: IntelQuirks::EERD_MODERN.union(IntelQuirks::PCIE_GIO),
+        name: "Intel 82574L",
+        family: IntelFamily::DiscretePcie,
     },
     IntelDeviceInfo {
         device_id: 0x109a,
-        name: "Intel 82573L (e1000e)",
-        quirks: IntelQuirks::EERD_MODERN.union(IntelQuirks::PCIE_GIO),
+        name: "Intel 82573L",
+        family: IntelFamily::DiscretePcie,
     },
-    // igb copper: 82576 (QEMU igb), I350, I210, I211
+    // ICH8-M (ThinkPad X61/T61)
+    IntelDeviceInfo {
+        device_id: 0x1049,
+        name: "Intel 82566MM (ICH8)",
+        family: IntelFamily::IchPch(PchGen::Ich8),
+    },
+    IntelDeviceInfo {
+        device_id: 0x104a,
+        name: "Intel 82566DM (ICH8)",
+        family: IntelFamily::IchPch(PchGen::Ich8),
+    },
+    IntelDeviceInfo {
+        device_id: 0x104b,
+        name: "Intel 82566DC (ICH8)",
+        family: IntelFamily::IchPch(PchGen::Ich8),
+    },
+    IntelDeviceInfo {
+        device_id: 0x104d,
+        name: "Intel 82566MC (ICH8)",
+        family: IntelFamily::IchPch(PchGen::Ich8),
+    },
+    // ICH9-M (ThinkPad X200/T400)
+    IntelDeviceInfo {
+        device_id: 0x10f5,
+        name: "Intel 82567LM (ICH9)",
+        family: IntelFamily::IchPch(PchGen::Ich9),
+    },
+    IntelDeviceInfo {
+        device_id: 0x10bf,
+        name: "Intel 82567LF (ICH9)",
+        family: IntelFamily::IchPch(PchGen::Ich9),
+    },
+    IntelDeviceInfo {
+        device_id: 0x10cb,
+        name: "Intel 82567V (ICH9)",
+        family: IntelFamily::IchPch(PchGen::Ich9),
+    },
+    IntelDeviceInfo {
+        device_id: 0x10bd,
+        name: "Intel 82566DM-2 (ICH9)",
+        family: IntelFamily::IchPch(PchGen::Ich9),
+    },
+    IntelDeviceInfo {
+        device_id: 0x10e5,
+        name: "Intel 82567LM-4 (ICH9)",
+        family: IntelFamily::IchPch(PchGen::Ich9),
+    },
+    IntelDeviceInfo {
+        device_id: 0x294c,
+        name: "Intel 82566DC-2 (ICH9)",
+        family: IntelFamily::IchPch(PchGen::Ich9),
+    },
+    // 5-series PCH (ThinkPad X201)
+    IntelDeviceInfo {
+        device_id: 0x10ea,
+        name: "Intel 82577LM (PCH)",
+        family: IntelFamily::IchPch(PchGen::Pch),
+    },
+    IntelDeviceInfo {
+        device_id: 0x10eb,
+        name: "Intel 82577LC (PCH)",
+        family: IntelFamily::IchPch(PchGen::Pch),
+    },
+    IntelDeviceInfo {
+        device_id: 0x10ef,
+        name: "Intel 82578DM (PCH)",
+        family: IntelFamily::IchPch(PchGen::Pch),
+    },
+    IntelDeviceInfo {
+        device_id: 0x10f0,
+        name: "Intel 82578DC (PCH)",
+        family: IntelFamily::IchPch(PchGen::Pch),
+    },
+    // 6-series PCH2 (ThinkPad X220)
+    IntelDeviceInfo {
+        device_id: 0x1502,
+        name: "Intel 82579LM (PCH2)",
+        family: IntelFamily::IchPch(PchGen::Pch2),
+    },
+    IntelDeviceInfo {
+        device_id: 0x1503,
+        name: "Intel 82579V (PCH2)",
+        family: IntelFamily::IchPch(PchGen::Pch2),
+    },
+    // 8-series LPT
+    IntelDeviceInfo {
+        device_id: 0x153a,
+        name: "Intel I217-LM (LPT)",
+        family: IntelFamily::IchPch(PchGen::Lpt),
+    },
+    IntelDeviceInfo {
+        device_id: 0x153b,
+        name: "Intel I217-V (LPT)",
+        family: IntelFamily::IchPch(PchGen::Lpt),
+    },
+    // Sunrise Point PCH (Lenovo M900 Tiny, ThinkPad T480)
+    IntelDeviceInfo {
+        device_id: 0x156f,
+        name: "Intel I219-LM (SPT)",
+        family: IntelFamily::IchPch(PchGen::Spt),
+    },
+    IntelDeviceInfo {
+        device_id: 0x1570,
+        name: "Intel I219-V (SPT)",
+        family: IntelFamily::IchPch(PchGen::Spt),
+    },
+    IntelDeviceInfo {
+        device_id: 0x15b7,
+        name: "Intel I219-LM2 (SPT-H)",
+        family: IntelFamily::IchPch(PchGen::Spt),
+    },
+    IntelDeviceInfo {
+        device_id: 0x15b8,
+        name: "Intel I219-V2 (SPT-H)",
+        family: IntelFamily::IchPch(PchGen::Spt),
+    },
+    IntelDeviceInfo {
+        device_id: 0x15d7,
+        name: "Intel I219-LM4 (SPT-LP)",
+        family: IntelFamily::IchPch(PchGen::Spt),
+    },
+    IntelDeviceInfo {
+        device_id: 0x15d8,
+        name: "Intel I219-V4 (SPT-LP)",
+        family: IntelFamily::IchPch(PchGen::Spt),
+    },
+    IntelDeviceInfo {
+        device_id: 0x15e3,
+        name: "Intel I219-LM5 (SPT)",
+        family: IntelFamily::IchPch(PchGen::Spt),
+    },
+    IntelDeviceInfo {
+        device_id: 0x15d6,
+        name: "Intel I219-V5 (SPT)",
+        family: IntelFamily::IchPch(PchGen::Spt),
+    },
+    // Modern copper GbE (82576, I350, I210, I211)
     IntelDeviceInfo {
         device_id: 0x10c9,
-        name: "Intel 82576 (igb)",
-        quirks: IntelQuirks::MODERN_QUEUES
-            .union(IntelQuirks::EERD_MODERN)
-            .union(IntelQuirks::PCIE_GIO),
+        name: "Intel 82576",
+        family: IntelFamily::ModernIgb { has_eerd: true },
     },
     IntelDeviceInfo {
         device_id: 0x1521,
-        name: "Intel I350 Copper (igb)",
-        quirks: IntelQuirks::MODERN_QUEUES
-            .union(IntelQuirks::EERD_MODERN)
-            .union(IntelQuirks::PCIE_GIO),
+        name: "Intel I350 Copper",
+        family: IntelFamily::ModernIgb { has_eerd: true },
     },
     IntelDeviceInfo {
         device_id: 0x1533,
-        name: "Intel I210 Copper (igb)",
-        quirks: IntelQuirks::MODERN_QUEUES
-            .union(IntelQuirks::EERD_MODERN)
-            .union(IntelQuirks::PCIE_GIO),
+        name: "Intel I210 Copper",
+        family: IntelFamily::ModernIgb { has_eerd: true },
     },
     IntelDeviceInfo {
         device_id: 0x157b,
-        name: "Intel I210 Flashless Copper (igb)",
-        quirks: IntelQuirks::MODERN_QUEUES.union(IntelQuirks::PCIE_GIO),
+        name: "Intel I210 Flashless Copper",
+        family: IntelFamily::ModernIgb { has_eerd: false },
     },
     IntelDeviceInfo {
         device_id: 0x1539,
-        name: "Intel I211 Copper (igb)",
-        quirks: IntelQuirks::MODERN_QUEUES.union(IntelQuirks::PCIE_GIO),
+        name: "Intel I211 Copper",
+        family: IntelFamily::ModernIgb { has_eerd: false },
     },
 ];
 
@@ -161,12 +314,44 @@ pub fn lookup_device(vendor_id: u16, device_id: u16) -> Option<IntelDeviceInfo> 
         .find(|d| d.device_id == device_id)
 }
 
+#[derive(Clone, Copy)]
+struct QueueLayout {
+    rxq_base: usize,
+    txq_base: usize,
+    modern: bool,
+}
+
+impl QueueLayout {
+    const fn for_family(family: IntelFamily) -> Self {
+        if family.uses_modern_queues() {
+            Self {
+                rxq_base: RXQ_BASE_MODERN,
+                txq_base: TXQ_BASE_MODERN,
+                modern: true,
+            }
+        } else {
+            Self {
+                rxq_base: RXQ_BASE_LEGACY,
+                txq_base: TXQ_BASE_LEGACY,
+                modern: false,
+            }
+        }
+    }
+}
+
+struct RxCompletion {
+    eop: bool,
+    has_err: bool,
+    len: usize,
+}
+
 /// Active DMA ring allocations owned by a started [`IntelNic`].
 struct ActiveRings {
     rx_ring: DmaBuffer,
     rx_bufs: DmaBuffer,
     tx_ring: DmaBuffer,
     tx_bufs: DmaBuffer,
+    modern: bool,
     rx_next: usize,
     /// Set while discarding a multi-descriptor (non-EOP) RX frame so its
     /// trailing EOP descriptor is not delivered as a fresh packet.
@@ -183,6 +368,7 @@ impl ActiveRings {
             self.tx_in_flight -= 1;
         }
     }
+
     fn rx_desc_ptr<T>(&self, slot: usize) -> *mut T {
         debug_assert!(slot < NUM_RX_DESC);
         debug_assert_eq!(core::mem::size_of::<T>(), RX_DESC_SIZE);
@@ -204,9 +390,9 @@ impl ActiveRings {
         (self.tx_bufs.cpu_address() as usize + slot * PACKET_BUF_SIZE) as *mut u8
     }
 
-    fn write_rx_desc_arm(&self, slot: usize, modern: bool) {
+    fn write_rx_desc_arm(&self, slot: usize) {
         let buf_dma = self.rx_bufs.dma_address() + (slot * PACKET_BUF_SIZE) as u64;
-        if modern {
+        if self.modern {
             let desc = AdvRxDescRead {
                 pkt_addr: buf_dma,
                 hdr_addr: 0,
@@ -227,26 +413,24 @@ impl ActiveRings {
         }
     }
 
-    /// Read the completion status of RX descriptor `slot` using volatile loads
-    /// and a DMA acquire barrier before reading write-back fields.
-    ///
-    /// Returns `None` if `DD` is not set yet, or `Some((eop, has_err, len))`.
-    fn poll_rx_desc(&self, slot: usize, modern: bool) -> Option<(bool, bool, usize)> {
-        if modern {
+    fn poll_rx_desc(&self, slot: usize) -> Option<RxCompletion> {
+        if self.modern {
             let p = self.rx_desc_ptr::<AdvRxDescWb>(slot);
-            // SAFETY: reading the status_error field atomically via volatile load.
+            // SAFETY: reading `status_error` atomically via volatile load.
             let status_error = unsafe { ptr::read_volatile(ptr::addr_of!((*p).status_error)) };
             if (status_error & u32::from(RXD_STAT_DD)) == 0 {
                 return None;
             }
             barrier::dma_read();
             let length = unsafe { ptr::read_volatile(ptr::addr_of!((*p).length)) };
-            let eop = (status_error & u32::from(RXD_STAT_EOP)) != 0;
-            let has_err = (status_error & ADV_RXD_ERR_RXE) != 0;
-            Some((eop, has_err, usize::from(length)))
+            Some(RxCompletion {
+                eop: (status_error & u32::from(RXD_STAT_EOP)) != 0,
+                has_err: (status_error & ADV_RXD_ERR_RXE) != 0,
+                len: usize::from(length),
+            })
         } else {
             let p = self.rx_desc_ptr::<LegacyRxDesc>(slot);
-            // SAFETY: reading the status byte via volatile load before payload fields.
+            // SAFETY: reading `status` via volatile load before payload fields.
             let status = unsafe { ptr::read_volatile(ptr::addr_of!((*p).status)) };
             if (status & RXD_STAT_DD) == 0 {
                 return None;
@@ -254,8 +438,11 @@ impl ActiveRings {
             barrier::dma_read();
             let length = unsafe { ptr::read_volatile(ptr::addr_of!((*p).length)) };
             let errors = unsafe { ptr::read_volatile(ptr::addr_of!((*p).errors)) };
-            let eop = (status & RXD_STAT_EOP) != 0;
-            Some((eop, errors != 0, usize::from(length)))
+            Some(RxCompletion {
+                eop: (status & RXD_STAT_EOP) != 0,
+                has_err: errors != 0,
+                len: usize::from(length),
+            })
         }
     }
 
@@ -273,7 +460,11 @@ impl ActiveRings {
 }
 
 enum NicState {
+    /// Probed and idle; MAC has not been reset yet.
+    Unreset,
+    /// Stopped after a clean reset; can restart without flapping the PHY link.
     Stopped,
+    /// Active DMA rings running.
     Running(ActiveRings),
     /// DMA rings retained because hardware quiescence could not be verified.
     Quarantined(ActiveRings),
@@ -283,7 +474,7 @@ impl NicState {
     fn running_rings_mut(&mut self) -> Option<&mut ActiveRings> {
         match self {
             Self::Running(rings) => Some(rings),
-            Self::Stopped | Self::Quarantined(_) => None,
+            Self::Unreset | Self::Stopped | Self::Quarantined(_) => None,
         }
     }
 }
@@ -292,24 +483,21 @@ impl NicState {
 pub struct IntelNic {
     pci_address: PciAddress,
     info: IntelDeviceInfo,
+    layout: QueueLayout,
     mmio: MmioRegion,
+    nvm: Nvm,
     dma_domain: DmaDomain,
     mac: MacAddress,
     filters: ReceiveFilters,
-    /// Whether the MAC has already been reset at least once; preserved across
-    /// `stop()` -> `start()` so retries do not flap the PHY link.
-    mac_initialized: bool,
     state: NicState,
 }
 
 impl Drop for IntelNic {
     fn drop(&mut self) {
         match mem::replace(&mut self.state, NicState::Stopped) {
-            NicState::Stopped => {}
+            NicState::Unreset | NicState::Stopped => {}
             NicState::Running(rings) | NicState::Quarantined(rings) => {
                 if !self.stop_hardware() {
-                    // Keep DMA ring pages leaked rather than freeing them while
-                    // hardware may still be performing DMA.
                     mem::forget(rings);
                 }
             }
@@ -318,98 +506,14 @@ impl Drop for IntelNic {
 }
 
 impl IntelNic {
-    const fn rxq_base(&self) -> usize {
-        if self.info.quirks.contains(IntelQuirks::MODERN_QUEUES) {
-            RXQ_BASE_MODERN
-        } else {
-            RXQ_BASE_LEGACY
-        }
-    }
-
-    const fn txq_base(&self) -> usize {
-        if self.info.quirks.contains(IntelQuirks::MODERN_QUEUES) {
-            TXQ_BASE_MODERN
-        } else {
-            TXQ_BASE_LEGACY
-        }
-    }
-
-    fn read32(&self, offset: usize) -> u32 {
-        self.mmio.read32(offset as u64)
-    }
-
-    fn write32(&self, offset: usize, value: u32) {
-        self.mmio.write32(offset as u64, value);
-    }
-
     fn mask_interrupts(&self) {
-        self.write32(REG_IMC, u32::MAX);
-        let _ = self.read32(REG_ICR);
-    }
-
-    fn mdic_read(&self, reg: u32) -> Option<u16> {
-        let mut mdic = LocalRegisterCopy::<u32, MDIC::Register>::new(0);
-        mdic.modify(MDIC::REGADD.val(reg) + MDIC::PHYADD.val(1) + MDIC::OP::Read);
-        self.write32(REG_MDIC, mdic.get());
-        let deadline = time::Timeout::from_ms(10);
-        while !deadline.is_expired() {
-            let cur = LocalRegisterCopy::<u32, MDIC::Register>::new(self.read32(REG_MDIC));
-            if cur.is_set(MDIC::E) {
-                return None;
-            }
-            if cur.is_set(MDIC::R) {
-                return Some(cur.read(MDIC::DATA) as u16);
-            }
-            time::delay_us(50);
-        }
-        None
-    }
-
-    fn mdic_write(&self, reg: u32, data: u16) -> bool {
-        let mut mdic = LocalRegisterCopy::<u32, MDIC::Register>::new(0);
-        mdic.modify(
-            MDIC::DATA.val(u32::from(data))
-                + MDIC::REGADD.val(reg)
-                + MDIC::PHYADD.val(1)
-                + MDIC::OP::Write,
-        );
-        self.write32(REG_MDIC, mdic.get());
-        let deadline = time::Timeout::from_ms(10);
-        while !deadline.is_expired() {
-            let cur = LocalRegisterCopy::<u32, MDIC::Register>::new(self.read32(REG_MDIC));
-            if cur.is_set(MDIC::E) {
-                return false;
-            }
-            if cur.is_set(MDIC::R) {
-                return true;
-            }
-            time::delay_us(50);
-        }
-        false
-    }
-
-    /// Kick Clause 22 PHY autonegotiation once if link is down and autoneg is
-    /// not already in progress (non-blocking).
-    fn ensure_phy_autoneg_started(&self) {
-        if self.is_link_up() {
-            return;
-        }
-        let (Some(bmcr), Some(bmsr)) = (self.mdic_read(MII_BMCR), self.mdic_read(MII_BMSR)) else {
-            return;
-        };
-        let an_enabled = (bmcr & BMCR_AN_ENABLE) != 0;
-        let an_done = (bmsr & BMSR_AN_COMPLETE) != 0;
-        let link_up = (bmsr & BMSR_LINK_STATUS) != 0;
-        // If autoneg is enabled and still running, don't restart it.
-        if an_enabled && !an_done && !link_up {
-            return;
-        }
-        let _ = self.mdic_write(MII_BMCR, BMCR_AN_RESTART);
+        self.mmio.write32(REG_IMC as u64, u32::MAX);
+        let _ = self.mmio.read32(REG_ICR as u64);
     }
 
     fn read_mac_from_ral(&self) -> MacAddress {
-        let ral = self.read32(REG_RAL0);
-        let rah = self.read32(REG_RAH0);
+        let ral = self.mmio.read32(REG_RAL0 as u64);
+        let rah = self.mmio.read32(REG_RAH0 as u64);
         MacAddress([
             (ral & 0xff) as u8,
             ((ral >> 8) & 0xff) as u8,
@@ -423,131 +527,106 @@ impl IntelNic {
     fn write_mac_to_ral(&self, mac: MacAddress, valid: bool) {
         let b = mac.as_bytes();
         let ral = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        let mut rah = LocalRegisterCopy::<u32, RAH::Register>::new(0);
-        rah.modify(RAH::RAH.val(u32::from(u16::from_le_bytes([b[4], b[5]]))));
-        if valid {
-            rah.modify(RAH::AV::SET);
-        }
-        self.write32(REG_RAL0, ral);
-        self.write32(REG_RAH0, rah.get());
+        let rah_val = RAH::RAH.val(u32::from(u16::from_le_bytes([b[4], b[5]])))
+            + if valid { RAH::AV::SET } else { RAH::AV::CLEAR };
+        self.mmio.write32(REG_RAL0 as u64, ral);
+        write_reg(&self.mmio, REG_RAH0, rah_val);
     }
 
-    fn read_eeprom_word(&self, word_addr: u16) -> Option<u16> {
-        if self.info.quirks.contains(IntelQuirks::EERD_8254X) {
-            let mut cmd = LocalRegisterCopy::<u32, EERD_8254X::Register>::new(0);
-            cmd.modify(EERD_8254X::ADDR.val(u32::from(word_addr)) + EERD_8254X::START::SET);
-            self.write32(REG_EERD, cmd.get());
-            for _ in 0..10_000 {
-                let val =
-                    LocalRegisterCopy::<u32, EERD_8254X::Register>::new(self.read32(REG_EERD));
-                if val.is_set(EERD_8254X::DONE) {
-                    return Some(val.read(EERD_8254X::DATA) as u16);
-                }
-                time::delay_us(1);
-            }
-            None
-        } else if self.info.quirks.contains(IntelQuirks::EERD_MODERN) {
-            let mut cmd = LocalRegisterCopy::<u32, EERD_MODERN::Register>::new(0);
-            cmd.modify(EERD_MODERN::ADDR.val(u32::from(word_addr)) + EERD_MODERN::START::SET);
-            self.write32(REG_EERD, cmd.get());
-            for _ in 0..10_000 {
-                let val =
-                    LocalRegisterCopy::<u32, EERD_MODERN::Register>::new(self.read32(REG_EERD));
-                if val.is_set(EERD_MODERN::DONE) {
-                    return Some(val.read(EERD_MODERN::DATA) as u16);
-                }
-                time::delay_us(1);
-            }
-            None
-        } else {
-            None
-        }
-    }
-
-    fn read_mac_from_eeprom(&self) -> Option<MacAddress> {
-        let w0 = self.read_eeprom_word(0)?;
-        let w1 = self.read_eeprom_word(1)?;
-        let w2 = self.read_eeprom_word(2)?;
-        let b0 = w0.to_le_bytes();
-        let b1 = w1.to_le_bytes();
-        let b2 = w2.to_le_bytes();
-        Some(MacAddress([b0[0], b0[1], b1[0], b1[1], b2[0], b2[1]]))
-    }
-
-    /// Halt PCIe bus-master transactions via `CTRL.GIO_MASTER_DISABLE` and wait
-    /// for `STATUS.GIO_MASTER_EN` to clear.
     fn disable_pcie_master(&self) -> bool {
-        if !self.info.quirks.contains(IntelQuirks::PCIE_GIO) {
+        if !self.info.family.has_pcie_gio() {
             return true;
         }
-        let mut ctrl = LocalRegisterCopy::<u32, CTRL::Register>::new(self.read32(REG_CTRL));
-        ctrl.modify(CTRL::GIO_MASTER_DISABLE::SET);
-        self.write32(REG_CTRL, ctrl.get());
+        modify_reg(&self.mmio, REG_CTRL, CTRL::GIO_MASTER_DISABLE::SET);
         barrier::mmio_write();
 
-        let deadline = time::Timeout::from_ms(50);
-        while !deadline.is_expired() {
-            let status = LocalRegisterCopy::<u32, STATUS::Register>::new(self.read32(REG_STATUS));
-            if !status.is_set(STATUS::GIO_MASTER_EN) {
-                return true;
-            }
-            time::delay_us(100);
+        let ok = poll_until(50, 100, || {
+            (!read_reg::<STATUS::Register>(&self.mmio, REG_STATUS).is_set(STATUS::GIO_MASTER_EN))
+                .then_some(())
+        });
+        if ok.is_none() {
+            log::warn!("{}: GIO_MASTER_DISABLE timed out", self.info.name);
+            return false;
         }
-        log::warn!("{}: GIO_MASTER_DISABLE timed out", self.info.name);
-        false
+        true
     }
 
     fn reset_mac(&self) -> Result<(), NetError> {
         // Stop RX/TX and drain PCIe master DMA before issuing MAC reset.
-        self.write32(REG_RCTL, 0);
-        self.write32(REG_TCTL, 0);
+        self.mmio.write32(REG_RCTL as u64, 0);
+        self.mmio.write32(REG_TCTL as u64, 0);
         self.mask_interrupts();
         barrier::mmio_write();
         if !self.disable_pcie_master() {
             return Err(NetError::DeviceError);
         }
 
-        let mut ctrl = LocalRegisterCopy::<u32, CTRL::Register>::new(self.read32(REG_CTRL));
+        if let Some(pch) = self.info.family.pch_gen() {
+            // Exit SPT ULP before asserting MAC/PHY reset so the PHY is reachable.
+            if pch == PchGen::Spt {
+                ich::disable_ulp_spt(&self.mmio, self.info.name)?;
+            }
+            ich::pre_reset_workarounds(&self.mmio, pch);
+        }
+
+        let sw_guard = SwFlagGuard::acquire(&self.mmio, self.info.family, self.info.name)
+            .ok_or(NetError::DeviceError)?;
+
+        let mut ctrl = read_reg::<CTRL::Register>(&self.mmio, REG_CTRL);
         ctrl.modify(CTRL::RST::SET);
-        self.write32(REG_CTRL, ctrl.get());
+        if self.info.family.is_ich_pch() && ich::phy_reset_allowed(&self.mmio) {
+            ctrl.modify(CTRL::PHY_RST::SET);
+        }
+        self.mmio.write32(REG_CTRL as u64, ctrl.get());
+        // Hardware auto-clears SWFLAG on MAC reset.
+        sw_guard.consume_for_reset();
         barrier::mmio_write();
 
         // Wait up to 50 ms for CTRL.RST to self-clear.
-        let deadline = time::Timeout::from_ms(50);
-        let mut cleared = false;
-        while !deadline.is_expired() {
-            let cur = LocalRegisterCopy::<u32, CTRL::Register>::new(self.read32(REG_CTRL));
-            if !cur.is_set(CTRL::RST) {
-                cleared = true;
-                break;
-            }
-            time::delay_us(100);
-        }
-        if !cleared {
+        if poll_until(50, 100, || {
+            (!read_reg::<CTRL::Register>(&self.mmio, REG_CTRL).is_set(CTRL::RST)).then_some(())
+        })
+        .is_none()
+        {
             log::warn!("{}: MAC reset timed out", self.info.name);
             return Err(NetError::DeviceError);
         }
 
-        // Wait for hardware NVM auto-read to complete on PCIe parts (82540EM has
-        // no EECD.AUTO_RD bit, so skip the 20 ms wait there).
-        if self.info.quirks.contains(IntelQuirks::PCIE_GIO) {
-            let auto_rd_deadline = time::Timeout::from_ms(20);
-            let mut auto_rd_done = false;
-            while !auto_rd_deadline.is_expired() {
-                let eecd = LocalRegisterCopy::<u32, EECD::Register>::new(self.read32(REG_EECD));
-                if eecd.is_set(EECD::AUTO_RD) {
-                    auto_rd_done = true;
-                    break;
-                }
-                time::delay_us(100);
-            }
-            if !auto_rd_done {
+        // Wait for post-reset hardware NVM reload (warn-only on timeout so slow
+        // PCH PHY/NVM reloads do not abort boot).
+        if let Some(pch) = self.info.family.pch_gen()
+            && pch.uses_lan_init_done()
+        {
+            if poll_until(300, 100, || {
+                read_reg::<STATUS::Register>(&self.mmio, REG_STATUS)
+                    .is_set(STATUS::LAN_INIT_DONE)
+                    .then_some(())
+            })
+            .is_none()
+            {
                 log::warn!(
-                    "{}: NVM auto-read timed out after MAC reset",
+                    "{}: LAN_INIT_DONE did not assert within 300 ms after MAC reset",
                     self.info.name
                 );
-                return Err(NetError::DeviceError);
             }
+            // Clear LAN_INIT_DONE for the next init event.
+            modify_reg(&self.mmio, REG_STATUS, STATUS::LAN_INIT_DONE::CLEAR);
+        } else if self.info.family.has_pcie_gio()
+            && poll_until(20, 100, || {
+                read_reg::<EECD::Register>(&self.mmio, REG_EECD)
+                    .is_set(EECD::AUTO_RD)
+                    .then_some(())
+            })
+            .is_none()
+        {
+            log::warn!(
+                "{}: EECD.AUTO_RD did not complete after MAC reset",
+                self.info.name
+            );
+        }
+
+        if let Some(pch) = self.info.family.pch_gen() {
+            ich::post_reset_workarounds(&self.mmio, pch);
         }
 
         self.mask_interrupts();
@@ -559,77 +638,75 @@ impl IntelNic {
             || self.filters.contains(ReceiveFilters::PROMISCUOUS);
         self.write_mac_to_ral(self.mac, accept_unicast);
 
-        let mut rctl = LocalRegisterCopy::<u32, RCTL::Register>::new(0);
-        rctl.modify(RCTL::BSIZE::Bytes2048 + RCTL::SECRC::SET);
+        let mut rctl = RCTL::BSIZE::Bytes2048 + RCTL::SECRC::SET;
         if rx_enable {
-            rctl.modify(RCTL::EN::SET);
+            rctl += RCTL::EN::SET;
         }
         if self.filters.contains(ReceiveFilters::BROADCAST)
             || self.filters.contains(ReceiveFilters::PROMISCUOUS)
         {
-            rctl.modify(RCTL::BAM::SET);
+            rctl += RCTL::BAM::SET;
         }
         if self.filters.contains(ReceiveFilters::PROMISCUOUS) {
-            rctl.modify(RCTL::UPE::SET + RCTL::MPE::SET);
+            rctl += RCTL::UPE::SET + RCTL::MPE::SET;
         }
         if self.filters.contains(ReceiveFilters::PROMISCUOUS_MULTICAST) {
-            rctl.modify(RCTL::MPE::SET);
+            rctl += RCTL::MPE::SET;
         }
-        self.write32(REG_RCTL, rctl.get());
+        write_reg(&self.mmio, REG_RCTL, rctl);
     }
 
     fn wait_queue_enable(&self, dctl_offset: usize, want_enabled: bool) -> Result<(), NetError> {
-        let mut dctl = LocalRegisterCopy::<u32, QDCTL::Register>::new(self.read32(dctl_offset));
-        if want_enabled {
-            dctl.modify(QDCTL::ENABLE::SET);
-        } else {
-            dctl.modify(QDCTL::ENABLE::CLEAR);
-        }
-        self.write32(dctl_offset, dctl.get());
+        modify_reg(
+            &self.mmio,
+            dctl_offset,
+            if want_enabled {
+                QDCTL::ENABLE::SET
+            } else {
+                QDCTL::ENABLE::CLEAR
+            },
+        );
         barrier::mmio_write();
 
-        let deadline = time::Timeout::from_ms(50);
-        while !deadline.is_expired() {
-            let cur = LocalRegisterCopy::<u32, QDCTL::Register>::new(self.read32(dctl_offset));
-            if cur.is_set(QDCTL::ENABLE) == want_enabled {
-                return Ok(());
-            }
-            time::delay_us(100);
+        if poll_until(50, 100, || {
+            (read_reg::<QDCTL::Register>(&self.mmio, dctl_offset).is_set(QDCTL::ENABLE)
+                == want_enabled)
+                .then_some(())
+        })
+        .is_none()
+        {
+            log::warn!(
+                "{}: queue DCTL@{:#x} enable={} timed out",
+                self.info.name,
+                dctl_offset,
+                want_enabled
+            );
+            return Err(NetError::DeviceError);
         }
-
-        log::warn!(
-            "{}: queue DCTL@{:#x} enable={} timed out",
-            self.info.name,
-            dctl_offset,
-            want_enabled
-        );
-        Err(NetError::DeviceError)
+        Ok(())
     }
 
     /// Stop RX/TX queues and isolate DMA. Returns `true` only if DMA quiesce
     /// was verified (so releasing ring memory is safe).
     fn stop_hardware(&mut self) -> bool {
-        self.write32(REG_RCTL, 0);
-        self.write32(REG_TCTL, 0);
+        self.mmio.write32(REG_RCTL as u64, 0);
+        self.mmio.write32(REG_TCTL as u64, 0);
         barrier::mmio_write();
 
         let mut quiet = true;
-        if self.info.quirks.contains(IntelQuirks::MODERN_QUEUES) {
+        if self.layout.modern {
             quiet &= self
-                .wait_queue_enable(self.rxq_base() + Q_DCTL, false)
+                .wait_queue_enable(self.layout.rxq_base + Q_DCTL, false)
                 .is_ok();
             quiet &= self
-                .wait_queue_enable(self.txq_base() + Q_DCTL, false)
+                .wait_queue_enable(self.layout.txq_base + Q_DCTL, false)
                 .is_ok();
         }
-        if self.info.quirks.contains(IntelQuirks::PCIE_GIO) {
+        if self.info.family.has_pcie_gio() {
             quiet &= self.disable_pcie_master();
         } else {
-            // Non-PCIe parts (82540EM) have no GIO_MASTER_DISABLE: flush RX/TX
-            // disables, wait briefly for in-flight DMA to drain, and reset MAC.
-            let _ = self.read32(REG_STATUS);
+            let _ = self.mmio.read32(REG_STATUS as u64);
             time::delay_ms(10);
-            self.mac_initialized = false;
             quiet &= self.reset_mac().is_ok();
         }
         if pci::set_bus_master(self.pci_address, false).is_err() {
@@ -640,38 +717,35 @@ impl IntelNic {
         quiet
     }
 
-    /// Advance past any leading error or multi-descriptor fragment entries so
-    /// the head of the RX ring is either empty or a deliverable frame.
     fn advance_rx_to_valid_frame(&mut self) -> bool {
-        let rxq = self.rxq_base();
-        let modern = self.info.quirks.contains(IntelQuirks::MODERN_QUEUES);
+        let rxq = self.layout.rxq_base;
         let Some(rings) = self.state.running_rings_mut() else {
             return false;
         };
 
         for _ in 0..NUM_RX_DESC {
             let slot = rings.rx_next;
-            let Some((eop, has_err, frame_len)) = rings.poll_rx_desc(slot, modern) else {
+            let Some(comp) = rings.poll_rx_desc(slot) else {
                 return false;
             };
 
             let drop_this = if rings.rx_dropping_fragment {
-                if eop {
+                if comp.eop {
                     rings.rx_dropping_fragment = false;
                 }
                 true
-            } else if !eop {
+            } else if !comp.eop {
                 rings.rx_dropping_fragment = true;
                 true
             } else {
-                has_err || !(ETHERNET_HEADER_LEN..=ETHERNET_MAX_FRAME_LEN).contains(&frame_len)
+                comp.has_err || !(ETHERNET_HEADER_LEN..=ETHERNET_MAX_FRAME_LEN).contains(&comp.len)
             };
 
             if !drop_this {
                 return true;
             }
 
-            rings.write_rx_desc_arm(slot, modern);
+            rings.write_rx_desc_arm(slot);
             barrier::mmio_write();
             rings.rx_next = (slot + 1) % NUM_RX_DESC;
             self.mmio.write32((rxq + Q_DT) as u64, slot as u32);
@@ -680,19 +754,12 @@ impl IntelNic {
     }
 
     /// Probe and construct a stopped [`IntelNic`] from a discovered PCI device.
-    ///
-    /// Enables only PCI memory-space decode (NOT bus mastering), ensures RX/TX
-    /// and interrupts are disabled, and reads the permanent MAC address.
     pub fn probe_and_create(device: &PciDevice) -> Result<Self, NetError> {
         let info =
             lookup_device(device.vendor_id, device.device_id).ok_or(NetError::Unsupported)?;
 
         let bar = &device.bars[0];
-        let min_mmio = if info.quirks.contains(IntelQuirks::MODERN_QUEUES) {
-            MIN_MMIO_MODERN
-        } else {
-            MIN_MMIO_LEGACY
-        };
+        let min_mmio = info.family.min_bar0_size();
         if !matches!(bar.bar_type, BarType::Memory32 | BarType::Memory64)
             || bar.address == 0
             || (bar.size != 0 && (bar.size as usize) < min_mmio)
@@ -715,13 +782,12 @@ impl IntelNic {
         let dma_domain = pci::dma_domain(device.address).ok_or(NetError::DeviceError)?;
         if dma_domain.coherency == DmaCoherency::NonCoherent {
             log::warn!(
-                "IntelNet {}: skipping non-coherent DMA domain (uncached rings not yet supported)",
+                "IntelNet {}: skipping non-coherent DMA domain",
                 device.address
             );
             return Err(NetError::Unsupported);
         }
 
-        // Enable memory decode while explicitly keeping Bus Master Enable clear.
         pci::enable_memory_without_bus_master(device.address).map_err(|e| {
             log::warn!("IntelNet {}: PCI config failed: {:?}", device.address, e);
             NetError::DeviceError
@@ -732,33 +798,68 @@ impl IntelNic {
         let mmio = unsafe { MmioRegion::try_new(bar.address, mmio_size) }
             .map_err(|_| NetError::DeviceError)?;
 
+        let nvm = match info.family {
+            IntelFamily::Legacy8254x => Nvm::Eerd8254x,
+            IntelFamily::DiscretePcie | IntelFamily::ModernIgb { has_eerd: true } => {
+                Nvm::EerdModern
+            }
+            IntelFamily::ModernIgb { has_eerd: false } => Nvm::None,
+            IntelFamily::IchPch(pch) if pch.flash_in_bar0() => {
+                match mmio.try_subregion(SPT_FLASH_BASE as u64, 0x100) {
+                    Ok(regs) => Nvm::Flash { regs, is_spt: true },
+                    Err(_) => Nvm::None,
+                }
+            }
+            IntelFamily::IchPch(_) => {
+                let bar1 = &device.bars[1];
+                if matches!(bar1.bar_type, BarType::Memory32 | BarType::Memory64)
+                    && bar1.address != 0
+                {
+                    let len = if bar1.size == 0 {
+                        0x1000
+                    } else {
+                        bar1.size as usize
+                    };
+                    // SAFETY: PCI BAR1 is a valid 4 KiB flash register MMIO window.
+                    match unsafe { MmioRegion::try_new(bar1.address, len) } {
+                        Ok(regs) => Nvm::Flash {
+                            regs,
+                            is_spt: false,
+                        },
+                        Err(_) => Nvm::None,
+                    }
+                } else {
+                    Nvm::None
+                }
+            }
+        };
+
         let mut nic = Self {
             pci_address: device.address,
             info,
+            layout: QueueLayout::for_family(info.family),
             mmio,
+            nvm,
             dma_domain,
             mac: MacAddress::ZERO,
             filters: ReceiveFilters::UNICAST | ReceiveFilters::BROADCAST,
-            mac_initialized: false,
-            state: NicState::Stopped,
+            state: NicState::Unreset,
         };
 
-        // Ensure inherited RX/TX engines and interrupts are stopped.
-        nic.write32(REG_RCTL, 0);
-        nic.write32(REG_TCTL, 0);
+        nic.mmio.write32(REG_RCTL as u64, 0);
+        nic.mmio.write32(REG_TCTL as u64, 0);
         nic.mask_interrupts();
 
-        // Prefer RAL0/RAH0 (pre-loaded by hardware/NVM/QEMU); fall back to EERD.
         let ral_mac = nic.read_mac_from_ral();
         let mac = if ral_mac.is_valid_unicast() {
             ral_mac
-        } else if let Some(eep_mac) = nic.read_mac_from_eeprom()
-            && eep_mac.is_valid_unicast()
+        } else if let Some(nvm_mac) = nic.nvm.read_mac(&nic.mmio)
+            && nvm_mac.is_valid_unicast()
         {
-            eep_mac
+            nvm_mac
         } else {
             log::warn!(
-                "{} ({}): no valid MAC in RAL0/RAH0 ({}) or EEPROM",
+                "{} ({}): no valid MAC in RAL0/RAH0 ({}) or NVM",
                 info.name,
                 device.address,
                 ral_mac
@@ -782,10 +883,8 @@ impl IntelNic {
             return Ok(());
         }
 
-        let modern = self.info.quirks.contains(IntelQuirks::MODERN_QUEUES);
-
-        // Allocate DMA rings (or reuse quarantined rings after re-verifying
-        // hardware quiescence).
+        let needs_reset = force_mac_reset || matches!(self.state, NicState::Unreset);
+        let prev_unreset = matches!(self.state, NicState::Unreset);
         let mut rings = match mem::replace(&mut self.state, NicState::Stopped) {
             NicState::Running(r) => {
                 self.state = NicState::Running(r);
@@ -798,80 +897,89 @@ impl IntelNic {
                 }
                 r
             }
-            NicState::Stopped => {
-                let rx_ring = DmaBuffer::allocate_in_domain(
-                    RX_RING_BYTES,
-                    DmaMask::bits64(),
-                    self.dma_domain,
-                )?;
-                let rx_bufs = DmaBuffer::allocate_in_domain(
-                    RX_BUFS_BYTES,
-                    DmaMask::bits64(),
-                    self.dma_domain,
-                )?;
-                let tx_ring = DmaBuffer::allocate_in_domain(
-                    TX_RING_BYTES,
-                    DmaMask::bits64(),
-                    self.dma_domain,
-                )?;
-                let tx_bufs = DmaBuffer::allocate_in_domain(
-                    TX_BUFS_BYTES,
-                    DmaMask::bits64(),
-                    self.dma_domain,
-                )?;
+            NicState::Unreset | NicState::Stopped => {
+                let alloc = (|| -> Result<ActiveRings, NetError> {
+                    let rx_ring = DmaBuffer::allocate_in_domain(
+                        RX_RING_BYTES,
+                        DmaMask::bits64(),
+                        self.dma_domain,
+                    )?;
+                    let rx_bufs = DmaBuffer::allocate_in_domain(
+                        RX_BUFS_BYTES,
+                        DmaMask::bits64(),
+                        self.dma_domain,
+                    )?;
+                    let tx_ring = DmaBuffer::allocate_in_domain(
+                        TX_RING_BYTES,
+                        DmaMask::bits64(),
+                        self.dma_domain,
+                    )?;
+                    let tx_bufs = DmaBuffer::allocate_in_domain(
+                        TX_BUFS_BYTES,
+                        DmaMask::bits64(),
+                        self.dma_domain,
+                    )?;
 
-                // Intel descriptor rings require 128-byte aligned DMA base addresses
-                // on I210/igb (bits 6:0 ignored) and 16-byte on legacy parts.
-                if (rx_ring.dma_address() & 0x7f) != 0 || (tx_ring.dma_address() & 0x7f) != 0 {
-                    return Err(NetError::DeviceError);
-                }
+                    if (rx_ring.dma_address() & 0x7f) != 0 || (tx_ring.dma_address() & 0x7f) != 0 {
+                        return Err(NetError::DeviceError);
+                    }
 
-                ActiveRings {
-                    rx_ring,
-                    rx_bufs,
-                    tx_ring,
-                    tx_bufs,
-                    rx_next: 0,
-                    rx_dropping_fragment: false,
-                    tx_head: 0,
-                    tx_tail: 0,
-                    tx_in_flight: 0,
+                    Ok(ActiveRings {
+                        rx_ring,
+                        rx_bufs,
+                        tx_ring,
+                        tx_bufs,
+                        modern: self.layout.modern,
+                        rx_next: 0,
+                        rx_dropping_fragment: false,
+                        tx_head: 0,
+                        tx_tail: 0,
+                        tx_in_flight: 0,
+                    })
+                })();
+                match alloc {
+                    Ok(r) => r,
+                    Err(err) => {
+                        if prev_unreset {
+                            self.state = NicState::Unreset;
+                        }
+                        return Err(err);
+                    }
                 }
             }
         };
 
-        if force_mac_reset || !self.mac_initialized {
-            self.reset_mac()?;
-            self.mac_initialized = true;
-
-            // Set Link Up + Full Duplex, clear Link Reset, GIO disable, VLAN/force bits.
-            let mut ctrl = LocalRegisterCopy::<u32, CTRL::Register>::new(self.read32(REG_CTRL));
-            ctrl.modify(
-                CTRL::FD::SET
-                    + CTRL::GIO_MASTER_DISABLE::CLEAR
-                    + CTRL::LRST::CLEAR
-                    + CTRL::SLU::SET
-                    + CTRL::VME::CLEAR
-                    + CTRL::ILOS::CLEAR
-                    + CTRL::FRCSPD::CLEAR
-                    + CTRL::FRCDPLX::CLEAR,
-            );
-            if !modern {
-                ctrl.modify(CTRL::ASDE::SET);
+        if needs_reset {
+            if let Err(err) = self.reset_mac() {
+                self.state = NicState::Unreset;
+                return Err(err);
             }
-            self.write32(REG_CTRL, ctrl.get());
+
+            let mut ctrl_val = CTRL::FD::SET
+                + CTRL::GIO_MASTER_DISABLE::CLEAR
+                + CTRL::LRST::CLEAR
+                + CTRL::SLU::SET
+                + CTRL::VME::CLEAR
+                + CTRL::ILOS::CLEAR
+                + CTRL::FRCSPD::CLEAR
+                + CTRL::FRCDPLX::CLEAR;
+            if !self.layout.modern {
+                ctrl_val += CTRL::ASDE::SET;
+            }
+            modify_reg(&self.mmio, REG_CTRL, ctrl_val);
 
             for i in 0..MTA_ENTRIES {
-                self.write32(REG_MTA + i * 4, 0);
+                self.mmio.write32((REG_MTA + i * 4) as u64, 0);
             }
         } else {
             // Re-enabling after stop() without MAC reset: ensure GIO master is enabled.
-            let mut ctrl = LocalRegisterCopy::<u32, CTRL::Register>::new(self.read32(REG_CTRL));
-            ctrl.modify(CTRL::GIO_MASTER_DISABLE::CLEAR + CTRL::SLU::SET);
-            self.write32(REG_CTRL, ctrl.get());
+            modify_reg(
+                &self.mmio,
+                REG_CTRL,
+                CTRL::GIO_MASTER_DISABLE::CLEAR + CTRL::SLU::SET,
+            );
         }
 
-        // Initialize descriptor rings before touching hardware queue registers.
         rings.rx_next = 0;
         rings.rx_dropping_fragment = false;
         rings.tx_head = 0;
@@ -879,7 +987,7 @@ impl IntelNic {
         rings.tx_in_flight = 0;
 
         for i in 0..NUM_RX_DESC {
-            rings.write_rx_desc_arm(i, modern);
+            rings.write_rx_desc_arm(i);
         }
         let tx_bufs_dma = rings.tx_bufs.dma_address();
         for i in 0..NUM_TX_DESC {
@@ -898,60 +1006,61 @@ impl IntelNic {
         let (rx_ring_dma, tx_ring_dma) = (rings.rx_ring.dma_address(), rings.tx_ring.dma_address());
         barrier::mmio_write();
 
-        // Program and enable queues with rollback on any error so DMA can never
-        // outlive its allocations.
-        let rxq = self.rxq_base();
-        let txq = self.txq_base();
+        let rxq = self.layout.rxq_base;
+        let txq = self.layout.txq_base;
+        let modern = self.layout.modern;
 
         let setup_result: Result<(), NetError> = (|| {
             if modern {
-                // Disable queues before reprogramming ring base/length/head/tail.
                 self.wait_queue_enable(rxq + Q_DCTL, false)?;
                 self.wait_queue_enable(txq + Q_DCTL, false)?;
             }
 
-            // Enable PCI bus mastering now that descriptors are safely initialized.
             pci::set_bus_master(self.pci_address, true).map_err(|_| NetError::DeviceError)?;
 
-            // Program RX ring registers.
-            self.write32(rxq + Q_DBAL, rx_ring_dma as u32);
-            self.write32(rxq + Q_DBAH, (rx_ring_dma >> 32) as u32);
-            self.write32(rxq + Q_DLEN, RX_RING_BYTES as u32);
-            self.write32(rxq + Q_DH, 0);
-            self.write32(rxq + Q_DT, 0);
+            self.mmio.write32((rxq + Q_DBAL) as u64, rx_ring_dma as u32);
+            self.mmio
+                .write32((rxq + Q_DBAH) as u64, (rx_ring_dma >> 32) as u32);
+            self.mmio
+                .write32((rxq + Q_DLEN) as u64, RX_RING_BYTES as u32);
+            self.mmio.write32((rxq + Q_DH) as u64, 0);
+            self.mmio.write32((rxq + Q_DT) as u64, 0);
 
             if modern {
-                self.write32(REG_RLPML, (ETHERNET_MAX_FRAME_LEN + 4) as u32);
-                let mut srrctl = LocalRegisterCopy::<u32, SRRCTL::Register>::new(0);
-                srrctl.modify(
+                self.mmio
+                    .write32(REG_RLPML as u64, (ETHERNET_MAX_FRAME_LEN + 4) as u32);
+                write_reg(
+                    &self.mmio,
+                    rxq + Q_SRRCTL,
                     SRRCTL::BSIZEPACKET.val((PACKET_BUF_SIZE / 1024) as u32)
                         + SRRCTL::DESCTYPE::AdvOneBuf
                         + SRRCTL::DROP_EN::SET,
                 );
-                self.write32(rxq + Q_SRRCTL, srrctl.get());
             }
 
-            // Program TX ring registers before enabling RX/TX.
-            self.write32(txq + Q_DBAL, tx_ring_dma as u32);
-            self.write32(txq + Q_DBAH, (tx_ring_dma >> 32) as u32);
-            self.write32(txq + Q_DLEN, TX_RING_BYTES as u32);
-            self.write32(txq + Q_DH, 0);
-            self.write32(txq + Q_DT, 0);
+            self.mmio.write32((txq + Q_DBAL) as u64, tx_ring_dma as u32);
+            self.mmio
+                .write32((txq + Q_DBAH) as u64, (tx_ring_dma >> 32) as u32);
+            self.mmio
+                .write32((txq + Q_DLEN) as u64, TX_RING_BYTES as u32);
+            self.mmio.write32((txq + Q_DH) as u64, 0);
+            self.mmio.write32((txq + Q_DT) as u64, 0);
 
-            // Enable RX and TX engines.
             self.program_filters(true);
-            let mut tctl = LocalRegisterCopy::<u32, TCTL::Register>::new(0);
-            tctl.modify(TCTL::EN::SET + TCTL::PSP::SET + TCTL::CT.val(0x0f) + TCTL::COLD.val(0x40));
-            self.write32(REG_TCTL, tctl.get());
+            write_reg(
+                &self.mmio,
+                REG_TCTL,
+                TCTL::EN::SET + TCTL::PSP::SET + TCTL::CT.val(0x0f) + TCTL::COLD.val(0x40),
+            );
 
             if modern {
                 self.wait_queue_enable(rxq + Q_DCTL, true)?;
                 self.wait_queue_enable(txq + Q_DCTL, true)?;
             }
 
-            // Publish RX descriptors only after both RX and TX queues succeeded.
             barrier::mmio_write();
-            self.write32(rxq + Q_DT, (NUM_RX_DESC - 1) as u32);
+            self.mmio
+                .write32((rxq + Q_DT) as u64, (NUM_RX_DESC - 1) as u32);
             Ok(())
         })();
 
@@ -964,8 +1073,11 @@ impl IntelNic {
 
         self.state = NicState::Running(rings);
 
-        // Kick PHY autonegotiation non-blockingly if link is currently down.
-        self.ensure_phy_autoneg_started();
+        if !self.is_link_up()
+            && let Some(guard) = SwFlagGuard::acquire(&self.mmio, self.info.family, self.info.name)
+        {
+            guard.ensure_autoneg_started(self.info.family.phy_addr());
+        }
 
         log::info!(
             "{} ({}): started (link={})",
@@ -991,8 +1103,7 @@ impl NetDevice for IntelNic {
     }
 
     fn is_link_up(&self) -> bool {
-        let status = LocalRegisterCopy::<u32, STATUS::Register>::new(self.read32(REG_STATUS));
-        status.is_set(STATUS::LU)
+        read_reg::<STATUS::Register>(&self.mmio, REG_STATUS).is_set(STATUS::LU)
     }
 
     fn start(&mut self) -> Result<(), NetError> {
@@ -1000,13 +1111,21 @@ impl NetDevice for IntelNic {
     }
 
     fn stop(&mut self) -> Result<(), NetError> {
-        match mem::replace(&mut self.state, NicState::Stopped) {
+        let next_stopped = if self.info.family.has_pcie_gio() {
+            NicState::Stopped
+        } else {
+            NicState::Unreset
+        };
+        match mem::replace(&mut self.state, next_stopped) {
+            NicState::Unreset => {
+                self.state = NicState::Unreset;
+                Ok(())
+            }
             NicState::Stopped => Ok(()),
             NicState::Running(rings) | NicState::Quarantined(rings) => {
                 if self.stop_hardware() {
                     Ok(())
                 } else {
-                    // Keep rings alive so hardware can never DMA into freed pages.
                     self.state = NicState::Quarantined(rings);
                     Err(NetError::DeviceError)
                 }
@@ -1032,12 +1151,10 @@ impl NetDevice for IntelNic {
         if !(ETHERNET_HEADER_LEN..=ETHERNET_MAX_FRAME_LEN).contains(&frame.len()) {
             return Err(NetError::InvalidParameter);
         }
-        let txq = self.txq_base();
+        let txq = self.layout.txq_base;
         let rings = self.state.running_rings_mut().ok_or(NetError::NotStarted)?;
         rings.reap_completed_tx();
 
-        // Reserve one ring slot so `TDT` never wraps onto `TDH` (which hardware
-        // interprets as an empty ring).
         if rings.tx_in_flight >= NUM_TX_DESC - 1 {
             return Err(NetError::NotReady);
         }
@@ -1085,33 +1202,29 @@ impl NetDevice for IntelNic {
             return Err(NetError::NotReady);
         }
 
-        let rxq = self.rxq_base();
-        let modern = self.info.quirks.contains(IntelQuirks::MODERN_QUEUES);
+        let rxq = self.layout.rxq_base;
         let rings = self.state.running_rings_mut().ok_or(NetError::NotStarted)?;
         let slot = rings.rx_next;
-        let (_, _, frame_len) = rings.poll_rx_desc(slot, modern).ok_or(NetError::NotReady)?;
+        let comp = rings.poll_rx_desc(slot).ok_or(NetError::NotReady)?;
 
-        if frame_len > buf.len() {
-            // Leave descriptor intact so the caller can retry with a larger buffer.
-            return Err(NetError::BufferTooSmall {
-                required: frame_len,
-            });
+        if comp.len > buf.len() {
+            return Err(NetError::BufferTooSmall { required: comp.len });
         }
 
-        // SAFETY: `frame_len <= buf.len()` and `frame_len <= PACKET_BUF_SIZE`.
+        // SAFETY: `comp.len <= buf.len()` and `comp.len <= PACKET_BUF_SIZE`.
         unsafe {
             ptr::copy_nonoverlapping(
                 rings.rx_buf_cpu_ptr(slot),
                 buf.as_mut_ptr().cast::<u8>(),
-                frame_len,
+                comp.len,
             );
         }
 
-        rings.write_rx_desc_arm(slot, modern);
+        rings.write_rx_desc_arm(slot);
         barrier::mmio_write();
         rings.rx_next = (slot + 1) % NUM_RX_DESC;
         self.mmio.write32((rxq + Q_DT) as u64, slot as u32);
-        Ok(frame_len)
+        Ok(comp.len)
     }
 
     fn has_rx_packet(&mut self) -> bool {
@@ -1132,37 +1245,4 @@ pub(crate) async fn init_controller(device: &PciDevice) -> Result<Box<dyn NetDev
         .map_err(|e| {
             log::warn!("IntelNet {}: init failed: {:?}", device.address, e);
         })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn supported_discrete_copper_intel_ids_match_expected_quirks() {
-        // QEMU e1000
-        let e1000 = lookup_device(INTEL_VENDOR_ID, 0x100e).expect("82540EM");
-        assert!(!e1000.quirks.contains(IntelQuirks::MODERN_QUEUES));
-        assert!(e1000.quirks.contains(IntelQuirks::EERD_8254X));
-
-        // QEMU e1000e
-        let e1000e = lookup_device(INTEL_VENDOR_ID, 0x10d3).expect("82574L");
-        assert!(!e1000e.quirks.contains(IntelQuirks::MODERN_QUEUES));
-        assert!(e1000e.quirks.contains(IntelQuirks::EERD_MODERN));
-        assert!(e1000e.quirks.contains(IntelQuirks::PCIE_GIO));
-
-        // QEMU igb (82576) & MJ11/S8030/S8040 (I210) & I350
-        for id in [0x10c9, 0x1533, 0x1521, 0x1539] {
-            let dev = lookup_device(INTEL_VENDOR_ID, id).expect("igb copper device");
-            assert!(dev.quirks.contains(IntelQuirks::MODERN_QUEUES));
-            assert!(dev.quirks.contains(IntelQuirks::PCIE_GIO));
-        }
-
-        // Unimplemented families (PCH GbE, igc, fiber/SerDes, non-Intel) must not match yet
-        assert!(lookup_device(INTEL_VENDOR_ID, 0x15b7).is_none()); // I219
-        assert!(lookup_device(INTEL_VENDOR_ID, 0x125c).is_none()); // I226-V
-        assert!(lookup_device(INTEL_VENDOR_ID, 0x1536).is_none()); // I210 Fiber
-        assert!(lookup_device(0x10ec, 0x8168).is_none());
-        assert!(lookup_device(0x15b3, 0x101d).is_none());
-    }
 }

@@ -269,11 +269,12 @@ pub(crate) const SUITES: &[Suite] = &[
     suites::i2c::SUITE,
     suites::tpm::SUITE,
     suites::spi::SUITE,
+    suites::net::SUITE,
 ];
 
 /// Entry point for `./crabefi verify femu`.
 pub(crate) fn run_femu_suites(opts: RunOptions<'_>) -> Result<()> {
-    let selected = select_profiles(opts.suites, opts.profile)?;
+    let selected = select_profiles(opts.suites, opts.profile, opts.list)?;
 
     if opts.list {
         print_listing(&selected);
@@ -291,6 +292,7 @@ pub(crate) fn run_femu_suites(opts: RunOptions<'_>) -> Result<()> {
 fn select_profiles(
     requested_suites: &[String],
     requested_profile: Option<&str>,
+    include_opt_in: bool,
 ) -> Result<Vec<SelectedProfile>> {
     for name in requested_suites {
         if !SUITES.iter().any(|s| s.name == name) {
@@ -303,7 +305,12 @@ fn select_profiles(
     }
 
     let active_suites: Vec<&Suite> = if requested_suites.is_empty() {
-        SUITES.iter().collect()
+        // `net` requires a CrabEFI ELF built with `--features net`; keep it
+        // opt-in via `--suite net` (while still showing it in `--list`).
+        SUITES
+            .iter()
+            .filter(|s| include_opt_in || s.name != suites::net::SUITE.name)
+            .collect()
     } else {
         SUITES
             .iter()

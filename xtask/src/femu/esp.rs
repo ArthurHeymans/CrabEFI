@@ -1,39 +1,52 @@
-//! Lazy `OnceLock`-cached FAT ESP disk image for `ExitBootServices` profiles.
+//! Lazy cached FAT ESP disk images for `ExitBootServices` and EFI-app profiles.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 
-/// Lazily builds the test FAT ESP disk image at most once per `verify femu` run,
-/// only when at least one selected profile requires it.
+const DEFAULT_EXIT_APP: &str =
+    "test-apps/image-exit-test/target/x86_64-unknown-uefi/release/image-exit-test.efi";
+
+type CachedEsp = Result<Arc<[u8]>, String>;
+
+/// Lazily builds and caches FAT ESP disk images keyed by EFI application path.
 pub(crate) struct EspCache {
-    app_path: PathBuf,
-    disk: OnceLock<Result<Vec<u8>, String>>,
+    root: PathBuf,
+    override_app: Option<PathBuf>,
+    disks: Mutex<HashMap<PathBuf, CachedEsp>>,
 }
 
 impl EspCache {
     pub(crate) fn new(root: &Path, efi_app_override: Option<&Path>) -> Self {
-        let app_path = match efi_app_override {
-            Some(path) => path.to_path_buf(),
-            None => root.join(
-                "test-apps/image-exit-test/target/x86_64-unknown-uefi/release/image-exit-test.efi",
-            ),
-        };
         Self {
-            app_path,
-            disk: OnceLock::new(),
+            root: root.to_path_buf(),
+            override_app: efi_app_override.map(Path::to_path_buf),
+            disks: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Returns the cached ESP image bytes, building it on first request.
-    pub(crate) fn get(&self) -> Result<&[u8]> {
-        let cached = self
-            .disk
-            .get_or_init(|| build_esp_disk(&self.app_path).map_err(|err| format!("{err:#}")));
-        match cached {
-            Ok(bytes) => Ok(bytes.as_slice()),
+    /// Returns the cached default `image-exit-test.efi` ESP image bytes.
+    pub(crate) fn get(&self) -> Result<Arc<[u8]>> {
+        self.get_app(DEFAULT_EXIT_APP)
+    }
+
+    /// Returns a cached ESP image for `relative_default` (or the `--efi-app` override).
+    pub(crate) fn get_app(&self, relative_default: &str) -> Result<Arc<[u8]>> {
+        let app_path = match &self.override_app {
+            Some(path) => path.clone(),
+            None => self.root.join(relative_default),
+        };
+        let mut cache = self.disks.lock().unwrap();
+        let entry = cache.entry(app_path.clone()).or_insert_with(|| {
+            build_esp_disk(&app_path)
+                .map(Arc::from)
+                .map_err(|err| format!("{err:#}"))
+        });
+        match entry {
+            Ok(bytes) => Ok(Arc::clone(bytes)),
             Err(msg) => bail!("{msg}"),
         }
     }
@@ -42,7 +55,7 @@ impl EspCache {
 fn build_esp_disk(app_path: &Path) -> Result<Vec<u8>> {
     if !app_path.exists() {
         bail!(
-            "EFI test app not found at {} (build with `./crabefi build-test-app image-exit-test` or pass --efi-app)",
+            "EFI test app not found at {} (build the test app or pass --efi-app)",
             app_path.display()
         );
     }
