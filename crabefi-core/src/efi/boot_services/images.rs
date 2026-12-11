@@ -579,6 +579,7 @@ pub(super) extern "efiapi" fn start_image(
     // SAFETY: entry_point is the validated PE entry; context stays at a stable
     // address until the assembly invocation returns, normally or via Exit.
     let returned = unsafe {
+        let _priority = super::CURRENT_TPL.scoped_set(efi::TPL_APPLICATION);
         execution::invoke(
             core::ptr::addr_of_mut!(context),
             entry_point as usize,
@@ -1358,7 +1359,7 @@ mod exit_notification_tests {
 
     #[test]
     fn preparation_that_changes_the_key_cannot_freeze_the_map() {
-        allocator::with_exit_test_allocator(|| {
+        allocator::with_isolated_allocator(|| {
             // Skip notification here; the other test covers it with real events.
             BEFORE_EXIT_SIGNALED.set(true);
             let key = allocator::get_map_key();
@@ -1378,7 +1379,7 @@ mod exit_notification_tests {
 
     #[test]
     fn stale_first_exit_with_allocating_before_callback_needs_only_one_retry() {
-        allocator::with_exit_test_allocator(|| {
+        allocator::with_isolated_allocator(|| {
             struct ResetEvents;
             impl Drop for ResetEvents {
                 fn drop(&mut self) {
