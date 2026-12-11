@@ -465,7 +465,7 @@ impl UhciController {
     /// up to max_packet_size bytes with alternating DATA0/DATA1 toggles.
     fn control_transfer_internal(
         &mut self,
-        device: &UsbDevice,
+        device: super::controller::TransferTarget,
         request_type: u8,
         request: u8,
         value: u16,
@@ -679,12 +679,6 @@ impl UhciController {
         Ok(data_len)
     }
 
-    fn get_device_mut(&mut self, address: u8) -> Option<&mut UsbDevice> {
-        self.devices
-            .iter_mut()
-            .find_map(|h| h.as_mut().filter(|h| h.address == address))
-    }
-
     /// Get PCI address
     pub fn pci_address(&self) -> PciAddress {
         self.pci_address
@@ -784,37 +778,17 @@ impl UsbController for UhciController {
         index: u16,
         data: Option<&mut [u8]>,
     ) -> Result<usize, UsbError> {
-        let dev = self.get_device(device).ok_or(UsbError::DeviceNotFound)?;
-        // Clone the device to avoid borrow issues
-        let dev_copy = dev.clone();
-        self.control_transfer_internal(&dev_copy, request_type, request, value, index, data)
-    }
-
-    fn clear_endpoint_halt(
-        &mut self,
-        device: u8,
-        endpoint: u8,
-        is_in: bool,
-    ) -> Result<(), UsbError> {
-        let mut dev_copy = self
+        let target = self
             .get_device(device)
             .ok_or(UsbError::DeviceNotFound)?
-            .clone();
-        dev_copy.reset_endpoint_toggle(endpoint, is_in)?;
-        let endpoint_address = endpoint | if is_in { 0x80 } else { 0 };
-        self.control_transfer_internal(
-            &dev_copy,
-            super::controller::req_type::DIR_OUT
-                | super::controller::req_type::TYPE_STANDARD
-                | super::controller::req_type::RCPT_ENDPOINT,
-            super::controller::request::CLEAR_FEATURE,
-            0,
-            u16::from(endpoint_address),
-            None,
-        )?;
-        self.get_device_mut(device)
-            .ok_or(UsbError::DeviceNotFound)?
-            .reset_endpoint_toggle(endpoint, is_in)
+            .target();
+        self.control_transfer_internal(target, request_type, request, value, index, data)
+    }
+
+    fn get_device_mut(&mut self, address: u8) -> Option<&mut UsbDevice> {
+        self.devices
+            .iter_mut()
+            .find_map(|h| h.as_mut().filter(|h| h.address == address))
     }
 
     fn bulk_transfer(
@@ -1048,7 +1022,7 @@ impl PortController for UhciController {
         data: Option<&mut [u8]>,
     ) -> Result<usize, UsbError> {
         self.control_transfer_internal(
-            device,
+            device.target(),
             request.ty,
             request.request,
             request.value,

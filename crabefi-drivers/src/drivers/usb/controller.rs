@@ -693,6 +693,11 @@ pub trait UsbController {
         endpoint: u8,
         is_in: bool,
     ) -> Result<(), UsbError> {
+        let legacy = self.get_device(device);
+        if let Some(dev) = legacy {
+            dev.validate_endpoint(endpoint, is_in)?;
+        }
+        let reset_toggle = legacy.is_some();
         let endpoint_address = endpoint | if is_in { 0x80 } else { 0 };
         self.control_transfer(
             device,
@@ -702,7 +707,16 @@ pub trait UsbController {
             u16::from(endpoint_address),
             None,
         )?;
+        if reset_toggle {
+            self.get_device_mut(device)
+                .ok_or(UsbError::DeviceNotFound)?
+                .reset_endpoint_toggle(endpoint, is_in)?;
+        }
         Ok(())
+    }
+
+    fn get_device_mut(&mut self, _address: u8) -> Option<&mut UsbDevice> {
+        None
     }
 
     /// Largest data stage this controller should receive in one class command.
@@ -933,7 +947,28 @@ pub struct UsbDevice {
     pub hub_port: u8,
 }
 
+/// Routing fields needed to build a transfer, without borrowing the device
+/// table while the controller updates its schedule.
+#[derive(Clone, Copy)]
+pub(super) struct TransferTarget {
+    pub address: u8,
+    pub speed: UsbSpeed,
+    pub ep0_max_packet: u16,
+    pub hub_addr: u8,
+    pub hub_port: u8,
+}
+
 impl UsbDevice {
+    pub(super) fn target(&self) -> TransferTarget {
+        TransferTarget {
+            address: self.address,
+            speed: self.speed,
+            ep0_max_packet: self.ep0_max_packet,
+            hub_addr: self.hub_addr,
+            hub_port: self.hub_port,
+        }
+    }
+
     /// Create a new device with default state
     pub fn new(address: u8, port: u8, speed: UsbSpeed) -> Self {
         Self {
@@ -967,15 +1002,25 @@ impl UsbDevice {
         device
     }
 
-    /// Reset one configured bulk or interrupt endpoint's software toggle to DATA0.
-    pub fn reset_endpoint_toggle(&mut self, endpoint: u8, is_in: bool) -> Result<(), UsbError> {
+    fn reset_endpoint_toggle(&mut self, endpoint: u8, is_in: bool) -> Result<(), UsbError> {
+        self.validate_endpoint(endpoint, is_in)?;
+        if is_in {
+            if self.bulk_in.is_some_and(|ep| ep.number == endpoint) {
+                self.bulk_in_toggle = false;
+            }
+        } else {
+            self.bulk_out_toggle = false;
+        }
+        Ok(())
+    }
+
+    fn validate_endpoint(&self, endpoint: u8, is_in: bool) -> Result<(), UsbError> {
         if is_in {
             if self
                 .bulk_in
                 .as_ref()
                 .is_some_and(|ep| ep.number == endpoint && ep.direction == Direction::In)
             {
-                self.bulk_in_toggle = false;
                 return Ok(());
             }
             if self
@@ -996,7 +1041,6 @@ impl UsbDevice {
             .as_ref()
             .is_some_and(|ep| ep.number == endpoint && ep.direction == Direction::Out)
         {
-            self.bulk_out_toggle = false;
             return Ok(());
         }
         Err(UsbError::InvalidParameter)
