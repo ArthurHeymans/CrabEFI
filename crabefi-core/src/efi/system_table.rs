@@ -838,9 +838,6 @@ pub fn update_crc32() {
     }
 }
 
-/// Runtime Properties is constructed and registered by image activation.
-pub fn install_rt_properties_table() {}
-
 /// EFI Memory Attributes Table GUID
 pub const EFI_MEMORY_ATTRIBUTES_TABLE_GUID: Guid = Guid::from_fields(
     0xdcfa911d,
@@ -1008,9 +1005,6 @@ pub fn append_tpm_final_event(
     }
     Ok(())
 }
-
-/// Runtime image activation already installs image-owned MAT storage.
-pub fn install_memory_attributes_table() {}
 
 /// Refresh image-owned MAT storage from the final allocator map in place.
 pub fn rebuild_memory_attributes_table_in_place() -> efi::Status {

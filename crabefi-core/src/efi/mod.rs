@@ -117,9 +117,6 @@ pub fn init_from_platform(config: &mut crate::platform::PlatformConfig) {
         system_table::install_devicetree(fdt_addr, fdt_size);
     }
 
-    // Install standard EFI tables and protocols
-    system_table::install_rt_properties_table();
-
     let console_handle = init_console();
 
     if let Some(fb) = config.framebuffer {
@@ -187,7 +184,6 @@ fn install_standard_protocols_and_finalize() {
     init_device_path_protocols();
     #[cfg(target_arch = "riscv64")]
     init_riscv_boot_protocol();
-    system_table::install_memory_attributes_table();
     system_table::dump_configuration_tables();
     system_table::update_crc32();
 }

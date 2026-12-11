@@ -91,5 +91,5 @@ Neither path enforces certificate `notBefore`/`notAfter` for Secure Boot,
 preserving the old `check_validity_period = false` policy and matching EDK2 and
 U-Boot.
 
-See [Separate Runtime Image Architecture](RUNTIME_IMAGE_PLAN.md) for detailed
+See [Separate Runtime Image Architecture](RUNTIME_IMAGE.md) for detailed
 invariants and current mechanism limitations.

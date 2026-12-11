@@ -38,14 +38,8 @@ struct RawLastAttemptRecord {
 }
 
 /// EFI Capsule Report GUID (vendor GUID for Capsule#### variables).
-pub const EFI_CAPSULE_REPORT_GUID: Guid = Guid::from_fields(
-    0x39B68C46,
-    0xF7FB,
-    0x441B,
-    0xB6,
-    0xEC,
-    &[0x16, 0xB0, 0xF6, 0x98, 0x21, 0xF3],
-);
+pub const EFI_CAPSULE_REPORT_GUID: Guid =
+    Guid::from_bytes(&crabefi_runtime_abi::capsule::CAPSULE_REPORT_VARIABLE_GUID);
 
 const LAST_ATTEMPT_RECORD_VERSION: u32 = 1;
 
@@ -225,14 +219,6 @@ pub(crate) fn load_last_attempt() -> Option<(u32, CapsuleResultStatus)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn capsule_report_guid_matches_runtime_protection_policy() {
-        assert_eq!(
-            EFI_CAPSULE_REPORT_GUID.as_bytes(),
-            &crabefi_runtime_abi::capsule::CAPSULE_REPORT_VARIABLE_GUID
-        );
-    }
 
     #[test]
     fn non_firmware_capsule_reports_do_not_update_esrt() {
