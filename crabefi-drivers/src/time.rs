@@ -41,7 +41,9 @@ static TIMING: LocalCell<TimingState> = LocalCell::new(TimingState {
 
 /// Record the calibrated counter frequency.
 pub fn set_counter_frequency(freq_hz: u64) {
-    assert_ne!(freq_hz, 0);
+    if freq_hz == 0 {
+        return;
+    }
     TIMING.update(|t| {
         t.counter_freq_hz = freq_hz;
         t.platform = None;
@@ -96,28 +98,9 @@ pub fn counter_frequency() -> u64 {
     TIMING.get().counter_freq_hz
 }
 
-// Re-export read_counter as rdtsc on x86 for backwards compat with existing callers
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub use crate::arch::x86::rdtsc;
-
-// On aarch64, provide rdtsc as an alias for read_counter for source compat
-#[cfg(target_arch = "aarch64")]
-#[inline]
-pub fn rdtsc() -> u64 {
-    read_counter()
-}
-
-// On riscv64, provide rdtsc as an alias for read_counter for source compat
-#[cfg(target_arch = "riscv64")]
-#[inline]
-pub fn rdtsc() -> u64 {
-    read_counter()
-}
-
-// Re-export counter_frequency as tsc_frequency for backwards compat
-pub fn tsc_frequency() -> u64 {
-    counter_frequency()
-}
+// Compatibility names must refer to the same clock on every architecture.
+pub use counter_frequency as tsc_frequency;
+pub use read_counter as rdtsc;
 
 // ============================================================================
 // x86_64: ACPI PM Timer calibration
@@ -147,42 +130,11 @@ mod x86_calibration {
         unsafe { io::inl(port) }
     }
 
-    /// ACPI RSDP structure (Root System Description Pointer)
-    #[repr(C, packed)]
-    #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-    struct AcpiRsdp {
-        signature: [u8; 8], // "RSD PTR "
-        checksum: u8,
-        oem_id: [u8; 6],
-        revision: u8,
-        rsdt_address: u32,
-        // ACPI 2.0+ fields
-        length: u32,
-        xsdt_address: u64,
-        extended_checksum: u8,
-        reserved: [u8; 3],
-    }
-
-    /// ACPI SDT header (common to all tables)
-    #[repr(C, packed)]
-    #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-    struct AcpiSdtHeader {
-        signature: [u8; 4],
-        length: u32,
-        revision: u8,
-        checksum: u8,
-        oem_id: [u8; 6],
-        oem_table_id: [u8; 8],
-        oem_revision: u32,
-        creator_id: u32,
-        creator_revision: u32,
-    }
-
     /// ACPI FADT (Fixed ACPI Description Table)
     #[repr(C, packed)]
     #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
     struct AcpiFadt {
-        header: AcpiSdtHeader,
+        header: crate::acpi::SdtHeader,
         firmware_ctrl: u32,
         dsdt: u32,
         reserved1: u8,
@@ -223,109 +175,16 @@ mod x86_calibration {
         flags: u32, // Bit 8: TMR_VAL_EXT (1 = 32-bit timer)
     }
 
-    #[cfg(target_arch = "x86")]
-    fn fits_address_space<T>(address: u64) -> bool {
-        (1..=(1u64 << 32) - core::mem::size_of::<T>() as u64).contains(&address)
-    }
-
-    /// Find FADT in ACPI tables and extract PM timer port
     unsafe fn find_pm_timer_port(rsdp_addr: u64) -> Option<(u16, bool)> {
-        #[cfg(target_arch = "x86")]
-        if !fits_address_space::<AcpiRsdp>(rsdp_addr) {
+        // SAFETY: the platform maps its ACPI tables during calibration.
+        let root = unsafe { crate::acpi::Root::from_rsdp(rsdp_addr) }?;
+        let table = root.tables().find(|table| table.signature == *b"FACP")?;
+        if table.length < size_of::<AcpiFadt>() {
             return None;
         }
-        // Safety: caller guarantees rsdp_addr points to a valid ACPI RSDP structure
-        // and all ACPI table pointers within are valid mapped memory.
-        unsafe {
-            let rsdp = &*(rsdp_addr as *const AcpiRsdp);
-
-            // Verify RSDP signature
-            if &rsdp.signature != b"RSD PTR " {
-                log::warn!("Invalid RSDP signature");
-                return None;
-            }
-
-            // Get RSDT or XSDT address
-            let use_xsdt = rsdp.revision >= 2 && rsdp.xsdt_address != 0;
-            #[cfg(target_arch = "x86")]
-            let use_xsdt = use_xsdt && fits_address_space::<AcpiSdtHeader>(rsdp.xsdt_address);
-            let (table_addr, is_xsdt) = if use_xsdt {
-                (rsdp.xsdt_address, true)
-            } else {
-                (rsdp.rsdt_address as u64, false)
-            };
-
-            if table_addr == 0 {
-                log::warn!("No RSDT/XSDT address in RSDP");
-                return None;
-            }
-
-            #[cfg(target_arch = "x86")]
-            if !fits_address_space::<AcpiSdtHeader>(table_addr) {
-                return None;
-            }
-            let header = &*(table_addr as *const AcpiSdtHeader);
-            let table_len = header.length as usize;
-            #[cfg(target_arch = "x86")]
-            if table_addr + table_len as u64 > 1u64 << 32 {
-                return None;
-            }
-            let header_size = core::mem::size_of::<AcpiSdtHeader>();
-
-            // Calculate number of entries; the length comes from the table
-            // itself, so never let it underflow past the header.
-            let entry_size = if is_xsdt { 8 } else { 4 };
-            let Some(entries_len) = table_len.checked_sub(header_size) else {
-                log::warn!("ACPI SDT length {table_len} smaller than its header");
-                return None;
-            };
-            let num_entries = entries_len / entry_size;
-
-            log::debug!(
-                "ACPI: {} at {:#x}, {} entries",
-                if is_xsdt { "XSDT" } else { "RSDT" },
-                table_addr,
-                num_entries
-            );
-
-            // Search for FADT (signature "FACP")
-            let entries_base = table_addr + header_size as u64;
-            for i in 0..num_entries {
-                let entry_addr = if is_xsdt {
-                    ((entries_base + (i * 8) as u64) as *const u64).read_unaligned()
-                } else {
-                    ((entries_base + (i * 4) as u64) as *const u32).read_unaligned() as u64
-                };
-
-                if entry_addr == 0 {
-                    continue;
-                }
-
-                #[cfg(target_arch = "x86")]
-                if !fits_address_space::<AcpiFadt>(entry_addr) {
-                    continue;
-                }
-                let entry_header = &*(entry_addr as *const AcpiSdtHeader);
-                if &entry_header.signature == b"FACP" {
-                    let fadt = &*(entry_addr as *const AcpiFadt);
-                    let pm_tmr_blk = fadt.pm_tmr_blk;
-                    let flags = fadt.flags;
-                    let is_32bit = (flags & (1 << 8)) != 0; // TMR_VAL_EXT bit
-
-                    if pm_tmr_blk != 0 {
-                        log::debug!(
-                            "ACPI FADT: PM timer at I/O port {:#x} ({})",
-                            pm_tmr_blk,
-                            if is_32bit { "32-bit" } else { "24-bit" }
-                        );
-                        return Some((pm_tmr_blk as u16, is_32bit));
-                    }
-                }
-            }
-
-            log::warn!("FADT not found or PM timer not available");
-            None
-        }
+        let fadt = unsafe { &*(table.address as *const AcpiFadt) };
+        let port = u16::try_from(fadt.pm_tmr_blk).ok()?;
+        (port != 0).then_some((port, fadt.flags & (1 << 8) != 0))
     }
 
     /// Calibrate TSC using ACPI PM timer
@@ -352,7 +211,7 @@ mod x86_calibration {
         const CALIBRATION_TICKS: u32 = 178_977;
 
         let pm_start = read_pm_timer() & timer_mask;
-        let tsc_start = rdtsc();
+        let tsc_start = native_counter();
 
         loop {
             let pm_current = read_pm_timer() & timer_mask;
@@ -363,14 +222,14 @@ mod x86_calibration {
             core::hint::spin_loop();
         }
 
-        let tsc_end = rdtsc();
+        let tsc_end = native_counter();
         let pm_end = read_pm_timer() & timer_mask;
 
         let pm_elapsed = pm_end.wrapping_sub(pm_start) & timer_mask;
         let tsc_elapsed = tsc_end.wrapping_sub(tsc_start);
-        let tsc_freq = (tsc_elapsed as u128 * PM_TIMER_FREQ as u128 / pm_elapsed as u128) as u64;
-
-        Some(tsc_freq)
+        let hz = (u128::from(tsc_elapsed) * u128::from(PM_TIMER_FREQ))
+            .checked_div(u128::from(pm_elapsed))?;
+        u64::try_from(hz).ok().filter(|&hz| hz != 0)
     }
 
     /// Initialize x86 timing (calibrate TSC via ACPI PM timer)
@@ -507,6 +366,9 @@ fn fractional_mhz_and_sub_microsecond_delays_round_up() {
 /// Spin-wait for approximately `us` microseconds
 #[inline]
 pub fn delay_us(us: u64) {
+    if let Some(timer) = TIMING.get().platform {
+        return timer.stall(us);
+    }
     let deadline = Timeout::from_us(us);
     while !deadline.is_expired() {
         core::hint::spin_loop();
