@@ -242,6 +242,33 @@ jobs:
           name: crabefi-linuxboot-elf
           path: target/entry64/x86_64-unknown-none/release/crabefi
           retention-days: 7
+  test-femu-net:
+    name: Test x86_64 (femu Intel GbE and network boot)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+      - name: Install ESP tools
+        run: |
+          sources=/etc/apt/sources.list.d/ubuntu.sources
+          apt=(sudo apt-get -o "Dir::Etc::sourcelist=$sources"
+               -o Dir::Etc::sourceparts=-)
+          "${apt[@]}" update
+          "${apt[@]}" install -y mtools dosfstools
+      - name: Build network boot payload and SNP app
+        run: |
+          cargo build --locked --release -p crabefi-coreboot \
+            --target x86_64-unknown-none --features net-boot
+          cargo build --locked --release --target x86_64-unknown-uefi \
+            --manifest-path test-apps/net-test/Cargo.toml
+      - name: Boot the payload in femu
+        run: >-
+          cargo run --locked --release --manifest-path xtask/Cargo.toml
+          --features femu -- verify femu --suite net -j 2
+
   # x86_64 Integration tests with QEMU
   test-usb:
     name: Test x86_64 (USB Storage)
