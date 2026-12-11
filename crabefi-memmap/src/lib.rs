@@ -1499,9 +1499,7 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
                 .entries
                 .iter()
                 .find_map(|entry| {
-                    let limit = entry
-                        .physical_start
-                        .saturating_add(entry.number_of_pages.saturating_mul(PAGE_SIZE));
+                    let limit = entry.end();
                     (limit > start).then_some((entry.physical_start.min(end), limit))
                 })
                 .unwrap_or((end, end));
