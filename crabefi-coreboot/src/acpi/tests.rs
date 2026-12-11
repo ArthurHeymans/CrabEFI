@@ -17,6 +17,7 @@ fn tpm2_lookup_reads_unaligned_xsdt_entry_and_checks_table_length() {
     let mut tpm2 = [0u8; 52];
     rsdp[..8].copy_from_slice(b"RSD PTR ");
     rsdp[15] = 2;
+    rsdp[20..24].copy_from_slice(&36u32.to_le_bytes());
     xsdt.0[..4].copy_from_slice(b"XSDT");
     xsdt.0[4..8].copy_from_slice(&44u32.to_le_bytes());
     tpm2[..4].copy_from_slice(b"TPM2");
