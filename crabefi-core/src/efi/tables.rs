@@ -144,7 +144,7 @@ impl core::fmt::Display for InvalidTimerType {
 }
 
 /// Notification callback bound to a live event.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct EventNotifyHandler {
     pub tpl: efi::Tpl,
     pub function: efi::EventNotify,

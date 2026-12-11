@@ -1348,6 +1348,7 @@ pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Resul
             // Each check is asserted individually so a regression names itself
             // instead of only collapsing the final summary line.
             for (marker, label) in [
+                ("[PASS] timer notification", "timer_notification"),
                 ("[PASS] register_notify", "register_notify"),
                 ("[PASS] empty_queue", "empty_queue"),
                 ("[PASS] install_signals", "install_signals"),

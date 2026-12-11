@@ -307,7 +307,14 @@ fn timer_notification(bs: &r_efi::efi::BootServices) -> bool {
             (bs.close_event)(timer);
             return false;
         }
-        let ok = (bs.check_event)(timer) == Status::INVALID_PARAMETER
+        let previous = (bs.raise_tpl)(efi::TPL_CALLBACK);
+        let deferred = (bs.set_timer)(timer, efi::TIMER_RELATIVE, 0) == Status::SUCCESS
+            && (bs.check_event)(wait) == Status::NOT_READY
+            && !FIRED.load(Ordering::Relaxed);
+        (bs.restore_tpl)(previous);
+        let ok = deferred
+            && FIRED.swap(false, Ordering::Relaxed)
+            && (bs.check_event)(timer) == Status::INVALID_PARAMETER
             && (bs.set_timer)(timer, efi::TIMER_RELATIVE, 10_000) == Status::SUCCESS
             && (bs.set_timer)(wait, efi::TIMER_RELATIVE, 200_000) == Status::SUCCESS
             && (bs.wait_for_event)(1, &mut wait, &mut index) == Status::SUCCESS

@@ -220,23 +220,20 @@ pub(super) extern "efiapi" fn set_timer(
     })
 }
 
-fn notify_wait_event(event_id: usize, event: efi::Event) {
+fn notify_wait_event(event: efi::Event) {
     let notify_fn = with_tables_mut(|efi_state| {
+        // A timer callback may have closed this event and reused its slot.
+        let event_id = dynamic_event_id_for_handle(&efi_state.events, event)?;
         let entry = efi_state.events[event_id].as_live()?;
         if !entry.signaled && entry.event_type & EVT_NOTIFY_WAIT != 0 {
-            entry.notify.map(|h| (h.function, h.context))
+            entry.notify.filter(|h| h.tpl > super::CURRENT_TPL.get())
         } else {
             None
         }
     });
 
-    if let Some((func, context)) = notify_fn {
-        log::trace!(
-            "  -> Calling EVT_NOTIFY_WAIT function for event {}",
-            event_id
-        );
-        // SAFETY: the callback and context are registered on this live event.
-        super::with_image_callback(|| unsafe { func(event, context) });
+    if let Some(handler) = notify_fn {
+        dispatch(event, handler);
     }
 }
 
@@ -279,7 +276,11 @@ pub(super) extern "efiapi" fn wait_for_event(
 }
 
 /// Pending notify callback extracted when signaling an event.
-type SignaledNotify = Option<(efi::EventNotify, *mut c_void)>;
+fn dispatch(event: efi::Event, handler: EventNotifyHandler) {
+    let _priority = super::CURRENT_TPL.scoped_set(handler.tpl.max(super::CURRENT_TPL.get()));
+    // SAFETY: the callback and context are registered on this live event.
+    super::with_image_callback(|| unsafe { (handler.function)(event, handler.context) });
+}
 
 /// Mark an event signaled and extract its pending `EVT_NOTIFY_SIGNAL` callback.
 ///
@@ -292,14 +293,14 @@ type SignaledNotify = Option<(efi::EventNotify, *mut c_void)>;
 fn signal_event_entry(
     events: &mut [EventSlot],
     event: efi::Event,
-) -> Result<(usize, SignaledNotify), Status> {
+) -> Result<(usize, Option<EventNotifyHandler>), Status> {
     let Some(event_id) = event_id_for_handle(events, event) else {
         return Err(Status::INVALID_PARAMETER);
     };
     events[event_id].set_signaled(true);
     let notify_fn = events[event_id].as_live().and_then(|entry| {
         (entry.event_type & EVT_NOTIFY_SIGNAL != 0)
-            .then_some(entry.notify.map(|h| (h.function, h.context)))
+            .then_some(entry.notify)
             .flatten()
     });
     Ok((event_id, notify_fn))
@@ -314,10 +315,9 @@ pub(super) extern "efiapi" fn signal_event(event: efi::Event) -> Status {
         Ok(result) => result,
         Err(status) => return status,
     };
-    if let Some((func, context)) = notify_fn {
+    if let Some(handler) = notify_fn {
         log::debug!("  -> Calling notify function for event {}", event_id);
-        // SAFETY: the callback and context are registered on this live event.
-        super::with_image_callback(|| unsafe { func(event, context) });
+        dispatch(event, handler);
     }
 
     Status::SUCCESS
@@ -374,7 +374,7 @@ pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
         #[cfg(feature = "ui")]
         POINTER_EVENT_ID => crate::efi::protocols::simple_pointer::pointer_check_ready(),
         _ => {
-            notify_wait_event(event_id, event);
+            notify_wait_event(event);
             false
         }
     };
@@ -398,14 +398,18 @@ fn consume_event_signal(events: &mut [EventSlot], event: efi::Event, ready: bool
 
 /// A callback can close or rearm any event. Resume at the next slot with
 /// a fresh borrow so a zero-period timer fires at most once per poll.
-fn advance_timers() {
+pub(super) fn advance_timers() {
     let mut next = FIRST_DYNAMIC_EVENT_ID;
     while let Some(event) = with_tables_mut(|state| {
         for (id, slot) in state.events.iter_mut().enumerate().skip(next) {
             let Some(entry) = slot.as_live_mut() else {
                 continue;
             };
-            if super::image_callback_depth() != 0 && entry.event_type & EVT_NOTIFY_SIGNAL != 0 {
+            if entry.event_type & EVT_NOTIFY_SIGNAL != 0
+                && entry
+                    .notify
+                    .is_some_and(|h| h.tpl <= super::CURRENT_TPL.get())
+            {
                 continue;
             }
             if advance_timer(&mut entry.timer) {
