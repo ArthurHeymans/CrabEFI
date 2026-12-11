@@ -11,6 +11,7 @@ extern crate alloc;
 ))]
 extern crate std;
 
+pub mod acpi;
 pub mod arch;
 pub mod barrier;
 pub mod cell;

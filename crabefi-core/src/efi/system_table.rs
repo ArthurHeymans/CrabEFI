@@ -182,40 +182,6 @@ pub fn install_configuration_table(guid: &Guid, table: *mut c_void) -> efi::Stat
     }
 }
 
-/// ACPI RSDP structure (Root System Description Pointer)
-#[repr(C, packed)]
-#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-struct AcpiRsdp {
-    signature: [u8; 8], // "RSD PTR "
-    checksum: u8,
-    oem_id: [u8; 6],
-    revision: u8,
-    rsdt_address: u32,
-    // ACPI 2.0+ fields
-    length: u32,
-    xsdt_address: u64,
-    extended_checksum: u8,
-    reserved: [u8; 3],
-}
-
-/// ACPI SDT header (common to all tables)
-#[repr(C, packed)]
-#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-struct AcpiSdtHeader {
-    signature: [u8; 4],
-    length: u32,
-    revision: u8,
-    checksum: u8,
-    oem_id: [u8; 6],
-    oem_table_id: [u8; 8],
-    oem_revision: u32,
-    creator_id: u32,
-    creator_revision: u32,
-}
-
-/// Maximum number of ACPI regions we can track
-const MAX_ACPI_REGIONS: usize = 32;
-
 /// An ACPI memory region (page-aligned)
 #[derive(Clone, Copy)]
 struct AcpiRegion {
@@ -246,100 +212,19 @@ fn visit_acpi_table_ranges(rsdp_addr: u64, mut visit: impl FnMut(AcpiRegion)) {
         });
     };
 
-    let rsdp = unsafe { &*(rsdp_addr as *const AcpiRsdp) };
-
-    // Validate RSDP signature
-    if &rsdp.signature != b"RSD PTR " {
-        log::error!("Invalid RSDP signature, cannot mark ACPI memory");
-        return;
-    }
-
-    let revision = rsdp.revision;
-
-    // Add RSDP
-    // With zerocopy's Unaligned derive, we can safely access packed fields
-    let rsdp_size = if revision >= 2 {
-        rsdp.length as u64
-    } else {
-        20 // ACPI 1.0 RSDP is 20 bytes
-    };
-    log::debug!(
-        "RSDP at {:#x}, size {} bytes, revision {}",
-        rsdp_addr,
-        rsdp_size,
-        revision
-    );
-    add_region(rsdp_addr, rsdp_size);
-
-    // Get RSDT or XSDT address
-    // With zerocopy's Unaligned derive, we can safely access packed fields
-    let (root_table_addr, is_xsdt) = if revision >= 2 && rsdp.xsdt_address != 0 {
-        (rsdp.xsdt_address, true)
-    } else {
-        (rsdp.rsdt_address as u64, false)
-    };
-
-    if root_table_addr == 0 {
-        log::warn!("No RSDT/XSDT address in RSDP");
-        return;
-    }
-
-    // Add root table (RSDT or XSDT)
-    let root_header = unsafe { &*(root_table_addr as *const AcpiSdtHeader) };
-    // With zerocopy's Unaligned derive, we can safely access packed fields
-    let root_length = root_header.length;
-    let root_sig = &root_header.signature;
-    log::debug!(
-        "{} at {:#x}, length {} bytes",
-        core::str::from_utf8(root_sig).unwrap_or("????"),
-        root_table_addr,
-        root_length
-    );
-    add_region(root_table_addr, root_length as u64);
-
-    // Parse each table entry
-    let header_size = core::mem::size_of::<AcpiSdtHeader>();
-    let entry_size = if is_xsdt { 8 } else { 4 };
-    let Some(entries_size) = (root_length as usize).checked_sub(header_size) else {
-        log::warn!("ACPI root table is shorter than its header");
+    // SAFETY: the platform keeps the ACPI tables mapped through boot.
+    let Some(root) = (unsafe { crate::acpi::Root::from_rsdp(rsdp_addr) }) else {
+        log::warn!("Cannot discover ACPI root at {rsdp_addr:#x}");
         return;
     };
-    let num_entries = entries_size / entry_size;
-    log::debug!(
-        "  {} has {} table entries",
-        if is_xsdt { "XSDT" } else { "RSDT" },
-        num_entries
-    );
-
-    let entries_base = root_table_addr + header_size as u64;
-    for i in 0..num_entries {
-        let table_addr = if is_xsdt {
-            unsafe { ((entries_base + (i * 8) as u64) as *const u64).read_unaligned() }
-        } else {
-            unsafe { ((entries_base + (i * 4) as u64) as *const u32).read_unaligned() as u64 }
-        };
-
-        if table_addr == 0 {
-            continue;
-        }
-
-        let table_header = unsafe { &*(table_addr as *const AcpiSdtHeader) };
-        // With zerocopy's Unaligned derive, we can safely access packed fields
-        let table_length = table_header.length;
-        let table_sig = &table_header.signature;
-        let sig_str = core::str::from_utf8(table_sig).unwrap_or("????");
-
-        log::debug!(
-            "  Table[{}]: {} at {:#x}, length {} bytes",
-            i,
-            sig_str,
-            table_addr,
-            table_length
-        );
+    add_region(rsdp_addr, root.rsdp_length as u64);
+    add_region(root.table.address, root.table.length as u64);
+    for table in root.tables() {
+        let table_addr = table.address;
+        let table_length = table.length;
         add_region(table_addr, table_length as u64);
-
         // If this is FADT, also add DSDT and FACS
-        if table_sig == b"FACP" && table_length >= 44 {
+        if table.signature == *b"FACP" && table_length >= 44 {
             let fadt_ptr = table_addr as *const u8;
 
             // Get DSDT address (use read_unaligned: FADT field offsets are not naturally aligned)
@@ -354,12 +239,8 @@ fn visit_acpi_table_ranges(rsdp_addr: u64, mut visit: impl FnMut(AcpiRegion)) {
                 unsafe { (fadt_ptr.add(40) as *const u32).read_unaligned() as u64 }
             };
 
-            if dsdt_addr != 0 {
-                let dsdt_header = unsafe { &*(dsdt_addr as *const AcpiSdtHeader) };
-                // With zerocopy's Unaligned derive, we can safely access packed fields
-                let dsdt_length = dsdt_header.length;
-                log::debug!("    DSDT at {:#x}, length {} bytes", dsdt_addr, dsdt_length);
-                add_region(dsdt_addr, dsdt_length as u64);
+            if let Some(dsdt) = unsafe { crate::acpi::Table::at(dsdt_addr) } {
+                add_region(dsdt_addr, dsdt.length as u64);
             }
 
             // Get FACS address (use read_unaligned: FADT field offsets are not naturally aligned)
