@@ -204,10 +204,13 @@ fn visit_acpi_table_ranges(rsdp_addr: u64, mut visit: impl FnMut(AcpiRegion)) {
             return;
         }
         let page_start = addr & !(PAGE_SIZE - 1);
-        let page_end = addr
+        let Some(page_end) = addr
             .checked_add(size)
             .and_then(|end| end.checked_next_multiple_of(PAGE_SIZE))
-            .expect("ACPI table range overflow");
+        else {
+            log::warn!("Ignoring overflowing ACPI range at {addr:#x}");
+            return;
+        };
         visit(AcpiRegion {
             start: page_start,
             end: page_end,

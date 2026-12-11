@@ -684,8 +684,8 @@ pub trait UsbController {
 
     /// Clear an endpoint halt and restore its transfer state.
     ///
-    /// Legacy controllers override this to reset their software data toggle to
-    /// DATA0 after the request succeeds. xHCI recovers halted transfer rings in
+    /// Reset the legacy bulk toggle to DATA0 only after the request succeeds.
+    /// xHCI recovers halted transfer rings in
     /// its transfer-error path, so the standard request is sufficient there.
     fn clear_endpoint_halt(
         &mut self,
@@ -697,6 +697,9 @@ pub trait UsbController {
             Some(dev) => dev.validate_endpoint(endpoint, is_in)?,
             None => false,
         };
+        if reset_toggle && self.get_device_mut(device).is_none() {
+            return Err(UsbError::DeviceNotFound);
+        }
         let endpoint_address = endpoint | if is_in { 0x80 } else { 0 };
         self.control_transfer(
             device,
@@ -1463,25 +1466,25 @@ impl InterfaceInfo {
             && self.interface_protocol == 0x02 // Mouse
     }
 
-    /// Find bulk IN endpoint
+    fn endpoint(&self, kind: EndpointType, direction: Direction) -> Option<&EndpointInfo> {
+        self.endpoints[..self.num_endpoints].iter().find(|ep| {
+            ep.number != 0
+                && ep.max_packet_size & 0x7ff != 0
+                && ep.transfer_type == kind
+                && ep.direction == direction
+        })
+    }
+
     pub fn find_bulk_in(&self) -> Option<&EndpointInfo> {
-        self.endpoints[..self.num_endpoints]
-            .iter()
-            .find(|ep| ep.transfer_type == EndpointType::Bulk && ep.direction == Direction::In)
+        self.endpoint(EndpointType::Bulk, Direction::In)
     }
 
-    /// Find bulk OUT endpoint
     pub fn find_bulk_out(&self) -> Option<&EndpointInfo> {
-        self.endpoints[..self.num_endpoints]
-            .iter()
-            .find(|ep| ep.transfer_type == EndpointType::Bulk && ep.direction == Direction::Out)
+        self.endpoint(EndpointType::Bulk, Direction::Out)
     }
 
-    /// Find interrupt IN endpoint
     pub fn find_interrupt_in(&self) -> Option<&EndpointInfo> {
-        self.endpoints[..self.num_endpoints]
-            .iter()
-            .find(|ep| ep.transfer_type == EndpointType::Interrupt && ep.direction == Direction::In)
+        self.endpoint(EndpointType::Interrupt, Direction::In)
     }
 }
 
@@ -1557,16 +1560,17 @@ pub(super) async fn enumerate_device(
     // Find interfaces and their endpoints
     for iface in &device.config_info.interfaces[..device.config_info.num_interfaces] {
         if iface.is_mass_storage() {
-            if let Some(storage) = MassStorage::from_interface(iface) {
-                device.storage = Some(storage);
-            }
+            device.storage = device
+                .storage
+                .or_else(|| MassStorage::from_interface(iface));
         } else if iface.is_hid_keyboard() {
-            device.interrupt_in = iface.find_interrupt_in().copied().or(device.interrupt_in);
+            device.interrupt_in = device
+                .interrupt_in
+                .or_else(|| iface.find_interrupt_in().copied());
         } else if iface.is_hid_mouse() {
-            device.mouse_interrupt_in = iface
-                .find_interrupt_in()
-                .copied()
-                .or(device.mouse_interrupt_in);
+            device.mouse_interrupt_in = device
+                .mouse_interrupt_in
+                .or_else(|| iface.find_interrupt_in().copied());
         } else if iface.interface_class == class::HUB {
             device.is_hub = true;
             log::info!("    USB Hub interface");

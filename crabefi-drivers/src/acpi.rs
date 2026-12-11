@@ -90,7 +90,12 @@ impl<'a> Root<'a> {
         }
         let (rsdp_length, xsdt) = if v1.revision >= 2 {
             let ext = unsafe { read::<ExtendedRsdp>(address) }?;
-            (ext.length.get() as usize, ext.xsdt_address.get())
+            let length = ext.length.get() as usize;
+            if length < size_of::<ExtendedRsdp>() {
+                return None;
+            }
+            mapped_address(address, length)?;
+            (length, ext.xsdt_address.get())
         } else {
             (size_of::<Rsdp>(), 0)
         };

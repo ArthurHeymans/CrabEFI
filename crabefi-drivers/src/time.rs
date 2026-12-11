@@ -41,7 +41,9 @@ static TIMING: LocalCell<TimingState> = LocalCell::new(TimingState {
 
 /// Record the calibrated counter frequency.
 pub fn set_counter_frequency(freq_hz: u64) {
-    assert_ne!(freq_hz, 0);
+    if freq_hz == 0 {
+        return;
+    }
     TIMING.update(|t| {
         t.counter_freq_hz = freq_hz;
         t.platform = None;
@@ -96,28 +98,9 @@ pub fn counter_frequency() -> u64 {
     TIMING.get().counter_freq_hz
 }
 
-// Re-export read_counter as rdtsc on x86 for backwards compat with existing callers
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub use crate::arch::x86::rdtsc;
-
-// On aarch64, provide rdtsc as an alias for read_counter for source compat
-#[cfg(target_arch = "aarch64")]
-#[inline]
-pub fn rdtsc() -> u64 {
-    read_counter()
-}
-
-// On riscv64, provide rdtsc as an alias for read_counter for source compat
-#[cfg(target_arch = "riscv64")]
-#[inline]
-pub fn rdtsc() -> u64 {
-    read_counter()
-}
-
-// Re-export counter_frequency as tsc_frequency for backwards compat
-pub fn tsc_frequency() -> u64 {
-    counter_frequency()
-}
+// Compatibility names must refer to the same clock on every architecture.
+pub use counter_frequency as tsc_frequency;
+pub use read_counter as rdtsc;
 
 // ============================================================================
 // x86_64: ACPI PM Timer calibration
@@ -228,7 +211,7 @@ mod x86_calibration {
         const CALIBRATION_TICKS: u32 = 178_977;
 
         let pm_start = read_pm_timer() & timer_mask;
-        let tsc_start = rdtsc();
+        let tsc_start = native_counter();
 
         loop {
             let pm_current = read_pm_timer() & timer_mask;
@@ -239,14 +222,14 @@ mod x86_calibration {
             core::hint::spin_loop();
         }
 
-        let tsc_end = rdtsc();
+        let tsc_end = native_counter();
         let pm_end = read_pm_timer() & timer_mask;
 
         let pm_elapsed = pm_end.wrapping_sub(pm_start) & timer_mask;
         let tsc_elapsed = tsc_end.wrapping_sub(tsc_start);
-        let tsc_freq = (tsc_elapsed as u128 * PM_TIMER_FREQ as u128 / pm_elapsed as u128) as u64;
-
-        Some(tsc_freq)
+        let hz = (u128::from(tsc_elapsed) * u128::from(PM_TIMER_FREQ))
+            .checked_div(u128::from(pm_elapsed))?;
+        u64::try_from(hz).ok().filter(|&hz| hz != 0)
     }
 
     /// Initialize x86 timing (calibrate TSC via ACPI PM timer)
@@ -383,6 +366,9 @@ fn fractional_mhz_and_sub_microsecond_delays_round_up() {
 /// Spin-wait for approximately `us` microseconds
 #[inline]
 pub fn delay_us(us: u64) {
+    if let Some(timer) = TIMING.get().platform {
+        return timer.stall(us);
+    }
     let deadline = Timeout::from_us(us);
     while !deadline.is_expired() {
         core::hint::spin_loop();
