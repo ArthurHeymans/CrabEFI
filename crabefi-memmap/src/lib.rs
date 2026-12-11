@@ -1482,6 +1482,41 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(count)
     }
 
+    /// Map only gaps in a byte range, preserving existing platform descriptors.
+    /// A capacity error leaves any earlier gaps mapped, so retrying is safe.
+    pub fn add_unmapped_mmio(&mut self, base: u64, size: u64) -> Result<(), efi::Status> {
+        self.require_active()?;
+        if size == 0 {
+            return Ok(());
+        }
+        let end = base
+            .checked_add(size)
+            .and_then(|n| n.checked_next_multiple_of(PAGE_SIZE))
+            .ok_or(efi::Status::INVALID_PARAMETER)?;
+        let mut start = base & !(PAGE_SIZE - 1);
+        while start < end {
+            let (gap_end, resume) = self
+                .entries
+                .iter()
+                .find_map(|entry| {
+                    let limit = entry
+                        .physical_start
+                        .saturating_add(entry.number_of_pages.saturating_mul(PAGE_SIZE));
+                    (limit > start).then_some((entry.physical_start.min(end), limit))
+                })
+                .unwrap_or((end, end));
+            if gap_end > start {
+                self.force_add_region(
+                    start,
+                    (gap_end - start) / PAGE_SIZE,
+                    MemoryType::MemoryMappedIo,
+                )?;
+            }
+            start = resume;
+        }
+        Ok(())
+    }
+
     /// The memory type of the descriptor containing `address`.
     pub fn memory_type_at(&self, address: u64) -> Option<MemoryType> {
         self.entries

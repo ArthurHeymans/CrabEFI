@@ -1052,40 +1052,9 @@ pub fn free_pages(memory: &mut [u8], num_pages: u64) {
 /// they cover just part of a discovered PCI window.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn add_platform_mmio_regions(hooks: Option<&dyn crate::platform::PlatformHooks>) {
-    use allocator::{MemoryType, PAGE_SIZE};
     let add = |base: u64, size: u64| {
-        if size == 0 {
-            return;
-        }
-        let Some(end) = base
-            .checked_add(size)
-            .and_then(|n| n.checked_next_multiple_of(PAGE_SIZE))
-        else {
-            return;
-        };
-        let mut start = base & !(PAGE_SIZE - 1);
-        while start < end {
-            let (gap_end, resume) = allocator::with_descriptors(|entries| {
-                for entry in entries {
-                    let limit = entry
-                        .physical_start
-                        .saturating_add(entry.number_of_pages.saturating_mul(PAGE_SIZE));
-                    if limit > start {
-                        return (entry.physical_start.min(end), limit);
-                    }
-                }
-                (end, end)
-            });
-            if gap_end > start
-                && let Err(status) = allocator::force_add_region(
-                    start,
-                    (gap_end - start) / PAGE_SIZE,
-                    MemoryType::MemoryMappedIo,
-                )
-            {
-                log::error!("Cannot map MMIO {start:#x}..{gap_end:#x}: {status:?}");
-            }
-            start = resume;
+        if let Err(status) = allocator::add_unmapped_mmio(base, size) {
+            log::error!("Cannot map MMIO at {base:#x}, size {size:#x}: {status:?}");
         }
     };
     let info = crate::handoff::get().fdt_info.clone();
