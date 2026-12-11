@@ -16,12 +16,10 @@ const IGP_PAGE_SELECT: u32 = 31;
 
 /// BMCR: Full Duplex (0x0100) | Restart AN (0x0200) | Enable AN (0x1000).
 const BMCR_AN_RESTART: u16 = 0x1300;
-/// BMCR: Autonegotiation Enable (0x1000).
-const BMCR_AN_ENABLE: u16 = 0x1000;
+const BMCR_POWER_DOWN: u16 = 1 << 11;
+const BMCR_ISOLATE: u16 = 1 << 10;
 /// BMSR: Link Status (bit 2).
 const BMSR_LINK_STATUS: u16 = 1 << 2;
-/// BMSR: Autonegotiation Complete (bit 5).
-const BMSR_AN_COMPLETE: u16 = 1 << 5;
 
 /// Opaque RAII ownership token for `EXTCNF_CTRL.SWFLAG` on ICH/PCH controllers.
 ///
@@ -158,8 +156,8 @@ impl<'a> SwFlagGuard<'a> {
         self.mdic_write(addr, reg, val)
     }
 
-    /// Kick Clause 22 PHY autonegotiation once if link is down and autoneg is
-    /// not already in progress.
+    /// Restart once on queue start. AN_ENABLE alone does not mean the PHY
+    /// is awake or that negotiation is progressing.
     pub fn ensure_autoneg_started(&self, phy_addr: u32) {
         let (Some(bmcr), Some(bmsr)) = (
             self.mdic_read(phy_addr, MII_BMCR),
@@ -167,13 +165,11 @@ impl<'a> SwFlagGuard<'a> {
         ) else {
             return;
         };
-        let an_enabled = (bmcr & BMCR_AN_ENABLE) != 0;
-        let an_done = (bmsr & BMSR_AN_COMPLETE) != 0;
-        let link_up = (bmsr & BMSR_LINK_STATUS) != 0;
-        if an_enabled && !an_done && !link_up {
+        if bmcr == u16::MAX || bmsr == u16::MAX || bmsr & BMSR_LINK_STATUS != 0 {
             return;
         }
-        let _ = self.mdic_write(phy_addr, MII_BMCR, BMCR_AN_RESTART);
+        let wake = (bmcr & !(BMCR_POWER_DOWN | BMCR_ISOLATE)) | BMCR_AN_RESTART;
+        let _ = self.mdic_write(phy_addr, MII_BMCR, wake);
     }
 }
 

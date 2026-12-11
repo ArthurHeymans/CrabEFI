@@ -33,6 +33,9 @@ pub const REG_ICR: usize = 0x00C0;
 pub const REG_IMC: usize = 0x00D8;
 /// Future Extended NVM Register 7 (SPT SMBus/PERST control).
 pub const REG_FEXTNVM7: usize = 0x00E4;
+pub const REG_IOSFPC: usize = 0x0F28;
+pub const REG_TARC0: usize = 0x3840;
+pub const REG_FEXTNVM11: usize = 0x5BBC;
 /// Receive Control Register.
 pub const REG_RCTL: usize = 0x0100;
 /// Transmit Control Register.
@@ -204,6 +207,15 @@ register_bitfields! [u32,
     pub FEXTNVM7 [
         /// Disable SMBus release on PERST#.
         DISABLE_SMB_PERST OFFSET(5) NUMBITS(1) [],
+    ],
+
+    pub IOSFPC [ TX_FIX OFFSET(16) NUMBITS(1) [] ],
+    pub TARC0 [ REQUESTS OFFSET(28) NUMBITS(2) [ Two = 2 ] ],
+    pub FEXTNVM11 [ DISABLE_MULR_FIX OFFSET(13) NUMBITS(1) [] ],
+    pub SPT_RXDCTL [
+        PTHRESH OFFSET(0) NUMBITS(6) [],
+        HTHRESH OFFSET(8) NUMBITS(6) [],
+        GRAN OFFSET(24) NUMBITS(1) [],
     ],
 
     /// Bandgap SQL Bias (`REG_KABGTXD`, 0x3004).

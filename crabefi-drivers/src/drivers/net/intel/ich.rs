@@ -3,14 +3,20 @@
 use crate::barrier;
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::net::NetError;
+use crate::drivers::pci::{self, PciAddress};
 use crate::time;
 
-use super::IntelFamily;
 use super::phy::SwFlagGuard;
 use super::regs::{
     CTRL_EXT, FEXTNVM3, FEXTNVM7, FWSM, H2ME, KABGTXD, REG_CTRL_EXT, REG_FEXTNVM3, REG_FEXTNVM7,
     REG_FWSM, REG_H2ME, REG_KABGTXD, REG_PBA, REG_PBS, modify_reg, poll_until, read_reg,
 };
+use super::regs::{
+    FEXTNVM11, IOSFPC, Q_DCTL, Q_DH, Q_DLEN, Q_DT, RCTL, REG_FEXTNVM11, REG_IOSFPC, REG_RCTL,
+    REG_STATUS, REG_TARC0, REG_TCTL, RXQ_BASE_LEGACY, SPT_RXDCTL, TARC0, TCTL, TXD_CMD_IFCS,
+    TXQ_BASE_LEGACY,
+};
+use super::{ActiveRings, IntelFamily, LegacyTxDesc, NUM_TX_DESC, PACKET_BUF_SIZE};
 
 // HV / I217 paged PHY registers used for SPT ULP exit (all on pages >= 768, MDIO addr 1).
 const HV_CV_SMB_CTRL: (u16, u32) = (769, 23);
@@ -28,7 +34,7 @@ const I218_ULP_CONFIG1_CLEAR_MASK: u16 =
 pub enum PchGen {
     /// ICH8-M (82566MM — ThinkPad X61/T61): BAR1 flash, IGP3 PHY @ addr 1.
     Ich8,
-    /// ICH9-M (82567LM — ThinkPad X200/T400): BAR1 flash, BM PHY @ addr 1/2.
+    /// ICH9-M: BAR1 flash, IGP or integrated BM PHY depending on PCI ID.
     Ich9,
     /// 5-series PCH (82577LM — ThinkPad X201): BAR1 flash, HV PHY @ addr 2.
     Pch,
@@ -42,14 +48,6 @@ pub enum PchGen {
 }
 
 impl PchGen {
-    /// Clause 22 MDIO address for standard page-0 PHY registers.
-    pub const fn phy_addr(self) -> u32 {
-        match self {
-            Self::Ich8 | Self::Ich9 => 1,
-            Self::Pch | Self::Pch2 | Self::Lpt | Self::Spt => 2,
-        }
-    }
-
     /// PCH and newer poll `STATUS.LAN_INIT_DONE` after MAC reset instead of
     /// `EECD.AUTO_RD` (offset `0x10` is `FEXTNVM6` on PCH+).
     pub const fn uses_lan_init_done(self) -> bool {
@@ -74,12 +72,86 @@ pub fn pre_reset_workarounds(mmio: &MmioRegion, pch: PchGen) {
 
 /// Apply post-reset silicon workarounds for ICH/PCH/SPT.
 pub fn post_reset_workarounds(mmio: &MmioRegion, pch: PchGen) {
+    if pch == PchGen::Spt {
+        // SPT/KBL: prevent TX data corruption and limit outstanding reads to two.
+        modify_reg(mmio, REG_IOSFPC, IOSFPC::TX_FIX::SET);
+        modify_reg(mmio, REG_TARC0, TARC0::REQUESTS::Two);
+    }
     if pch == PchGen::Pch2 {
         // Set 6-series PCH PHY Config Counter to 50 ms.
         modify_reg(mmio, REG_FEXTNVM3, FEXTNVM3::PHY_CFG_COUNTER::Ms50);
     }
     // Set bandgap SQL bias (`0x0005_0000`) on ICH/PCH.
     modify_reg(mmio, REG_KABGTXD, KABGTXD::BGSQLBIAS::DefaultBias);
+}
+
+/// Never reset an I219 with cached descriptors. A hung unit needs a PCI reset.
+pub(super) fn flush_required(mmio: &MmioRegion, addr: PciAddress) -> Result<bool, NetError> {
+    const DESC_RING_STATUS: u16 = 0xe4;
+    const FLUSH_REQUIRED: u16 = 1 << 8;
+    if mmio.read32((TXQ_BASE_LEGACY + Q_DLEN) as u64) == 0 {
+        return Ok(false);
+    }
+    let status =
+        pci::try_read_config_u16(addr, DESC_RING_STATUS).map_err(|_| NetError::DeviceError)?;
+    if status == u16::MAX {
+        return Err(NetError::DeviceError);
+    }
+    Ok(status & FLUSH_REQUIRED != 0)
+}
+
+/// Drain while the queues still own live DMA mappings. The non-EOP descriptor
+/// leaves an unfinished packet, so the next start must reset the MAC.
+pub(super) fn flush_spt(
+    mmio: &MmioRegion,
+    addr: PciAddress,
+    rings: &ActiveRings,
+) -> Result<(), NetError> {
+    let head = (TXQ_BASE_LEGACY + Q_DH) as u64;
+    let tail = (TXQ_BASE_LEGACY + Q_DT) as u64;
+    let slot = rings.tx_tail;
+    if mmio.read32(tail) != slot as u32
+        || poll_until(10, 10, || (mmio.read32(head) == slot as u32).then_some(())).is_none()
+    {
+        return Err(NetError::DeviceError);
+    }
+    modify_reg(mmio, REG_FEXTNVM11, FEXTNVM11::DISABLE_MULR_FIX::SET);
+    modify_reg(mmio, REG_TCTL, TCTL::EN::SET);
+    let desc = LegacyTxDesc {
+        buffer_addr: rings.tx_bufs.dma_address() + (slot * PACKET_BUF_SIZE) as u64,
+        length: 512,
+        cmd: TXD_CMD_IFCS,
+        ..Default::default()
+    };
+    // SAFETY: TDH caught TDT; the reserved tail slot belongs to software.
+    unsafe { core::ptr::write_volatile(rings.tx_desc_ptr(slot), desc) };
+    barrier::mmio_write();
+    let next = ((slot + 1) % NUM_TX_DESC) as u32;
+    mmio.write32(tail, next);
+    let _ = mmio.read32(REG_STATUS as u64);
+    time::delay_us(250);
+    if mmio.read32(head) != next {
+        return Err(NetError::DeviceError);
+    }
+    if flush_required(mmio, addr)? {
+        // RX is disabled. Latch the drain thresholds on a short enable pulse.
+        let _ = mmio.read32(REG_STATUS as u64);
+        time::delay_us(150);
+        modify_reg(
+            mmio,
+            RXQ_BASE_LEGACY + Q_DCTL,
+            SPT_RXDCTL::PTHRESH.val(31) + SPT_RXDCTL::HTHRESH.val(1) + SPT_RXDCTL::GRAN::SET,
+        );
+        modify_reg(mmio, REG_RCTL, RCTL::EN::SET);
+        let _ = mmio.read32(REG_STATUS as u64);
+        time::delay_us(150);
+        modify_reg(mmio, REG_RCTL, RCTL::EN::CLEAR);
+        let _ = mmio.read32(REG_STATUS as u64);
+        if flush_required(mmio, addr)? {
+            return Err(NetError::DeviceError);
+        }
+    }
+    Ok(())
 }
 
 /// Returns `true` if management firmware allows `CTRL.PHY_RST` (`FWSM.RSPCIPHY == 1`).

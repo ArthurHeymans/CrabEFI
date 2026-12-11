@@ -98,13 +98,6 @@ impl IntelFamily {
         }
     }
 
-    pub const fn phy_addr(self) -> u32 {
-        match self {
-            Self::IchPch(pch) => pch.phy_addr(),
-            _ => 1,
-        }
-    }
-
     const fn min_bar0_size(self) -> usize {
         match self {
             Self::ModernIgb { .. } | Self::IchPch(PchGen::Spt) => MIN_MMIO_EXTENDED,
@@ -119,6 +112,17 @@ pub struct IntelDeviceInfo {
     pub device_id: u16,
     pub name: &'static str,
     pub family: IntelFamily,
+}
+
+impl IntelDeviceInfo {
+    /// Basic MII registers use address 2 on integrated BM and HV PHYs.
+    const fn phy_addr(self) -> u32 {
+        match (self.family.pch_gen(), self.device_id) {
+            (Some(PchGen::Ich9), 0x10e5) => 2,
+            (Some(PchGen::Ich8 | PchGen::Ich9) | None, _) => 1,
+            _ => 2,
+        }
+    }
 }
 
 /// Supported Intel 1G Ethernet PCI device IDs (discrete copper + ICH/PCH-integrated).
@@ -460,7 +464,7 @@ impl ActiveRings {
 }
 
 enum NicState {
-    /// Probed and idle; MAC has not been reset yet.
+    /// Idle; a MAC reset is required before enabling DMA.
     Unreset,
     /// Stopped after a clean reset; can restart without flapping the PHY link.
     Stopped,
@@ -494,13 +498,10 @@ pub struct IntelNic {
 
 impl Drop for IntelNic {
     fn drop(&mut self) {
-        match mem::replace(&mut self.state, NicState::Stopped) {
-            NicState::Unreset | NicState::Stopped => {}
-            NicState::Running(rings) | NicState::Quarantined(rings) => {
-                if !self.stop_hardware() {
-                    mem::forget(rings);
-                }
-            }
+        // Never submit a flush descriptor through a quarantined queue.
+        let _ = self.stop();
+        if let NicState::Quarantined(rings) = mem::replace(&mut self.state, NicState::Stopped) {
+            mem::forget(rings);
         }
     }
 }
@@ -564,6 +565,10 @@ impl IntelNic {
         if let Some(pch) = self.info.family.pch_gen() {
             // Exit SPT ULP before asserting MAC/PHY reset so the PHY is reachable.
             if pch == PchGen::Spt {
+                // Firmware may have left queues we do not own. Never DMA through them.
+                if ich::flush_required(&self.mmio, self.pci_address)? {
+                    return Err(NetError::DeviceError);
+                }
                 ich::disable_ulp_spt(&self.mmio, self.info.name)?;
             }
             ich::pre_reset_workarounds(&self.mmio, pch);
@@ -688,12 +693,24 @@ impl IntelNic {
 
     /// Stop RX/TX queues and isolate DMA. Returns `true` only if DMA quiesce
     /// was verified (so releasing ring memory is safe).
-    fn stop_hardware(&mut self) -> bool {
+    fn stop_hardware(&mut self, running: Option<&ActiveRings>) -> bool {
         self.mmio.write32(REG_RCTL as u64, 0);
+        let mut quiet = true;
+        if self.info.family.pch_gen() == Some(PchGen::Spt) {
+            match ich::flush_required(&self.mmio, self.pci_address) {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.state = NicState::Unreset;
+                    quiet = running.is_some_and(|rings| {
+                        ich::flush_spt(&self.mmio, self.pci_address, rings).is_ok()
+                    });
+                }
+                Err(_) => quiet = false,
+            }
+        }
+        // Even a failed flush must close both DMA gates before quarantine.
         self.mmio.write32(REG_TCTL as u64, 0);
         barrier::mmio_write();
-
-        let mut quiet = true;
         if self.layout.modern {
             quiet &= self
                 .wait_queue_enable(self.layout.rxq_base + Q_DCTL, false)
@@ -883,7 +900,8 @@ impl IntelNic {
             return Ok(());
         }
 
-        let needs_reset = force_mac_reset || matches!(self.state, NicState::Unreset);
+        let needs_reset =
+            force_mac_reset || matches!(self.state, NicState::Unreset | NicState::Quarantined(_));
         let prev_unreset = matches!(self.state, NicState::Unreset);
         let mut rings = match mem::replace(&mut self.state, NicState::Stopped) {
             NicState::Running(r) => {
@@ -891,7 +909,7 @@ impl IntelNic {
                 return Ok(());
             }
             NicState::Quarantined(r) => {
-                if !self.stop_hardware() {
+                if !self.stop_hardware(None) {
                     self.state = NicState::Quarantined(r);
                     return Err(NetError::DeviceError);
                 }
@@ -1065,7 +1083,7 @@ impl IntelNic {
         })();
 
         if let Err(err) = setup_result {
-            if !self.stop_hardware() {
+            if !self.stop_hardware(None) {
                 self.state = NicState::Quarantined(rings);
             }
             return Err(err);
@@ -1076,7 +1094,7 @@ impl IntelNic {
         if !self.is_link_up()
             && let Some(guard) = SwFlagGuard::acquire(&self.mmio, self.info.family, self.info.name)
         {
-            guard.ensure_autoneg_started(self.info.family.phy_addr());
+            guard.ensure_autoneg_started(self.info.phy_addr());
         }
 
         log::info!(
@@ -1122,8 +1140,16 @@ impl NetDevice for IntelNic {
                 Ok(())
             }
             NicState::Stopped => Ok(()),
-            NicState::Running(rings) | NicState::Quarantined(rings) => {
-                if self.stop_hardware() {
+            NicState::Quarantined(rings) => {
+                if !self.stop_hardware(None) {
+                    self.state = NicState::Quarantined(rings);
+                    return Err(NetError::DeviceError);
+                }
+                self.state = NicState::Unreset;
+                Ok(())
+            }
+            NicState::Running(rings) => {
+                if self.stop_hardware(Some(&rings)) {
                     Ok(())
                 } else {
                     self.state = NicState::Quarantined(rings);
