@@ -18,8 +18,7 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 struct TimingState {
     /// Counter frequency in Hz (set during calibration)
     counter_freq_hz: u64,
-    /// Counter cycles per microsecond (cached for fast delay loops)
-    counter_cycles_per_us: u64,
+    platform: Option<&'static dyn crate::platform::Timer>,
     /// Initial counter value at boot (for relative timestamps in log output)
     boot_counter: u64,
     /// Whether `counter_freq_hz` was set by calibration or the platform rather
@@ -35,19 +34,17 @@ struct TimingState {
 /// architecture.
 static TIMING: LocalCell<TimingState> = LocalCell::new(TimingState {
     counter_freq_hz: 2_000_000_000,
-    counter_cycles_per_us: 2000,
+    platform: None,
     boot_counter: 0,
     calibrated: false,
 });
 
 /// Record the calibrated counter frequency.
-///
-/// Cycles per microsecond are derived from it and clamped to at least 1 so
-/// delay loops always make progress.
 pub fn set_counter_frequency(freq_hz: u64) {
+    assert_ne!(freq_hz, 0);
     TIMING.update(|t| {
         t.counter_freq_hz = freq_hz;
-        t.counter_cycles_per_us = (freq_hz / 1_000_000).max(1);
+        t.platform = None;
         t.calibrated = true;
     });
 }
@@ -71,6 +68,15 @@ pub fn set_boot_counter(counter: u64) {
 /// Returns a raw counter value whose frequency is reported by `counter_frequency()`.
 #[inline]
 pub fn read_counter() -> u64 {
+    TIMING
+        .get()
+        .platform
+        .map_or_else(native_counter, |timer| timer.current_ticks())
+}
+
+/// Read the CPU counter directly, including in platform timer implementations.
+#[inline]
+pub fn native_counter() -> u64 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         crate::arch::x86::rdtsc()
@@ -467,37 +473,42 @@ pub fn init(acpi_rsdp: Option<u64>) {
     riscv64_timer::init(acpi_rsdp);
 }
 
-/// Initialize timing subsystem from a platform-provided [`Timer`] trait object.
-///
-/// Used by [`crate::init_platform()`]. The platform timer is the source of
-/// truth — no architecture-specific hardware detection is attempted.
-pub fn init_from_platform(timer: &dyn crate::platform::Timer) {
+/// Install the counter and its calibration together.
+pub fn init_from_platform(timer: &'static dyn crate::platform::Timer) {
     let freq = timer.ticks_per_second();
     if freq == 0 {
-        log::warn!("Platform timer reports 0 Hz frequency, using 1 MHz fallback");
-        set_counter_frequency(1_000_000);
+        log::warn!("Platform timer reports 0 Hz, retaining native clock");
         return;
     }
+    TIMING.set(TimingState {
+        platform: Some(timer),
+        counter_freq_hz: freq,
+        boot_counter: timer.current_ticks(),
+        calibrated: true,
+    });
+}
 
-    let cycles_per_us = (freq / 1_000_000).max(1);
-    set_counter_frequency(freq);
-    set_boot_counter(timer.current_ticks());
+/// Round once, after scaling. Signed wrapping comparisons require intervals
+/// shorter than half the counter range.
+pub(crate) fn ticks(duration: u64, hz: u64, units_per_second: u64) -> u64 {
+    (u128::from(duration) * u128::from(hz))
+        .div_ceil(u128::from(units_per_second))
+        .min(i64::MAX as u128) as u64
+}
 
-    log::info!(
-        "Platform timer: {} MHz ({} cycles/us)",
-        freq / 1_000_000,
-        cycles_per_us
-    );
+#[test]
+fn fractional_mhz_and_sub_microsecond_delays_round_up() {
+    assert_eq!(ticks(1000, 62_500_000, 1_000_000), 62_500);
+    assert_eq!(ticks(9, 62_500_000, 10_000_000), 57);
+    assert_eq!(ticks(1, 32_768, 1_000_000), 1);
+    assert_eq!(ticks(u64::MAX, 2_000_000_000, 1_000_000), i64::MAX as u64);
 }
 
 /// Spin-wait for approximately `us` microseconds
 #[inline]
 pub fn delay_us(us: u64) {
-    // Saturate instead of wrapping: an absurd delay request must not
-    // silently become a short one hardware setup depends on.
-    let cycles = us.saturating_mul(TIMING.get().counter_cycles_per_us);
-    let start = read_counter();
-    while read_counter().wrapping_sub(start) < cycles {
+    let deadline = Timeout::from_us(us);
+    while !deadline.is_expired() {
         core::hint::spin_loop();
     }
 }
@@ -531,7 +542,7 @@ impl embedded_hal::delay::DelayNs for Delay {
 /// }
 /// return Err(TimeoutError);
 /// ```
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeout {
     deadline: u64,
 }
@@ -540,7 +551,16 @@ impl Timeout {
     /// Create a timeout that expires after `us` microseconds
     #[inline]
     pub fn from_us(us: u64) -> Self {
-        let cycles = us * TIMING.get().counter_cycles_per_us;
+        Self::after(us, 1_000_000)
+    }
+
+    /// EFI timer intervals use units of 100 ns.
+    pub fn from_100ns(interval: u64) -> Self {
+        Self::after(interval, 10_000_000)
+    }
+
+    fn after(duration: u64, scale: u64) -> Self {
+        let cycles = ticks(duration, counter_frequency(), scale);
         Self {
             deadline: read_counter().wrapping_add(cycles),
         }
@@ -549,7 +569,7 @@ impl Timeout {
     /// Create a timeout that expires after `ms` milliseconds
     #[inline]
     pub fn from_ms(ms: u64) -> Self {
-        Self::from_us(ms * 1000)
+        Self::after(ms, 1000)
     }
 
     /// Reconstruct a `Timeout` from a raw deadline value previously
