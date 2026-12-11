@@ -248,8 +248,6 @@ impl TransferDescriptor {
     }
 }
 
-// UsbDevice is now UsbDevice from controller.rs
-
 // ============================================================================
 // OHCI Controller
 // ============================================================================
@@ -689,12 +687,8 @@ impl UsbController for OhciController {
     ) -> Result<usize, UsbError> {
         let dev = self.get_device(device).ok_or(UsbError::DeviceNotFound)?;
 
-        let ep_info = if is_in {
-            dev.bulk_in.as_ref()
-        } else {
-            dev.bulk_out.as_ref()
-        }
-        .ok_or(UsbError::InvalidParameter)?;
+        let pipe = dev.bulk(endpoint, is_in)?;
+        let ep_info = pipe.info;
 
         let max_packet = ep_info.max_packet_size;
         let address = dev.address;
@@ -714,11 +708,7 @@ impl UsbController for OhciController {
 
         let mut total_transferred = 0usize;
         let mut offset = 0usize;
-        let mut toggle = if is_in {
-            dev.bulk_in_toggle
-        } else {
-            dev.bulk_out_toggle
-        };
+        let mut toggle = pipe.toggle;
 
         while offset < data.len() {
             let chunk = (data.len() - offset).min(max_per_td);
@@ -856,11 +846,7 @@ impl UsbController for OhciController {
 
         // Update toggle
         if let Some(dev) = self.get_device_mut(device) {
-            if is_in {
-                dev.bulk_in_toggle = toggle;
-            } else {
-                dev.bulk_out_toggle = toggle;
-            }
+            dev.set_bulk_toggle(is_in, toggle);
         }
 
         Ok(total_transferred)

@@ -362,8 +362,6 @@ impl Qh {
     }
 }
 
-// UsbDevice is now UsbDevice from controller.rs
-
 // ============================================================================
 // EHCI Controller
 // ============================================================================
@@ -1342,20 +1340,15 @@ impl EhciController {
     /// Perform a bulk transfer (optimized - keeps QH linked)
     fn bulk_transfer_internal(
         &mut self,
-        device: &UsbDevice,
-        endpoint: u8,
+        device: super::controller::TransferTarget,
+        pipe: super::controller::BulkEndpoint,
         is_in: bool,
         data: &mut [u8],
-        toggle: bool,
     ) -> Result<(usize, bool), UsbError> {
         let timeout = Timeout::from_ms(Self::TRANSFER_WORK_MS);
-        let endpoint_info = if is_in {
-            device.bulk_in.as_ref()
-        } else {
-            device.bulk_out.as_ref()
-        }
-        .filter(|info| info.number == endpoint)
-        .ok_or(UsbError::DeviceNotFound)?;
+        let endpoint_info = pipe.info;
+        let endpoint = endpoint_info.number;
+        let toggle = pipe.toggle;
         let max_packet = endpoint_info.max_packet_size;
         if max_packet == 0 {
             return Err(UsbError::InvalidParameter);
@@ -1785,12 +1778,12 @@ impl EhciController {
         // and link it into the periodic frame list.
         let dev = self
             .get_device(device_addr)
-            .ok_or(UsbError::DeviceNotFound)?
-            .clone();
+            .ok_or(UsbError::DeviceNotFound)?;
         let ep_info = [dev.interrupt_in, dev.mouse_interrupt_in]
             .into_iter()
             .flatten()
             .find(|ep| ep.number == endpoint);
+        let dev = dev.target();
         let max_packet = ep_info
             .map(|ep| ep.max_packet_size & 0x7ff)
             .filter(|&size| size > 0)
@@ -1941,24 +1934,13 @@ impl UsbController for EhciController {
             data.len()
         );
         let dev = self.get_device(device).ok_or(UsbError::DeviceNotFound)?;
-        // Clone the device to avoid borrow issues
-        let dev_copy = dev.clone();
-        let toggle = if is_in {
-            dev.bulk_in_toggle
-        } else {
-            dev.bulk_out_toggle
-        };
-
+        let pipe = dev.bulk(endpoint, is_in)?;
         let (transferred, new_toggle) =
-            self.bulk_transfer_internal(&dev_copy, endpoint, is_in, data, toggle)?;
+            self.bulk_transfer_internal(dev.target(), pipe, is_in, data)?;
 
         // Update toggle
         if let Some(dev) = self.get_device_mut(device) {
-            if is_in {
-                dev.bulk_in_toggle = new_toggle;
-            } else {
-                dev.bulk_out_toggle = new_toggle;
-            }
+            dev.set_bulk_toggle(is_in, new_toggle);
         }
 
         Ok(transferred)
