@@ -67,6 +67,15 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         return Status::SUCCESS;
     }
 
+    // SAFETY: Boot Services remain live for the duration of this application.
+    if timer_notification(unsafe { &*bs }) {
+        print_line("[PASS] timer notification while waiting on another event");
+        passed += 1;
+    } else {
+        print_line("[FAIL] timer notification");
+        failed += 1;
+    }
+
     // Test 1: create an event and register it against our private GUID.
     print("  [1] RegisterProtocolNotify... ");
     let mut event: r_efi::efi::Event = core::ptr::null_mut();
@@ -268,6 +277,46 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
 
     print_summary(passed, failed);
     Status::SUCCESS
+}
+
+fn timer_notification(bs: &r_efi::efi::BootServices) -> bool {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use r_efi::efi;
+    static FIRED: AtomicBool = AtomicBool::new(false);
+    extern "efiapi" fn fired(_: efi::Event, _: *mut c_void) {
+        FIRED.store(true, Ordering::Relaxed);
+    }
+    let mut timer = core::ptr::null_mut();
+    let mut wait = core::ptr::null_mut();
+    let mut index = usize::MAX;
+    // SAFETY: Both events and the callback remain valid until CloseEvent.
+    unsafe {
+        if (bs.create_event)(
+            efi::EVT_TIMER | efi::EVT_NOTIFY_SIGNAL,
+            efi::TPL_CALLBACK,
+            Some(fired),
+            core::ptr::null_mut(),
+            &mut timer,
+        ) != Status::SUCCESS
+        {
+            return false;
+        }
+        if (bs.create_event)(efi::EVT_TIMER, 0, None, core::ptr::null_mut(), &mut wait)
+            != Status::SUCCESS
+        {
+            (bs.close_event)(timer);
+            return false;
+        }
+        let ok = (bs.check_event)(timer) == Status::INVALID_PARAMETER
+            && (bs.set_timer)(timer, efi::TIMER_RELATIVE, 10_000) == Status::SUCCESS
+            && (bs.set_timer)(wait, efi::TIMER_RELATIVE, 200_000) == Status::SUCCESS
+            && (bs.wait_for_event)(1, &mut wait, &mut index) == Status::SUCCESS
+            && index == 0
+            && FIRED.load(Ordering::Relaxed);
+        (bs.close_event)(wait);
+        (bs.close_event)(timer);
+        ok
+    }
 }
 
 static mut NOTIFY_FIRED: bool = false;

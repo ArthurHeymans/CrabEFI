@@ -156,12 +156,10 @@ pub struct EventNotifyHandler {
 pub enum TimerSchedule {
     /// No active timer.
     Cancelled,
-    /// One-shot timer expiring at `deadline_tsc`.
-    Relative { deadline_tsc: u64 },
-    /// Repeating timer firing every `interval_100ns` starting at `deadline_tsc`.
+    Relative(crate::time::Timeout),
     Periodic {
         interval_100ns: u64,
-        deadline_tsc: u64,
+        deadline: crate::time::Timeout,
     },
 }
 

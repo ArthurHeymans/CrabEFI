@@ -205,38 +205,19 @@ pub(super) extern "efiapi" fn set_timer(
                 log::debug!("  -> SUCCESS (timer cancelled)");
             }
             TimerType::Periodic => {
-                let Some(deadline_tsc) = timer_deadline_tsc(trigger_time) else {
-                    log::error!("  -> DEVICE_ERROR (TSC not calibrated)");
-                    return Status::DEVICE_ERROR;
-                };
                 entry.timer = TimerSchedule::Periodic {
                     interval_100ns: trigger_time,
-                    deadline_tsc,
+                    deadline: crate::time::Timeout::from_100ns(trigger_time),
                 };
-                log::debug!("  -> SUCCESS (deadline in {}us)", trigger_time / 10);
             }
             TimerType::Relative => {
-                let Some(deadline_tsc) = timer_deadline_tsc(trigger_time) else {
-                    log::error!("  -> DEVICE_ERROR (TSC not calibrated)");
-                    return Status::DEVICE_ERROR;
-                };
-                entry.timer = TimerSchedule::Relative { deadline_tsc };
-                log::debug!("  -> SUCCESS (deadline in {}us)", trigger_time / 10);
+                entry.timer =
+                    TimerSchedule::Relative(crate::time::Timeout::from_100ns(trigger_time));
             }
         }
 
         Status::SUCCESS
     })
-}
-
-fn timer_deadline_tsc(trigger_time: u64) -> Option<u64> {
-    let tsc_freq = crate::time::tsc_frequency();
-    if tsc_freq == 0 {
-        return None;
-    }
-    let tsc_per_us = (tsc_freq / 1_000_000).max(1);
-    let us = trigger_time / 10;
-    Some(crate::time::rdtsc() + us * tsc_per_us)
 }
 
 fn notify_wait_event(event_id: usize, event: efi::Event) {
@@ -283,7 +264,10 @@ pub(super) extern "efiapi" fn wait_for_event(
                     return Status::SUCCESS;
                 }
                 Status::NOT_READY => continue,
-                status => return status,
+                status => {
+                    unsafe { *index = i };
+                    return status;
+                }
             }
         }
 
@@ -366,8 +350,16 @@ pub(super) extern "efiapi" fn close_event(event: efi::Event) -> Status {
 }
 
 pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
-    let Some(event_id) = with_tables_mut(|efi_state| event_id_for_handle(&efi_state.events, event))
-    else {
+    let Some(event_id) = with_tables_mut(|state| {
+        let id = event_id_for_handle(&state.events, event)?;
+        if state.events[id]
+            .as_live()
+            .is_some_and(|e| e.event_type & EVT_NOTIFY_SIGNAL != 0)
+        {
+            return None;
+        }
+        Some(id)
+    }) else {
         return Status::INVALID_PARAMETER;
     };
     log::trace!("BS.CheckEvent(event={:?}, slot={})", event, event_id);
@@ -376,6 +368,7 @@ pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
     // Background discovery can register new input devices. It does not
     // publish Block I/O handles for storage added while this app runs.
     crate::efi::poll_idle();
+    advance_timers();
     let ready = match event_id {
         KEYBOARD_EVENT_ID => crate::efi::protocols::console::keyboard_check_ready(),
         #[cfg(feature = "ui")]
@@ -389,15 +382,12 @@ pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
     with_tables_mut(|efi_state| consume_event_signal(&mut efi_state.events, event, ready))
 }
 
-/// Revalidate after foreign callbacks before touching timers or consuming a signal.
+/// Revalidate after foreign callbacks before consuming a signal.
 fn consume_event_signal(events: &mut [EventSlot], event: efi::Event, ready: bool) -> Status {
     let Some(event_id) = event_id_for_handle(events, event) else {
         return Status::INVALID_PARAMETER;
     };
     let slot = &mut events[event_id];
-    if let Some(live) = slot.as_live_mut() {
-        check_timer_event(live);
-    }
     if ready || slot.signaled() {
         slot.set_signaled(false);
         Status::SUCCESS
@@ -406,37 +396,42 @@ fn consume_event_signal(events: &mut [EventSlot], event: efi::Event, ready: bool
     }
 }
 
-/// Check if a timer event has expired and signal it if so.
-fn check_timer_event(entry: &mut LiveEvent) {
-    if entry.event_type & EVT_TIMER == 0 {
-        return;
-    }
-
-    match entry.timer {
-        TimerSchedule::Cancelled => {}
-        TimerSchedule::Relative { deadline_tsc } => {
-            if crate::time::rdtsc() >= deadline_tsc {
-                entry.signaled = true;
-                entry.timer = TimerSchedule::Cancelled;
+/// A callback can close or rearm any event. Resume at the next slot with
+/// a fresh borrow so a zero-period timer fires at most once per poll.
+fn advance_timers() {
+    let mut next = FIRST_DYNAMIC_EVENT_ID;
+    while let Some(event) = with_tables_mut(|state| {
+        for (id, slot) in state.events.iter_mut().enumerate().skip(next) {
+            let Some(entry) = slot.as_live_mut() else {
+                continue;
+            };
+            if super::image_callback_depth() != 0 && entry.event_type & EVT_NOTIFY_SIGNAL != 0 {
+                continue;
+            }
+            if advance_timer(&mut entry.timer) {
+                next = id + 1;
+                return Some(event_handle(id, entry.generation));
             }
         }
+        None
+    }) {
+        signal_event(event);
+    }
+}
+
+fn advance_timer(timer: &mut TimerSchedule) -> bool {
+    *timer = match *timer {
+        TimerSchedule::Relative(deadline) if deadline.is_expired() => TimerSchedule::Cancelled,
         TimerSchedule::Periodic {
             interval_100ns,
-            deadline_tsc,
-        } => {
-            let now = crate::time::rdtsc();
-            if now >= deadline_tsc {
-                entry.signaled = true;
-                let tsc_per_us = (crate::time::tsc_frequency() / 1_000_000).max(1);
-                let us = interval_100ns / 10;
-                let tsc_offset = us * tsc_per_us;
-                entry.timer = TimerSchedule::Periodic {
-                    interval_100ns,
-                    deadline_tsc: now + tsc_offset,
-                };
-            }
-        }
-    }
+            deadline,
+        } if deadline.is_expired() => TimerSchedule::Periodic {
+            interval_100ns,
+            deadline: crate::time::Timeout::from_100ns(interval_100ns),
+        },
+        _ => return false,
+    };
+    true
 }
 
 /// EFI_EVENT_GROUP_READY_TO_BOOT GUID
@@ -853,33 +848,17 @@ mod tests {
 
     #[test]
     fn timer_schedule_transitions_on_expiry() {
-        let mut relative = LiveEvent {
-            generation: 1,
-            event_type: EVT_TIMER,
-            signaled: false,
-            notify: None,
-            event_group: None,
-            timer: TimerSchedule::Relative { deadline_tsc: 0 },
+        let expired = crate::time::Timeout::from_us(0);
+        let mut relative = TimerSchedule::Relative(expired);
+        assert!(advance_timer(&mut relative));
+        assert!(!advance_timer(&mut relative));
+        let mut periodic = TimerSchedule::Periodic {
+            interval_100ns: 100,
+            deadline: expired,
         };
-        check_timer_event(&mut relative);
-        assert!(relative.signaled);
-        assert_eq!(relative.timer, TimerSchedule::Cancelled);
-
-        let mut periodic = LiveEvent {
-            generation: 2,
-            event_type: EVT_TIMER,
-            signaled: false,
-            notify: None,
-            event_group: None,
-            timer: TimerSchedule::Periodic {
-                interval_100ns: 100,
-                deadline_tsc: 0,
-            },
-        };
-        check_timer_event(&mut periodic);
-        assert!(periodic.signaled);
+        assert!(advance_timer(&mut periodic));
         assert!(matches!(
-            periodic.timer,
+            periodic,
             TimerSchedule::Periodic {
                 interval_100ns: 100,
                 ..
