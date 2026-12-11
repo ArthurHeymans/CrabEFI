@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 
 use femu_bus::Clock;
+use femu_net::mac::RetainedRing;
 use femu_net::{
     IntelGbE, IntelGbEConfig, LinkMode, MacFamily, MeMode, NvmBank, UlpBoot, WireBackend,
 };
@@ -79,6 +80,15 @@ impl WireBackend for ArpResponderWire {
 }
 
 fn build_net_profile(clock: Clock, esp: &[u8], config: IntelGbEConfig) -> BuiltProfile {
+    build_snp(
+        clock,
+        esp,
+        IntelGbE::new(config, Box::new(ArpResponderWire::new())),
+        2,
+    )
+}
+
+fn build_snp(clock: Clock, esp: &[u8], nic: IntelGbE, expected_resets: u64) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
 
     let nvme = Nvme::with_config(
@@ -89,7 +99,6 @@ fn build_net_profile(clock: Clock, esp: &[u8], config: IntelGbEConfig) -> BuiltP
     board.pci.add_endpoint(Bdf::new(0, 0x04, 0), Box::new(nvme));
 
     let nic_bdf = Bdf::new(0, 0x19, 0);
-    let nic = IntelGbE::new(config, Box::new(ArpResponderWire::new()));
     board.pci.add_endpoint(nic_bdf, Box::new(nic));
 
     BuiltProfile {
@@ -108,6 +117,11 @@ fn build_net_profile(clock: Clock, esp: &[u8], config: IntelGbEConfig) -> BuiltP
                     tx = gbe.tx_frames();
                     rx = gbe.rx_frames();
                     resets = gbe.resets();
+                    // Initial bring-up and SNP Reset. Only a retained descriptor
+                    // cache also requires a reset at the intermediate restart.
+                    if resets != expected_resets {
+                        errors.push(format!("expected {expected_resets} resets, got {resets}"));
+                    }
                     // 1 initial ARP + 20 wraparound + 1 post-restart ARP = 22 TX frames.
                     if tx < 22 {
                         errors.push(format!("expected >= 22 TX frames, got {tx}"));
@@ -162,6 +176,39 @@ fn build_82567lm(clock: Clock, esp: &[u8]) -> BuiltProfile {
         esp,
         IntelGbEConfig::new(MacFamily::Ich9).with_mac(TEST_MAC),
     )
+}
+
+fn build_ich9_bm(clock: Clock, esp: &[u8]) -> BuiltProfile {
+    let config = IntelGbEConfig::new(MacFamily::Ich9)
+        .with_device_id(0x10e5)
+        .with_mac(TEST_MAC)
+        .with_fwsm_rspciphy(false);
+    let nic = IntelGbE::new(config, Box::new(ArpResponderWire::new()))
+        .with_powered_down_phy()
+        .with_firmware_hold(3)
+        .with_negotiation_delay(5);
+    build_snp(clock, esp, nic, 2)
+}
+
+fn build_retained(clock: Clock, esp: &[u8], ring: RetainedRing) -> BuiltProfile {
+    let config = IntelGbEConfig::new(MacFamily::Spt {
+        ulp: UlpBoot::Disabled,
+        me: MeMode::Absent,
+    })
+    .with_mac(TEST_MAC);
+    let nic = IntelGbE::new(config, Box::new(ArpResponderWire::new())).with_retained_ring(ring);
+    build_snp(clock, esp, nic, 3)
+}
+
+fn build_pxe(clock: Clock, app: &[u8]) -> BuiltProfile {
+    let mut board = TestBoard::new(RAM_BYTES, clock);
+    let wire = femu_net::PxeWire::new(femu_net::PxeConfig::new("bootx64.efi", app.to_vec()));
+    let nic = IntelGbE::new(
+        IntelGbEConfig::new(MacFamily::Pch2).with_mac(TEST_MAC),
+        Box::new(wire),
+    );
+    board.pci.add_endpoint(Bdf::new(0, 0x19, 0), Box::new(nic));
+    BuiltProfile::new(board)
 }
 
 fn build_82567lm_flash_bank1(clock: Clock, esp: &[u8]) -> BuiltProfile {
@@ -272,6 +319,42 @@ const NET_EXPECT: Expect = Expect::markers(&[
 .with_max_instructions(NET_MAX_INSTRUCTIONS);
 
 const PROFILES: &[Profile] = &[
+    Profile {
+        name: "diskless-dhcp-tftp",
+        milestone: Milestone::SerialMarkers {
+            pass: &["NET-TEST: starting SNP end-to-end check"],
+            fail: &["PANIC", "net-boot: NIC 0 failed"],
+        },
+        expect: Expect::markers(&[
+            "net-boot: DHCP OFFER",
+            "net-boot: downloaded tftp://10.0.2.2/bootx64.efi",
+            "NET-TEST: starting SNP end-to-end check",
+        ])
+        .with_max_instructions(NET_MAX_INSTRUCTIONS),
+        needs_esp: false,
+        build: build_pxe,
+    },
+    Profile {
+        name: "spt-retained-tx",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: |clock, esp| build_retained(clock, esp, RetainedRing::Tx),
+    },
+    Profile {
+        name: "spt-retained-rx",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: |clock, esp| build_retained(clock, esp, RetainedRing::Rx),
+    },
+    Profile {
+        name: "ich9-bm-phy-wake",
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build: build_ich9_bm,
+    },
     Profile {
         name: "discrete-82573l",
         milestone: NET_MILESTONE,

@@ -219,19 +219,17 @@ fn run_profile(
     esp_cache: &EspCache,
 ) -> Result<ProfileReport> {
     let profile = item.profile;
-    let esp_disk: Option<std::sync::Arc<[u8]>> = if profile.needs_esp {
-        Some(if item.suite == crate::femu::suites::net::SUITE.name {
-            esp_cache.get_app(crate::femu::suites::net::DEFAULT_EFI_APP)?
-        } else {
-            esp_cache.get()?
-        })
-    } else {
-        None
+    use crate::femu::suites::net;
+    let payload = match (item.suite == net::SUITE.name, profile.needs_esp) {
+        (true, false) => Some(esp_cache.raw_app(net::DEFAULT_EFI_APP)?),
+        (true, true) => Some(esp_cache.get_app(net::DEFAULT_EFI_APP)?),
+        (false, true) => Some(esp_cache.get()?),
+        (false, false) => None,
     };
 
     let started = Instant::now();
     let clock = Clock::new();
-    let mut built = (profile.build)(clock.clone(), esp_disk.as_deref().unwrap_or(&[]));
+    let mut built = (profile.build)(clock.clone(), payload.as_deref().unwrap_or(&[]));
     if let Some(err) = built.init_error {
         bail!("{}/{}: {err}", item.suite, profile.name);
     }

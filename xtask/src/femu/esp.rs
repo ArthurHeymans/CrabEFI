@@ -33,6 +33,17 @@ impl EspCache {
         self.get_app(DEFAULT_EXIT_APP)
     }
 
+    /// Network boot serves the EFI binary itself, without a disk or partition table.
+    pub(crate) fn raw_app(&self, default: &str) -> Result<Arc<[u8]>> {
+        let path = self
+            .override_app
+            .clone()
+            .unwrap_or_else(|| self.root.join(default));
+        fs::read(&path)
+            .map(Arc::from)
+            .with_context(|| format!("reading {}", path.display()))
+    }
+
     /// Returns a cached ESP image for `relative_default` (or the `--efi-app` override).
     pub(crate) fn get_app(&self, relative_default: &str) -> Result<Arc<[u8]>> {
         let app_path = match &self.override_app {
