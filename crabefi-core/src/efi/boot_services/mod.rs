@@ -151,8 +151,8 @@ extern "efiapi" fn raise_tpl(new_tpl: Tpl) -> Tpl {
 extern "efiapi" fn restore_tpl(old_tpl: Tpl) {
     log::debug!("BS.RestoreTpl({:?})", old_tpl);
     let previous = CURRENT_TPL.get();
-    CURRENT_TPL.set(old_tpl);
     if old_tpl < previous {
+        CURRENT_TPL.set(old_tpl);
         events::advance_timers();
     }
 }
