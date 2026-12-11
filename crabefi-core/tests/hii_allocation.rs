@@ -1,7 +1,5 @@
 //! Exercise the public HII callbacks with real host allocator failures.
 //! One test owns the single-hart database; allocation denial is thread-local.
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::ptr;
 
 use crabefi::efi::protocols::hii::{database_protocol, string_protocol};
@@ -11,65 +9,8 @@ use r_efi::{
     protocols::{hii_database, hii_string},
 };
 
-struct FailingAllocator;
-thread_local! {
-    static ALLOCATIONS_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-fn denied() -> bool {
-    ALLOCATIONS_LEFT
-        .try_with(|left| match left.get() {
-            None => false,
-            Some(0) => true,
-            Some(n) => {
-                left.set(Some(n - 1));
-                false
-            }
-        })
-        .unwrap_or(false)
-}
-
-unsafe impl GlobalAlloc for FailingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if denied() {
-            ptr::null_mut()
-        } else {
-            unsafe { System.alloc(layout) }
-        }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if denied() {
-            ptr::null_mut()
-        } else {
-            unsafe { System.alloc_zeroed(layout) }
-        }
-    }
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        if denied() {
-            ptr::null_mut()
-        } else {
-            unsafe { System.realloc(pointer, layout, size) }
-        }
-    }
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: FailingAllocator = FailingAllocator;
-
-fn with_budget<R>(allocations: usize, f: impl FnOnce() -> R) -> R {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            ALLOCATIONS_LEFT.set(None);
-        }
-    }
-    ALLOCATIONS_LEFT.set(Some(allocations));
-    let _reset = Reset;
-    f()
-}
+mod common;
+use common::with_budget;
 
 fn package() -> Vec<u8> {
     let languages = b"en-US;en;EN-us\0";
