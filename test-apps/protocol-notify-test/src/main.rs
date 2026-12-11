@@ -308,7 +308,8 @@ fn timer_notification(bs: &r_efi::efi::BootServices) -> bool {
             return false;
         }
         let previous = (bs.raise_tpl)(efi::TPL_CALLBACK);
-        let deferred = (bs.set_timer)(timer, efi::TIMER_RELATIVE, 0) == Status::SUCCESS
+        let deferred = (bs.wait_for_event)(1, &mut wait, &mut index) == Status::UNSUPPORTED
+            && (bs.set_timer)(timer, efi::TIMER_RELATIVE, 0) == Status::SUCCESS
             && (bs.check_event)(wait) == Status::NOT_READY
             && !FIRED.load(Ordering::Relaxed);
         (bs.restore_tpl)(previous);
