@@ -137,6 +137,10 @@ enum Commands {
         /// Enable experimental BLS boot from ext2/3/4 (x86-64 only)
         #[arg(long)]
         ext4: bool,
+
+        /// Leave out USB (xHCI): no USB storage, keyboards or mice
+        #[arg(long, conflicts_with = "native_only")]
+        no_usb: bool,
     },
 
     /// Build and audit a linked runtime without replacing its checked-in bundle
@@ -376,13 +380,14 @@ fn main() -> Result<()> {
             entry64,
             ext4,
             native_only,
+            no_usb,
         } => cmd_build_payload(
             release,
             ui,
             arch,
             machine,
             entry64,
-            boot_features(native_only, ext4),
+            &boot_features(native_only, ext4, no_usb),
         ),
         Commands::AuditRuntime { secure_boot } => {
             runtime::build_with_capabilities(arch, secure_boot).map(|_| ())
@@ -426,7 +431,7 @@ fn main() -> Result<()> {
             ui,
             arch,
             machine,
-            boot_features(native_only, ext4),
+            &boot_features(native_only, ext4, false),
         ),
         Commands::Test {
             coreboot_rom,
@@ -479,13 +484,19 @@ fn main() -> Result<()> {
 }
 
 // Native coreboot run/test/screenshot commands always use the default entry.
-fn boot_features(native_only: bool, ext4: bool) -> &'static [&'static str] {
-    match (native_only, ext4) {
-        (false, false) => &[],
-        (false, true) => &["ext4"],
-        (true, false) => &["native-only"],
-        (true, true) => &["native-only", "ext4"],
+fn boot_features(native_only: bool, ext4: bool, no_usb: bool) -> Vec<&'static str> {
+    let mut features = Vec::new();
+    if native_only {
+        features.push("native-only");
     }
+    if ext4 {
+        features.push("ext4");
+    }
+    // Not a Cargo feature: it leaves out `usb` and names the target directory.
+    if no_usb {
+        features.push("no-usb");
+    }
+    features
 }
 
 fn cmd_build(release: bool, ui: bool, arch: Arch, machine: Machine) -> Result<()> {
@@ -601,9 +612,17 @@ fn cmd_build_payload(
     if std::env::var_os("CRABEFI_DEBUG_ASSERTIONS").is_some() {
         cmd.args(["--config", "profile.release.debug-assertions=true"]);
     }
-    let mut features = extra_features.to_vec();
+    let no_usb = extra_features.contains(&"no-usb");
+    let mut features: Vec<&str> = extra_features
+        .iter()
+        .copied()
+        .filter(|feature| *feature != "no-usb")
+        .collect();
     if !native_only {
         features.push("external-runtime-image");
+        if !no_usb {
+            features.push("usb");
+        }
     }
     if ui {
         features.push("ui");
