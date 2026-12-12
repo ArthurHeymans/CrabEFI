@@ -19,15 +19,8 @@ pub use crabefi_ui::log_level::{
 
 /// CrabEFI settings variable GUID.
 ///
-/// {9e80634c-cdc7-41d5-a345-4a297f9c7d1a}
-pub const CRABEFI_SETTINGS_GUID: Guid = Guid::from_fields(
-    0x9e80634c,
-    0xcdc7,
-    0x41d5,
-    0xa3,
-    0x45,
-    &[0x4a, 0x29, 0x7f, 0x9c, 0x7d, 0x1a],
-);
+pub const CRABEFI_SETTINGS_GUID: Guid =
+    Guid::from_bytes(&crabefi_runtime_abi::event_log::SETTINGS_VARIABLE_GUID);
 
 /// UEFI variable name used to persist CrabEFI's maximum log level.
 pub const LOG_LEVEL_VARIABLE_NAME: &[u16] = &[

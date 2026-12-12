@@ -591,9 +591,9 @@ pub fn reserve_boot_image_region() {
     }
 }
 
-/// Test the real commit without closing the global allocator for other host tests.
+/// Isolate EFI page and pool state for the duration of a host test.
 #[cfg(test)]
-pub(crate) fn with_exit_test_allocator<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_isolated_allocator<R>(f: impl FnOnce() -> R) -> R {
     struct Restore(MemoryAllocator, PoolState, bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -617,29 +617,26 @@ pub(crate) fn with_exit_test_allocator<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 pub(crate) const HOST_TEST_PAGES: u64 = 2048;
 
-/// Give host tests a page allocator backed by leaked host memory.
-///
-/// Runs `f` with the global EFI state lock held, after importing one 8 MiB RAM
-/// region on first use. The pages stay allocated between tests; callers free
-/// what they allocate.
+/// Reuse the backing memory, but give each test fresh page and pool state.
+/// Otherwise a pool chunk retained by one test reduces the next test's capacity.
 #[cfg(test)]
 pub(crate) fn with_host_pages<R>(f: impl FnOnce() -> R) -> R {
     const HOST_BYTES: usize = HOST_TEST_PAGES as usize * PAGE_SIZE_USIZE;
-    static INIT: std::sync::Once = std::sync::Once::new();
+    static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
-    let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    INIT.call_once(|| {
-        let layout = std::alloc::Layout::from_size_align(HOST_BYTES, PAGE_SIZE_USIZE).unwrap();
-        // SAFETY: nonzero layout; the region is leaked for the process lifetime.
-        let base = unsafe { std::alloc::alloc(layout) };
-        assert!(!base.is_null());
+    with_isolated_allocator(|| {
+        let base = *BASE.get_or_init(|| {
+            let layout = std::alloc::Layout::from_size_align(HOST_BYTES, PAGE_SIZE_USIZE).unwrap();
+            // SAFETY: nonzero layout. The global EFI state lock serializes users.
+            let base = unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) };
+            assert!(!base.is_null());
+            base as u64
+        });
         init_from_platform(&[crate::platform::MemoryRegion {
-            base: base as u64,
+            base,
             size: HOST_BYTES as u64,
             region_type: crate::platform::MemoryType::Ram,
         }]);
-    });
-    f()
+        f()
+    })
 }

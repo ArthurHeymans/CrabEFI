@@ -1,6 +1,6 @@
 # Separate Runtime Image Architecture
 
-## Completed transition
+## Image loading
 
 Runtime Services run from a mandatory, separately linked `no_std` image on
 x86-64, AArch64, and RV64. There is no boot-side Runtime Services fallback,
@@ -166,7 +166,5 @@ The repository verifies ABI parsing/relocation fixtures, authenticated-variable
 and deferred-journal host tests, adversarial host tests for the bounded PKCS#7
 DER parser and its certificate/signer/chain limits, format/lint/check/build
 coverage for all supported architectures, and QEMU boot paths including
-two-boot replay and capsule consumption. The only remaining verification gap is physical-board
-boot coverage (including board-specific reset, RTC, SPI compaction,
-warm-reset retention, and platform MMIO wiring); no physical hardware is
-available in this environment.
+two-boot replay and capsule consumption. QEMU cannot verify board-specific reset, RTC, SPI compaction,
+warm-reset retention, or platform MMIO wiring. Test these on the target board.

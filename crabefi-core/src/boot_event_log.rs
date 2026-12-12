@@ -260,14 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn guid_is_the_settings_guid() {
-        assert_eq!(
-            crate::logger::CRABEFI_SETTINGS_GUID.as_bytes(),
-            &SETTINGS_VARIABLE_GUID
-        );
-    }
-
-    #[test]
     fn first_boot_starts_a_valid_log() {
         let reset = event(0x9a, &[]);
         let platform = platform_events(&image(&[reset.clone()]));
