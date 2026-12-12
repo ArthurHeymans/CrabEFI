@@ -180,14 +180,20 @@ pub(crate) fn run(boot_var_state: boot_vars::BootVarState, firmware_ui_requested
             ensure_usb("shim MokManager request pending");
         }
         try_automatic_boot(&boot_var_state);
+        if boot_policy::get().fast_path {
+            try_removable_boot();
+        }
     }
 
-    // The menu and the removable-media path need USB keyboards and disks.
-    ensure_usb(if firmware_ui_requested {
+    // The menu and the removable-media path need platform peripherals (eMMC,
+    // I2C input) and USB keyboards and disks.
+    let reason = if firmware_ui_requested {
         "firmware UI requested"
     } else {
         "no boot option started"
-    });
+    };
+    crate::peripheral::ensure_deferred(reason);
+    ensure_usb(reason);
     show_boot_menu::<false>(timeout_seconds, firmware_ui_requested);
 }
 
@@ -257,15 +263,20 @@ fn try_boot_option_resolving_usb(
     load_option: &boot_vars::LoadOption,
     file_path: &str,
 ) -> boot_vars::BootAttemptResult {
-    let result = try_boot_load_option(load_option, file_path, Scope::Available);
-    // A file-only option may be on any device, so look on USB unless it
+    let mut result = try_boot_load_option(load_option, file_path, Scope::Available);
+    // A file-only option may be on any device, so look further unless it
     // started. One bound to a partition only if that partition was not found.
     let unbound = boot_vars::partition_target(load_option) == boot_vars::PartitionTarget::Any;
-    let look_on_usb = match result {
+    let look_further = |result| match result {
         boot_vars::BootAttemptResult::Success | boot_vars::BootAttemptResult::Skipped => false,
         boot_vars::BootAttemptResult::Failed => unbound,
         boot_vars::BootAttemptResult::NotFound => true,
     };
+    // Deferred platform peripherals (eMMC) are internal: try them before USB.
+    if look_further(result) && crate::peripheral::ensure_deferred("a boot option was not found") {
+        result = try_boot_load_option(load_option, file_path, Scope::Available);
+    }
+    let look_on_usb = look_further(result);
     if !look_on_usb || usb_ready() {
         return result;
     }
@@ -279,6 +290,20 @@ fn try_boot_option_resolving_usb(
     ensure_usb("a boot option did not start without USB");
     log::info!("Boot{:04X}: retrying on USB", load_option.option_number);
     try_boot_load_option(load_option, file_path, Scope::Usb)
+}
+
+/// Fast path: no boot option started, so boot the removable-media loader of a
+/// disk that is already up, without discovery and without the menu.
+fn try_removable_boot() {
+    let Some(entry) = menu::first_removable_entry() else {
+        return;
+    };
+    if !boot_policy::dispatch_allowed(entry.storage, true) {
+        return;
+    }
+    log::info!("Fast path: booting {} from {}", entry.path, entry.name);
+    boot_selected_entry::<false>(&entry);
+    log::warn!("Fast path: {} returned", entry.path);
 }
 
 /// Try each active BootOrder option in order.

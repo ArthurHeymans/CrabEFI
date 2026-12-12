@@ -44,12 +44,19 @@ pub struct BootPolicy {
     /// such boards set this so the external-boot policy does not hide their
     /// system disk. eSATA ports and removable media stay external.
     pub internal_hot_plug_sata: bool,
+    /// When no boot option started, boot the removable-media loader of an
+    /// internal disk that is already up, before bringing up deferred devices
+    /// and without the menu. Platform-described peripherals the platform
+    /// deferred come up only for boot options not found, the menu or the
+    /// firmware UI.
+    pub fast_path: bool,
 }
 
 static POLICY: LocalCell<BootPolicy> = LocalCell::new(BootPolicy {
     usb_init: UsbInit::Always,
     external_boot: ExternalBoot::Allow,
     internal_hot_plug_sata: false,
+    fast_path: false,
 });
 
 /// The platform's external-boot setting, before `CrabEFIExternalBoot`.
@@ -127,9 +134,10 @@ pub(crate) fn apply_variable() {
     }
     POLICY.set(policy);
     log::info!(
-        "Boot policy: USB {:?}, external boot {:?}",
+        "Boot policy: USB {:?}, external boot {:?}, fast path {}",
         policy.usb_init,
-        policy.external_boot
+        policy.external_boot,
+        policy.fast_path
     );
 }
 

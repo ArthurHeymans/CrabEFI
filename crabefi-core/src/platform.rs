@@ -591,6 +591,14 @@ pub trait PlatformHooks {
     /// CrabEFI shuts its own drivers down and clears PCI bus mastering.
     fn quiesce_dma(&self) {}
 
+    /// Platform-described peripherals the platform left out of
+    /// [`PlatformConfig::peripherals`] to start faster. Called at most once,
+    /// when boot needs devices beyond the ones already bound. A platform must
+    /// not defer a peripheral that backs measured boot.
+    fn deferred_peripherals(&self) -> alloc::vec::Vec<crate::peripheral::Peripheral> {
+        alloc::vec::Vec::new()
+    }
+
     /// Called after TCG2 has initialized a platform-provided event log area
     /// with a bound hardware TPM 2.0 (after copying any pre-existing log into
     /// the area).

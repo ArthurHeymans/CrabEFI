@@ -26,6 +26,11 @@ fallback-memory-map = []
 # Bring up USB only when nothing boots without it, for the boot menu, or for a
 # firmware UI request. USB keyboards then do not work in GRUB or shim.
 usb-on-demand = []
+# Boot the removable-media loader of an internal disk that is up when no boot
+# option started, without the menu; bring up USB and, with a CRB TPM in the
+# TPM2 table, ACPI-described peripherals (eMMC, EHCI, I2C input) only when
+# boot needs them.
+fast-path = ["usb-on-demand"]
 # Never boot USB or removable media automatically (BootNext, BootOrder, menu
 # timeout); a user may still select them in the boot menu.
 external-boot-menu-only = []
