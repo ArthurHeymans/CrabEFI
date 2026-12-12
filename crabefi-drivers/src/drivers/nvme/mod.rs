@@ -522,7 +522,7 @@ pub struct NvmeController {
     /// Number of namespaces (`NN`) reported by Identify Controller.
     num_namespaces: u32,
     /// Page-backed staging area: `MIN_STAGING_BYTES`, or the largest accepted
-    /// logical block if that is bigger.
+    /// logical block if that is bigger; less if the DMA window has no room.
     staging: Option<DmaBuffer>,
     /// One page containing PRP-list entries for transfers over two pages.
     prp_list: DmaBuffer,
@@ -1402,14 +1402,18 @@ impl NvmeController {
             .map(|namespace| namespace.block_size as usize)
             .max()
             .unwrap_or(0);
-        self.staging = Some(
-            DmaBuffer::allocate_in_domain(
-                largest_block.max(MIN_STAGING_BYTES),
-                DmaMask::bits64(),
-                self.dma_domain,
-            )
-            .map_err(|_| NvmeError::AllocationFailed)?,
-        );
+        // A DMA window without that much contiguous space gets a smaller
+        // staging area, down to the one page (or block) it always needed.
+        let floor = largest_block.max(CONTROLLER_PAGE_SIZE);
+        let mut size = largest_block.max(MIN_STAGING_BYTES);
+        let staging = loop {
+            match DmaBuffer::allocate_in_domain(size, DmaMask::bits64(), self.dma_domain) {
+                Ok(staging) => break staging,
+                Err(_) if size > floor => size = (size / 2).max(floor),
+                Err(_) => return Err(NvmeError::AllocationFailed),
+            }
+        };
+        self.staging = Some(staging);
         Ok(())
     }
 
