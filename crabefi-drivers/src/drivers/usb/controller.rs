@@ -684,8 +684,8 @@ pub trait UsbController {
 
     /// Clear an endpoint halt and restore its transfer state.
     ///
-    /// Legacy controllers override this to reset their software data toggle to
-    /// DATA0 after the request succeeds. xHCI recovers halted transfer rings in
+    /// Reset the legacy bulk toggle to DATA0 only after the request succeeds.
+    /// xHCI recovers halted transfer rings in
     /// its transfer-error path, so the standard request is sufficient there.
     fn clear_endpoint_halt(
         &mut self,
@@ -693,11 +693,13 @@ pub trait UsbController {
         endpoint: u8,
         is_in: bool,
     ) -> Result<(), UsbError> {
-        let legacy = self.get_device(device);
-        if let Some(dev) = legacy {
-            dev.validate_endpoint(endpoint, is_in)?;
+        let reset_toggle = match self.get_device(device) {
+            Some(dev) => dev.validate_endpoint(endpoint, is_in)?,
+            None => false,
+        };
+        if reset_toggle && self.get_device_mut(device).is_none() {
+            return Err(UsbError::DeviceNotFound);
         }
-        let reset_toggle = legacy.is_some();
         let endpoint_address = endpoint | if is_in { 0x80 } else { 0 };
         self.control_transfer(
             device,
@@ -710,7 +712,7 @@ pub trait UsbController {
         if reset_toggle {
             self.get_device_mut(device)
                 .ok_or(UsbError::DeviceNotFound)?
-                .reset_endpoint_toggle(endpoint, is_in)?;
+                .set_bulk_toggle(is_in, false);
         }
         Ok(())
     }
@@ -831,7 +833,8 @@ pub trait UsbController {
     /// Get bulk endpoint info for a device
     fn get_bulk_endpoints(&self, device: u8) -> Option<(EndpointInfo, EndpointInfo)> {
         self.get_device(device)
-            .and_then(|d| Some((*d.bulk_in.as_ref()?, *d.bulk_out.as_ref()?)))
+            .and_then(|d| d.storage.as_ref())
+            .map(|s| (s.input.info, s.output.info))
     }
 
     /// Get interrupt endpoint info for a device
@@ -917,34 +920,48 @@ pub struct UsbDevice {
     pub device_desc: DeviceDescriptor,
     /// Configuration info (parsed from configuration descriptor)
     pub config_info: ConfigurationInfo,
-    /// Is mass storage device
-    pub is_mass_storage: bool,
-    /// Mass storage interface number (for BOT reset recovery)
-    pub mass_storage_interface: u8,
-    /// Is HID keyboard
-    pub is_hid_keyboard: bool,
-    /// Is HID mouse (boot protocol)
-    pub is_hid_mouse: bool,
+    storage: Option<MassStorage>,
     /// Is USB hub
     pub is_hub: bool,
-    /// Bulk IN endpoint
-    pub bulk_in: Option<EndpointInfo>,
-    /// Bulk OUT endpoint
-    pub bulk_out: Option<EndpointInfo>,
     /// Interrupt IN endpoint (keyboard)
     pub interrupt_in: Option<EndpointInfo>,
     /// Mouse interrupt IN endpoint
     pub mouse_interrupt_in: Option<EndpointInfo>,
     /// Control endpoint max packet size
     pub ep0_max_packet: u16,
-    /// Data toggle for bulk IN
-    pub bulk_in_toggle: bool,
-    /// Data toggle for bulk OUT
-    pub bulk_out_toggle: bool,
     /// Hub address for split transactions (0 = directly connected to root hub)
     pub hub_addr: u8,
     /// Hub port for split transactions (1-based, 0 = root hub)
     pub hub_port: u8,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BulkEndpoint {
+    pub info: EndpointInfo,
+    pub toggle: bool,
+}
+
+#[derive(Clone)]
+struct MassStorage {
+    interface: u8,
+    input: BulkEndpoint,
+    output: BulkEndpoint,
+}
+
+impl MassStorage {
+    fn from_interface(iface: &InterfaceInfo) -> Option<Self> {
+        Some(Self {
+            interface: iface.interface_number,
+            input: BulkEndpoint {
+                info: *iface.find_bulk_in()?,
+                toggle: false,
+            },
+            output: BulkEndpoint {
+                info: *iface.find_bulk_out()?,
+                toggle: false,
+            },
+        })
+    }
 }
 
 /// Routing fields needed to build a transfer, without borrowing the device
@@ -977,18 +994,11 @@ impl UsbDevice {
             speed,
             device_desc: DeviceDescriptor::default(),
             config_info: ConfigurationInfo::default(),
-            is_mass_storage: false,
-            mass_storage_interface: 0,
-            is_hid_keyboard: false,
-            is_hid_mouse: false,
+            storage: None,
             is_hub: false,
-            bulk_in: None,
-            bulk_out: None,
             interrupt_in: None,
             mouse_interrupt_in: None,
             ep0_max_packet: speed.default_max_packet_size(),
-            bulk_in_toggle: false,
-            bulk_out_toggle: false,
             hub_addr: 0,
             hub_port: 0,
         }
@@ -1002,46 +1012,36 @@ impl UsbDevice {
         device
     }
 
-    fn reset_endpoint_toggle(&mut self, endpoint: u8, is_in: bool) -> Result<(), UsbError> {
-        self.validate_endpoint(endpoint, is_in)?;
-        if is_in {
-            if self.bulk_in.is_some_and(|ep| ep.number == endpoint) {
-                self.bulk_in_toggle = false;
-            }
-        } else {
-            self.bulk_out_toggle = false;
-        }
-        Ok(())
+    pub(super) fn bulk(&self, number: u8, is_in: bool) -> Result<BulkEndpoint, UsbError> {
+        let storage = self.storage.as_ref().ok_or(UsbError::InvalidParameter)?;
+        let ep = if is_in { storage.input } else { storage.output };
+        (ep.info.number == number)
+            .then_some(ep)
+            .ok_or(UsbError::InvalidParameter)
     }
 
-    fn validate_endpoint(&self, endpoint: u8, is_in: bool) -> Result<(), UsbError> {
-        if is_in {
-            if self
-                .bulk_in
-                .as_ref()
-                .is_some_and(|ep| ep.number == endpoint && ep.direction == Direction::In)
-            {
-                return Ok(());
-            }
-            if self
-                .interrupt_in
-                .as_ref()
-                .is_some_and(|ep| ep.number == endpoint && ep.direction == Direction::In)
-                || self
-                    .mouse_interrupt_in
-                    .as_ref()
-                    .is_some_and(|ep| ep.number == endpoint && ep.direction == Direction::In)
-            {
-                return Ok(());
-            }
-            return Err(UsbError::InvalidParameter);
+    pub(super) fn set_bulk_toggle(&mut self, is_in: bool, toggle: bool) {
+        if let Some(storage) = &mut self.storage {
+            let ep = if is_in {
+                &mut storage.input
+            } else {
+                &mut storage.output
+            };
+            ep.toggle = toggle;
         }
-        if self
-            .bulk_out
-            .as_ref()
-            .is_some_and(|ep| ep.number == endpoint && ep.direction == Direction::Out)
+    }
+
+    fn validate_endpoint(&self, endpoint: u8, is_in: bool) -> Result<bool, UsbError> {
+        if self.bulk(endpoint, is_in).is_ok() {
+            return Ok(true);
+        }
+        if is_in
+            && [self.interrupt_in, self.mouse_interrupt_in]
+                .into_iter()
+                .flatten()
+                .any(|ep| ep.number == endpoint)
         {
-            return Ok(());
+            return Ok(false);
         }
         Err(UsbError::InvalidParameter)
     }
@@ -1054,11 +1054,11 @@ impl UsbDevice {
             vendor_id: self.device_desc.vendor_id,
             product_id: self.device_desc.product_id,
             device_class: self.device_desc.device_class,
-            is_mass_storage: self.is_mass_storage,
-            mass_storage_interface: self.mass_storage_interface,
-            is_hid: self.is_hid_keyboard || self.is_hid_mouse,
-            is_keyboard: self.is_hid_keyboard,
-            is_mouse: self.is_hid_mouse,
+            is_mass_storage: self.storage.is_some(),
+            mass_storage_interface: self.storage.as_ref().map_or(0, |s| s.interface),
+            is_hid: self.interrupt_in.is_some() || self.mouse_interrupt_in.is_some(),
+            is_keyboard: self.interrupt_in.is_some(),
+            is_mouse: self.mouse_interrupt_in.is_some(),
             is_hub: self.is_hub,
         }
     }
@@ -1466,25 +1466,25 @@ impl InterfaceInfo {
             && self.interface_protocol == 0x02 // Mouse
     }
 
-    /// Find bulk IN endpoint
+    fn endpoint(&self, kind: EndpointType, direction: Direction) -> Option<&EndpointInfo> {
+        self.endpoints[..self.num_endpoints].iter().find(|ep| {
+            ep.number != 0
+                && ep.max_packet_size & 0x7ff != 0
+                && ep.transfer_type == kind
+                && ep.direction == direction
+        })
+    }
+
     pub fn find_bulk_in(&self) -> Option<&EndpointInfo> {
-        self.endpoints[..self.num_endpoints]
-            .iter()
-            .find(|ep| ep.transfer_type == EndpointType::Bulk && ep.direction == Direction::In)
+        self.endpoint(EndpointType::Bulk, Direction::In)
     }
 
-    /// Find bulk OUT endpoint
     pub fn find_bulk_out(&self) -> Option<&EndpointInfo> {
-        self.endpoints[..self.num_endpoints]
-            .iter()
-            .find(|ep| ep.transfer_type == EndpointType::Bulk && ep.direction == Direction::Out)
+        self.endpoint(EndpointType::Bulk, Direction::Out)
     }
 
-    /// Find interrupt IN endpoint
     pub fn find_interrupt_in(&self) -> Option<&EndpointInfo> {
-        self.endpoints[..self.num_endpoints]
-            .iter()
-            .find(|ep| ep.transfer_type == EndpointType::Interrupt && ep.direction == Direction::In)
+        self.endpoint(EndpointType::Interrupt, Direction::In)
     }
 }
 
@@ -1560,19 +1560,17 @@ pub(super) async fn enumerate_device(
     // Find interfaces and their endpoints
     for iface in &device.config_info.interfaces[..device.config_info.num_interfaces] {
         if iface.is_mass_storage() {
-            device.is_mass_storage = true;
-            device.mass_storage_interface = iface.interface_number;
-            device.bulk_in = iface.find_bulk_in().cloned();
-            device.bulk_out = iface.find_bulk_out().cloned();
-            log::info!("    Mass Storage interface {}", iface.interface_number);
+            device.storage = device
+                .storage
+                .or_else(|| MassStorage::from_interface(iface));
         } else if iface.is_hid_keyboard() {
-            device.is_hid_keyboard = true;
-            device.interrupt_in = iface.find_interrupt_in().cloned();
-            log::info!("    HID Keyboard interface");
+            device.interrupt_in = device
+                .interrupt_in
+                .or_else(|| iface.find_interrupt_in().copied());
         } else if iface.is_hid_mouse() {
-            device.is_hid_mouse = true;
-            device.mouse_interrupt_in = iface.find_interrupt_in().cloned();
-            log::info!("    HID Mouse interface");
+            device.mouse_interrupt_in = device
+                .mouse_interrupt_in
+                .or_else(|| iface.find_interrupt_in().copied());
         } else if iface.interface_class == class::HUB {
             device.is_hub = true;
             log::info!("    USB Hub interface");

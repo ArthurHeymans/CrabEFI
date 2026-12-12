@@ -254,8 +254,6 @@ impl TransferDescriptor {
     }
 }
 
-// UsbDevice is now UsbDevice from controller.rs
-
 // ============================================================================
 // UHCI Controller
 // ============================================================================
@@ -800,12 +798,8 @@ impl UsbController for UhciController {
     ) -> Result<usize, UsbError> {
         let dev = self.get_device(device).ok_or(UsbError::DeviceNotFound)?;
 
-        let ep_info = if is_in {
-            dev.bulk_in.as_ref()
-        } else {
-            dev.bulk_out.as_ref()
-        }
-        .ok_or(UsbError::InvalidParameter)?;
+        let pipe = dev.bulk(endpoint, is_in)?;
+        let ep_info = pipe.info;
 
         let is_low_speed = dev.speed == UsbSpeed::Low;
         let address = dev.address;
@@ -820,11 +814,7 @@ impl UsbController for UhciController {
 
         let mut total_transferred = 0usize;
         let mut offset = 0usize;
-        let mut toggle = if is_in {
-            dev.bulk_in_toggle
-        } else {
-            dev.bulk_out_toggle
-        };
+        let mut toggle = pipe.toggle;
 
         let timeout = Timeout::from_ms(Self::TRANSFER_WORK_MS);
         while offset < data.len() {
@@ -936,11 +926,7 @@ impl UsbController for UhciController {
 
         // Update toggle
         if let Some(dev) = self.get_device_mut(device) {
-            if is_in {
-                dev.bulk_in_toggle = toggle;
-            } else {
-                dev.bulk_out_toggle = toggle;
-            }
+            dev.set_bulk_toggle(is_in, toggle);
         }
 
         Ok(total_transferred)
