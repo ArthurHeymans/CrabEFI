@@ -172,9 +172,16 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTable) -> 
         print_line(st, "NET-TEST FAIL: SNP Start() failed");
         return Status::DEVICE_ERROR;
     }
-    if unsafe { ((*proto).initialize)(proto, 0, 0) } != Status::SUCCESS
-        || unsafe { (*(*proto).mode).state } != snp::INITIALIZED
+    let init = unsafe { ((*proto).initialize)(proto, 0, 0) };
+    if init == Status::DEVICE_ERROR
+        && unsafe { (*(*proto).mode).state } == snp::STARTED
+        && unsafe { ((*proto).stop)(proto) } == Status::SUCCESS
+        && unsafe { (*(*proto).mode).state } == snp::STOPPED
     {
+        print_line(st, "NET-TEST: Initialize DEVICE_ERROR, stopped cleanly");
+        return init;
+    }
+    if init != Status::SUCCESS || unsafe { (*(*proto).mode).state } != snp::INITIALIZED {
         print_line(st, "NET-TEST FAIL: SNP Initialize() failed");
         return Status::DEVICE_ERROR;
     }
@@ -191,6 +198,12 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTable) -> 
         unsafe { ((*bs).stall)(10_000) };
     }
     if !link_up {
+        if unsafe { ((*proto).shutdown)(proto) } == Status::SUCCESS
+            && unsafe { ((*proto).stop)(proto) } == Status::SUCCESS
+            && unsafe { (*(*proto).mode).state } == snp::STOPPED
+        {
+            print_line(st, "NET-TEST: link timeout, stopped cleanly");
+        }
         print_line(st, "NET-TEST FAIL: link did not come up");
         return Status::TIMEOUT;
     }

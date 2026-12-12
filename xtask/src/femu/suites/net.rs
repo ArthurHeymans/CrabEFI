@@ -89,6 +89,10 @@ fn build_net_profile(clock: Clock, esp: &[u8], config: IntelGbEConfig) -> BuiltP
 }
 
 fn build_snp(clock: Clock, esp: &[u8], nic: IntelGbE, expected_resets: u64) -> BuiltProfile {
+    gbe_profile(clock, esp, nic, Some(expected_resets))
+}
+
+fn snp_board(clock: Clock, esp: &[u8]) -> TestBoard {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
 
     let nvme = Nvme::with_config(
@@ -98,6 +102,11 @@ fn build_snp(clock: Clock, esp: &[u8], nic: IntelGbE, expected_resets: u64) -> B
     );
     board.pci.add_endpoint(Bdf::new(0, 0x04, 0), Box::new(nvme));
 
+    board
+}
+
+fn gbe_profile(clock: Clock, esp: &[u8], nic: IntelGbE, success: Option<u64>) -> BuiltProfile {
+    let mut board = snp_board(clock, esp);
     let nic_bdf = Bdf::new(0, 0x19, 0);
     board.pci.add_endpoint(nic_bdf, Box::new(nic));
 
@@ -119,14 +128,19 @@ fn build_snp(clock: Clock, esp: &[u8], nic: IntelGbE, expected_resets: u64) -> B
                     resets = gbe.resets();
                     // Initial bring-up and SNP Reset. Only a retained descriptor
                     // cache also requires a reset at the intermediate restart.
-                    if resets != expected_resets {
+                    if let Some(expected_resets) = success
+                        && resets != expected_resets
+                    {
                         errors.push(format!("expected {expected_resets} resets, got {resets}"));
                     }
                     // 1 initial ARP + 20 wraparound + 1 post-restart ARP = 22 TX frames.
-                    if tx < 22 {
+                    if success.is_none() && (tx != 0 || rx != 0) {
+                        errors.push("unexpected traffic after failed bring-up".into());
+                    }
+                    if success.is_some() && tx < 22 {
                         errors.push(format!("expected >= 22 TX frames, got {tx}"));
                     }
-                    if rx < 2 {
+                    if success.is_some() && rx < 2 {
                         errors.push(format!("expected >= 2 RX frames (ARP replies), got {rx}"));
                     }
                     if gbe.ulp_active() {
@@ -200,11 +214,11 @@ fn build_retained(clock: Clock, esp: &[u8], ring: RetainedRing) -> BuiltProfile 
     build_snp(clock, esp, nic, 3)
 }
 
-fn build_pxe(clock: Clock, app: &[u8]) -> BuiltProfile {
+fn gbe_pxe(clock: Clock, app: &[u8], family: MacFamily) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock);
     let wire = femu_net::PxeWire::new(femu_net::PxeConfig::new("bootx64.efi", app.to_vec()));
     let nic = IntelGbE::new(
-        IntelGbEConfig::new(MacFamily::Pch2).with_mac(TEST_MAC),
+        IntelGbEConfig::new(family).with_mac(TEST_MAC),
         Box::new(wire),
     );
     board.pci.add_endpoint(Bdf::new(0, 0x19, 0), Box::new(nic));
@@ -318,9 +332,9 @@ const NET_EXPECT: Expect = Expect::markers(&[
 .with_forbidden(&["NET-TEST FAIL", "PANIC"])
 .with_max_instructions(NET_MAX_INSTRUCTIONS);
 
-const PROFILES: &[Profile] = &[
+const fn pxe(name: &'static str, build: fn(Clock, &[u8]) -> BuiltProfile) -> Profile {
     Profile {
-        name: "diskless-dhcp-tftp",
+        name,
         milestone: Milestone::SerialMarkers {
             pass: &["NET-TEST: starting SNP end-to-end check"],
             fail: &["PANIC", "net-boot: NIC 0 failed"],
@@ -332,8 +346,106 @@ const PROFILES: &[Profile] = &[
         ])
         .with_max_instructions(NET_MAX_INSTRUCTIONS),
         needs_esp: false,
-        build: build_pxe,
-    },
+        build,
+    }
+}
+
+const INIT_ERROR: &str = "NET-TEST: Initialize DEVICE_ERROR, stopped cleanly";
+const NO_LINK: &str = "NET-TEST: link timeout, stopped cleanly";
+
+const fn negative(
+    name: &'static str,
+    markers: &'static [&'static str],
+    build: fn(Clock, &[u8]) -> BuiltProfile,
+) -> Profile {
+    Profile {
+        name,
+        milestone: Milestone::SerialMarkers {
+            pass: markers,
+            fail: &["PANIC", "NET-TEST PASS"],
+        },
+        expect: Expect::markers(markers).with_max_instructions(NET_MAX_INSTRUCTIONS),
+        needs_esp: true,
+        build,
+    }
+}
+
+const fn snp(name: &'static str, build: fn(Clock, &[u8]) -> BuiltProfile) -> Profile {
+    Profile {
+        name,
+        milestone: NET_MILESTONE,
+        expect: NET_EXPECT,
+        needs_esp: true,
+        build,
+    }
+}
+
+fn discrete(clock: Clock, esp: &[u8], family: MacFamily, preload: bool) -> BuiltProfile {
+    let config = IntelGbEConfig::new(family)
+        .with_mac(TEST_MAC)
+        .with_ral0_preloaded(preload);
+    let nic = IntelGbE::new(config, Box::new(ArpResponderWire::new()));
+    let resets = if family == MacFamily::Discrete82540Em {
+        6
+    } else {
+        2
+    };
+    build_snp(clock, esp, nic, resets)
+}
+
+fn rejected(clock: Clock, esp: &[u8], config: IntelGbEConfig) -> BuiltProfile {
+    gbe_profile(
+        clock,
+        esp,
+        IntelGbE::new(config, Box::new(ArpResponderWire::new())),
+        None,
+    )
+}
+
+const PROFILES: &[Profile] = &[
+    snp("82540em", |c, e| {
+        discrete(c, e, MacFamily::Discrete82540Em, true)
+    }),
+    snp("82540em-eerd", |c, e| {
+        discrete(c, e, MacFamily::Discrete82540Em, false)
+    }),
+    snp("82573l-eerd", |c, e| {
+        discrete(c, e, MacFamily::Discrete82573L, false)
+    }),
+    snp("82574l", |c, e| {
+        discrete(c, e, MacFamily::Discrete82574L, true)
+    }),
+    snp("82574l-eerd", |c, e| {
+        discrete(c, e, MacFamily::Discrete82574L, false)
+    }),
+    negative("82540em-no-link", &[NO_LINK], |c, e| {
+        rejected(
+            c,
+            e,
+            IntelGbEConfig::new(MacFamily::Discrete82540Em).with_link(LinkMode::Down),
+        )
+    }),
+    negative("82574l-no-link", &[NO_LINK], |c, e| {
+        rejected(
+            c,
+            e,
+            IntelGbEConfig::new(MacFamily::Discrete82574L).with_link(LinkMode::Down),
+        )
+    }),
+    negative("pch2-swflag-busy", &[INIT_ERROR], |c, e| {
+        rejected(
+            c,
+            e,
+            IntelGbEConfig::new(MacFamily::Pch2).with_swflag_held_by_fw(true),
+        )
+    }),
+    pxe("82540em-pxe", |c, a| {
+        gbe_pxe(c, a, MacFamily::Discrete82540Em)
+    }),
+    pxe("82574l-pxe", |c, a| {
+        gbe_pxe(c, a, MacFamily::Discrete82574L)
+    }),
+    pxe("diskless-dhcp-tftp", |c, a| gbe_pxe(c, a, MacFamily::Pch2)),
     Profile {
         name: "spt-retained-tx",
         milestone: NET_MILESTONE,

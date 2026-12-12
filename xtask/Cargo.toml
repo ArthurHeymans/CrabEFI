@@ -26,13 +26,13 @@ serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
 object = { version = "0.40.0", features = ["read_core", "elf"] }
 tempfile = "3"
-femu-ahci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "730c557c75187926792e7af98c20649ee59b47a4", optional = true, version = "0.1.0" }
-femu-amd = { git = "https://github.com/ArthurHeymans/femu.git", rev = "730c557c75187926792e7af98c20649ee59b47a4", optional = true, version = "0.1.0" }
-femu-bus = { git = "https://github.com/ArthurHeymans/femu.git", rev = "730c557c75187926792e7af98c20649ee59b47a4", optional = true, version = "0.1.0" }
-femu-i2c = { git = "https://github.com/ArthurHeymans/femu.git", rev = "730c557c75187926792e7af98c20649ee59b47a4", optional = true, version = "0.1.0" }
-femu-net = { git = "https://github.com/ArthurHeymans/femu.git", rev = "730c557c75187926792e7af98c20649ee59b47a4", optional = true, version = "0.1.0" }
-femu-pc = { git = "https://github.com/ArthurHeymans/femu.git", rev = "730c557c75187926792e7af98c20649ee59b47a4", optional = true, version = "0.1.0" }
-femu-pci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "730c557c75187926792e7af98c20649ee59b47a4", optional = true, version = "0.1.0" }
-femu-sdhci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "730c557c75187926792e7af98c20649ee59b47a4", optional = true, version = "0.1.0" }
-femu-spi = { git = "https://github.com/ArthurHeymans/femu.git", rev = "730c557c75187926792e7af98c20649ee59b47a4", optional = true, version = "0.1.0" }
-femu-usb = { git = "https://github.com/ArthurHeymans/femu.git", rev = "730c557c75187926792e7af98c20649ee59b47a4", optional = true, version = "0.1.0" }
+femu-ahci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "04b3275033865570391418afb36e6c94c5d4f06c", optional = true, version = "0.1.0" }
+femu-amd = { git = "https://github.com/ArthurHeymans/femu.git", rev = "04b3275033865570391418afb36e6c94c5d4f06c", optional = true, version = "0.1.0" }
+femu-bus = { git = "https://github.com/ArthurHeymans/femu.git", rev = "04b3275033865570391418afb36e6c94c5d4f06c", optional = true, version = "0.1.0" }
+femu-i2c = { git = "https://github.com/ArthurHeymans/femu.git", rev = "04b3275033865570391418afb36e6c94c5d4f06c", optional = true, version = "0.1.0" }
+femu-net = { git = "https://github.com/ArthurHeymans/femu.git", rev = "04b3275033865570391418afb36e6c94c5d4f06c", optional = true, version = "0.1.0" }
+femu-pc = { git = "https://github.com/ArthurHeymans/femu.git", rev = "04b3275033865570391418afb36e6c94c5d4f06c", optional = true, version = "0.1.0" }
+femu-pci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "04b3275033865570391418afb36e6c94c5d4f06c", optional = true, version = "0.1.0" }
+femu-sdhci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "04b3275033865570391418afb36e6c94c5d4f06c", optional = true, version = "0.1.0" }
+femu-spi = { git = "https://github.com/ArthurHeymans/femu.git", rev = "04b3275033865570391418afb36e6c94c5d4f06c", optional = true, version = "0.1.0" }
+femu-usb = { git = "https://github.com/ArthurHeymans/femu.git", rev = "04b3275033865570391418afb36e6c94c5d4f06c", optional = true, version = "0.1.0" }
