@@ -402,7 +402,98 @@ fn rejected(clock: Clock, esp: &[u8], config: IntelGbEConfig) -> BuiltProfile {
     )
 }
 
+// Exercise every alternate PCI identity with real SNP traffic, not just a
+// lookup. Primary IDs also have dedicated bring-up and fault profiles below.
+macro_rules! integrated {
+    ($family:expr, $id:literal) => {
+        snp(concat!("intel-", stringify!($id)), |clock, esp| {
+            build_net_profile(
+                clock,
+                esp,
+                IntelGbEConfig::new($family)
+                    .with_device_id($id)
+                    .with_mac(TEST_MAC),
+            )
+        })
+    };
+}
+
+const SPT: MacFamily = MacFamily::Spt {
+    ulp: UlpBoot::Disabled,
+    me: MeMode::Absent,
+};
+
+fn stalled_queue(clock: Clock, esp: &[u8], engine: femu_net::ring::Engine) -> BuiltProfile {
+    let nic = IntelGbE::new(
+        IntelGbEConfig::new(MacFamily::DiscreteI210),
+        Box::new(ArpResponderWire::new()),
+    )
+    .with_stalled_queue(engine);
+    gbe_profile(clock, esp, nic, None)
+}
+
 const PROFILES: &[Profile] = &[
+    integrated!(MacFamily::Ich8, 0x104a),
+    integrated!(MacFamily::Ich8, 0x104b),
+    integrated!(MacFamily::Ich8, 0x104d),
+    integrated!(MacFamily::Ich9, 0x10bf),
+    integrated!(MacFamily::Ich9, 0x10cb),
+    integrated!(MacFamily::Ich9, 0x10bd),
+    integrated!(MacFamily::Ich9, 0x294c),
+    integrated!(MacFamily::Pch, 0x10eb),
+    integrated!(MacFamily::Pch, 0x10ef),
+    integrated!(MacFamily::Pch, 0x10f0),
+    integrated!(MacFamily::Pch2, 0x1503),
+    integrated!(MacFamily::Lpt, 0x153b),
+    integrated!(SPT, 0x15b7),
+    integrated!(SPT, 0x15b8),
+    integrated!(SPT, 0x15d7),
+    integrated!(SPT, 0x15d8),
+    integrated!(SPT, 0x15e3),
+    integrated!(SPT, 0x15d6),
+    snp("82576", |c, e| {
+        discrete(c, e, MacFamily::Discrete82576, true)
+    }),
+    snp("82576-eerd", |c, e| {
+        discrete(c, e, MacFamily::Discrete82576, false)
+    }),
+    snp("i350", |c, e| discrete(c, e, MacFamily::DiscreteI350, true)),
+    snp("i350-eerd", |c, e| {
+        discrete(c, e, MacFamily::DiscreteI350, false)
+    }),
+    snp("i210", |c, e| discrete(c, e, MacFamily::DiscreteI210, true)),
+    snp("i210-eerd", |c, e| {
+        discrete(c, e, MacFamily::DiscreteI210, false)
+    }),
+    snp("i210-flashless", |c, e| {
+        discrete(c, e, MacFamily::DiscreteI210Flashless, true)
+    }),
+    snp("i211", |c, e| discrete(c, e, MacFamily::DiscreteI211, true)),
+    negative("i210-rx-stall", &[INIT_ERROR], |c, e| {
+        stalled_queue(c, e, femu_net::ring::Engine::Rx)
+    }),
+    negative("i210-tx-stall", &[INIT_ERROR], |c, e| {
+        stalled_queue(c, e, femu_net::ring::Engine::Tx)
+    }),
+    negative(
+        "i211-no-mac",
+        &["NET-TEST FAIL: no SimpleNetworkProtocol handles found"],
+        |c, e| {
+            rejected(
+                c,
+                e,
+                IntelGbEConfig::new(MacFamily::DiscreteI211).with_ral0_preloaded(false),
+            )
+        },
+    ),
+    negative("i350-no-link", &[NO_LINK], |c, e| {
+        rejected(
+            c,
+            e,
+            IntelGbEConfig::new(MacFamily::DiscreteI350).with_link(LinkMode::Down),
+        )
+    }),
+    pxe("i210-pxe", |c, a| gbe_pxe(c, a, MacFamily::DiscreteI210)),
     snp("82540em", |c, e| {
         discrete(c, e, MacFamily::Discrete82540Em, true)
     }),
