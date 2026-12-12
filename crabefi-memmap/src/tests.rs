@@ -58,6 +58,29 @@ fn memory_map_null_buffer_distinguishes_query_from_invalid_output() {
     assert_eq!(map[0].physical_start, 0x10_0000);
 }
 
+#[test]
+fn discovered_mmio_fills_only_unmapped_pages() {
+    let mut map = MemoryAllocator::new();
+    let base = 0x10_0000;
+    map.force_add_region(base + PAGE_SIZE, 2, MemoryType::ReservedMemoryType)
+        .unwrap();
+    for _ in 0..2 {
+        map.add_unmapped_mmio(base + 1, 4 * PAGE_SIZE - 2).unwrap();
+        assert_eq!(map.descriptors().len(), 3);
+        assert_eq!(map.memory_type_at(base), Some(MemoryType::MemoryMappedIo));
+        assert!(map.range_has_memory_type(
+            base + PAGE_SIZE,
+            2 * PAGE_SIZE,
+            MemoryType::ReservedMemoryType
+        ));
+        assert_eq!(
+            map.memory_type_at(base + 3 * PAGE_SIZE),
+            Some(MemoryType::MemoryMappedIo)
+        );
+        assert_eq!(map.memory_type_at(base + 4 * PAGE_SIZE), None);
+    }
+}
+
 fn allocator_with_ram() -> MemoryAllocator {
     let mut allocator = MemoryAllocator::new();
     allocator

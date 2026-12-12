@@ -47,7 +47,7 @@ pub fn init_from_platform(config: &mut crate::platform::PlatformConfig) {
     // some MMIO windows; it opts into adding those found in the FDT instead.
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     if config.discover_mmio {
-        add_platform_mmio_regions();
+        add_platform_mmio_regions(config.hooks);
     }
 
     // On aarch64, reserve EL2 page tables if running at EL2.
@@ -1048,90 +1048,29 @@ pub fn free_pages(memory: &mut [u8], num_pages: u64) {
     let _ = allocator::free_pages(addr, num_pages);
 }
 
-/// Add platform MMIO regions to the EFI memory map (aarch64 only)
-///
-/// QEMU SBSA has device MMIO at addresses not covered by coreboot's memory map.
-/// The Linux kernel uses the UEFI memory map to build page tables after
-/// ExitBootServices — any MMIO not in the map is unmapped and inaccessible.
-///
-/// Critical regions:
-/// - GIC distributor/redistributor (for interrupts) / PLIC (RISC-V)
-/// - UART PL011/16550 (for earlycon/console)
-/// - Peripherals (RTC, GPIO, etc.)
-/// - PCIe MMIO windows (for PCI device access)
+/// Fill gaps only. Existing firmware descriptors take precedence even when
+/// they cover just part of a discovered PCI window.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub fn add_platform_mmio_regions() {
-    use allocator::{MemoryType, PAGE_SIZE};
-
-    // Helper: add an MMIO region, logging success/failure
-    let add_mmio = |base: u64, size: u64, name: &str| {
-        let pages = size.div_ceil(PAGE_SIZE);
-        match allocator::force_add_region(base, pages, MemoryType::MemoryMappedIo) {
-            Ok(()) => log::info!(
-                "MMIO region added: {} at {:#x} ({} pages)",
-                name,
-                base,
-                pages
-            ),
-            Err(e) => log::error!("Failed to add MMIO region {}: {:?}", name, e),
+fn add_platform_mmio_regions(hooks: Option<&dyn crate::platform::PlatformHooks>) {
+    let add = |base: u64, size: u64| {
+        if let Err(status) = allocator::add_unmapped_mmio(base, size) {
+            log::error!("Cannot map MMIO at {base:#x}, size {size:#x}: {status:?}");
         }
     };
-
-    // Try to get platform info from FDT (if available)
-    let plat = crate::handoff::get().fdt_info.clone();
-
-    // Interrupt controller — from FDT only (GIC on aarch64, PLIC on riscv64).
-    // The `gicd` field is reused for PLIC on RISC-V (see fdt.rs:extract_gic).
-    // No fallback: a wrong hardcoded address is worse than a missing entry.
-    if let Some((base, size)) = plat.gicd {
-        let total = if let Some((rb, rsize)) = plat.gicr {
-            // Cover GICD + GICR as one contiguous block if adjacent,
-            // otherwise add them separately
-            let gicd_end = base + size;
-            if rb == gicd_end {
-                size + rsize
-            } else {
-                add_mmio(rb, rsize, "GICR");
-                size
-            }
-        } else {
-            size
-        };
-        add_mmio(base, total, "GIC/PLIC");
-    } else {
-        log::warn!("add_platform_mmio_regions: no interrupt controller found in FDT");
+    let info = crate::handoff::get().fdt_info.clone();
+    for (base, size) in [info.interrupt_controller, info.gicr].into_iter().flatten() {
+        add(base, size);
     }
-
-    for window in &plat.pci_windows {
-        match window.kind {
-            crate::fdt::PciWindowKind::Pio => {
-                add_mmio(window.base, window.size, "PCIe PIO");
-            }
-            crate::fdt::PciWindowKind::Mmio32 => {
-                add_mmio(window.base, window.size, "PCIe MMIO32");
-            }
-            crate::fdt::PciWindowKind::Mmio64 => {
-                // OpenSBI's PMP setup may not expose the 64-bit PCI window.
-                #[cfg(not(target_arch = "riscv64"))]
-                add_mmio(window.base, window.size, "PCIe MMIO64");
-            }
+    for window in &info.pci_windows {
+        if hooks.is_none_or(|platform| platform.pci_window_accessible(window)) {
+            add(window.base, window.size);
         }
     }
-
-    // PCIe ECAM — from FDT
-    //
-    // On RISC-V QEMU virt the ECAM range (0x3000_0000-0x4000_0000) is
-    // already in coreboot's memory map as Reserved.  Adding a duplicate
-    // MMIO entry for the same address creates an overlap that confuses
-    // the Linux kernel's early memory-map processing.  Only add ECAM
-    // when the coreboot map does not already cover it (aarch64 SBSA).
-    #[cfg(not(target_arch = "riscv64"))]
-    for region in plat.ecam_regions() {
+    for region in info.ecam_regions() {
         if let Some(size) = region.byte_len() {
-            add_mmio(region.base, size, "PCIe ECAM");
+            add(region.base, size);
         }
     }
-    // SBSA ECAM (0xF0000000-0x100000000) is already in coreboot map as Reserved
 }
 
 /// Reserve the EL2 MMU page table memory (aarch64 only)

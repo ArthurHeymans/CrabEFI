@@ -646,9 +646,9 @@ fn init_platform_inner<const NATIVE: bool>(mut config: PlatformConfig) -> ! {
 
         if let Some(plat) = unsafe { fdt::parse(fdt_addr, fdt_size) } {
             log::info!(
-                "FDT parsed: ECAM regions={}, GIC={:?}, UART={:?}",
+                "FDT parsed: ECAM regions={}, interrupt controller={:?}, UART={:?}",
                 plat.ecam_regions.len(),
-                plat.gicd,
+                plat.interrupt_controller,
                 plat.uart_base
             );
             handoff::with_mut(|h| h.fdt_info = plat);

@@ -134,8 +134,8 @@ pub struct PlatformInfo {
     pub pci_windows: heapless::Vec<PciWindow, MAX_PCI_WINDOWS>,
     /// Explicit PCI DMA translation domains.
     pub pci_dma_domains: heapless::Vec<PciDmaDomain, MAX_PCI_DMA_DOMAINS>,
-    /// GIC distributor base address and size
-    pub gicd: Option<(u64, u64)>,
+    /// Primary interrupt controller registers (GIC distributor or PLIC)
+    pub interrupt_controller: Option<(u64, u64)>,
     /// GIC redistributor base address and size (GICv3+)
     pub gicr: Option<(u64, u64)>,
     /// PL011 UART base address
@@ -150,7 +150,7 @@ impl PlatformInfo {
             ecam_regions: heapless::Vec::new(),
             pci_windows: heapless::Vec::new(),
             pci_dma_domains: heapless::Vec::new(),
-            gicd: None,
+            interrupt_controller: None,
             gicr: None,
             uart_base: None,
             dsdt_devices: heapless::Vec::new(),
@@ -226,7 +226,7 @@ fn parse_blob(blob: &[u8]) -> Option<PlatformInfo> {
     let mut info = PlatformInfo::default();
 
     extract_pcie(&dt, &mut info);
-    extract_gic(&dt, &mut info);
+    extract_interrupt_controller(&dt, &mut info);
     extract_uart(&dt, &mut info);
 
     log::info!("FDT parsed:");
@@ -251,8 +251,8 @@ fn parse_blob(blob: &[u8]) -> Option<PlatformInfo> {
             window.size
         );
     }
-    if let Some((base, size)) = info.gicd {
-        log::info!("  GICD: {:#x} size {:#x}", base, size);
+    if let Some((base, size)) = info.interrupt_controller {
+        log::info!("  Interrupt controller: {:#x} size {:#x}", base, size);
     }
     if let Some((base, size)) = info.gicr {
         log::info!("  GICR: {:#x} size {:#x}", base, size);
@@ -502,29 +502,32 @@ fn extract_pcie(dt: &fdt::Fdt, info: &mut PlatformInfo) {
 /// Extract interrupt controller addresses.
 ///
 /// On aarch64: extracts GIC distributor/redistributor addresses.
-/// On riscv64: extracts PLIC address (stored in `gicd` field for reuse).
+/// On riscv64: extracts PLIC registers.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-fn extract_gic(dt: &fdt::Fdt, info: &mut PlatformInfo) {
-    let gic_node = dt.all_nodes().find(|n| {
+fn extract_interrupt_controller(dt: &fdt::Fdt, info: &mut PlatformInfo) {
+    let controller = dt.all_nodes().find(|n| {
         n.compatible().is_some_and(|c| {
             c.all().any(|s| {
                 s.contains("arm,gic")
-                    || s.contains("arm,cortex")
+                    || (s.starts_with("arm,cortex") && s.ends_with("-gic"))
                     || s.contains("riscv,plic")
                     || s.contains("sifive,plic")
             })
         })
     });
 
-    let node = match gic_node {
+    let node = match controller {
         Some(n) => n,
         None => return,
     };
 
     if let Some(mut regs) = node.reg() {
-        // First reg entry: GICD
-        if let Some(gicd) = regs.next() {
-            info.gicd = Some((gicd.starting_address as u64, gicd.size.unwrap_or(0) as u64));
+        // First register range: GIC distributor or PLIC.
+        if let Some(primary) = regs.next() {
+            info.interrupt_controller = Some((
+                primary.starting_address as u64,
+                primary.size.unwrap_or(0) as u64,
+            ));
         }
         // Second reg entry: GICR (GICv3) or GICC (GICv2)
         if let Some(gicr) = regs.next() {

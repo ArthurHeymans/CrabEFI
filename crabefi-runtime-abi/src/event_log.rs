@@ -1,11 +1,6 @@
 //! Identity of the firmware-owned boot event log variable.
 
-/// CrabEFI settings GUID in EFI byte order.
-///
-/// Canonical UUID: `9e80634c-cdc7-41d5-a345-4a297f9c7d1a`.
-pub const SETTINGS_VARIABLE_GUID: [u8; 16] = [
-    0x4c, 0x63, 0x80, 0x9e, 0xc7, 0xcd, 0xd5, 0x41, 0xa3, 0x45, 0x4a, 0x29, 0x7f, 0x9c, 0x7d, 0x1a,
-];
+pub use crate::settings::SETTINGS_GUID as SETTINGS_VARIABLE_GUID;
 
 /// Boot event log; only firmware writes it, before the first boot option.
 pub const EVENT_LOG_VARIABLE_NAME: &[u16] = &[

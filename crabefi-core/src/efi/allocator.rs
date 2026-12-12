@@ -100,6 +100,11 @@ pub fn reserve_region_fragments(
         .with_mut(|alloc| alloc.reserve_region_fragments(physical_start, num_pages, memory_type))
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub(super) fn add_unmapped_mmio(base: u64, size: u64) -> Result<(), efi::Status> {
+    ALLOCATOR.with_mut(|alloc| alloc.add_unmapped_mmio(base, size))
+}
+
 /// Force-add a memory region to the map
 ///
 /// This is used when the region isn't in the coreboot map at all.

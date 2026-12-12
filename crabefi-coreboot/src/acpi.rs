@@ -356,7 +356,7 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
 
     // --- Log results ---
     log::info!("ACPI platform discovery:");
-    if let Some((base, _)) = info.gicd {
+    if let Some((base, _)) = info.interrupt_controller {
         log::info!("  GICD: {:#x}", base);
     }
     if let Some((base, len)) = info.gicr {
@@ -843,7 +843,7 @@ fn parse_madt(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
             MadtEntry::Gicd(gicd) => {
                 let base = gicd.physical_base_address;
                 if base != 0 {
-                    info.gicd = Some((base, 0x10000));
+                    info.interrupt_controller = Some((base, 0x10000));
                     log::debug!(
                         "ACPI MADT: GICD base={:#x} version={}",
                         base,
