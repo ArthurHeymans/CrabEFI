@@ -15,7 +15,8 @@ pub const MAX_ECAM_REGIONS: usize = 16;
 /// - `stall()` must busy-wait for at least the requested duration.
 /// - The timer does not need to survive OS handoff (`ExitBootServices`).
 pub trait Timer {
-    /// Read the current monotonic counter value.
+    /// Read the hardware directly, never through `time::read_counter`, which
+    /// dispatches here. CPU-backed timers can use `time::native_counter`.
     fn current_ticks(&self) -> u64;
 
     /// Counter frequency in Hz.
@@ -33,13 +34,7 @@ pub trait Timer {
         if freq == 0 {
             return;
         }
-        // Compute target ticks = microseconds * freq / 1_000_000.
-        // Use u128 intermediate to avoid overflow for large stall durations
-        // at high frequencies (e.g., 2 GHz * 10_000_000 us overflows u64).
-        let target = ((microseconds as u128 * freq as u128) / 1_000_000) as u64;
-        if target == 0 {
-            return;
-        }
+        let target = crate::time::ticks(microseconds, freq, 1_000_000);
         while self.current_ticks().wrapping_sub(start) < target {
             core::hint::spin_loop();
         }

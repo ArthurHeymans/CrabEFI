@@ -723,7 +723,10 @@ fn init_platform_inner<const NATIVE: bool>(mut config: PlatformConfig) -> ! {
     // In library mode the platform-provided Timer is the source of truth.
     // This works on any architecture (x86, aarch64, riscv64) without
     // architecture-specific hardware detection inside the library.
-    time::init_from_platform(config.timer);
+    // SAFETY: this entry point never returns. The caller keeps the timer
+    // alive throughout boot, just like the reset handler above.
+    let timer = unsafe { core::mem::transmute::<&dyn Timer, &'static dyn Timer>(config.timer) };
+    time::init_from_platform(timer);
     timestamp::record(timestamp::TS_CRABEFI_COUNTER_CALIBRATED);
 
     // Print memory summary

@@ -34,7 +34,7 @@ pub(crate) struct CorebootTimer {
 
 impl crabefi::Timer for CorebootTimer {
     fn current_ticks(&self) -> u64 {
-        crabefi::time::read_counter()
+        crabefi::time::native_counter()
     }
 
     fn ticks_per_second(&self) -> u64 {
