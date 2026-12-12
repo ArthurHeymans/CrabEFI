@@ -38,6 +38,7 @@ use r_efi::efi::{self, Boolean, Guid, Handle, Status, TableHeader, Tpl};
 
 /// Depth of firmware-to-image callbacks, distinct from nested StartImage calls.
 static IMAGE_CALLBACK_DEPTH: LocalCell<usize> = LocalCell::new(0);
+static CURRENT_TPL: LocalCell<Tpl> = LocalCell::new(efi::TPL_APPLICATION);
 
 // Host tests that invoke foreign code share the single-hart execution globals.
 #[cfg(test)]
@@ -142,13 +143,18 @@ pub fn get_boot_services() -> *mut efi::BootServices {
 
 extern "efiapi" fn raise_tpl(new_tpl: Tpl) -> Tpl {
     log::debug!("BS.RaiseTpl({:?})", new_tpl);
-    // No interrupt handling, return current TPL (APPLICATION)
-    efi::TPL_APPLICATION
+    let previous = CURRENT_TPL.get();
+    CURRENT_TPL.set(previous.max(new_tpl));
+    previous
 }
 
 extern "efiapi" fn restore_tpl(old_tpl: Tpl) {
     log::debug!("BS.RestoreTpl({:?})", old_tpl);
-    // No-op
+    let previous = CURRENT_TPL.get();
+    if (efi::TPL_APPLICATION..previous).contains(&old_tpl) {
+        CURRENT_TPL.set(old_tpl);
+        events::advance_timers();
+    }
 }
 
 // ============================================================================

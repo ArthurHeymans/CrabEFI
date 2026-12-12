@@ -122,6 +122,7 @@ pub(super) extern "efiapi" fn create_event(
             return Status::INVALID_PARAMETER;
         }
         Some(EventNotifyHandler {
+            pending: false,
             tpl: notify_tpl,
             function,
             context: notify_context,
@@ -198,65 +199,46 @@ pub(super) extern "efiapi" fn set_timer(
             return Status::INVALID_PARAMETER;
         }
 
-        match timer {
-            TimerType::Cancel => {
-                entry.timer = TimerSchedule::Cancelled;
-                entry.signaled = false;
-                log::debug!("  -> SUCCESS (timer cancelled)");
-            }
-            TimerType::Periodic => {
-                let Some(deadline_tsc) = timer_deadline_tsc(trigger_time) else {
-                    log::error!("  -> DEVICE_ERROR (TSC not calibrated)");
-                    return Status::DEVICE_ERROR;
-                };
-                entry.timer = TimerSchedule::Periodic {
+        replace_timer(
+            entry,
+            match timer {
+                TimerType::Cancel => TimerSchedule::Cancelled,
+                TimerType::Periodic => TimerSchedule::Periodic {
                     interval_100ns: trigger_time,
-                    deadline_tsc,
-                };
-                log::debug!("  -> SUCCESS (deadline in {}us)", trigger_time / 10);
-            }
-            TimerType::Relative => {
-                let Some(deadline_tsc) = timer_deadline_tsc(trigger_time) else {
-                    log::error!("  -> DEVICE_ERROR (TSC not calibrated)");
-                    return Status::DEVICE_ERROR;
-                };
-                entry.timer = TimerSchedule::Relative { deadline_tsc };
-                log::debug!("  -> SUCCESS (deadline in {}us)", trigger_time / 10);
-            }
-        }
+                    deadline: crate::time::Timeout::from_100ns(trigger_time),
+                },
+                TimerType::Relative => {
+                    TimerSchedule::Relative(crate::time::Timeout::from_100ns(trigger_time))
+                }
+            },
+        );
 
         Status::SUCCESS
     })
 }
 
-fn timer_deadline_tsc(trigger_time: u64) -> Option<u64> {
-    let tsc_freq = crate::time::tsc_frequency();
-    if tsc_freq == 0 {
-        return None;
+/// A queued expiration belongs to the old schedule, not its replacement.
+fn replace_timer(entry: &mut LiveEvent, schedule: TimerSchedule) {
+    entry.timer = schedule;
+    entry.signaled = false;
+    if let Some(handler) = &mut entry.notify {
+        handler.pending = false;
     }
-    let tsc_per_us = (tsc_freq / 1_000_000).max(1);
-    let us = trigger_time / 10;
-    Some(crate::time::rdtsc() + us * tsc_per_us)
 }
 
-fn notify_wait_event(event_id: usize, event: efi::Event) {
-    let notify_fn = with_tables_mut(|efi_state| {
-        let entry = efi_state.events[event_id].as_live()?;
-        if !entry.signaled && entry.event_type & EVT_NOTIFY_WAIT != 0 {
-            entry.notify.map(|h| (h.function, h.context))
-        } else {
-            None
+fn notify_wait_event(event: efi::Event) {
+    with_tables_mut(|state| {
+        // A timer callback may have closed this event and reused its slot.
+        if let Some(id) = dynamic_event_id_for_handle(&state.events, event)
+            && let Some(entry) = state.events[id].as_live_mut()
+            && !entry.signaled
+            && entry.event_type & EVT_NOTIFY_WAIT != 0
+            && let Some(handler) = &mut entry.notify
+        {
+            handler.pending = true;
         }
     });
-
-    if let Some((func, context)) = notify_fn {
-        log::trace!(
-            "  -> Calling EVT_NOTIFY_WAIT function for event {}",
-            event_id
-        );
-        // SAFETY: the callback and context are registered on this live event.
-        super::with_image_callback(|| unsafe { func(event, context) });
-    }
+    drain_notifications();
 }
 
 pub(super) extern "efiapi" fn wait_for_event(
@@ -266,6 +248,9 @@ pub(super) extern "efiapi" fn wait_for_event(
 ) -> Status {
     log::debug!("BS.WaitForEvent(count={})", number_of_events);
 
+    if super::CURRENT_TPL.get() != efi::TPL_APPLICATION {
+        return Status::UNSUPPORTED;
+    }
     if number_of_events == 0 || event.is_null() || index.is_null() {
         return Status::INVALID_PARAMETER;
     }
@@ -283,7 +268,10 @@ pub(super) extern "efiapi" fn wait_for_event(
                     return Status::SUCCESS;
                 }
                 Status::NOT_READY => continue,
-                status => return status,
+                status => {
+                    unsafe { *index = i };
+                    return status;
+                }
             }
         }
 
@@ -294,31 +282,51 @@ pub(super) extern "efiapi" fn wait_for_event(
     }
 }
 
-/// Pending notify callback extracted when signaling an event.
-type SignaledNotify = Option<(efi::EventNotify, *mut c_void)>;
+/// Re-scan live slots after each foreign call: it may close or reuse any slot.
+fn drain_notifications() {
+    while let Some((event, handler)) = with_tables_mut(|state| {
+        let current = super::CURRENT_TPL.get();
+        let (id, entry) = state
+            .events
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(id, slot)| {
+                let entry = slot.as_live_mut()?;
+                let h = entry.notify?;
+                (h.pending && h.tpl > current).then_some((id, entry))
+            })
+            .max_by_key(|(id, entry)| (entry.notify.map(|h| h.tpl), core::cmp::Reverse(*id)))?;
+        let handler = entry.notify.as_mut()?;
+        handler.pending = false;
+        if entry.event_type & EVT_NOTIFY_SIGNAL != 0 {
+            entry.signaled = false;
+        }
+        Some((event_handle(id, entry.generation), *handler))
+    }) {
+        let _priority = super::CURRENT_TPL.scoped_set(handler.tpl);
+        // SAFETY: this live event owns the callback and context. No table borrow remains.
+        super::with_image_callback(|| unsafe { (handler.function)(event, handler.context) });
+    }
+}
 
-/// Mark an event signaled and extract its pending `EVT_NOTIFY_SIGNAL` callback.
-///
-/// Factored out of `signal_event` so the lookup/state mutation is unit
-/// testable without global tables. Uses the general handle lookup on purpose:
-/// the handle's static/dynamic classification is an internal detail and must
-/// not narrow public `SignalEvent` semantics — any valid event (including the
-/// static keyboard/pointer events) signals successfully. Only the
-/// notification behavior depends on the event type.
-fn signal_event_entry(
-    events: &mut [EventSlot],
-    event: efi::Event,
-) -> Result<(usize, SignaledNotify), Status> {
-    let Some(event_id) = event_id_for_handle(events, event) else {
-        return Err(Status::INVALID_PARAMETER);
-    };
-    events[event_id].set_signaled(true);
-    let notify_fn = events[event_id].as_live().and_then(|entry| {
-        (entry.event_type & EVT_NOTIFY_SIGNAL != 0)
-            .then_some(entry.notify.map(|h| (h.function, h.context)))
-            .flatten()
-    });
-    Ok((event_id, notify_fn))
+fn queue_signal(entry: &mut LiveEvent) {
+    entry.signaled = true;
+    if entry.event_type & EVT_NOTIFY_SIGNAL != 0
+        && let Some(handler) = &mut entry.notify
+    {
+        handler.pending = true;
+    }
+}
+
+fn signal_event_entry(events: &mut [EventSlot], event: efi::Event) -> Result<(), Status> {
+    let id = event_id_for_handle(events, event).ok_or(Status::INVALID_PARAMETER)?;
+    let slot = &mut events[id];
+    if let Some(entry) = slot.as_live_mut() {
+        queue_signal(entry);
+    } else {
+        slot.set_signaled(true);
+    }
+    Ok(())
 }
 
 pub(super) extern "efiapi" fn signal_event(event: efi::Event) -> Status {
@@ -326,16 +334,10 @@ pub(super) extern "efiapi" fn signal_event(event: efi::Event) -> Status {
 
     let notify = with_tables_mut(|efi_state| signal_event_entry(&mut efi_state.events, event));
 
-    let (event_id, notify_fn) = match notify {
-        Ok(result) => result,
-        Err(status) => return status,
-    };
-    if let Some((func, context)) = notify_fn {
-        log::debug!("  -> Calling notify function for event {}", event_id);
-        // SAFETY: the callback and context are registered on this live event.
-        super::with_image_callback(|| unsafe { func(event, context) });
+    if let Err(status) = notify {
+        return status;
     }
-
+    drain_notifications();
     Status::SUCCESS
 }
 
@@ -366,8 +368,16 @@ pub(super) extern "efiapi" fn close_event(event: efi::Event) -> Status {
 }
 
 pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
-    let Some(event_id) = with_tables_mut(|efi_state| event_id_for_handle(&efi_state.events, event))
-    else {
+    let Some(event_id) = with_tables_mut(|state| {
+        let id = event_id_for_handle(&state.events, event)?;
+        if state.events[id]
+            .as_live()
+            .is_some_and(|e| e.event_type & EVT_NOTIFY_SIGNAL != 0)
+        {
+            return None;
+        }
+        Some(id)
+    }) else {
         return Status::INVALID_PARAMETER;
     };
     log::trace!("BS.CheckEvent(event={:?}, slot={})", event, event_id);
@@ -376,12 +386,13 @@ pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
     // Background discovery can register new input devices. It does not
     // publish Block I/O handles for storage added while this app runs.
     crate::efi::poll_idle();
+    advance_timers();
     let ready = match event_id {
         KEYBOARD_EVENT_ID => crate::efi::protocols::console::keyboard_check_ready(),
         #[cfg(feature = "ui")]
         POINTER_EVENT_ID => crate::efi::protocols::simple_pointer::pointer_check_ready(),
         _ => {
-            notify_wait_event(event_id, event);
+            notify_wait_event(event);
             false
         }
     };
@@ -389,15 +400,12 @@ pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
     with_tables_mut(|efi_state| consume_event_signal(&mut efi_state.events, event, ready))
 }
 
-/// Revalidate after foreign callbacks before touching timers or consuming a signal.
+/// Revalidate after foreign callbacks before consuming a signal.
 fn consume_event_signal(events: &mut [EventSlot], event: efi::Event, ready: bool) -> Status {
     let Some(event_id) = event_id_for_handle(events, event) else {
         return Status::INVALID_PARAMETER;
     };
     let slot = &mut events[event_id];
-    if let Some(live) = slot.as_live_mut() {
-        check_timer_event(live);
-    }
     if ready || slot.signaled() {
         slot.set_signaled(false);
         Status::SUCCESS
@@ -406,37 +414,42 @@ fn consume_event_signal(events: &mut [EventSlot], event: efi::Event, ready: bool
     }
 }
 
-/// Check if a timer event has expired and signal it if so.
-fn check_timer_event(entry: &mut LiveEvent) {
-    if entry.event_type & EVT_TIMER == 0 {
-        return;
-    }
-
-    match entry.timer {
-        TimerSchedule::Cancelled => {}
-        TimerSchedule::Relative { deadline_tsc } => {
-            if crate::time::rdtsc() >= deadline_tsc {
-                entry.signaled = true;
-                entry.timer = TimerSchedule::Cancelled;
+/// Advance each schedule once before running callbacks, including zero-period timers.
+pub(super) fn advance_timers() {
+    if super::super::allocator::boot_services_active() {
+        with_tables_mut(|state| {
+            for entry in state.events.iter_mut().filter_map(EventSlot::as_live_mut) {
+                // Polling inside a handler must not continually requeue a
+                // zero-period timer at the same or a lower priority.
+                if matches!(entry.timer, TimerSchedule::Periodic { .. })
+                    && entry
+                        .notify
+                        .is_some_and(|h| h.tpl <= super::CURRENT_TPL.get())
+                {
+                    continue;
+                }
+                if advance_timer(&mut entry.timer) {
+                    queue_signal(entry);
+                }
             }
-        }
+        });
+    }
+    drain_notifications();
+}
+
+fn advance_timer(timer: &mut TimerSchedule) -> bool {
+    *timer = match *timer {
+        TimerSchedule::Relative(deadline) if deadline.is_expired() => TimerSchedule::Cancelled,
         TimerSchedule::Periodic {
             interval_100ns,
-            deadline_tsc,
-        } => {
-            let now = crate::time::rdtsc();
-            if now >= deadline_tsc {
-                entry.signaled = true;
-                let tsc_per_us = (crate::time::tsc_frequency() / 1_000_000).max(1);
-                let us = interval_100ns / 10;
-                let tsc_offset = us * tsc_per_us;
-                entry.timer = TimerSchedule::Periodic {
-                    interval_100ns,
-                    deadline_tsc: now + tsc_offset,
-                };
-            }
-        }
-    }
+            deadline,
+        } if deadline.is_expired() => TimerSchedule::Periodic {
+            interval_100ns,
+            deadline: crate::time::Timeout::from_100ns(interval_100ns),
+        },
+        _ => return false,
+    };
+    true
 }
 
 /// EFI_EVENT_GROUP_READY_TO_BOOT GUID
@@ -449,50 +462,32 @@ const EFI_EVENT_GROUP_READY_TO_BOOT: Guid = Guid::from_fields(
     &[0xA8, 0xD8, 0xDE, 0xE5, 0x0D, 0x2B],
 );
 
-/// Signal all events belonging to a specific event group
 pub(super) fn signal_event_group(group_guid: &Guid) {
-    // Collect events to signal (must not hold a state borrow during callbacks)
-    let mut events_to_signal: heapless::Vec<
-        (usize, Option<efi::EventNotify>, *mut c_void),
-        MAX_EVENTS,
-    > = heapless::Vec::new();
+    signal_matching(|entry| entry.event_group == Some(*group_guid));
+}
 
-    with_tables_mut(|efi_state| {
-        for (i, slot) in efi_state.events.iter_mut().enumerate() {
-            if let Some(entry) = slot.as_live_mut()
-                && entry.event_group == Some(*group_guid)
-            {
-                entry.signaled = true;
-                let notify = (entry.event_type & EVT_NOTIFY_SIGNAL != 0)
-                    .then_some(entry.notify.map(|h| (h.function, h.context)))
-                    .flatten();
-                let _ = events_to_signal.push((
-                    event_handle(i, entry.generation) as usize,
-                    notify.map(|(f, _)| f),
-                    notify.map(|(_, c)| c).unwrap_or(core::ptr::null_mut()),
-                ));
+pub(super) fn signal_exit_events(group_guid: &Guid) {
+    with_tables_mut(|state| {
+        for entry in state.events.iter_mut().filter_map(EventSlot::as_live_mut) {
+            if entry.event_type & EVT_TIMER != 0 {
+                replace_timer(entry, TimerSchedule::Cancelled);
             }
         }
     });
+    signal_matching(|entry| {
+        entry.event_group == Some(*group_guid) || entry.event_type == EVT_SIGNAL_EXIT_BOOT_SERVICES
+    });
+}
 
-    // Call notify functions outside the state borrow
-    for (event_handle, notify_fn, context) in &events_to_signal {
-        if let Some(func) = notify_fn {
-            log::debug!(
-                "signal_event_group: calling notify for event {:#x}",
-                event_handle
-            );
-            // SAFETY: the callback and context were copied from a live event.
-            super::with_image_callback(|| unsafe { func(*event_handle as efi::Event, *context) });
+fn signal_matching(matches: impl Fn(&LiveEvent) -> bool) {
+    with_tables_mut(|state| {
+        for entry in state.events.iter_mut().filter_map(EventSlot::as_live_mut) {
+            if matches(entry) {
+                queue_signal(entry);
+            }
         }
-    }
-
-    if !events_to_signal.is_empty() {
-        log::info!(
-            "signal_event_group: signaled {} events",
-            events_to_signal.len()
-        );
-    }
+    });
+    drain_notifications();
 }
 
 /// Measure the beginning of an EFI boot application attempt.
@@ -705,10 +700,8 @@ mod tests {
     #[test]
     fn signal_helper_accepts_static_events() {
         let mut events: [EventSlot; MAX_EVENTS] = core::array::from_fn(EventSlot::for_slot);
-        let (event_id, notify) = signal_event_entry(&mut events, KEYBOARD_EVENT_ID as efi::Event)
+        signal_event_entry(&mut events, KEYBOARD_EVENT_ID as efi::Event)
             .expect("SignalEvent must accept the static keyboard event");
-        assert_eq!(event_id, KEYBOARD_EVENT_ID);
-        assert!(notify.is_none());
         assert!(events[KEYBOARD_EVENT_ID].signaled());
         assert_eq!(
             consume_event_signal(&mut events, KEYBOARD_EVENT_ID as efi::Event, false),
@@ -720,9 +713,8 @@ mod tests {
         );
         #[cfg(feature = "ui")]
         {
-            let (event_id, _) = signal_event_entry(&mut events, POINTER_EVENT_ID as efi::Event)
+            signal_event_entry(&mut events, POINTER_EVENT_ID as efi::Event)
                 .expect("SignalEvent must accept the static pointer event");
-            assert_eq!(event_id, POINTER_EVENT_ID);
             assert!(events[POINTER_EVENT_ID].signaled());
             assert_eq!(
                 consume_event_signal(&mut events, POINTER_EVENT_ID as efi::Event, false),
@@ -742,29 +734,41 @@ mod tests {
     }
 
     #[test]
-    fn signal_helper_returns_notify_signal_callbacks() {
-        extern "efiapi" fn notify(_event: efi::Event, _context: *mut c_void) {}
-        let mut events = [EventSlot::empty(); MAX_EVENTS];
-        let event_id = find_free_event_slot(&events).unwrap();
-        let generation = next_event_generation(events[event_id].generation());
-        events[event_id] = EventSlot::Live(LiveEvent {
-            generation,
-            event_type: EVT_NOTIFY_SIGNAL,
-            signaled: false,
-            notify: Some(EventNotifyHandler {
-                tpl: efi::TPL_CALLBACK,
-                function: notify,
-                context: core::ptr::null_mut(),
-            }),
-            event_group: None,
-            timer: TimerSchedule::Cancelled,
-        });
-        let handle = event_handle(event_id, generation);
-        let (signaled_id, callback) =
-            signal_event_entry(&mut events, handle).expect("dynamic notify event must signal");
-        assert_eq!(signaled_id, event_id);
-        assert!(callback.is_some());
-        assert!(events[event_id].signaled());
+    fn same_priority_callback_can_resignal_an_already_dispatched_event() {
+        use crate::efi::boot_services::{IMAGE_EXECUTION_TEST_LOCK, raise_tpl, restore_tpl};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        extern "efiapi" fn count(_: efi::Event, _: *mut c_void) {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        extern "efiapi" fn again(_: efi::Event, first: *mut c_void) {
+            signal_event(first);
+        }
+        let _lock = IMAGE_EXECUTION_TEST_LOCK.lock().unwrap();
+        crate::efi::tables::init_caches().unwrap();
+        let mut a = core::ptr::null_mut();
+        let mut b = core::ptr::null_mut();
+        assert_eq!(
+            create_event(
+                EVT_NOTIFY_SIGNAL,
+                efi::TPL_CALLBACK,
+                Some(count),
+                core::ptr::null_mut(),
+                &mut a
+            ),
+            Status::SUCCESS
+        );
+        assert_eq!(
+            create_event(EVT_NOTIFY_SIGNAL, efi::TPL_CALLBACK, Some(again), a, &mut b),
+            Status::SUCCESS
+        );
+        let old = raise_tpl(efi::TPL_CALLBACK);
+        signal_event(a);
+        signal_event(b);
+        restore_tpl(old);
+        close_event(a);
+        close_event(b);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -853,33 +857,17 @@ mod tests {
 
     #[test]
     fn timer_schedule_transitions_on_expiry() {
-        let mut relative = LiveEvent {
-            generation: 1,
-            event_type: EVT_TIMER,
-            signaled: false,
-            notify: None,
-            event_group: None,
-            timer: TimerSchedule::Relative { deadline_tsc: 0 },
+        let expired = crate::time::Timeout::from_us(0);
+        let mut relative = TimerSchedule::Relative(expired);
+        assert!(advance_timer(&mut relative));
+        assert!(!advance_timer(&mut relative));
+        let mut periodic = TimerSchedule::Periodic {
+            interval_100ns: 100,
+            deadline: expired,
         };
-        check_timer_event(&mut relative);
-        assert!(relative.signaled);
-        assert_eq!(relative.timer, TimerSchedule::Cancelled);
-
-        let mut periodic = LiveEvent {
-            generation: 2,
-            event_type: EVT_TIMER,
-            signaled: false,
-            notify: None,
-            event_group: None,
-            timer: TimerSchedule::Periodic {
-                interval_100ns: 100,
-                deadline_tsc: 0,
-            },
-        };
-        check_timer_event(&mut periodic);
-        assert!(periodic.signaled);
+        assert!(advance_timer(&mut periodic));
         assert!(matches!(
-            periodic.timer,
+            periodic,
             TimerSchedule::Periodic {
                 interval_100ns: 100,
                 ..
