@@ -679,16 +679,8 @@ impl NetDevice for I40eNic {
             aq_ref.clear_pxe_mode(self.mmio);
             let vsi_seid = aq_ref.get_default_vsi_seid(self.mmio)?;
             let qs_handle = aq_ref.configure_vsi_queue0(self.mmio, vsi_seid)?;
-            if self.mac.is_valid_unicast()
-                && let Err(e) = aq_ref.add_macvlan(self.mmio, vsi_seid, self.mac)
-            {
-                log::warn!(
-                    "i40e ({}): add_macvlan({}) returned {e:?}",
-                    self.pci_addr,
-                    self.mac
-                );
-            }
-            let _ = Self::apply_filters_inner(self.mmio, aq_ref, vsi_seid, self.filters);
+            aq_ref.add_macvlan(self.mmio, vsi_seid, self.mac)?;
+            Self::apply_filters_inner(self.mmio, aq_ref, vsi_seid, self.filters)?;
             let link_up = aq_ref
                 .get_link_status(self.mmio)
                 .map(|l| l.up)
@@ -826,7 +818,11 @@ impl NetDevice for I40eNic {
                 self.mmio.write32(regs::PFINT_DYN_CTL0, 0);
                 let rx_ok = !rx_enabled || self.set_rx_queue_enable(false).is_ok();
                 let tx_ok = !tx_enabled || self.set_tx_queue_enable(false).is_ok();
-                if let Some(ref mut hmc_inst) = hmc {
+                // A still-running queue may fetch its context until PF reset.
+                if rx_ok
+                    && tx_ok
+                    && let Some(ref mut hmc_inst) = hmc
+                {
                     hmc_inst.clear_hardware(self.mmio);
                 }
                 if let Some(ref mut aq_inst) = aq {
@@ -834,7 +830,7 @@ impl NetDevice for I40eNic {
                 }
                 let reset_ok = self.pf_reset().is_ok();
                 let bme_ok = pci::set_bus_master(self.pci_addr, false).is_ok();
-                if !(rx_ok && tx_ok && reset_ok && bme_ok) {
+                if !(reset_ok && bme_ok) {
                     log::error!(
                         "i40e ({}): start rollback could not verify DMA quiesce; retaining buffers",
                         self.pci_addr
@@ -857,12 +853,14 @@ impl NetDevice for I40eNic {
         self.mmio.write32(regs::PFINT_DYN_CTL0, 0);
         let rx_ok = self.set_rx_queue_enable(false).is_ok();
         let tx_ok = self.set_tx_queue_enable(false).is_ok();
-        st.hmc.clear_hardware(self.mmio);
+        if rx_ok && tx_ok {
+            st.hmc.clear_hardware(self.mmio);
+        }
         st.aq.borrow_mut().shutdown(self.mmio);
         let reset_ok = self.pf_reset().is_ok();
         let bme_ok = pci::set_bus_master(self.pci_addr, false).is_ok();
 
-        if !(rx_ok && tx_ok && reset_ok && bme_ok) {
+        if !(reset_ok && bme_ok) {
             // Do not free DMA memory if hardware quiescence could not be verified.
             log::error!(
                 "i40e ({}): incomplete DMA quiesce (rx={rx_ok}, tx={tx_ok}, reset={reset_ok}, bme={bme_ok}); retaining DMA buffers",
@@ -872,7 +870,12 @@ impl NetDevice for I40eNic {
             return Err(NetError::DeviceError);
         }
 
+        // A successful PF reset and BME disable make it safe to free the
+        // rings, but SNP must still report a failed queue shutdown.
         drop(st);
+        if !rx_ok || !tx_ok {
+            return Err(NetError::DeviceError);
+        }
         Ok(())
     }
 
