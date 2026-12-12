@@ -11,9 +11,12 @@
 #![no_main]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[path = "../../qemu.rs"]
+mod qemu;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 use core::ptr;
+use qemu::{exit, serial};
 use r_efi::efi::{self, BootServices, Guid, Handle, RuntimeServices, Status, SystemTable};
 use r_efi::protocols::{file, loaded_image, simple_file_system};
 
@@ -248,32 +251,6 @@ impl Write for Serial {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
         serial(text);
         Ok(())
-    }
-}
-
-/// Log directly to QEMU's UART, interleaved with the firmware log.
-fn serial(text: &str) {
-    for byte in text.bytes() {
-        unsafe {
-            let mut ready: u8;
-            loop {
-                core::arch::asm!("in al, dx", in("dx") 0x3fdu16, out("al") ready, options(nomem, nostack));
-                if ready & 0x20 != 0 {
-                    break;
-                }
-            }
-            core::arch::asm!("out dx, al", in("dx") 0x3f8u16, in("al") byte, options(nomem, nostack));
-        }
-    }
-}
-
-/// Terminate QEMU through its debug-exit device.
-fn exit() -> ! {
-    unsafe {
-        core::arch::asm!("out dx, eax", in("dx") 0xf4u16, in("eax") 0x10u32, options(nomem, nostack));
-    }
-    loop {
-        core::hint::spin_loop();
     }
 }
 

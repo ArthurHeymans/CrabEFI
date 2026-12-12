@@ -4,7 +4,10 @@
 #![no_main]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+#[path = "../../qemu.rs"]
+mod qemu;
 use core::panic::PanicInfo;
+use qemu::{exit, serial};
 use r_efi::efi::{self, Guid, Handle, RuntimeServices, Status, SystemTable};
 
 const GLOBAL: Guid = Guid::from_fields(
@@ -397,32 +400,6 @@ fn verify_coreboot_table() {
         offset += size;
     }
     check(saw_memory, "coreboot table missing CB_TAG_MEMORY");
-}
-
-/// Log directly to QEMU's UART, including after ExitBootServices.
-fn serial(text: &str) {
-    for byte in text.bytes() {
-        unsafe {
-            let mut ready: u8;
-            loop {
-                core::arch::asm!("in al, dx", in("dx") 0x3fdu16, out("al") ready, options(nomem, nostack));
-                if ready & 0x20 != 0 {
-                    break;
-                }
-            }
-            core::arch::asm!("out dx, al", in("dx") 0x3f8u16, in("al") byte, options(nomem, nostack));
-        }
-    }
-}
-
-/// Terminate QEMU through its debug-exit device; markers determine success.
-fn exit() -> ! {
-    unsafe {
-        core::arch::asm!("out dx, eax", in("dx") 0xf4u16, in("eax") 0x10u32, options(nomem, nostack));
-    }
-    loop {
-        core::hint::spin_loop();
-    }
 }
 
 #[panic_handler]

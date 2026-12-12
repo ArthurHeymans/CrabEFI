@@ -1,76 +1,13 @@
 //! One test owns the single-hart PCI state and emulates ECAM in aligned RAM.
 //! Allocation denial is thread-local, so the test harness remains unaffected.
-use std::alloc::{GlobalAlloc, Layout, System, alloc_zeroed, dealloc, handle_alloc_error};
-use std::cell::Cell;
-use std::ptr::{self, NonNull};
+use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+use std::ptr::NonNull;
 
 use crabefi::PciEcamRegion;
 use crabefi::drivers::pci::{self, PciAddress};
 
-struct FailingAllocator;
-thread_local! {
-    static ALLOCATIONS_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
-/// Consume one thread-local allocation allowance, or report exhaustion.
-fn denied() -> bool {
-    ALLOCATIONS_LEFT
-        .try_with(|left| match left.get() {
-            None => false,
-            Some(0) => true,
-            Some(n) => {
-                left.set(Some(n - 1));
-                false
-            }
-        })
-        .unwrap_or(false)
-}
-
-unsafe impl GlobalAlloc for FailingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if denied() {
-            ptr::null_mut()
-        } else {
-            unsafe { System.alloc(layout) }
-        }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        if denied() {
-            ptr::null_mut()
-        } else {
-            unsafe { System.alloc_zeroed(layout) }
-        }
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        if denied() {
-            ptr::null_mut()
-        } else {
-            unsafe { System.realloc(pointer, layout, size) }
-        }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: FailingAllocator = FailingAllocator;
-
-/// Limit allocations for one callback and restore the allocator on unwind.
-fn with_budget<R>(allocations: usize, f: impl FnOnce() -> R) -> R {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            ALLOCATIONS_LEFT.set(None);
-        }
-    }
-    ALLOCATIONS_LEFT.set(Some(allocations));
-    let _reset = Reset;
-    f()
-}
+mod common;
+use common::with_budget;
 
 struct FakeEcam {
     memory: NonNull<u8>,
