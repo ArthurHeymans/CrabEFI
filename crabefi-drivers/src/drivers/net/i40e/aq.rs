@@ -321,8 +321,6 @@ impl AdminQueue {
         )?;
         let mut props = [0u8; VSI_DATA_LEN];
         self.read_cmd_buf(&mut props);
-        let initial_qs_handle =
-            u16::from_le_bytes([props[VSI_OFF_QS_HANDLE_0], props[VSI_OFF_QS_HANDLE_0 + 1]]);
 
         // 2. Update VSI to map TC0 -> queue 0 (contiguous, 2^0 = 1 queue) and pass VLANs
         let valid_sections = VSI_PROP_QUEUE_MAP_VALID | VSI_PROP_VLAN_VALID;
@@ -337,48 +335,32 @@ impl AdminQueue {
         props[VSI_OFF_TC_MAPPING_0..VSI_OFF_TC_MAPPING_0 + 16].fill(0);
 
         self.write_cmd_buf(&props);
-        match self.send_command(
+        self.send_command(
             mmio,
             OPC_UPDATE_VSI_PARAMS,
             0,
             params,
             Some(VSI_DATA_LEN),
             true,
-        ) {
-            Ok(_) => {
-                // Re-read VSI params to pick up any updated qs_handle[0].
-                self.zero_cmd_buf(VSI_DATA_LEN);
-                if self
-                    .send_command(
-                        mmio,
-                        OPC_GET_VSI_PARAMS,
-                        0,
-                        params,
-                        Some(VSI_DATA_LEN),
-                        false,
-                    )
-                    .is_ok()
-                {
-                    let mut updated_props = [0u8; VSI_DATA_LEN];
-                    self.read_cmd_buf(&mut updated_props);
-                    let updated = u16::from_le_bytes([
-                        updated_props[VSI_OFF_QS_HANDLE_0],
-                        updated_props[VSI_OFF_QS_HANDLE_0 + 1],
-                    ]);
-                    if updated != 0xFFFF {
-                        return Ok(updated);
-                    }
-                }
-            }
-            Err(e) => {
-                log::warn!("i40e: update_vsi_params(seid={seid}) failed: {e:?}");
-            }
-        }
-
-        if initial_qs_handle == 0xFFFF {
+        )?;
+        // The scheduler may replace the queue set on update. Never reuse the
+        // previous handle or silently truncate it to the 10-bit HMC field.
+        self.zero_cmd_buf(VSI_DATA_LEN);
+        self.send_command(
+            mmio,
+            OPC_GET_VSI_PARAMS,
+            0,
+            params,
+            Some(VSI_DATA_LEN),
+            false,
+        )?;
+        self.read_cmd_buf(&mut props);
+        let handle =
+            u16::from_le_bytes([props[VSI_OFF_QS_HANDLE_0], props[VSI_OFF_QS_HANDLE_0 + 1]]);
+        if handle >= 1 << 10 {
             return Err(NetError::DeviceError);
         }
-        Ok(initial_qs_handle)
+        Ok(handle)
     }
 
     /// Add a unicast MAC filter on `seid` (`0x0250`) so the hardware switch
@@ -398,7 +380,12 @@ impl AdminQueue {
         elem[12] = 0xFF; // I40E_AQC_MM_ERR_NO_RES sentinel
         self.write_cmd_buf(&elem);
 
-        let _ = self.send_command(mmio, OPC_ADD_MACVLAN, 0, params, Some(16), true)?;
+        self.send_command(mmio, OPC_ADD_MACVLAN, 0, params, Some(16), true)?;
+        // AQ completion does not guarantee that each filter was installed.
+        self.read_cmd_buf(&mut elem);
+        if elem[12] == 0xff {
+            return Err(NetError::DeviceError);
+        }
         Ok(())
     }
 
