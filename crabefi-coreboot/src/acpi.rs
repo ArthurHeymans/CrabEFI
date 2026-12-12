@@ -405,41 +405,7 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[repr(C)]
-#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-struct RsdpV1 {
-    signature: [u8; 8],
-    checksum: u8,
-    oem_id: [u8; 6],
-    revision: u8,
-    rsdt_address: U32,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[repr(C)]
-#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-struct RsdpV2 {
-    v1: RsdpV1,
-    length: U32,
-    xsdt_address: U64,
-    extended_checksum: u8,
-    reserved: [u8; 3],
-}
-
-#[cfg(target_arch = "x86_64")]
-#[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct SdtHeader {
-    signature: [u8; 4],
-    length: U32,
-    revision: u8,
-    checksum: u8,
-    oem_id: [u8; 6],
-    oem_table_id: [u8; 8],
-    oem_revision: U32,
-    creator_id: U32,
-    creator_revision: U32,
-}
+use crabefi::acpi::SdtHeader;
 
 #[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
 #[repr(C)]
@@ -479,60 +445,10 @@ struct Tpm2WithLogArea {
 /// identity mapped. The root table must be readable for its advertised length.
 #[cfg(target_arch = "x86_64")]
 unsafe fn find_table(rsdp_addr: u64, signature: &[u8; 4]) -> Option<(u64, usize)> {
-    if rsdp_addr == 0 {
-        return None;
-    }
-    let rsdp = rsdp_addr as *const u8;
-    let v1 =
-        RsdpV1::ref_from_bytes(unsafe { core::slice::from_raw_parts(rsdp, size_of::<RsdpV1>()) })
-            .ok()?;
-    if &v1.signature != b"RSD PTR " {
-        return None;
-    }
-    let xsdt = v1.revision >= 2;
-    let root = if xsdt {
-        RsdpV2::ref_from_bytes(unsafe { core::slice::from_raw_parts(rsdp, size_of::<RsdpV2>()) })
-            .ok()?
-            .xsdt_address
-            .get()
-    } else {
-        u64::from(v1.rsdt_address.get())
-    };
-    if root == 0 {
-        return None;
-    }
-
-    let root = root as *const u8;
-    let header = SdtHeader::ref_from_bytes(unsafe {
-        core::slice::from_raw_parts(root, size_of::<SdtHeader>())
-    })
-    .ok()?;
-    let entry_bytes = (header.length.get() as usize).checked_sub(size_of::<SdtHeader>())?;
-    let entries =
-        unsafe { core::slice::from_raw_parts(root.add(size_of::<SdtHeader>()), entry_bytes) };
-    let find = |address: u64| {
-        if address == 0 {
-            return None;
-        }
-        let header = SdtHeader::ref_from_bytes(unsafe {
-            core::slice::from_raw_parts(address as *const u8, size_of::<SdtHeader>())
-        })
-        .ok()?;
-        (&header.signature == signature).then_some((address, header.length.get() as usize))
-    };
-    // XSDT entries start immediately after the 36-byte header, so they need
-    // not be naturally aligned even when the table itself is aligned.
-    if xsdt {
-        let (entries, _) = entries.as_chunks::<8>();
-        entries
-            .iter()
-            .find_map(|&entry| find(U64::from_bytes(entry).get()))
-    } else {
-        let (entries, _) = entries.as_chunks::<4>();
-        entries
-            .iter()
-            .find_map(|&entry| find(u64::from(U32::from_bytes(entry).get())))
-    }
+    // SAFETY: the caller keeps the root and referenced headers mapped.
+    let root = unsafe { crabefi::acpi::Root::from_rsdp(rsdp_addr) }?;
+    let table = root.tables().find(|table| &table.signature == signature)?;
+    Some((table.address, table.length))
 }
 
 /// ACPI FPDT performance record header (ACPI 6.5, 5.2.24.1).

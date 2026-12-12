@@ -87,7 +87,7 @@ pub(crate) mod secure_boot_menu;
 pub use crabefi_boot::sort;
 #[cfg(test)]
 mod test_allocator;
-pub use crabefi_drivers::time;
+pub use crabefi_drivers::{acpi, time};
 pub use crabefi_drivers::{serial_print, serial_println};
 pub mod timestamp;
 #[cfg(feature = "ui")]
