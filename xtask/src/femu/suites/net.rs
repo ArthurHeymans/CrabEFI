@@ -1,4 +1,4 @@
-//! Strict Intel GbE (82573L discrete + ICH8/ICH9/PCH/PCH2/LPT/SPT) validation
+//! Intel e1000, igb and i40e validation
 //! suite running the real CrabEFI ELF + `net-test.efi` in `femu`.
 
 use std::collections::VecDeque;
@@ -25,7 +25,7 @@ pub(crate) const DEFAULT_EFI_APP: &str =
 
 pub(crate) const SUITE: Suite = Suite {
     name: "net",
-    description: "Intel GbE (82573L + ICH8/ICH9/PCH/PCH2/LPT/SPT, flash fallback, 10/100/1000M, ULP, AMT block)",
+    description: "Intel e1000, igb and i40e: SNP, diskless DHCP/TFTP boot and fault recovery",
     profiles: PROFILES,
 };
 
@@ -133,15 +133,15 @@ fn gbe_profile(clock: Clock, esp: &[u8], nic: IntelGbE, success: Option<u64>) ->
                     {
                         errors.push(format!("expected {expected_resets} resets, got {resets}"));
                     }
-                    // 1 initial ARP + 20 wraparound + 1 post-restart ARP = 22 TX frames.
+                    // Initial ARP, 70 full round trips and a post-restart ARP.
                     if success.is_none() && (tx != 0 || rx != 0) {
                         errors.push("unexpected traffic after failed bring-up".into());
                     }
-                    if success.is_some() && tx < 22 {
-                        errors.push(format!("expected >= 22 TX frames, got {tx}"));
+                    if success.is_some() && tx < 72 {
+                        errors.push(format!("expected >= 72 TX frames, got {tx}"));
                     }
-                    if success.is_some() && rx < 2 {
-                        errors.push(format!("expected >= 2 RX frames (ARP replies), got {rx}"));
+                    if success.is_some() && rx < 72 {
+                        errors.push(format!("expected >= 72 RX frames (ARP replies), got {rx}"));
                     }
                     if gbe.ulp_active() {
                         errors.push("expected SPT ULP inactive after bring-up".into());
@@ -325,8 +325,8 @@ const NET_MILESTONE: Milestone = Milestone::SerialMarkers {
 
 const NET_EXPECT: Expect = Expect::markers(&[
     "NET-TEST: header_size=14 ARP round-trip OK",
-    "NET-TEST: header_size=0 + 20-frame TX wraparound OK",
-    "NET-TEST: non-reset Shutdown -> Initialize TX/RX OK",
+    "NET-TEST: 70-frame TX/RX wraparound OK",
+    "NET-TEST: Shutdown -> Initialize TX/RX OK",
     "NET-TEST PASS: all SNP checks passed",
 ])
 .with_forbidden(&["NET-TEST FAIL", "PANIC"])
@@ -432,7 +432,121 @@ fn stalled_queue(clock: Clock, esp: &[u8], engine: femu_net::ring::Engine) -> Bu
     gbe_profile(clock, esp, nic, None)
 }
 
+use femu_i40e::{Fault, I40e};
+
+fn i40e(clock: Clock, esp: &[u8], id: u16, fault: Fault) -> BuiltProfile {
+    let mut board = snp_board(clock, esp);
+    let bdf = Bdf::new(0, 0x19, 0);
+    let nic = I40e::new(id, TEST_MAC, Box::new(ArpResponderWire::new())).with_fault(fault);
+    board.pci.add_endpoint(bdf, Box::new(nic));
+    BuiltProfile {
+        check: Some(Box::new(move |board| {
+            let Some(nic) = board
+                .pci
+                .endpoint(bdf)
+                .and_then(|ep| ep.as_any().downcast_ref::<I40e>())
+            else {
+                return ProfileOutcome {
+                    errors: vec![format!("missing i40e endpoint at {bdf}")],
+                    ..Default::default()
+                };
+            };
+            let stats = nic.stats();
+            let mut errors = Vec::new();
+            if fault != Fault::None && !stats.injected {
+                errors.push(format!("did not reach {fault:?}"));
+            }
+            if fault == Fault::None && stats.resets != 6 {
+                errors.push(format!("incomplete i40e lifecycle: {stats:?}"));
+            }
+            let expected = match fault {
+                Fault::None => (72, 72),
+                Fault::TxDisable | Fault::RxDisable => (71, 71),
+                Fault::RxError => (1, 1),
+                _ => (0, 0),
+            };
+            if (stats.tx, stats.rx) != expected {
+                errors.push(format!("expected TX/RX {expected:?}, got {stats:?}"));
+            }
+            if !nic.quiesced() {
+                errors.push("live PF queues, HMC, interrupts or BME".into());
+            }
+            ProfileOutcome {
+                metrics: vec![
+                    ("commands", stats.commands.to_string()),
+                    ("tx", stats.tx.to_string()),
+                    ("rx", stats.rx.to_string()),
+                    ("resets", stats.resets.to_string()),
+                ],
+                errors,
+            }
+        })),
+        ..BuiltProfile::new(board)
+    }
+}
+
+macro_rules! pf {
+    ($id:literal) => {
+        snp(concat!("i40e-", stringify!($id)), |c, e| {
+            i40e(c, e, $id, Fault::None)
+        })
+    };
+    ($fault:ident, $marker:expr) => {
+        negative(concat!("i40e-", stringify!($fault)), &[$marker], |c, e| {
+            i40e(c, e, 0x1572, Fault::$fault)
+        })
+    };
+}
+
+fn i40e_pxe(clock: Clock, app: &[u8]) -> BuiltProfile {
+    let mut board = TestBoard::new(RAM_BYTES, clock);
+    let wire = femu_net::PxeWire::new(femu_net::PxeConfig::new("bootx64.efi", app.to_vec()));
+    board.pci.add_endpoint(
+        Bdf::new(0, 0x19, 0),
+        Box::new(I40e::new(0x1572, TEST_MAC, Box::new(wire))),
+    );
+    BuiltProfile::new(board)
+}
+
 const PROFILES: &[Profile] = &[
+    pf!(0x1572),
+    pf!(0x1583),
+    pf!(0x1584),
+    pf!(0x1585),
+    pf!(0x1586),
+    pf!(0x1589),
+    pf!(0x158a),
+    pf!(0x158b),
+    pf!(0x15ff),
+    pf!(0x0cf8),
+    pf!(0x0d58),
+    pf!(0x0dd2),
+    pf!(0x101f),
+    pf!(0x104e),
+    pf!(0x104f),
+    pf!(0x37ce),
+    pf!(0x37cf),
+    pf!(0x37d0),
+    pf!(0x37d1),
+    pf!(0x37d2),
+    pf!(0x37d3),
+    pxe("i40e-pxe", i40e_pxe),
+    pf!(FirmwareNotReady, INIT_ERROR),
+    pf!(PfReset, INIT_ERROR),
+    pf!(AdminTimeout, INIT_ERROR),
+    pf!(AdminError, INIT_ERROR),
+    pf!(MissingVsi, INIT_ERROR),
+    pf!(InvalidHandle, INIT_ERROR),
+    pf!(RejectMapping, INIT_ERROR),
+    pf!(NoFilterSpace, INIT_ERROR),
+    pf!(RejectPromisc, INIT_ERROR),
+    pf!(TxEnable, INIT_ERROR),
+    pf!(RxEnable, INIT_ERROR),
+    pf!(NoLink, NO_LINK),
+    pf!(TxDisable, "NET-TEST: Shutdown DEVICE_ERROR"),
+    pf!(RxDisable, "NET-TEST: Shutdown DEVICE_ERROR"),
+    pf!(TxStall, "NET-TEST: ARP timeout, stopped cleanly"),
+    pf!(RxError, "NET-TEST: ARP timeout, stopped cleanly"),
     integrated!(MacFamily::Ich8, 0x104a),
     integrated!(MacFamily::Ich8, 0x104b),
     integrated!(MacFamily::Ich8, 0x104d),

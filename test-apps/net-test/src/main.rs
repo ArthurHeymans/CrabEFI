@@ -5,7 +5,7 @@
 //!    `Initialize()` with link-up polling via `GetStatus()`.
 //! 2. `Transmit(header_size=14)` (GRUB mode), hardware-writeback TX recycling,
 //!    `WaitForPacket` event signaling, and live ARP reply from QEMU SLIRP (`10.0.2.2`).
-//! 3. `Transmit(header_size=0)` (iPXE mode) across 20 frames (> 16-slot TX ring)
+//! 3. `Transmit(header_size=0)` (iPXE mode) across 70 round trips (> 64 slots)
 //!    to verify TX wraparound never wedges.
 //! 4. `ReceiveFilters`, `Shutdown -> Initialize`, `Reset`, and strict
 //!    `Shutdown -> Stop` state enforcement.
@@ -111,8 +111,10 @@ fn poll_arp_reply(bs: *mut efi::BootServices, proto: *mut snp::Protocol) -> bool
     false
 }
 
+/// # Safety
+/// Firmware supplies a live EFI system table and boot services for this call.
 #[unsafe(no_mangle)]
-pub extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTable) -> Status {
+pub unsafe extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTable) -> Status {
     print_line(st, "NET-TEST: starting SNP end-to-end check");
     let bs = unsafe { (*st).boot_services };
     if bs.is_null() {
@@ -272,6 +274,12 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTable) -> 
         return Status::DEVICE_ERROR;
     }
     if !poll_arp_reply(bs, proto) {
+        if unsafe { ((*proto).shutdown)(proto) } == Status::SUCCESS
+            && unsafe { ((*proto).stop)(proto) } == Status::SUCCESS
+            && unsafe { (*(*proto).mode).state } == snp::STOPPED
+        {
+            print_line(st, "NET-TEST: ARP timeout, stopped cleanly");
+        }
         print_line(
             st,
             "NET-TEST FAIL: timed out waiting for ARP reply (hdr=14)",
@@ -280,14 +288,14 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTable) -> 
     }
     print_line(st, "NET-TEST: header_size=14 ARP round-trip OK");
 
-    // Test 2: header_size = 0 (iPXE mode) x 20 frames (> 16-slot TX ring wraparound).
+    // Consume every reply, crossing both 64-entry i40e rings before restart.
     let mut raw_frame = [0u8; 60];
     raw_frame[0..6].fill(0xff);
     raw_frame[6..12].copy_from_slice(&src_mac);
     raw_frame[12..14].copy_from_slice(&ETHERTYPE_ARP.to_be_bytes());
     raw_frame[14..42].copy_from_slice(&arp_payload);
 
-    for _ in 0..20 {
+    for _ in 0..70 {
         let st_tx = unsafe {
             ((*proto).transmit)(
                 proto,
@@ -310,21 +318,24 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTable) -> 
             print_line(st, "NET-TEST FAIL: TX recycle failed during wraparound");
             return Status::DEVICE_ERROR;
         }
+        if !poll_arp_reply(bs, proto) {
+            print_line(st, "NET-TEST FAIL: timed out waiting for ARP reply (hdr=0)");
+            return Status::TIMEOUT;
+        }
     }
-    if !poll_arp_reply(bs, proto) {
-        print_line(st, "NET-TEST FAIL: timed out waiting for ARP reply (hdr=0)");
-        return Status::TIMEOUT;
-    }
-    print_line(st, "NET-TEST: header_size=0 + 20-frame TX wraparound OK");
+    print_line(st, "NET-TEST: 70-frame TX/RX wraparound OK");
 
-    // Test 3: Shutdown -> Initialize cycle (without MAC reset), Reset, and strict Stop().
+    // Test 3: Shutdown -> Initialize cycle, Reset, and strict Stop().
     if unsafe { ((*proto).stop)(proto) } != Status::DEVICE_ERROR {
         print_line(st, "NET-TEST FAIL: Stop() while INITIALIZED should fail");
         return Status::DEVICE_ERROR;
     }
-    if unsafe { ((*proto).shutdown)(proto) } != Status::SUCCESS
-        || unsafe { (*(*proto).mode).state } != snp::STARTED
-    {
+    let shutdown = unsafe { ((*proto).shutdown)(proto) };
+    if shutdown == Status::DEVICE_ERROR {
+        print_line(st, "NET-TEST: Shutdown DEVICE_ERROR");
+        return shutdown;
+    }
+    if shutdown != Status::SUCCESS || unsafe { (*(*proto).mode).state } != snp::STARTED {
         print_line(st, "NET-TEST FAIL: Shutdown() failed");
         return Status::DEVICE_ERROR;
     }
@@ -334,7 +345,7 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTable) -> 
         print_line(st, "NET-TEST FAIL: re-Initialize() after Shutdown() failed");
         return Status::DEVICE_ERROR;
     }
-    // Exercise live TX/RX after non-reset Shutdown -> Initialize before calling Reset().
+    // Exercise live TX/RX after Shutdown -> Initialize before calling Reset().
     let restart_status = unsafe {
         ((*proto).transmit)(
             proto,
@@ -350,13 +361,10 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTable) -> 
         || !wait_for_tx_recycle(bs, proto, raw_frame.as_mut_ptr().cast())
         || !poll_arp_reply(bs, proto)
     {
-        print_line(
-            st,
-            "NET-TEST FAIL: TX/RX after non-reset re-Initialize() failed",
-        );
+        print_line(st, "NET-TEST FAIL: TX/RX after re-Initialize() failed");
         return Status::DEVICE_ERROR;
     }
-    print_line(st, "NET-TEST: non-reset Shutdown -> Initialize TX/RX OK");
+    print_line(st, "NET-TEST: Shutdown -> Initialize TX/RX OK");
 
     if unsafe { ((*proto).reset)(proto, Boolean::FALSE) } != Status::SUCCESS {
         print_line(st, "NET-TEST FAIL: Reset() failed");
