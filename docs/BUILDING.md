@@ -367,6 +367,30 @@ After QEMU exits, the harness runs `fsck.fat -n` on a copy of the ESP and uses
 Both tools come from the existing dosfstools/mtools test dependencies. CI gates
 all three backends; this is not physical-media or power-loss qualification.
 
+### Intel network boot in femu
+
+Install `mtools` and `dosfstools`. From the workspace root, build both the
+firmware and the test application before running the emulator:
+
+```sh
+cargo build --locked --release -p crabefi-coreboot \
+  --target x86_64-unknown-none --features net-boot
+cargo build --locked --release --manifest-path test-apps/net-test/Cargo.toml \
+  --target x86_64-unknown-uefi
+cargo run --locked --release --manifest-path xtask/Cargo.toml --features femu \
+  -- verify femu --suite net -j 2
+```
+
+Append `--list` to see profiles or `--profile i40e-TxDisable` to reproduce
+one case. The SNP profiles boot the EFI app from an ESP, exchange ARP packets
+across ring wraparound and check shutdown. Fault profiles require a specific
+failure path and check the controller state. Diskless profiles instead serve
+the app over DHCP/TFTP and stop when it starts executing.
+
+The i40e profiles exercise a common polled PF with one VSI and queue pair.
+A passing PCI identity does not validate its physical media, board firmware,
+interrupt delivery or multi-function behavior.
+
 ### Firmware UI reset regression
 
 `fwui-test` is an x86-64 Q35 regression using an EFI application equivalent to

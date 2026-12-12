@@ -13,4 +13,6 @@ pub mod fs;
 pub mod grub;
 #[cfg(target_arch = "x86_64")]
 pub mod linux_boot;
+#[cfg(feature = "net-boot")]
+pub mod net_boot;
 pub mod sort;

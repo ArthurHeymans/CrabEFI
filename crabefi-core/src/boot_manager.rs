@@ -38,9 +38,13 @@ pub(crate) fn init_storage_subsystem<const NATIVE: bool>(with_usb: bool) {
     // Print PCI devices (already initialized earlier for SPI detection)
     drivers::pci::print_devices();
 
-    // Bind PCI drivers to discovered devices (NVMe, AHCI, USB, SDHCI)
+    // Bind PCI drivers to discovered devices (NVMe, AHCI, USB, SDHCI, and Net
+    // when UEFI boot services are active).
     // This uses the table-driven driver model instead of hardcoded init calls
-    drivers::pci::bind_drivers(|device| with_usb || !device.is_usb_controller());
+    drivers::pci::bind_drivers(|device| {
+        (with_usb || !device.is_usb_controller())
+            && (!NATIVE || device.class_code != drivers::pci::CLASS_NETWORK)
+    });
     if with_usb {
         USB_READY.set(true);
         init_usb_devices();
@@ -51,6 +55,8 @@ pub(crate) fn init_storage_subsystem<const NATIVE: bool>(with_usb: bool) {
     // Initialize pass-through protocols for TCG Opal support
     if !NATIVE {
         efi::protocols::pass_thru_init::init();
+        #[cfg(feature = "net")]
+        efi::protocols::simple_network::init();
     }
 
     log::info!("Storage subsystem initialized");
@@ -371,6 +377,18 @@ fn show_boot_menu_once<const NATIVE: bool>(
     let keep_menu = firmware_ui_requested
         || countdown.is_none()
         || (usb_ready() && drivers::usb::controller_count() != 0);
+
+    if boot_menu.entry_count() == 0 {
+        #[cfg(feature = "net-boot")]
+        if !NATIVE
+            && !firmware_ui_requested
+            && countdown.is_some()
+            && boot_policy::automatic_external_allowed()
+            && crate::net_boot::try_net_boot_all()
+        {
+            return MenuOutcome::Done;
+        }
+    }
 
     if boot_menu.entry_count() == 0 && !keep_menu {
         log::warn!("No bootable media found!");

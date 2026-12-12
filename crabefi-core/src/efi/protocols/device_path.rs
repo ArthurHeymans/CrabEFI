@@ -195,6 +195,10 @@ pub struct FullUsbDevicePath {
 const TYPE_MESSAGING: u8 = 0x03;
 /// Sub-type for USB device path
 const SUBTYPE_USB: u8 = 0x05;
+/// Sub-type for MAC Address device path (UEFI Spec 10.3.4.11)
+const SUBTYPE_MAC_ADDRESS: u8 = 0x0b;
+/// RFC 3232 interface type for Ethernet
+const IF_TYPE_ETHERNET: u8 = 0x01;
 /// Type for ACPI device paths
 const TYPE_ACPI: u8 = 0x02;
 /// Sub-type for ACPI device path
@@ -251,6 +255,59 @@ impl UsbDevicePathNode {
             interface,
         }
     }
+}
+
+/// MAC Address Device Path Node (UEFI Spec 10.3.4.11).
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct MacAddressDevicePathNode {
+    pub r#type: u8,
+    pub sub_type: u8,
+    pub length: [u8; 2],
+    pub mac_address: [u8; 32],
+    pub if_type: u8,
+}
+
+impl MacAddressDevicePathNode {
+    /// Create an Ethernet MAC Address messaging device path node.
+    #[inline]
+    pub const fn new_ethernet(mac: [u8; 6]) -> Self {
+        let mut mac_address = [0u8; 32];
+        mac_address[0] = mac[0];
+        mac_address[1] = mac[1];
+        mac_address[2] = mac[2];
+        mac_address[3] = mac[3];
+        mac_address[4] = mac[4];
+        mac_address[5] = mac[5];
+        Self {
+            r#type: TYPE_MESSAGING,
+            sub_type: SUBTYPE_MAC_ADDRESS,
+            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
+            mac_address,
+            if_type: IF_TYPE_ETHERNET,
+        }
+    }
+}
+
+/// Full PCI Ethernet device path: ACPI + PCI + MAC + End.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct FullMacDevicePath {
+    pub acpi: AcpiDevicePathNode,
+    pub pci: PciDevicePathNode,
+    pub mac: MacAddressDevicePathNode,
+    pub end: End,
+}
+
+/// Create a full device path for a PCI Ethernet controller (ACPI + PCI + MAC + End).
+pub fn create_mac_device_path(pci_device: u8, pci_function: u8, mac: [u8; 6]) -> *mut Protocol {
+    let dp = FullMacDevicePath {
+        acpi: AcpiDevicePathNode::new(0),
+        pci: PciDevicePathNode::new(pci_device, pci_function),
+        mac: MacAddressDevicePathNode::new_ethernet(mac),
+        end: create_end_node(),
+    };
+    allocate_device_path(dp)
 }
 
 /// Create an End device path node (safe)
@@ -998,7 +1055,7 @@ pub(crate) fn create_loaded_image_device_path(
     let end_size = core::mem::size_of::<End>();
     let dp_nodes_size = dp_size - end_size;
 
-    // File path node: header(4) + UCS-2 path + null terminator
+    // File path node: header(4) + UTF-16LE path + null terminator
     let Some(file_node_size_u16) = file_path_node_size(file_path) else {
         log::error!("Loaded image file path exceeds maximum node length");
         return ptr::null_mut();

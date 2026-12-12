@@ -296,6 +296,79 @@ impl PciDriver for SdhciPciDriver {
     }
 }
 
+#[cfg(feature = "net")]
+struct IntelNetPciDriver;
+
+#[cfg(feature = "net")]
+static ETHERNET_MATCH: [PciDriverMatch; 1] = [PciDriverMatch {
+    class: 0x02,
+    subclass: 0x00,
+    prog_if: None,
+}];
+
+#[cfg(feature = "net")]
+impl PciDriver for IntelNetPciDriver {
+    fn name(&self) -> &'static str {
+        "IntelNet"
+    }
+
+    fn match_criteria(&self) -> &'static [PciDriverMatch] {
+        &ETHERNET_MATCH
+    }
+
+    fn probe(&self, device: &PciDevice) -> bool {
+        crate::drivers::net::intel::probe_pci(device)
+    }
+
+    fn init<'a>(
+        &'a self,
+        device: &'a PciDevice,
+    ) -> BoxFuture<'a, Result<Registration, DriverError>> {
+        Box::pin(async move {
+            let controller = crate::drivers::net::intel::init_controller(device).await;
+            registration(device, controller, crate::drivers::net::register_controller)
+        })
+    }
+
+    fn shutdown(&self) -> Result<(), DriverError> {
+        crate::drivers::net::shutdown();
+        Ok(())
+    }
+}
+
+#[cfg(feature = "net")]
+struct I40eNetPciDriver;
+
+#[cfg(feature = "net")]
+impl PciDriver for I40eNetPciDriver {
+    fn name(&self) -> &'static str {
+        "I40eNet"
+    }
+
+    fn match_criteria(&self) -> &'static [PciDriverMatch] {
+        &ETHERNET_MATCH
+    }
+
+    fn probe(&self, device: &PciDevice) -> bool {
+        crate::drivers::net::i40e::probe_pci(device)
+    }
+
+    fn init<'a>(
+        &'a self,
+        device: &'a PciDevice,
+    ) -> BoxFuture<'a, Result<Registration, DriverError>> {
+        Box::pin(async move {
+            let controller = crate::drivers::net::i40e::init_controller(device).await;
+            registration(device, controller, crate::drivers::net::register_controller)
+        })
+    }
+
+    fn shutdown(&self) -> Result<(), DriverError> {
+        crate::drivers::net::shutdown();
+        Ok(())
+    }
+}
+
 /// Static table of all PCI drivers
 ///
 /// Drivers are probed in order. The first driver that matches and successfully
@@ -305,6 +378,10 @@ static PCI_DRIVERS: &[&dyn PciDriver] = &[
     &AhciPciDriver,
     &UsbPciDriver,
     &SdhciPciDriver,
+    #[cfg(feature = "net")]
+    &IntelNetPciDriver,
+    #[cfg(feature = "net")]
+    &I40eNetPciDriver,
 ];
 
 static BOUND_DRIVERS: AtomicU8 = AtomicU8::new(0);

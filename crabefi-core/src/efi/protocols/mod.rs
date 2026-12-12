@@ -23,6 +23,8 @@ pub mod rng;
 pub mod scsi_pass_thru;
 pub mod serial_io;
 pub mod simple_file_system;
+#[cfg(feature = "net")]
+pub mod simple_network;
 #[cfg(feature = "ui")]
 pub mod simple_pointer;
 pub mod simple_text_input_ex;

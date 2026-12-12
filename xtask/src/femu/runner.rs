@@ -219,15 +219,17 @@ fn run_profile(
     esp_cache: &EspCache,
 ) -> Result<ProfileReport> {
     let profile = item.profile;
-    let esp_disk: &[u8] = if profile.needs_esp {
-        esp_cache.get()?
-    } else {
-        &[]
+    use crate::femu::suites::net;
+    let payload = match (item.suite == net::SUITE.name, profile.needs_esp) {
+        (true, false) => Some(esp_cache.raw_app(net::DEFAULT_EFI_APP)?),
+        (true, true) => Some(esp_cache.get_app(net::DEFAULT_EFI_APP)?),
+        (false, true) => Some(esp_cache.get()?),
+        (false, false) => None,
     };
 
     let started = Instant::now();
     let clock = Clock::new();
-    let mut built = (profile.build)(clock.clone(), esp_disk);
+    let mut built = (profile.build)(clock.clone(), payload.as_deref().unwrap_or(&[]));
     if let Some(err) = built.init_error {
         bail!("{}/{}: {err}", item.suite, profile.name);
     }
@@ -286,12 +288,15 @@ fn run_profile(
             }
             Milestone::SerialMarkers { pass, fail } => {
                 if insns.is_multiple_of(4096) {
-                    if let Some(hit) = scanner.find_any(&serial, fail) {
-                        check_errors.push(format!("hit failure marker: {hit:?}"));
-                        break;
-                    }
-                    if scanner.find_any(&serial, pass).is_some() {
-                        reached_milestone = true;
+                    let mut needles = Vec::with_capacity(fail.len() + pass.len());
+                    needles.extend_from_slice(fail);
+                    needles.extend_from_slice(pass);
+                    if let Some(hit) = scanner.find_any(&serial, &needles) {
+                        if fail.contains(&hit) {
+                            check_errors.push(format!("hit failure marker: {hit:?}"));
+                        } else {
+                            reached_milestone = true;
+                        }
                         break;
                     }
                 }
@@ -355,6 +360,14 @@ fn run_profile(
                     }
                 }
             }
+        }
+    }
+
+    if !reached_milestone && let Milestone::SerialMarkers { pass, fail } = profile.milestone {
+        if let Some(hit) = fail.iter().copied().find(|m| serial.contains(m)) {
+            check_errors.push(format!("hit failure marker: {hit:?}"));
+        } else if pass.iter().any(|m| serial.contains(m)) {
+            reached_milestone = true;
         }
     }
 

@@ -3,6 +3,7 @@
 pub(crate) mod ahci;
 pub(crate) mod i2c;
 pub(crate) mod i8042;
+pub(crate) mod net;
 pub(crate) mod nvme;
 pub(crate) mod pci;
 pub(crate) mod sdhci;

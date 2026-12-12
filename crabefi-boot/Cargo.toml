@@ -11,6 +11,7 @@ repository.workspace = true
 [features]
 default = []
 ext4 = ["dep:ext4-view"]
+net-boot = ["crabefi-drivers/net", "dep:smoltcp"]
 
 [dependencies]
 crabefi-bounds = { path = "../crabefi-bounds" }
@@ -20,4 +21,11 @@ crabefi-ui = { path = "../crabefi-ui" }
 ext4-view = { version = "1.0", default-features = false, optional = true }
 heapless = { workspace = true }
 log = { workspace = true }
+smoltcp = { optional = true, version = "0.13", default-features = false, features = [
+  "alloc",
+  "medium-ethernet",
+  "proto-ipv4",
+  "socket-udp",
+  "socket-tcp",
+] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }

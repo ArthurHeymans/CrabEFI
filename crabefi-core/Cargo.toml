@@ -70,6 +70,10 @@ ui = ["crabefi-ui/screens", "crabefi-drivers/ui"]
 elan-i2c = ["ui"]
 # HID-over-I2C touchpads, mice and keyboards described by the platform.
 hid-i2c = ["ui"]
+# Polled Ethernet NIC drivers and EFI Simple Network Protocol (SNP).
+net = ["crabefi-drivers/net"]
+# Native DHCPv4 + TFTP + HTTP/1.1 UEFI network boot client over `smoltcp`.
+net-boot = ["net", "crabefi-boot/net-boot"]
 
 [dependencies]
 crabefi-ui = { path = "../crabefi-ui" }

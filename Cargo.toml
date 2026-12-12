@@ -32,6 +32,7 @@ exclude = [
   "test-apps/hello",
   "test-apps/image-exit-test",
   "test-apps/mm-gate-test",
+  "test-apps/net-test",
   "test-apps/protocol-notify-test",
   "test-apps/rng-test",
   "test-apps/runtime-image-test",

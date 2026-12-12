@@ -438,6 +438,40 @@ fn enable_device_with_access(
     Ok(())
 }
 
+/// Enable PCI memory-space decoding while keeping Bus Master Enable cleared.
+///
+/// Used by lazy drivers (such as Ethernet NICs) that inspect BAR0 during probe
+/// without authorizing DMA until explicitly started.
+#[cfg(feature = "net")]
+pub fn enable_memory_without_bus_master(address: PciAddress) -> Result<(), ConfigAccessError> {
+    with_access(|access| {
+        let cmd = access.try_read16(address, 0x04)?;
+        let next = (cmd | CommandRegister::MEMORY_ENABLE.bits())
+            & !CommandRegister::BUS_MASTER_ENABLE.bits();
+        if next != cmd {
+            access.try_write16(address, 0x04, next)?;
+        }
+        Ok(())
+    })
+}
+
+/// Toggle the PCI Bus Master Enable bit for a single PCI function.
+#[cfg(feature = "net")]
+pub fn set_bus_master(address: PciAddress, enable: bool) -> Result<(), ConfigAccessError> {
+    with_access(|access| {
+        let cmd = access.try_read16(address, 0x04)?;
+        let next = if enable {
+            cmd | CommandRegister::BUS_MASTER_ENABLE.bits()
+        } else {
+            cmd & !CommandRegister::BUS_MASTER_ENABLE.bits()
+        };
+        if next != cmd {
+            access.try_write16(address, 0x04, next)?;
+        }
+        Ok(())
+    })
+}
+
 /// Read a 16-bit PCI configuration-space register.
 pub fn read_config16(addr: PciAddress, offset: u16) -> u16 {
     with_access(|access| access.read16(addr, offset))

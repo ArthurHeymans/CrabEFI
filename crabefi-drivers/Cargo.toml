@@ -12,6 +12,7 @@ repository.workspace = true
 default = []
 xhci = ["dep:xhci"]
 ui = []
+net = []
 # Let dependent crates test firmware cells concurrently on std hosts.
 host-test-tls = []
 

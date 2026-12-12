@@ -22,6 +22,8 @@ pub(crate) mod elan;
 pub(crate) mod hid_i2c;
 #[cfg(feature = "ui")]
 pub mod mouse_cursor;
+#[cfg(feature = "net")]
+pub use crabefi_drivers::drivers::net;
 #[cfg(feature = "spi-flash")]
 pub mod spi;
 
