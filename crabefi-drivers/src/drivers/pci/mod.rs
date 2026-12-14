@@ -735,13 +735,37 @@ fn disable_bus_mastering(access: &impl PciAccess, address: PciAddress) -> bool {
         log::warn!("PCI {}: bus master disable failed: {:?}", address, error);
         return false;
     }
-    log::debug!(
-        "PCI {}: bus master disabled for OS handoff ({:#06x} -> {:#06x})",
-        address,
-        command.bits(),
-        new_command.bits()
-    );
-    true
+    match access.try_read16(address, 0x04) {
+        Ok(after)
+            if after != u16::MAX
+                && !CommandRegister::from_bits_retain(after)
+                    .contains(CommandRegister::BUS_MASTER_ENABLE) =>
+        {
+            log::debug!(
+                "PCI {}: bus master disabled for OS handoff ({:#06x} -> {:#06x})",
+                address,
+                command.bits(),
+                after
+            );
+            true
+        }
+        Ok(after) => {
+            log::warn!(
+                "PCI {}: bus master bit stayed set after disable write ({:#06x})",
+                address,
+                after
+            );
+            false
+        }
+        Err(error) => {
+            log::warn!(
+                "PCI {}: bus master disable readback failed: {:?}",
+                address,
+                error
+            );
+            false
+        }
+    }
 }
 
 /// Quiesce every present function in a backend range without allocating,

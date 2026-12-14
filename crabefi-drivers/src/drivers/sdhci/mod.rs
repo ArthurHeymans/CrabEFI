@@ -165,16 +165,18 @@ impl SdhciController {
     /// Create a new SDHCI controller from a PCI device
     pub async fn new(pci_dev: &PciDevice) -> Result<Self, SdhciError> {
         let mmio_base = pci_dev.mmio_base().ok_or(SdhciError::NotInitialized)?;
+        let domain = pci::dma_domain(pci_dev.address).ok_or(SdhciError::NotInitialized)?;
 
         // Enable the device (bus master + memory space)
         pci::enable_device(pci_dev);
 
-        Self::new_mmio(
+        Self::new_mmio_with_domain(
             mmio_base,
             SdhciIdentity::Pci(pci_dev.address),
             SdhciMedia::Sd,
             true,
             true,
+            Some(domain),
         )
         .await
     }
@@ -187,6 +189,18 @@ impl SdhciController {
         removable: bool,
         use_card_detect: bool,
     ) -> Result<Self, SdhciError> {
+        Self::new_mmio_with_domain(mmio_base, identity, media, removable, use_card_detect, None)
+            .await
+    }
+
+    async fn new_mmio_with_domain(
+        mmio_base: u64,
+        identity: SdhciIdentity,
+        media: SdhciMedia,
+        removable: bool,
+        use_card_detect: bool,
+        domain: Option<crate::dma::DmaDomain>,
+    ) -> Result<Self, SdhciError> {
         if mmio_base == 0 {
             return Err(SdhciError::NotInitialized);
         }
@@ -194,8 +208,11 @@ impl SdhciController {
         let regs = mmio_base as *const SdhciRegisters;
 
         // SDMA is 32-bit, so the bounce buffer must be below 4 GiB.
-        let dma_buffer = DmaBuffer::allocate(4096, DmaMask::bits32(), DmaCoherency::NonCoherent)
-            .map_err(|_| SdhciError::AllocationFailed)?;
+        let dma_buffer = match domain {
+            Some(domain) => DmaBuffer::allocate_in_domain(4096, DmaMask::bits32(), domain),
+            None => DmaBuffer::allocate(4096, DmaMask::bits32(), DmaCoherency::NonCoherent),
+        }
+        .map_err(|_| SdhciError::AllocationFailed)?;
 
         let mut controller = Self {
             identity,
@@ -1059,6 +1076,7 @@ impl SdhciController {
                 + COMMAND::INDEX_CHECK::SET
                 + COMMAND::DATA_PRESENT::SET;
 
+            barrier::mmio_write();
             regs.command.write(cmd_val);
         }
 
@@ -1219,6 +1237,7 @@ impl SdhciController {
                 + COMMAND::INDEX_CHECK::SET
                 + COMMAND::DATA_PRESENT::SET;
 
+            barrier::mmio_write();
             regs.command.write(cmd_val);
         }
 

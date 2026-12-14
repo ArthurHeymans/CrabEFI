@@ -41,7 +41,7 @@ pub(crate) const fn cache_line_sizes(ctr_el0: u64) -> (u64, u64) {
 #[inline]
 fn dsb_ish() {
     unsafe {
-        core::arch::asm!("dsb ish", options(nomem, nostack, preserves_flags));
+        core::arch::asm!("dsb ish", options(nostack, preserves_flags));
     }
 }
 

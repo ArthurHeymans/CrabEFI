@@ -50,9 +50,13 @@ pub fn mmio_write() {
     mem_barrier(BarrierKind::Mmio, BarrierType::Write);
 }
 
-/// Order both reads and writes across an MMIO handoff.
-#[cfg(target_arch = "riscv64")]
+/// Order both reads and writes across an MMIO handoff (for example,
+/// returning consumed completion-queue or event-ring entries to a device).
 #[inline]
 pub fn mmio_general() {
+    // A locked fence also orders accesses on CPUs without SSE fences.
+    #[cfg(target_arch = "x86")]
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(target_arch = "x86"))]
     mem_barrier(BarrierKind::Mmio, BarrierType::General);
 }

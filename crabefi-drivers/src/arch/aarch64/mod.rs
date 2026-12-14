@@ -48,7 +48,7 @@ pub fn halt() {
 #[inline]
 pub fn dsb_sy() {
     unsafe {
-        core::arch::asm!("dsb sy", options(nomem, nostack, preserves_flags));
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
     }
 }
 
@@ -56,6 +56,6 @@ pub fn dsb_sy() {
 #[inline]
 pub fn isb() {
     unsafe {
-        core::arch::asm!("isb", options(nomem, nostack, preserves_flags));
+        core::arch::asm!("isb", options(nostack, preserves_flags));
     }
 }
