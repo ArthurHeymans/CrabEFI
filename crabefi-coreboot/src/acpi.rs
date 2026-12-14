@@ -923,6 +923,46 @@ fn parse_spcr(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
 // DSDT — platform device discovery via AML interpreter
 // ---------------------------------------------------------------------------
 
+/// ACPI `_HID`s used for x86 TIS TPM devices in DSDT/SSDT.
+#[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
+pub(crate) const TIS_TPM_IDS: &[&str] = &["MSFT0101", "PNP0C31"];
+
+fn is_tis_tpm(ids: &[alloc::string::String]) -> bool {
+    #[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
+    {
+        ids.iter().any(|id| TIS_TPM_IDS.contains(&id.as_str()))
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "native-only"))))]
+    {
+        let _ = ids;
+        false
+    }
+}
+
+/// Collect paths of `Device` nodes that define `_HID` without cloning the
+/// entire AML namespace tree.
+fn collect_hid_device_paths(
+    interpreter: &acpi::aml::Interpreter<CrabEfiHandler>,
+) -> Vec<acpi::aml::namespace::AmlName> {
+    use acpi::aml::namespace::{NameSeg, NamespaceLevelKind};
+
+    let Ok(hid_seg) = NameSeg::from_bytes(*b"_HID") else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    let mut ns = interpreter.namespace.lock();
+    let result = ns.traverse(|path, level| {
+        if level.kind == NamespaceLevelKind::Device && level.values.contains_key(&hid_seg) {
+            paths.push(path.clone());
+        }
+        Ok(true)
+    });
+    if let Err(e) = result {
+        log::warn!("ACPI: namespace traversal error: {:?}", e);
+    }
+    paths
+}
+
 /// Walk the AML namespace and extract platform devices with `_HID` + `_CRS`,
 /// the MMIO devices and the connections of I2C devices that a CrabEFI driver
 /// supports.
@@ -932,84 +972,51 @@ fn discover_namespace_devices(
     connections: &mut Vec<peripherals::Connection>,
     mmio: &mut Vec<Peripheral>,
 ) {
-    use acpi::aml::namespace::{AmlName, NamespaceLevelKind};
-    use acpi::aml::object::Object;
+    use acpi::aml::namespace::AmlName;
     use acpi::aml::resource::{
         AddressSpaceResourceType, MemoryRangeDescriptor, Resource, resource_descriptor_list,
     };
     use alloc::vec;
     use core::str::FromStr;
 
-    // Clone the namespace so we can traverse it without holding the lock
-    // during evaluate() calls (which need to re-acquire it).
-    let mut ns = interpreter.namespace.lock().clone();
+    let Ok(crs_name) = AmlName::from_str("_CRS") else {
+        return;
+    };
 
-    let result = ns.traverse(|path, level| {
-        if level.kind != NamespaceLevelKind::Device {
-            return Ok(true);
+    for path in collect_hid_device_paths(interpreter) {
+        let ids = peripherals::ids(interpreter, &path);
+        if ids.is_empty() {
+            continue;
         }
-        // --- _HID ---
-        let hid_path = AmlName::from_str("_HID")
-            .map_err(|e| {
-                log::trace!("ACPI: bad _HID name: {:?}", e);
-                e
-            })?
-            .resolve(path)?;
 
-        let hid_obj = match interpreter.evaluate_if_present(hid_path, vec![]) {
-            Ok(Some(obj)) => obj,
-            Ok(None) => return Ok(true), // no _HID — not a describable device
-            Err(e) => {
-                log::trace!("ACPI: _HID eval failed for {}: {:?}", path, e);
-                return Ok(true);
-            }
-        };
+        let is_i2c = crabefi::peripheral::i2c_supported(ids.iter().map(String::as_str));
+        let is_mmio = crabefi::peripheral::mmio_supported(ids.iter().map(String::as_str));
+        let is_tpm = is_tis_tpm(&ids);
+        if !is_i2c && !is_mmio && !is_tpm {
+            continue;
+        }
 
-        let mut hid_buf = [0u8; 16];
-        let hid_len = match &*hid_obj {
-            Object::String(s) => {
-                let len = s.len().min(15);
-                hid_buf[..len].copy_from_slice(&s.as_bytes()[..len]);
-                len
-            }
-            Object::Integer(val) => decode_eisaid_into(*val, &mut hid_buf),
-            _ => return Ok(true),
-        };
+        if is_i2c {
+            // `peripherals::connection` checks `_STA`, `_PSC`, `_PR0`, and `_CRS`.
+            connections.extend(peripherals::connection(interpreter, &path, ids));
+            continue;
+        }
 
         // Honor _STA when present. If absent, ACPI treats the device as present.
-        let sta_path = AmlName::from_str("_STA")
-            .map_err(|e| {
-                log::trace!("ACPI: bad _STA name: {:?}", e);
-                e
-            })?
-            .resolve(path)?;
-        if let Ok(Some(sta_obj)) = interpreter.evaluate_if_present(sta_path, vec![])
-            && let Object::Integer(sta) = &*sta_obj
-            && (*sta & 0x0b) != 0x0b
-        {
-            return Ok(true);
-        }
-
-        let ids = peripherals::ids(interpreter, path);
-        if crabefi::peripheral::i2c_supported(ids.iter().map(String::as_str)) {
-            connections.extend(peripherals::connection(interpreter, path, ids));
-            return Ok(true);
+        if !peripherals::present(interpreter, &path) {
+            continue;
         }
 
         // --- _CRS ---
-        let crs_path = AmlName::from_str("_CRS")
-            .map_err(|e| {
-                log::trace!("ACPI: bad _CRS name: {:?}", e);
-                e
-            })?
-            .resolve(path)?;
-
+        let Ok(crs_path) = crs_name.resolve(&path) else {
+            continue;
+        };
         let crs_obj = match interpreter.evaluate_if_present(crs_path, vec![]) {
             Ok(Some(obj)) => obj,
-            Ok(None) => return Ok(true),
+            Ok(None) => continue,
             Err(e) => {
                 log::trace!("ACPI: _CRS eval failed for {}: {:?}", path, e);
-                return Ok(true);
+                continue;
             }
         };
 
@@ -1017,7 +1024,7 @@ fn discover_namespace_devices(
             Ok(r) => r,
             Err(e) => {
                 log::trace!("ACPI: resource parse failed for {}: {:?}", path, e);
-                return Ok(true);
+                continue;
             }
         };
 
@@ -1054,38 +1061,34 @@ fn discover_namespace_devices(
             }
         }
 
+        if mmio_base == 0 || mmio_size == 0 {
+            continue;
+        }
+
         // Only store MMIO devices. A full list must not stop the traversal,
         // which also finds I2C devices.
-        if mmio_base != 0
-            && mmio_size != 0
-            && crabefi::peripheral::mmio_supported(ids.iter().map(String::as_str))
-            && peripherals::present(interpreter, path)
-            && peripherals::powered(interpreter, path)
-        {
+        if is_mmio && peripherals::powered(interpreter, &path) {
             mmio.push(Peripheral::Mmio(crabefi::peripheral::MmioPeripheral {
                 ids: ids.clone(),
                 base: mmio_base,
                 size: mmio_size,
             }));
         }
-        if mmio_base != 0 && mmio_size != 0 {
-            let name = extract_device_name(path);
-            let device = DsdtDevice {
-                hid: hid_buf,
-                hid_len: hid_len as u8,
-                name,
-                mmio_base,
-                mmio_size,
-                irq,
-            };
-            let _ = info.dsdt_devices.push(device);
-        }
 
-        Ok(true) // continue recursing into children
-    });
-
-    if let Err(e) = result {
-        log::warn!("ACPI: namespace traversal error: {:?}", e);
+        let mut hid_buf = [0u8; 16];
+        let hid_bytes = ids[0].as_bytes();
+        let hid_len = hid_bytes.len().min(15);
+        hid_buf[..hid_len].copy_from_slice(&hid_bytes[..hid_len]);
+        let name = extract_device_name(&path);
+        let device = DsdtDevice {
+            hid: hid_buf,
+            hid_len: hid_len as u8,
+            name,
+            mmio_base,
+            mmio_size,
+            irq,
+        };
+        let _ = info.dsdt_devices.push(device);
     }
 }
 
