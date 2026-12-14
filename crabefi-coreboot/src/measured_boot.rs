@@ -68,29 +68,38 @@ impl DiscoveredTpm {
     }
 }
 
+/// Whether the TPM2 table alone describes the TPM (a CRB TPM, such as an AMD
+/// fTPM), so finding it needs no AML.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn tpm2_table_has_crb(rsdp: u64) -> bool {
+    crb_from_tpm2_table(rsdp).is_some()
+}
+
+/// A CRB TPM, such as an AMD fTPM, is described by the TPM2 table: its _CRS
+/// names the command buffers, not the registers.
+#[cfg(target_arch = "x86_64")]
+fn crb_from_tpm2_table(rsdp: u64) -> Option<DiscoveredTpm> {
+    // SAFETY: coreboot identity maps its ACPI tables.
+    let tpm2 = unsafe { acpi::find_tpm2_table(rsdp) }?;
+    let start = match tpm2.start_method {
+        7 => Some(crabefi::CrbStart::Crb),
+        2 | 8 => Some(crabefi::CrbStart::Acpi),
+        _ => None,
+    }?;
+    (tpm2.control_area != 0).then_some(DiscoveredTpm::Crb {
+        control_area: tpm2.control_area,
+        start,
+    })
+}
+
 #[cfg(target_arch = "x86_64")]
 fn detect_tpm(
     rsdp: u64,
     acpi_info: &crabefi::fdt::PlatformInfo,
     peripherals: &[crabefi::peripheral::Peripheral],
 ) -> Option<DiscoveredTpm> {
-    // A CRB TPM, such as an AMD fTPM, is described by the TPM2 table:
-    // its _CRS names the command buffers, not the registers.
-    // SAFETY: coreboot identity maps its ACPI tables.
-    if let Some(tpm2) = unsafe { acpi::find_tpm2_table(rsdp) } {
-        let start = match tpm2.start_method {
-            7 => Some(crabefi::CrbStart::Crb),
-            2 | 8 => Some(crabefi::CrbStart::Acpi),
-            _ => None,
-        };
-        if let Some(start) = start
-            && tpm2.control_area != 0
-        {
-            return Some(DiscoveredTpm::Crb {
-                control_area: tpm2.control_area,
-                start,
-            });
-        }
+    if let Some(tpm) = crb_from_tpm2_table(rsdp) {
+        return Some(tpm);
     }
 
     if let Some((tpm_hid, device)) = ["MSFT0101", "PNP0C31"]

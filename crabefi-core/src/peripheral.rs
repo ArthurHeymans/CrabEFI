@@ -253,6 +253,30 @@ pub fn mmio_supported<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
 }
 
 /// Hand every peripheral to the first driver that matches its identifiers.
+static DEFERRED_BOUND: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Bind the peripherals the platform deferred, once. Returns whether any were
+/// bound, so the caller can look for its device again.
+pub(crate) fn ensure_deferred(reason: &str) -> bool {
+    if DEFERRED_BOUND.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let Some(hooks) = crate::handoff::callbacks().hooks else {
+        return false;
+    };
+    let deferred = hooks.deferred_peripherals();
+    if deferred.is_empty() {
+        return false;
+    }
+    log::info!(
+        "Peripherals: binding {} on demand ({})",
+        deferred.len(),
+        reason
+    );
+    bind(deferred);
+    true
+}
+
 pub(crate) fn bind(peripherals: Vec<Peripheral>) {
     for peripheral in peripherals {
         match peripheral {

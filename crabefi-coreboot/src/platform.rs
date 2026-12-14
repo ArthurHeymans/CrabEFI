@@ -20,6 +20,7 @@ pub(crate) fn boot_policy() -> crabefi::BootPolicy {
             crabefi::ExternalBoot::Allow
         },
         internal_hot_plug_sata: cfg!(feature = "internal-hot-plug-sata"),
+        fast_path: cfg!(feature = "fast-path"),
     }
 }
 
@@ -66,6 +67,17 @@ impl CorebootHooks {
 
 #[cfg(not(feature = "native-only"))]
 impl crabefi::PlatformHooks for CorebootHooks {
+    #[cfg(target_arch = "x86_64")]
+    fn deferred_peripherals(&self) -> alloc::vec::Vec<crabefi::peripheral::Peripheral> {
+        match self.acpi_rsdp {
+            // SAFETY: the same contract as the startup discovery.
+            Some(rsdp) if crate::discovery::take_deferred_acpi() => {
+                unsafe { crate::acpi::discover_platform(rsdp, true) }.peripherals
+            }
+            _ => alloc::vec::Vec::new(),
+        }
+    }
+
     // OpenSBI may restrict access to the high PCI window on this platform.
     #[cfg(target_arch = "riscv64")]
     fn pci_window_accessible(&self, window: &crabefi::fdt::PciWindow) -> bool {

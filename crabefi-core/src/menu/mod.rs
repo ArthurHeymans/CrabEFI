@@ -20,7 +20,7 @@ mod discovery;
 mod text;
 
 pub use discovery::discover_boot_entries;
-pub(crate) use discovery::discover_entries;
+pub(crate) use discovery::{discover_entries, first_removable_entry};
 pub use text::show_menu;
 pub(crate) use text::{MenuAction, show_menu_for_mode};
 

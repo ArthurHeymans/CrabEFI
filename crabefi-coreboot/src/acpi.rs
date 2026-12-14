@@ -294,7 +294,8 @@ impl Handler for CrabEfiHandler {
 /// table pointers reachable from it must reside in mapped memory. Controller
 /// MMIO of described peripherals is identity mapped and owned by no other
 /// CrabEFI driver.
-pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
+/// `namespace` also walks the AML namespace for peripherals and devices.
+pub unsafe fn discover_platform(rsdp_addr: u64, namespace: bool) -> Discovery {
     let mut info = PlatformInfo::new();
     let mut connections = Vec::new();
     let mut mmio = Vec::new();
@@ -344,14 +345,16 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
     handler.set_ecam_regions(info.ecam_regions());
 
     // 3. Try to build the full AML interpreter for DSDT device discovery.
-    match acpi::platform::AcpiPlatform::new(tables, handler) {
-        Ok(platform) => match acpi::aml::Interpreter::new_from_platform(&platform) {
-            Ok(interpreter) => {
-                discover_namespace_devices(&interpreter, &mut info, &mut connections, &mut mmio)
-            }
-            Err(e) => log::warn!("ACPI: AML interpreter init failed: {:?}", e),
-        },
-        Err(e) => log::warn!("ACPI: platform init failed: {:?}", e),
+    if namespace {
+        match acpi::platform::AcpiPlatform::new(tables, handler) {
+            Ok(platform) => match acpi::aml::Interpreter::new_from_platform(&platform) {
+                Ok(interpreter) => {
+                    discover_namespace_devices(&interpreter, &mut info, &mut connections, &mut mmio)
+                }
+                Err(e) => log::warn!("ACPI: AML interpreter init failed: {:?}", e),
+            },
+            Err(e) => log::warn!("ACPI: platform init failed: {:?}", e),
+        }
     }
 
     // --- Log results ---

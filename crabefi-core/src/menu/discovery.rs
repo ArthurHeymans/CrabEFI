@@ -58,6 +58,40 @@ pub(crate) fn discover_entries<const NATIVE: bool>() -> BootMenu {
     menu
 }
 
+/// The removable-media loader (`EFI_BOOT_PATH`) of the first disk that holds
+/// one, internal disks first, without scanning for BLS or GRUB entries. Only
+/// disks whose drivers are already bound are considered.
+pub(crate) fn first_removable_entry() -> Option<BootEntry> {
+    let mut devices = storage::devices();
+    devices.retain(crate::boot_policy::menu_boot_allowed);
+    crate::sort::sort_by_key(&mut devices, crate::boot_policy::device_is_external);
+    for device in &devices {
+        let Ok(Ok(partitions)) = storage::with_disk(device.id, gpt::read_partitions_auto) else {
+            continue;
+        };
+        for partition in partitions
+            .iter()
+            .filter(|p| p.is_esp || is_potential_esp(p))
+        {
+            let found = boot_fs::with_filesystem(device.id, partition, FilesystemKind::Fat, |fs| {
+                matches!(fs.file_size(EFI_BOOT_PATH), Ok(1..))
+            });
+            if found == Some(true) {
+                let mut name: String<64> = String::new();
+                let _ = write!(name, "Boot Entry ({})", device.label);
+                return Some(BootEntry::new(
+                    &name,
+                    EFI_BOOT_PATH,
+                    device,
+                    partition.number,
+                    partition.clone(),
+                ));
+            }
+        }
+    }
+    None
+}
+
 /// Discover boot entries on the partitions of one disk.
 ///
 /// Check ESP candidates for FAT boot entries.
