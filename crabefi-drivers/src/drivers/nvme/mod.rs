@@ -776,6 +776,9 @@ impl NvmeController {
             dma_domain,
         )
         .map_err(|_| NvmeError::AllocationFailed)?;
+        admin_cq_dma
+            .sync_for_device(0..admin_cq_dma.len(), DmaDirection::Bidirectional)
+            .map_err(|_| NvmeError::DmaError)?;
         let identify =
             DmaBuffer::allocate_in_domain(CONTROLLER_PAGE_SIZE, DmaMask::bits64(), dma_domain)
                 .map_err(|_| NvmeError::AllocationFailed)?;
@@ -895,7 +898,10 @@ impl NvmeController {
     /// Ring the completion queue doorbell
     fn ring_cq_doorbell(&mut self, queue_id: u16, head: u16) {
         let offset = self.doorbell_offset(queue_id, true);
-        self.write_doorbell(offset, head as u32);
+        // Relinquishing CQ entries requires ordering prior CPU loads before
+        // the MMIO doorbell write.
+        barrier::mmio_general();
+        self.doorbells.write32(offset, head as u32);
     }
 
     /// Initialize the controller
@@ -1020,11 +1026,16 @@ impl NvmeController {
         Ok(())
     }
 
-    fn submit_admin_command(&mut self, mut cmd: SubmissionQueueEntry) -> Result<u16, NvmeError> {
+    fn ensure_dma_available(&mut self) -> Result<(), NvmeError> {
         self.refresh_dma_quarantine();
         if self.dma_quarantined {
             return Err(NvmeError::QueueFull);
         }
+        Ok(())
+    }
+
+    fn submit_admin_command(&mut self, mut cmd: SubmissionQueueEntry) -> Result<u16, NvmeError> {
+        self.ensure_dma_available()?;
         let (cid, slot) = self.admin_queue.reserve().ok_or(NvmeError::QueueFull)?;
         cmd.set_cid(cid);
         unsafe { ptr::write_volatile(self.admin_sq_ptr().add(slot as usize), cmd) };
@@ -1036,10 +1047,7 @@ impl NvmeController {
     }
 
     fn submit_io_command(&mut self, mut cmd: SubmissionQueueEntry) -> Result<u16, NvmeError> {
-        self.refresh_dma_quarantine();
-        if self.dma_quarantined {
-            return Err(NvmeError::QueueFull);
-        }
+        self.ensure_dma_available()?;
         let (cid, slot) = self.io_queue.reserve().ok_or(NvmeError::QueueFull)?;
         cmd.set_cid(cid);
         let io_sq = self.io_sq_ptr().ok_or(NvmeError::NotReady)?;
@@ -1293,6 +1301,9 @@ impl NvmeController {
             self.dma_domain,
         )
         .map_err(|_| NvmeError::AllocationFailed)?;
+        io_cq_dma
+            .sync_for_device(0..io_cq_dma.len(), DmaDirection::Bidirectional)
+            .map_err(|_| NvmeError::DmaError)?;
         self.io_sq_dma = Some(io_sq_dma);
         self.io_cq_dma = Some(io_cq_dma);
 
@@ -1631,6 +1642,7 @@ impl NvmeController {
         if num_sectors == 0 || num_sectors > 65536 || buffer.len() != transfer_size {
             return Err(NvmeError::InvalidParameter);
         }
+        self.ensure_dma_available()?;
 
         let (prp1, prp2) = {
             let staging = self.staging.as_ref().ok_or(NvmeError::NotReady)?;
@@ -1744,6 +1756,7 @@ impl NvmeController {
         // Build security receive command
         // CDW10: Security Protocol ID (bits 31:24), reserved (bits 23:16), SP Specific (bits 15:0)
         // CDW11: Allocation Length (transfer length in dwords)
+        self.ensure_dma_available()?;
         let mut cmd = SubmissionQueueEntry::new();
         cmd.set_opcode(admin_cmd::SECURITY_RECEIVE);
         let staging = self.staging.as_ref().ok_or(NvmeError::NotReady)?;
@@ -1811,6 +1824,7 @@ impl NvmeController {
             sp_specific,
             buffer.len()
         );
+        self.ensure_dma_available()?;
 
         let staging = self.staging.as_mut().ok_or(NvmeError::NotReady)?;
         if buffer.len() > staging.len() {
