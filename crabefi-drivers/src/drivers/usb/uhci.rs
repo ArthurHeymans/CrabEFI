@@ -279,6 +279,8 @@ pub struct UhciController {
     qh: u64,
     /// DMA buffer
     dma_buffer: u64,
+    /// Set when neither schedule halt nor HCRESET succeeds.
+    dma_quarantined: bool,
 }
 
 impl UhciController {
@@ -322,6 +324,7 @@ impl UhciController {
             frame_list,
             qh,
             dma_buffer,
+            dma_quarantined: false,
         };
 
         controller.init().await?;
@@ -347,7 +350,14 @@ impl UhciController {
         let halted = !retired && self.stop_schedule();
         if !retired && !halted {
             log::error!("UHCI: schedule did not halt; resetting controller");
-            self.cleanup();
+            if !self.reset_controller() {
+                log::error!("UHCI: HCRESET did not complete; quarantining DMA state");
+                self.dma_quarantined = true;
+                return;
+            }
+            // Reset clears FLBASEADD/FRNUM and halts the controller; quarantine
+            // so later transfers cannot restart an uninitialized schedule.
+            self.dma_quarantined = true;
         }
         let qh = unsafe { &mut *(self.qh as *mut QueueHead) };
         qh.element_link = QueueHead::TERMINATE;
@@ -355,7 +365,10 @@ impl UhciController {
         barrier::dma_write();
         if halted && !self.start_schedule() {
             log::error!("UHCI: schedule did not restart; resetting controller");
-            self.cleanup();
+            if !self.reset_controller() {
+                log::error!("UHCI: HCRESET did not complete; quarantining DMA state");
+            }
+            self.dma_quarantined = true;
         }
     }
 
@@ -470,6 +483,9 @@ impl UhciController {
         index: u16,
         data: Option<&mut [u8]>,
     ) -> Result<usize, UsbError> {
+        if self.dma_quarantined {
+            return Err(UsbError::NotReady);
+        }
         let is_in = (request_type & 0x80) != 0;
         let data_len = data.as_ref().map(|h| h.len()).unwrap_or(0);
         let is_low_speed = device.speed == UsbSpeed::Low;
@@ -796,6 +812,9 @@ impl UsbController for UhciController {
         is_in: bool,
         data: &mut [u8],
     ) -> Result<usize, UsbError> {
+        if self.dma_quarantined {
+            return Err(UsbError::NotReady);
+        }
         let dev = self.get_device(device).ok_or(UsbError::DeviceNotFound)?;
 
         let pipe = dev.bulk(endpoint, is_in)?;
@@ -960,9 +979,7 @@ impl UhciController {
     /// This must be called before ExitBootServices to ensure Linux's UHCI
     /// driver can properly initialize the controller. Following libpayload's
     /// uhci_shutdown and uhci_reset patterns.
-    pub fn cleanup(&mut self) {
-        log::debug!("UHCI cleanup: stopping and resetting controller");
-
+    fn reset_controller(&mut self) -> bool {
         let regs = self.regs();
 
         self.disable_legacy_support();
@@ -980,14 +997,21 @@ impl UhciController {
         regs.usbcmd().write(USBCMD::HCRESET::SET);
 
         // Wait for reset to complete (should be quick, timeout after 100ms)
-        wait_for(100, || !regs.usbcmd().is_set(USBCMD::HCRESET));
+        let reset_ok = wait_for(100, || !regs.usbcmd().is_set(USBCMD::HCRESET));
 
         // Leave both interrupt gates disabled and acknowledge any status
         // latched during the reset, before the OS unmasks the shared GSI.
         regs.usbintr().set(0);
         regs.usbsts().set(0x1f);
         self.disable_legacy_support();
+        reset_ok
+    }
 
+    pub fn cleanup(&mut self) {
+        log::debug!("UHCI cleanup: stopping and resetting controller");
+        if !self.reset_controller() {
+            log::warn!("UHCI cleanup: HCRESET did not clear within timeout");
+        }
         log::debug!("UHCI cleanup complete");
     }
 }

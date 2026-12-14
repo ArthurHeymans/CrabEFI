@@ -280,6 +280,8 @@ pub struct OhciController {
     bulk_ed: u64,
     /// DMA buffer
     dma_buffer: u64,
+    /// Set when neither list quiescence nor controller reset succeeds.
+    dma_quarantined: bool,
 }
 
 impl OhciController {
@@ -338,6 +340,7 @@ impl OhciController {
             control_ed,
             bulk_ed,
             dma_buffer,
+            dma_quarantined: false,
         };
 
         controller.init().await?;
@@ -377,7 +380,14 @@ impl OhciController {
                 "OHCI: {} list did not quiesce; resetting controller",
                 if control { "control" } else { "bulk" }
             );
-            self.cleanup();
+            if !self.reset_controller() {
+                log::error!("OHCI: controller reset failed; quarantining DMA state");
+            } else {
+                log::error!(
+                    "OHCI: controller reset leaves registers uninitialized; quarantining DMA state"
+                );
+            }
+            self.dma_quarantined = true;
         }
         stopped
     }
@@ -424,9 +434,6 @@ impl OhciController {
 
         // Now in USB Suspend state, we have 2ms to complete setup
 
-        // Set HCCA
-        self.regs().hchcca.set(self.hcca as u32);
-
         // Set up dummy EDs for control and bulk lists
         let control_ed = unsafe { &mut *(self.control_ed as *mut EndpointDescriptor) };
         control_ed.control = EndpointDescriptor::CTRL_K; // Skip this ED
@@ -436,7 +443,15 @@ impl OhciController {
         bulk_ed.control = EndpointDescriptor::CTRL_K;
         bulk_ed.next_ed = 0;
 
-        // Set ED list heads
+        // Publish HCCA and dummy EDs before programming controller registers
+        // and transitioning to Operational.
+        flush_cache_range(self.hcca, 256);
+        flush_cache_range(self.control_ed, 32);
+        flush_cache_range(self.bulk_ed, 32);
+        barrier::mmio_write();
+
+        // Set HCCA and ED list heads
+        self.regs().hchcca.set(self.hcca as u32);
         self.regs().hccontrolheaded.set(self.control_ed as u32);
         self.regs().hcbulkheaded.set(self.bulk_ed as u32);
 
@@ -478,6 +493,9 @@ impl OhciController {
         index: u16,
         data: Option<&mut [u8]>,
     ) -> Result<usize, UsbError> {
+        if self.dma_quarantined {
+            return Err(UsbError::NotReady);
+        }
         let is_in = (request_type & 0x80) != 0;
         let data_len = data.as_ref().map(|h| h.len()).unwrap_or(0);
         if data_len > 4096 || data_len > u16::MAX as usize {
@@ -589,6 +607,9 @@ impl OhciController {
             core::hint::spin_loop();
         };
         let resume_list = !completed && self.quiesce_list(true);
+        if self.dma_quarantined {
+            return Err(UsbError::Timeout);
+        }
 
         // Remove ED from the list only after a timed-out controller has stopped
         // fetching it.
@@ -685,6 +706,9 @@ impl UsbController for OhciController {
         is_in: bool,
         data: &mut [u8],
     ) -> Result<usize, UsbError> {
+        if self.dma_quarantined {
+            return Err(UsbError::NotReady);
+        }
         let dev = self.get_device(device).ok_or(UsbError::DeviceNotFound)?;
 
         let pipe = dev.bulk(endpoint, is_in)?;
@@ -786,6 +810,9 @@ impl UsbController for OhciController {
                 core::hint::spin_loop();
             };
             let resume_list = !completed && self.quiesce_list(false);
+            if self.dma_quarantined {
+                return Err(UsbError::Timeout);
+            }
 
             // Remove from the list only after a timed-out controller has stopped
             // fetching this ED and TD.
@@ -880,9 +907,7 @@ impl OhciController {
     /// This must be called before ExitBootServices to ensure Linux's OHCI
     /// driver can properly initialize the controller. Following libpayload's
     /// ohci_shutdown pattern.
-    pub fn cleanup(&mut self) {
-        log::debug!("OHCI cleanup: stopping and resetting controller");
-
+    fn reset_controller(&mut self) -> bool {
         // 1. Stop the controller (disable all list processing)
         self.regs().hccontrol.modify(
             HCCONTROL::PLE::CLEAR
@@ -891,18 +916,23 @@ impl OhciController {
                 + HCCONTROL::IE::CLEAR,
         );
 
-        // 2. Reset the controller
+        // 2. Reset the controller and confirm HCR clears.
         self.regs().hccommandstatus.write(HCCOMMANDSTATUS::HCR::SET);
-
-        // Wait for reset to complete (should take at most 10us per spec)
-        crate::time::delay_ms(2);
+        let reset_ok = wait_for(100, || {
+            !self.regs().hccommandstatus.is_set(HCCOMMANDSTATUS::HCR)
+        });
 
         // 3. Put controller in reset state
         self.regs().hccontrol.set(0);
-
-        // Wait a bit more to ensure clean state
         crate::time::delay_ms(10);
+        reset_ok
+    }
 
+    pub fn cleanup(&mut self) {
+        log::debug!("OHCI cleanup: stopping and resetting controller");
+        if !self.reset_controller() {
+            log::warn!("OHCI cleanup: HCR did not clear within timeout");
+        }
         log::debug!("OHCI cleanup complete");
     }
 }
