@@ -538,6 +538,18 @@ fn halted_periodic_error(token: u32, is_split: bool) -> UsbError {
     }
 }
 
+/// Retirement state of the persistent bulk Queue Head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkQhState {
+    /// Not in the software async schedule and confirmed retired by hardware.
+    Detached,
+    /// Linked into the async schedule.
+    Linked,
+    /// Removed from the software async schedule, awaiting hardware retirement
+    /// (IAA or confirmed !ASS) before it can be rewritten or re-linked.
+    AwaitingRetirement,
+}
+
 /// EHCI Host Controller
 pub struct EhciController {
     /// PCI address
@@ -570,8 +582,8 @@ pub struct EhciController {
     bulk_qh: u64,
     /// Bulk transfer qTD
     bulk_qtd: u64,
-    /// Whether bulk QH is linked to async schedule
-    bulk_qh_linked: bool,
+    /// Retirement state of the persistent bulk QH
+    bulk_qh_state: BulkQhState,
     /// Active periodic Interrupt IN endpoints
     interrupt_polls: alloc::vec::Vec<PeriodicInterrupt>,
     /// Retired periodic QH pages awaiting confirmed schedule stop or reset
@@ -687,7 +699,7 @@ impl EhciController {
             qtd_pool,
             bulk_qh,
             bulk_qtd,
-            bulk_qh_linked: false,
+            bulk_qh_state: BulkQhState::Detached,
             interrupt_polls: alloc::vec::Vec::new(),
             retired_interrupt_pages: alloc::vec::Vec::new(),
             periodic_schedule_dirty: false,
@@ -871,70 +883,81 @@ impl EhciController {
 
     /// Unlink the persistent bulk QH from the async schedule.
     fn unlink_bulk_qh(&mut self) {
-        if !self.bulk_qh_linked {
+        if self.bulk_qh_state == BulkQhState::Detached {
             return;
         }
 
-        let target_addr = (self.bulk_qh as u32) & !0x1f;
-        let mut current_addr = self.async_qh;
-        let mut unlinked = false;
+        let mut unlinked_now = false;
+        if self.bulk_qh_state == BulkQhState::Linked {
+            let target_addr = (self.bulk_qh as u32) & !0x1f;
+            let mut current_addr = self.async_qh;
 
-        for _ in 0..16 {
-            invalidate_cache_range(current_addr, 64);
-            // SAFETY: current_addr walks the EHCI async QH list, which is made
-            // only from controller-owned QHs allocated below 4 GiB.
-            let current = unsafe { &mut *(current_addr as *mut Qh) };
-            let next_link = current.qh_link;
-            if (next_link & Qh::TERMINATE) != 0 {
-                break;
+            for _ in 0..16 {
+                invalidate_cache_range(current_addr, 64);
+                // SAFETY: current_addr walks the EHCI async QH list, which is made
+                // only from controller-owned QHs allocated below 4 GiB.
+                let current = unsafe { &mut *(current_addr as *mut Qh) };
+                let next_link = current.qh_link;
+                if (next_link & Qh::TERMINATE) != 0 {
+                    break;
+                }
+
+                let next_addr = (next_link & !0x1f) as u64;
+                if next_addr == target_addr as u64 {
+                    invalidate_cache_range(self.bulk_qh, 64);
+                    // SAFETY: self.bulk_qh is the persistent bulk QH allocated by
+                    // this controller and linked into the async schedule.
+                    let bulk_qh = unsafe { &*(self.bulk_qh as *const Qh) };
+                    current.qh_link = bulk_qh.qh_link;
+                    barrier::dma_write();
+                    flush_cache_range(current_addr, 4);
+                    unlinked_now = true;
+                    break;
+                }
+
+                if next_addr == self.async_qh {
+                    break;
+                }
+                current_addr = next_addr;
             }
 
-            let next_addr = (next_link & !0x1f) as u64;
-            if next_addr == target_addr as u64 {
-                invalidate_cache_range(self.bulk_qh, 64);
-                // SAFETY: self.bulk_qh is the persistent bulk QH allocated by
-                // this controller and linked into the async schedule.
-                let bulk_qh = unsafe { &*(self.bulk_qh as *const Qh) };
-                current.qh_link = bulk_qh.qh_link;
-                barrier::dma_write();
-                flush_cache_range(current_addr, 4);
-                unlinked = true;
-                break;
+            // Software membership is gone once unlinked (or not found); record
+            // AwaitingRetirement until hardware confirms IAA or !ASS.
+            self.bulk_qh_state = BulkQhState::AwaitingRetirement;
+            if !unlinked_now {
+                log::debug!("EHCI: persistent bulk QH was not found in async schedule");
             }
-
-            if next_addr == self.async_qh {
-                break;
-            }
-            current_addr = next_addr;
         }
 
-        self.bulk_qh_linked = false;
-
-        if unlinked {
-            self.op().usbsts.modify(USBSTS::IAA::SET);
+        let mut retired = false;
+        if unlinked_now && self.op().usbsts.is_set(USBSTS::ASS) {
+            self.op().usbsts.write(USBSTS::IAA::SET);
+            barrier::mmio_write();
             self.op().usbcmd.modify(USBCMD::IAAD::SET);
-            let mut retired = false;
             let timeout = Timeout::from_ms(100);
             while !timeout.is_expired() {
                 if self.op().usbsts.is_set(USBSTS::IAA) {
-                    self.op().usbsts.modify(USBSTS::IAA::SET);
+                    self.op().usbsts.write(USBSTS::IAA::SET);
                     retired = true;
                     break;
                 }
                 crate::time::delay_us(10);
             }
-            if !retired {
-                // Fallback: stop the async schedule so hardware cannot retain a
-                // cached pointer to the unlinked QH. If ASS stays set, ASE is
-                // left clear and the next transfer refuses to reuse descriptors
-                // until hardware confirms !ASS.
-                self.op().usbcmd.modify(USBCMD::ASE::CLEAR);
-                if !wait_for(100, || !self.op().usbsts.is_set(USBSTS::ASS)) {
-                    log::warn!("EHCI: bulk QH unlink neither acknowledged IAA nor stopped ASS");
-                }
+        }
+        if !retired {
+            // Fallback: stop the async schedule so hardware cannot retain a
+            // cached pointer to the unlinked QH. If ASS stays set, ASE is left
+            // clear and bulk_qh_state stays AwaitingRetirement until hardware
+            // confirms !ASS.
+            self.op().usbcmd.modify(USBCMD::ASE::CLEAR);
+            if wait_for(100, || !self.op().usbsts.is_set(USBSTS::ASS)) {
+                retired = true;
+            } else {
+                log::warn!("EHCI: bulk QH unlink neither acknowledged IAA nor stopped ASS");
             }
-        } else {
-            log::debug!("EHCI: persistent bulk QH was not found in async schedule");
+        }
+        if retired {
+            self.bulk_qh_state = BulkQhState::Detached;
         }
     }
 
@@ -1205,9 +1228,11 @@ impl EhciController {
             }
             barrier::dma_read();
 
-            // Read qTD tokens (cache invalidated, so direct access is safe)
-            let setup_token = qtd_setup.token;
-            let status_token = qtd_status.token;
+            // Read qTD tokens via volatile loads from raw pointers.
+            let setup_token =
+                unsafe { ptr::read_volatile(&raw const (*(qtd_setup_addr as *const Qtd)).token) };
+            let status_token =
+                unsafe { ptr::read_volatile(&raw const (*(qtd_status_addr as *const Qtd)).token) };
 
             // Check if setup qTD completed (ACTIVE bit cleared)
             if (setup_token & Qtd::TOKEN_STATUS_ACTIVE) == 0 {
@@ -1216,8 +1241,9 @@ impl EhciController {
                 }
                 // Setup done, check if we need to wait for data/status
                 if data_len > 0 {
-                    let qtd_data = unsafe { &*(qtd_data_addr as *const Qtd) };
-                    let data_token = qtd_data.token;
+                    let data_token = unsafe {
+                        ptr::read_volatile(&raw const (*(qtd_data_addr as *const Qtd)).token)
+                    };
                     if (data_token & ERROR_MASK) != 0 {
                         break;
                     }
@@ -1257,6 +1283,7 @@ impl EhciController {
         self.op().usbcmd.modify(USBCMD::ASE::CLEAR);
         if !wait_for(100, || !self.op().usbsts.is_set(USBSTS::ASS)) {
             log::warn!("EHCI: Async schedule failed to stop after control transfer");
+            return Err(UsbError::Timeout);
         }
 
         // Invalidate caches one more time to get final state
@@ -1270,12 +1297,13 @@ impl EhciController {
         }
         barrier::dma_read();
 
-        // Check results (caches already invalidated above)
-        let final_setup_token = qtd_setup.token;
-        let final_status_token = qtd_status.token;
+        // Check results via volatile loads.
+        let final_setup_token =
+            unsafe { ptr::read_volatile(&raw const (*(qtd_setup_addr as *const Qtd)).token) };
+        let final_status_token =
+            unsafe { ptr::read_volatile(&raw const (*(qtd_status_addr as *const Qtd)).token) };
         let final_data_token = if data_len > 0 {
-            let qtd_data = unsafe { &*(qtd_data_addr as *const Qtd) };
-            qtd_data.token
+            unsafe { ptr::read_volatile(&raw const (*(qtd_data_addr as *const Qtd)).token) }
         } else {
             0
         };
@@ -1360,15 +1388,24 @@ impl EhciController {
         if data.len() > Self::DMA_BUFFER_SIZE || data.len() > Qtd::max_transfer_len(data_addr) {
             return Err(UsbError::InvalidParameter);
         }
-        // If a previous control transfer or bulk unlink commanded the async
-        // schedule to stop (ASE=0) and hardware has not yet confirmed !ASS,
-        // wait for !ASS before reusing the shared bounce buffer or bulk QH/qTD.
-        if !self.op().usbcmd.is_set(USBCMD::ASE)
-            && self.op().usbsts.is_set(USBSTS::ASS)
-            && !self.wait_async_schedule(false, &timeout)
-        {
-            log::warn!("EHCI: Async schedule still stopping before bulk transfer");
+        // Stop the async schedule and confirm !ASS before reusing the shared
+        // bounce buffer or rewriting the persistent bulk QH/qTD. Per EHCI §4.8,
+        // wait for ASS to match ASE before toggling ASE.
+        if self.op().usbcmd.is_set(USBCMD::ASE) {
+            if !self.op().usbsts.is_set(USBSTS::ASS) && !self.wait_async_schedule(true, &timeout) {
+                log::warn!("EHCI: Async schedule did not settle before bulk transfer");
+                return Err(UsbError::Timeout);
+            }
+            self.op().usbcmd.modify(USBCMD::ASE::CLEAR);
+        }
+        if self.op().usbsts.is_set(USBSTS::ASS) && !self.wait_async_schedule(false, &timeout) {
+            log::warn!("EHCI: Async schedule failed to stop before bulk transfer");
             return Err(UsbError::Timeout);
+        }
+        if self.bulk_qh_state == BulkQhState::AwaitingRetirement {
+            // Hardware has now confirmed !ASS, so the previously unlinked QH is
+            // retired and must be re-linked before starting the async schedule.
+            self.bulk_qh_state = BulkQhState::Detached;
         }
         let qh_addr = self.bulk_qh;
         let qtd_addr = self.bulk_qtd;
@@ -1403,19 +1440,22 @@ impl EhciController {
         flush_cache_range(qtd_addr, 64);
         barrier::dma_write();
 
+        // Invalidate hardware-updated QH cache lines after !ASS before rewriting.
+        invalidate_cache_range(qh_addr, 96);
         // Configure QH - always update for correct device/endpoint
         let qh = unsafe { &mut *(qh_addr as *mut Qh) };
 
         // Link QH into async schedule if not already linked
-        let newly_linked = !self.bulk_qh_linked;
+        let newly_linked = self.bulk_qh_state == BulkQhState::Detached;
         if newly_linked {
             *qh = Qh::new();
 
             // Link QH into async schedule (keep it linked)
+            invalidate_cache_range(self.async_qh, 64);
             let async_qh = unsafe { &mut *(self.async_qh as *mut Qh) };
             qh.qh_link = async_qh.qh_link;
             async_qh.qh_link = (qh_addr as u32) | Qh::TYPE_QH;
-            self.bulk_qh_linked = true;
+            self.bulk_qh_state = BulkQhState::Linked;
         }
 
         // Always reconfigure QH for current device/endpoint (ep_chars changes per transfer)
@@ -1452,12 +1492,12 @@ impl EhciController {
             }
         }
 
-        // Wait for completion
-        let qtd = unsafe { &*(qtd_addr as *const Qtd) };
+        // Wait for completion via volatile token reads.
+        let qtd_token_ptr = unsafe { &raw const (*(qtd_addr as *const Qtd)).token };
         while !timeout.is_expired() {
             invalidate_cache_range(qtd_addr, 64);
             barrier::dma_read();
-            if (qtd.token & Qtd::TOKEN_STATUS_ACTIVE) == 0 {
+            if (unsafe { ptr::read_volatile(qtd_token_ptr) } & Qtd::TOKEN_STATUS_ACTIVE) == 0 {
                 break;
             }
             core::hint::spin_loop();
@@ -1466,7 +1506,7 @@ impl EhciController {
         // Check results
         invalidate_cache_range(qtd_addr, 64);
         barrier::dma_read();
-        let token = qtd.token;
+        let token = unsafe { ptr::read_volatile(qtd_token_ptr) };
 
         if (token & Qtd::TOKEN_STATUS_ACTIVE) != 0 {
             self.unlink_bulk_qh();
@@ -1735,7 +1775,8 @@ impl EhciController {
             invalidate_cache_range(active_addr, 64);
             barrier::dma_read();
             // SAFETY: controller-owned qTD in the periodic poll page.
-            let token = unsafe { (*(active_addr as *const Qtd)).token };
+            let token =
+                unsafe { ptr::read_volatile(&raw const (*(active_addr as *const Qtd)).token) };
 
             if (token & Qtd::TOKEN_STATUS_ACTIVE) != 0 {
                 return Ok(0);
