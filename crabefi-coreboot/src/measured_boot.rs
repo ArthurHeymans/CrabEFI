@@ -77,23 +77,16 @@ fn detect_tpm(
     // A CRB TPM, such as an AMD fTPM, is described by the TPM2 table:
     // its _CRS names the command buffers, not the registers.
     // SAFETY: coreboot identity maps its ACPI tables.
-    if let Some(tpm2) = unsafe { acpi::find_tpm2_table(rsdp) } {
-        let start = match tpm2.start_method {
-            7 => Some(crabefi::CrbStart::Crb),
-            2 | 8 => Some(crabefi::CrbStart::Acpi),
-            _ => None,
-        };
-        if let Some(start) = start
-            && tpm2.control_area != 0
-        {
-            return Some(DiscoveredTpm::Crb {
-                control_area: tpm2.control_area,
-                start,
-            });
-        }
+    if let Some(tpm2) = unsafe { acpi::find_tpm2_table(rsdp) }
+        && let Some(start) = tpm2.crb_start()
+    {
+        return Some(DiscoveredTpm::Crb {
+            control_area: tpm2.control_area,
+            start,
+        });
     }
 
-    if let Some((tpm_hid, device)) = ["MSFT0101", "PNP0C31"]
+    if let Some((tpm_hid, device)) = acpi::TIS_TPM_IDS
         .iter()
         .find_map(|hid| acpi_info.find_device(hid).map(|device| (*hid, device)))
         && device.mmio_base <= 0xfed4_0000

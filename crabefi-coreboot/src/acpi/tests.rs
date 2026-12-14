@@ -31,6 +31,31 @@ fn tpm2_lookup_reads_unaligned_xsdt_entry_and_checks_table_length() {
     let result = unsafe { find_tpm2_table(rsdp.as_ptr() as u64) }.unwrap();
     assert_eq!(result.control_area, 0x1122_3344_5566_7788);
     assert_eq!(result.start_method, 7);
+    assert_eq!(result.crb_start(), Some(crabefi::CrbStart::Crb));
+    assert_eq!(
+        Tpm2Table {
+            start_method: 2,
+            control_area: 0x1000,
+        }
+        .crb_start(),
+        Some(crabefi::CrbStart::Acpi)
+    );
+    assert_eq!(
+        Tpm2Table {
+            start_method: 7,
+            control_area: 0,
+        }
+        .crb_start(),
+        None
+    );
+    assert_eq!(
+        Tpm2Table {
+            start_method: 6,
+            control_area: 0x1000,
+        }
+        .crb_start(),
+        None
+    );
 
     tpm2[4..8].copy_from_slice(&51u32.to_le_bytes());
     xsdt.0[36..44].copy_from_slice(&(tpm2.as_ptr() as u64).to_le_bytes());
@@ -244,4 +269,30 @@ fn connection_parser_rejects_truncation_bad_offsets_and_ambiguous_connections() 
     let mut duplicated = bytes[..serial_length].to_vec();
     duplicated.extend_from_slice(&bytes);
     assert!(connections::parse(&duplicated).is_err());
+}
+
+#[test]
+fn eisaid_encoding_round_trips_and_matches_aml_streams() {
+    for id in ["PNP0C31", "PNP0C50", "PNP0D10"] {
+        let encoded = encode_eisaid(id).expect("valid 7-char EISA ID");
+        let mut decoded = [0u8; 16];
+        let len = decode_eisaid_into(u32::from_le_bytes(encoded) as u64, &mut decoded);
+        assert_eq!(&decoded[..len], id.as_bytes());
+        assert!(aml_stream_mentions_id(
+            &[0x0c, encoded[0], encoded[1], encoded[2], encoded[3]],
+            id
+        ));
+    }
+    assert_eq!(encode_eisaid("MSFT0101"), None);
+    assert_eq!(encode_eisaid("generic-ehci"), None);
+    assert_eq!(encode_eisaid("PNP0C3G"), None);
+
+    let fixture = &include_bytes!("../../tests/fixtures/peripherals.aml")[36..];
+    // Real iasl-compiled EisaId("PNP0A08") in peripherals.aml pins byte order.
+    assert!(aml_stream_mentions_id(fixture, "PNP0A08"));
+    assert!(aml_stream_mentions_id(fixture, "AMDI0040"));
+    assert!(aml_stream_mentions_id(fixture, "GOOG0005"));
+    assert!(aml_stream_mentions_id(fixture, "PNP0C50"));
+    assert!(!aml_stream_mentions_id(fixture, "MSFT0101"));
+    assert!(!aml_stream_mentions_id(fixture, "PNP0C31"));
 }
