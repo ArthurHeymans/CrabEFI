@@ -362,7 +362,9 @@ fn extract_pcie(dt: &fdt::Fdt, info: &mut PlatformInfo) {
             .root()
             .property("#address-cells")
             .and_then(|p| p.as_usize());
-        if let Some(dma_ranges) = node.property("dma-ranges") {
+        // Per Devicetree spec §2.3.9, an empty `dma-ranges` property denotes
+        // 1:1 identity translation, so treat it the same as an omitted window.
+        if let Some(dma_ranges) = node.property("dma-ranges").filter(|p| !p.value.is_empty()) {
             let data = dma_ranges.value;
             let shape = child_ac
                 .zip(parent_ac)
