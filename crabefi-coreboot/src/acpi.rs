@@ -343,15 +343,26 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
     // Give the AML handler owned access to every validated MCFG allocation.
     handler.set_ecam_regions(info.ecam_regions());
 
-    // 3. Try to build the full AML interpreter for DSDT device discovery.
-    match acpi::platform::AcpiPlatform::new(tables, handler) {
-        Ok(platform) => match acpi::aml::Interpreter::new_from_platform(&platform) {
-            Ok(interpreter) => {
-                discover_namespace_devices(&interpreter, &mut info, &mut connections, &mut mmio)
-            }
-            Err(e) => log::warn!("ACPI: AML interpreter init failed: {:?}", e),
-        },
-        Err(e) => log::warn!("ACPI: platform init failed: {:?}", e),
+    // 3. Only build the full AML interpreter when a DSDT or SSDT mentions at
+    // least one device ID CrabEFI has a driver for (or a TIS TPM when the TPM2
+    // table does not already describe a CRB TPM).
+    #[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
+    let need_tis_tpm = !unsafe { tpm2_table_has_crb(rsdp_addr) };
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "native-only"))))]
+    let need_tis_tpm = false;
+
+    if aml_tables_may_contain_supported_device(&tables, &handler, need_tis_tpm) {
+        match acpi::platform::AcpiPlatform::new(tables, handler) {
+            Ok(platform) => match acpi::aml::Interpreter::new_from_platform(&platform) {
+                Ok(interpreter) => {
+                    discover_namespace_devices(&interpreter, &mut info, &mut connections, &mut mmio)
+                }
+                Err(e) => log::warn!("ACPI: AML interpreter init failed: {:?}", e),
+            },
+            Err(e) => log::warn!("ACPI: platform init failed: {:?}", e),
+        }
+    } else {
+        log::info!("ACPI: no DSDT/SSDT mentions a supported device ID; skipping AML interpreter");
     }
 
     // --- Log results ---
@@ -634,6 +645,32 @@ pub unsafe fn find_tpm2_table(rsdp_addr: u64) -> Option<Tpm2Table> {
         start_method: table.start_method.get(),
         control_area: table.control_area.get(),
     })
+}
+
+#[cfg(all(target_arch = "x86_64", any(test, not(feature = "native-only"))))]
+impl Tpm2Table {
+    /// Return the CRB start method if this `TPM2` table describes a usable CRB
+    /// TPM (such as an AMD fTPM or Intel PTT).
+    pub fn crb_start(&self) -> Option<crabefi::CrbStart> {
+        if self.control_area == 0 {
+            return None;
+        }
+        match self.start_method {
+            7 => Some(crabefi::CrbStart::Crb),
+            2 | 8 => Some(crabefi::CrbStart::Acpi),
+            _ => None,
+        }
+    }
+}
+
+/// Whether the ACPI `TPM2` table alone describes a CRB TPM, so finding it needs
+/// no AML namespace walk.
+///
+/// # Safety
+/// Same requirements as [`find_tpm2_table`].
+#[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
+pub(crate) unsafe fn tpm2_table_has_crb(rsdp_addr: u64) -> bool {
+    unsafe { find_tpm2_table(rsdp_addr) }.is_some_and(|tpm2| tpm2.crb_start().is_some())
 }
 
 /// Locate a pre-populated TPM 2.0 crypto-agile event log described by the ACPI
@@ -927,16 +964,41 @@ fn parse_spcr(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
 #[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
 pub(crate) const TIS_TPM_IDS: &[&str] = &["MSFT0101", "PNP0C31"];
 
-fn is_tis_tpm(ids: &[alloc::string::String]) -> bool {
+fn tis_tpm_ids() -> &'static [&'static str] {
     #[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
     {
-        ids.iter().any(|id| TIS_TPM_IDS.contains(&id.as_str()))
+        TIS_TPM_IDS
     }
     #[cfg(not(all(target_arch = "x86_64", not(feature = "native-only"))))]
     {
-        let _ = ids;
-        false
+        &[]
     }
+}
+
+fn is_tis_tpm(ids: &[alloc::string::String]) -> bool {
+    let tis = tis_tpm_ids();
+    ids.iter().any(|id| tis.contains(&id.as_str()))
+}
+
+/// Returns `true` only when `_STA` evaluates cleanly to an integer with
+/// present/enabled/functioning bits (`0x0b`) not all set. Evaluation errors
+/// fall through so TIS TPM discovery matches pre-existing behavior.
+fn is_explicitly_absent(
+    interpreter: &acpi::aml::Interpreter<CrabEfiHandler>,
+    path: &acpi::aml::namespace::AmlName,
+) -> bool {
+    use acpi::aml::namespace::AmlName;
+    use acpi::aml::object::Object;
+    use alloc::vec;
+    use core::str::FromStr;
+
+    let Ok(sta_path) = AmlName::from_str("_STA").and_then(|name| name.resolve(path)) else {
+        return false;
+    };
+    matches!(
+        interpreter.evaluate_if_present(sta_path, vec![]),
+        Ok(Some(sta_obj)) if matches!(&*sta_obj, Object::Integer(sta) if (*sta & 0x0b) != 0x0b)
+    )
 }
 
 /// Collect paths of `Device` nodes that define `_HID` without cloning the
@@ -1002,8 +1064,10 @@ fn discover_namespace_devices(
             continue;
         }
 
-        // Honor _STA when present. If absent, ACPI treats the device as present.
-        if !peripherals::present(interpreter, &path) {
+        // Honor _STA when it evaluates to an explicit absent/disabled integer.
+        // Evaluation errors fall through for TIS TPMs; MMIO peripherals still
+        // require `peripherals::present` below.
+        if is_explicitly_absent(interpreter, &path) {
             continue;
         }
 
@@ -1067,7 +1131,10 @@ fn discover_namespace_devices(
 
         // Only store MMIO devices. A full list must not stop the traversal,
         // which also finds I2C devices.
-        if is_mmio && peripherals::powered(interpreter, &path) {
+        if is_mmio
+            && peripherals::present(interpreter, &path)
+            && peripherals::powered(interpreter, &path)
+        {
             mmio.push(Peripheral::Mmio(crabefi::peripheral::MmioPeripheral {
                 ids: ids.clone(),
                 base: mmio_base,
@@ -1090,6 +1157,94 @@ fn discover_namespace_devices(
         };
         let _ = info.dsdt_devices.push(device);
     }
+}
+
+/// Encode a 7-character EISA ID string (e.g., `"PNP0C31"`) into the 4-byte
+/// on-disk AML `DWordConst` byte order emitted by `iasl` (big-endian compressed
+/// EISA ID, which `decode_eisaid_into` reverses via `swap_bytes`).
+fn encode_eisaid(id: &str) -> Option<[u8; 4]> {
+    let [c0, c1, c2, h0, h1, h2, h3] = *id.as_bytes() else {
+        return None;
+    };
+    if !c0.is_ascii_uppercase() || !c1.is_ascii_uppercase() || !c2.is_ascii_uppercase() {
+        return None;
+    }
+    let hex = |b: u8| match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    };
+    let be = (((c0 - 0x40) as u32) << 26)
+        | (((c1 - 0x40) as u32) << 21)
+        | (((c2 - 0x40) as u32) << 16)
+        | (hex(h0)? << 12)
+        | (hex(h1)? << 8)
+        | (hex(h2)? << 4)
+        | hex(h3)?;
+    Some(be.to_be_bytes())
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, _)) = needle.split_first() else {
+        return true;
+    };
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].iter().position(|&b| b == first) {
+        let pos = offset + rel;
+        if haystack[pos..].starts_with(needle) {
+            return true;
+        }
+        offset = pos + 1;
+    }
+    false
+}
+
+/// Whether raw AML bytecode mentions `id` either as an ASCII string or as a
+/// 4-byte `EisaId` integer constant.
+fn aml_stream_mentions_id(stream: &[u8], id: &str) -> bool {
+    contains_subslice(stream, id.as_bytes())
+        || encode_eisaid(id).is_some_and(|eisa| contains_subslice(stream, &eisa))
+}
+
+/// Fast zero-allocation pre-scan over the DSDT and all SSDTs: returns `false`
+/// when no table contains any supported peripheral or TIS TPM identifier,
+/// allowing `discover_platform` to skip constructing the full AML interpreter.
+///
+/// Assumes firmware emits supported `_HID`/`_CID` values as literal ASCII
+/// strings or 4-byte `EisaId` constants rather than computing them at runtime.
+fn aml_tables_may_contain_supported_device(
+    tables: &AcpiTables<CrabEfiHandler>,
+    handler: &CrabEfiHandler,
+    include_tis_tpm: bool,
+) -> bool {
+    let tis_ids: &[&str] = if include_tis_tpm { tis_tpm_ids() } else { &[] };
+
+    let header_len = core::mem::size_of::<acpi::sdt::SdtHeader>();
+    tables
+        .dsdt()
+        .ok()
+        .into_iter()
+        .chain(tables.ssdts())
+        .any(|table| {
+            let total_len = table.length as usize;
+            if total_len <= header_len || table.phys_address.checked_add(total_len).is_none() {
+                return false;
+            }
+            // SAFETY: coreboot identity maps all ACPI tables for their advertised lengths.
+            let mapping = unsafe {
+                handler.map_physical_region::<acpi::sdt::SdtHeader>(table.phys_address, total_len)
+            };
+            // SAFETY: mapping covers `total_len` readable bytes starting at `virtual_start`.
+            let stream = unsafe {
+                core::slice::from_raw_parts(
+                    mapping.virtual_start.as_ptr().cast::<u8>().add(header_len),
+                    total_len - header_len,
+                )
+            };
+            crabefi::peripheral::supported_ids()
+                .chain(tis_ids.iter().copied())
+                .any(|id| aml_stream_mentions_id(stream, id))
+        })
 }
 
 /// Decode an EISA ID integer (as stored in AML `_HID`) into a 7-char string

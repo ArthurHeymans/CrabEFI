@@ -252,6 +252,19 @@ pub fn mmio_supported<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
     find(MMIO_DRIVERS, ids).is_some()
 }
 
+/// Identifiers of every platform-described peripheral driver enabled in this
+/// build (both I2C and MMIO).
+pub fn supported_ids() -> impl Iterator<Item = &'static str> {
+    I2C_DRIVERS
+        .iter()
+        .flat_map(|driver| driver.ids.iter().copied())
+        .chain(
+            MMIO_DRIVERS
+                .iter()
+                .flat_map(|driver| driver.ids.iter().copied()),
+        )
+}
+
 /// Hand every peripheral to the first driver that matches its identifiers.
 pub(crate) fn bind(peripherals: Vec<Peripheral>) {
     for peripheral in peripherals {
