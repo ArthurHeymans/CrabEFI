@@ -135,6 +135,9 @@ pub struct SdhciController {
     card_initialized: bool,
     /// Handoff quiesce state
     shutdown_state: ShutdownState,
+    /// Set when CMD/DAT reset fails after a DMA error or timeout; prevents
+    /// reusing `dma_buffer` while the controller may still be accessing it.
+    dma_quarantined: bool,
     /// Relative Card Address (after initialization)
     rca: u16,
     /// Card is high capacity (SDHC/SDXC)
@@ -228,6 +231,7 @@ impl SdhciController {
             card_present: false,
             card_initialized: false,
             shutdown_state: ShutdownState::Active,
+            dma_quarantined: false,
             rca: 0,
             high_capacity: false,
             num_blocks: 0,
@@ -235,7 +239,10 @@ impl SdhciController {
             dma_buffer,
         };
 
-        controller.init().await?;
+        if let Err(err) = controller.init().await {
+            controller.discard_unregistered();
+            return Err(err);
+        }
         Ok(controller)
     }
 
@@ -1041,10 +1048,26 @@ impl SdhciController {
             .map_err(|_| SdhciError::DmaError)
     }
 
+    fn recover_failed_dma(&mut self, reset_cmd: bool) {
+        let cmd_ok = !reset_cmd || self.reset_cmd().is_ok();
+        let data_ok = self.reset_data().is_ok();
+        if !cmd_ok || !data_ok {
+            log::error!(
+                "SDHCI: post-DMA reset failed (cmd_ok={}, data_ok={}); quarantining controller",
+                cmd_ok,
+                data_ok
+            );
+            self.dma_quarantined = true;
+        }
+    }
+
     /// Send a single-block read-data command into the DMA buffer.
     fn read_data_command(&mut self, cmd: u8, arg: u32, block_size: u16) -> Result<(), SdhciError> {
         self.wait_inhibit(true)?;
 
+        if self.dma_quarantined {
+            return Err(SdhciError::DmaError);
+        }
         {
             let regs = self.regs();
 
@@ -1088,8 +1111,7 @@ impl SdhciController {
 
             if status & INT_STATUS::ERROR::SET.value != 0 {
                 regs.int_status.set(status);
-                let _ = self.reset_cmd();
-                let _ = self.reset_data();
+                self.recover_failed_dma(true);
                 return Err(SdhciError::GenericError);
             }
 
@@ -1100,8 +1122,7 @@ impl SdhciController {
             }
 
             if timeout.is_expired() {
-                let _ = self.reset_cmd();
-                let _ = self.reset_data();
+                self.recover_failed_dma(true);
                 return Err(SdhciError::CommandTimeout);
             }
 
@@ -1123,8 +1144,15 @@ impl SdhciController {
         count: u32,
         buffer: &mut [u8],
     ) -> Result<(), SdhciError> {
-        if self.shutdown_state != ShutdownState::Active || !self.card_initialized {
-            return Err(SdhciError::NotInitialized);
+        if self.shutdown_state != ShutdownState::Active
+            || !self.card_initialized
+            || self.dma_quarantined
+        {
+            return Err(if self.dma_quarantined {
+                SdhciError::DmaError
+            } else {
+                SdhciError::NotInitialized
+            });
         }
 
         if count == 0 {
@@ -1263,8 +1291,7 @@ impl SdhciController {
 
             if has_error {
                 log::error!("SDHCI: Read command error: {:#x}", error_status);
-                let _ = self.reset_cmd();
-                let _ = self.reset_data();
+                self.recover_failed_dma(true);
                 return Err(SdhciError::GenericError);
             }
 
@@ -1273,8 +1300,7 @@ impl SdhciController {
             }
 
             if is_timeout {
-                let _ = self.reset_cmd();
-                let _ = self.reset_data();
+                self.recover_failed_dma(true);
                 return Err(SdhciError::CommandTimeout);
             }
 
@@ -1346,7 +1372,7 @@ impl SdhciController {
                     is_adma,
                 } => {
                     log::error!("SDHCI: Data transfer error: {:#x}", status);
-                    let _ = self.reset_data();
+                    self.recover_failed_dma(false);
 
                     if is_timeout {
                         return Err(SdhciError::DataTimeout);
@@ -1363,7 +1389,7 @@ impl SdhciController {
                     return Err(SdhciError::GenericError);
                 }
                 DataResult::Timeout => {
-                    let _ = self.reset_data();
+                    self.recover_failed_dma(false);
                     return Err(SdhciError::DataTimeout);
                 }
             }
@@ -1396,7 +1422,10 @@ impl SdhciController {
 
     /// Check if card is present and initialized
     pub fn is_ready(&self) -> bool {
-        self.shutdown_state == ShutdownState::Active && self.card_present && self.card_initialized
+        self.shutdown_state == ShutdownState::Active
+            && self.card_present
+            && self.card_initialized
+            && !self.dma_quarantined
     }
 
     /// Get the PCI address of this controller, if it has one.
