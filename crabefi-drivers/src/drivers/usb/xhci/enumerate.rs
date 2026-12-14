@@ -484,27 +484,30 @@ impl XhciController {
     ) -> Result<(), XhciError> {
         let slot = self.get_slot(address).ok_or(XhciError::DeviceNotFound)?;
         let is_high_speed = !slot.is_superspeed && slot.speed == 3;
-        let input = slot.input_context;
+        slot.sync_device_ctx_for_cpu()?;
+        let input = slot.input_ctx_ptr();
+        let input_dma = slot.input_ctx_dma();
         unsafe {
             build_hub_input_context(
                 input,
-                slot.device_context,
+                slot.device_ctx_ptr(),
                 self.context_size,
                 count,
                 is_high_speed,
                 tt_think_time,
             );
         }
+        slot.sync_input_ctx_for_device()?;
         if use_configure_endpoint_for_hub(self.hci_version) {
             let mut command = command::ConfigureEndpoint::new();
             command
-                .set_input_context_pointer(input as u64)
+                .set_input_context_pointer(input_dma)
                 .set_slot_id(address);
             self.cmd_ring.enqueue(command, false);
         } else {
             let mut command = command::EvaluateContext::new();
             command
-                .set_input_context_pointer(input as u64)
+                .set_input_context_pointer(input_dma)
                 .set_slot_id(address);
             self.cmd_ring.enqueue(command, false);
         }

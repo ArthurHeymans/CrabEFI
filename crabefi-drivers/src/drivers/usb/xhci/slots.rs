@@ -1,27 +1,44 @@
 //! xHCI device slots and addressing.
 
 use super::super::controller::DeviceDescriptor;
-use super::{TrbRing, XhciError};
+use super::{ControlDma, TrbRing, XhciError};
 use alloc::alloc::{Layout, alloc};
 use alloc::boxed::Box;
 
 use crate::barrier;
-use crate::dma;
+use crate::dma::DmaDirection;
 use xhci::context::EndpointType;
 use xhci::ring::trb::command;
 
-fn try_box_slot(slot: UsbSlot) -> Result<Box<UsbSlot>, XhciError> {
-    let layout = Layout::new::<UsbSlot>();
-    // SAFETY: UsbSlot has nonzero size; alloc returns suitably aligned memory
-    // from the same global allocator Box uses.
-    let ptr = unsafe { alloc(layout) }.cast::<UsbSlot>();
-    if ptr.is_null() {
-        return Err(XhciError::AllocationFailed);
+struct SlotBox(*mut UsbSlot);
+
+impl SlotBox {
+    fn allocate() -> Result<Self, XhciError> {
+        let layout = Layout::new::<UsbSlot>();
+        // SAFETY: UsbSlot has nonzero size; alloc returns suitably aligned memory
+        // from the same global allocator Box uses.
+        let ptr = unsafe { alloc(layout) }.cast::<UsbSlot>();
+        if ptr.is_null() {
+            return Err(XhciError::AllocationFailed);
+        }
+        Ok(Self(ptr))
     }
-    // SAFETY: the allocation succeeded and can hold one UsbSlot.
-    unsafe {
-        ptr.write(slot);
-        Ok(Box::from_raw(ptr))
+
+    fn write(self, slot: UsbSlot) -> Box<UsbSlot> {
+        let ptr = self.0;
+        core::mem::forget(self);
+        // SAFETY: the allocation succeeded and can hold one UsbSlot.
+        unsafe {
+            ptr.write(slot);
+            Box::from_raw(ptr)
+        }
+    }
+}
+
+impl Drop for SlotBox {
+    fn drop(&mut self) {
+        // SAFETY: self.0 was allocated with Layout::new::<UsbSlot>() and never initialized.
+        unsafe { alloc::alloc::dealloc(self.0.cast::<u8>(), Layout::new::<UsbSlot>()) };
     }
 }
 
@@ -71,16 +88,24 @@ fn ep0_max_packet(speed: u8, is_superspeed: bool) -> u16 {
     }
 }
 
-/// Unpublished slot pages. Partial allocations are safe to release until the
-/// DCBAA/Address Device command exposes them to hardware.
-#[derive(Default)]
-pub(super) struct SlotPages(pub [u64; 3]);
+/// Unpublished control DMA allocation; released on drop unless transferred.
+pub(super) struct UnpublishedDma(Option<ControlDma>);
 
-impl Drop for SlotPages {
+impl UnpublishedDma {
+    pub(super) fn new(dma: ControlDma) -> Self {
+        Self(Some(dma))
+    }
+
+    pub(super) fn take(&mut self) -> ControlDma {
+        self.0.take().expect("unpublished DMA already taken")
+    }
+}
+
+impl Drop for UnpublishedDma {
     fn drop(&mut self) {
-        for address in self.0.into_iter().filter(|address| *address != 0) {
-            // SAFETY: this guard uniquely owns these unpublished one-page allocations.
-            let _ = unsafe { dma::free_pages_raw(address, 1) };
+        if let Some(dma) = self.0.take() {
+            // SAFETY: allocation was never exposed to hardware.
+            unsafe { dma.free_confirmed() };
         }
     }
 }
@@ -89,10 +114,10 @@ impl Drop for SlotPages {
 pub struct UsbSlot {
     /// Slot ID
     pub slot_id: u8,
-    /// Device context
-    pub device_context: *mut u8,
-    /// Input context
-    pub input_context: *mut u8,
+    /// Device context DMA allocation
+    pub(super) device_context: ControlDma,
+    /// Input context DMA allocation
+    pub(super) input_context: ControlDma,
     /// Transfer rings for each endpoint (0 = control, 1-30 = other)
     pub transfer_rings: [Option<TrbRing>; 31],
     /// Device descriptor
@@ -145,19 +170,44 @@ pub struct UsbSlot {
 }
 
 impl UsbSlot {
+    #[inline]
+    pub(super) fn device_ctx_ptr(&self) -> *mut u8 {
+        self.device_context.cpu_address() as *mut u8
+    }
+
+    #[inline]
+    pub(super) fn input_ctx_ptr(&self) -> *mut u8 {
+        self.input_context.cpu_address() as *mut u8
+    }
+
+    #[inline]
+    pub(super) fn input_ctx_dma(&self) -> u64 {
+        self.input_context.dma_address()
+    }
+
+    #[inline]
+    pub(super) fn sync_device_ctx_for_cpu(&self) -> Result<(), XhciError> {
+        self.device_context.sync_for_cpu(DmaDirection::FromDevice)
+    }
+
+    #[inline]
+    pub(super) fn sync_input_ctx_for_device(&self) -> Result<(), XhciError> {
+        self.input_context.sync_for_device(DmaDirection::ToDevice)
+    }
+
     fn with_contexts(
         slot_id: u8,
         speed: u8,
         route: SlotRoute,
         is_superspeed: bool,
         transaction_translator: Option<TransactionTranslator>,
-        [device_context, input_context]: [u64; 2],
+        [device_context, input_context]: [ControlDma; 2],
         transfer_rings: [Option<TrbRing>; 31],
     ) -> Self {
         Self {
             slot_id,
-            device_context: device_context as *mut u8,
-            input_context: input_context as *mut u8,
+            device_context,
+            input_context,
             transfer_rings,
             device_desc: DeviceDescriptor::default(),
             port: route.port,
@@ -221,7 +271,7 @@ fn interface_class_hub_remains_a_hub_in_device_info() {
         route,
         false,
         None,
-        [0, 0],
+        [ControlDma::empty(), ControlDma::empty()],
         core::array::from_fn(|_| None),
     );
     slot.is_hub = true; // Set by configuration from the interface descriptor.
@@ -301,8 +351,8 @@ impl super::XhciController {
             .ok_or(XhciError::DeviceNotFound)?;
 
         // The dequeue pointer should point to the current enqueue position
-        // with the cycle bit set appropriately (bit 0 of the pointer)
-        let dequeue_ptr = ring.base + (ring.enqueue_idx * 16) as u64;
+        // using the device-visible DMA address.
+        let dequeue_ptr = ring.dma_base + (ring.enqueue_idx * 16) as u64;
         let dequeue_ptr_with_dcs = dequeue_ptr | if ring.cycle { 1 } else { 0 };
 
         let mut command = command::SetTrDequeuePointer::new();
@@ -387,15 +437,15 @@ impl super::XhciController {
             } else {
                 None
             };
-        let mut pages = SlotPages::default();
-        for address in &mut pages.0 {
-            let memory = dma::allocate_pages(1).ok_or(XhciError::AllocationFailed)?;
-            memory.fill(0);
-            *address = memory.as_ptr() as u64;
-        }
-        let [device_context, input_context, transfer_ring] = pages.0;
+        let mut device_ctx = UnpublishedDma::new(self.alloc_control_dma(4096)?);
+        let mut input_ctx = UnpublishedDma::new(self.alloc_control_dma(4096)?);
+        let mut ring_dma = UnpublishedDma::new(self.alloc_control_dma(4096)?);
+        let device_ctx_dma_addr = device_ctx.0.as_ref().unwrap().dma_address();
+        let input_ctx_cpu = input_ctx.0.as_ref().unwrap().cpu_address();
+        let input_ctx_dma_addr = input_ctx.0.as_ref().unwrap().dma_address();
+        let transfer_ring_dma_addr = ring_dma.0.as_ref().unwrap().dma_address();
 
-        let input_ptr = input_context as *mut u8;
+        let input_ptr = input_ctx_cpu as *mut u8;
 
         // Set up input control context: add slot and EP0.
         let control = Self::input_control_context(input_ptr, self.context_size);
@@ -421,12 +471,32 @@ impl super::XhciController {
         ep0_ctx.set_max_packet_size(max_packet);
         ep0_ctx.set_max_burst_size(0);
         ep0_ctx.set_error_count(3);
-        ep0_ctx.set_tr_dequeue_pointer(transfer_ring);
+        ep0_ctx.set_tr_dequeue_pointer(transfer_ring_dma_addr);
         ep0_ctx.set_dequeue_cycle_state();
         ep0_ctx.set_average_trb_length(8);
 
+        // Prepare device context for hardware writes and publish input context.
+        device_ctx
+            .0
+            .as_ref()
+            .unwrap()
+            .sync_for_device(DmaDirection::Bidirectional)?;
+        input_ctx
+            .0
+            .as_ref()
+            .unwrap()
+            .sync_for_device(DmaDirection::ToDevice)?;
+
+        if self.slots.get(slot_id as usize).is_none() {
+            return Err(XhciError::NoFreeSlots);
+        }
+
+        // Reserve heap storage before moving unpublished DMA allocations out of
+        // their RAII guards so OOM frees all three allocations cleanly.
+        let slot_box = SlotBox::allocate()?;
+
         // Set up transfer ring
-        let ring = TrbRing::new(transfer_ring, 256);
+        let ring = TrbRing::new(ring_dma.take(), 256)?;
 
         // Track ownership before exposing any pages to the controller.
         // Failed Address Device commands are rolled back by the port task.
@@ -438,28 +508,29 @@ impl super::XhciController {
             .slots
             .get_mut(slot_id as usize)
             .ok_or(XhciError::NoFreeSlots)?;
-        *slot_entry = Some(try_box_slot(UsbSlot::with_contexts(
+        *slot_entry = Some(slot_box.write(UsbSlot::with_contexts(
             slot_id,
             speed,
             route,
             is_superspeed,
             transaction_translator,
-            [device_context, input_context],
+            [device_ctx.take(), input_ctx.take()],
             transfer_rings,
-        ))?);
+        )));
         self.pending_parents[slot_id as usize] = None;
-        core::mem::forget(pages);
 
         // SAFETY: the slot index is checked above and DCBAA is controller-owned.
+        let dcbaa = self.dcbaa.as_ref().ok_or(XhciError::NotReady)?;
         unsafe {
             core::ptr::write_volatile(
-                (self.dcbaa as *mut u64).add(slot_id as usize),
-                device_context,
+                (dcbaa.cpu_address() as *mut u64).add(slot_id as usize),
+                device_ctx_dma_addr,
             )
         };
+        dcbaa.sync_for_device(DmaDirection::ToDevice)?;
         let mut command = command::AddressDevice::new();
         command
-            .set_input_context_pointer(input_context)
+            .set_input_context_pointer(input_ctx_dma_addr)
             .set_slot_id(slot_id);
         self.cmd_ring.enqueue(command, false);
         barrier::mmio_write();
@@ -496,14 +567,26 @@ impl super::XhciController {
             if disabled {
                 // SAFETY: slot_id is within the DCBAA. The slot owns these
                 // one-page allocations, and Disable Slot stopped DMA to them.
+                if let Some(dcbaa) = &self.dcbaa {
+                    unsafe {
+                        core::ptr::write_volatile(
+                            (dcbaa.cpu_address() as *mut u64).add(slot_id as usize),
+                            0,
+                        );
+                    }
+                    let _ = dcbaa.sync_for_device(DmaDirection::ToDevice);
+                }
+                let UsbSlot {
+                    device_context,
+                    input_context,
+                    transfer_rings,
+                    ..
+                } = *slot;
                 unsafe {
-                    core::ptr::write_volatile((self.dcbaa as *mut u64).add(slot_id as usize), 0);
-                    let _ = dma::free_pages_raw(slot.device_context as u64, 1);
-                    let _ = dma::free_pages_raw(slot.input_context as u64, 1);
-                    for ring in slot.transfer_rings.iter().flatten() {
-                        if ring.base != 0 {
-                            let _ = dma::free_pages_raw(ring.base, 1);
-                        }
+                    device_context.free_confirmed();
+                    input_context.free_confirmed();
+                    for ring in transfer_rings.into_iter().flatten() {
+                        ring.free_confirmed();
                     }
                 }
             } else {

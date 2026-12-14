@@ -1,6 +1,6 @@
 //! xHCI control transfers and descriptors.
 
-use super::{TrbRing, XhciError};
+use super::XhciError;
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDirection, DmaMask};
 use crate::drivers::pci;
@@ -155,7 +155,7 @@ impl super::XhciController {
         let status_trb_addr = ring.enqueue(status, false);
 
         // Commit the deferred first TRB — atomically makes the entire TD live
-        TrbRing::commit_deferred_trb(first_trb_addr, first_trb_cycle);
+        ring.commit_deferred_trb(first_trb_addr, first_trb_cycle);
 
         // Publish the DMA transfer ring before its MMIO doorbell.
         barrier::mmio_write();
@@ -223,26 +223,28 @@ impl super::XhciController {
         }
 
         let context_size = self.context_size;
-        let input_context = {
+        let input_context_dma = {
             let slot = self
                 .slots
                 .get_mut(slot_id as usize)
                 .and_then(|slot| slot.as_deref_mut())
                 .ok_or(XhciError::DeviceNotFound)?;
-            let input = slot.input_context;
+            slot.sync_device_ctx_for_cpu()?;
+            let input = slot.input_ctx_ptr();
             unsafe {
                 core::ptr::write_bytes(input, 0, Self::input_context_len(context_size));
             }
-            Self::copy_device_ep_context(input, slot.device_context, context_size, 0);
+            Self::copy_device_ep_context(input, slot.device_ctx_ptr(), context_size, 0);
             let ep0 = Self::input_ep_context(input, context_size, 0);
             ep0.set_max_packet_size(max_packet);
             Self::input_control_context(input, context_size).set_add_context_flag(1);
-            input as u64
+            slot.sync_input_ctx_for_device()?;
+            slot.input_ctx_dma()
         };
 
         let mut command = command::EvaluateContext::new();
         command
-            .set_input_context_pointer(input_context)
+            .set_input_context_pointer(input_context_dma)
             .set_slot_id(slot_id);
 
         self.cmd_ring.enqueue(command, false);
