@@ -3,9 +3,8 @@
 use xhci::context::EndpointType;
 use xhci::ring::trb::{command, event, transfer};
 
-use super::{TrbRing, XhciError, slots::SlotPages};
+use super::{TrbRing, XhciError};
 use crate::barrier;
-use crate::dma;
 use crate::dma::{DmaBuffer, DmaDirection, DmaMask};
 use crate::drivers::pci;
 
@@ -253,8 +252,7 @@ impl super::XhciController {
         // Bounded even if hardware keeps publishing events while we poll.
         // Command/bulk operations are synchronous and never overlap this poll.
         for _ in 0..self.event_ring.size {
-            let address = self.event_ring.base + (self.event_ring.dequeue_idx * 16) as u64;
-            let Some(raw) = super::read_event_trb(address, self.event_ring.cycle) else {
+            let Some(raw) = self.event_ring.poll_event() else {
                 break;
             };
             if !self.capture_interrupt_event(raw) {
@@ -304,25 +302,31 @@ impl super::XhciController {
         {
             return Err(XhciError::InvalidParameter);
         }
-        let mut pages = SlotPages::default();
-        for address in &mut pages.0[..2] {
-            *address = dma::allocate_pages(1)
-                .ok_or(XhciError::AllocationFailed)?
-                .as_ptr() as u64;
-        }
-        let [in_ring_addr, out_ring_addr, _] = pages.0;
-        let in_ring = TrbRing::new(in_ring_addr, 256);
-        let out_ring = TrbRing::new(out_ring_addr, 256);
+        let in_ring_dma = self.alloc_control_dma(4096)?;
+        let mut in_ring_guard = super::ring::UnpublishedRing::new(TrbRing::new(in_ring_dma, 256)?);
+        let out_ring_dma = self.alloc_control_dma(4096)?;
+        let mut out_ring_guard =
+            super::ring::UnpublishedRing::new(TrbRing::new(out_ring_dma, 256)?);
+        let in_ring_addr = in_ring_guard.dma_base();
+        let out_ring_addr = out_ring_guard.dma_base();
         let context_size = self.context_size;
 
+        let slot = self
+            .slots
+            .get_mut(slot_id as usize)
+            .and_then(|s| s.as_deref_mut())
+            .ok_or(XhciError::DeviceNotFound)?;
+        slot.sync_device_ctx_for_cpu()?;
+
         // Set up input context
-        let input = slot.input_context;
+        let input = slot.input_ctx_ptr();
+        let input_dma = slot.input_ctx_dma();
         unsafe {
             core::ptr::write_bytes(input, 0, Self::input_context_len(context_size));
         }
 
         // Copy slot context from device context
-        Self::copy_device_slot_context(input, slot.device_context, context_size);
+        Self::copy_device_slot_context(input, slot.device_ctx_ptr(), context_size);
         let slot_ctx = Self::input_slot_context(input, context_size);
         slot_ctx.set_context_entries(slot_ctx.context_entries().max(in_dci.max(out_dci) as u8));
 
@@ -352,18 +356,27 @@ impl super::XhciController {
         out_ep_ctx.set_dequeue_cycle_state();
         out_ep_ctx.set_average_trb_length(out_max_packet);
 
+        slot.sync_input_ctx_for_device()?;
+
         // Send Configure Endpoint command
         let mut command = command::ConfigureEndpoint::new();
         command
-            .set_input_context_pointer(slot.input_context as u64)
+            .set_input_context_pointer(input_dma)
             .set_slot_id(slot_id);
 
+        let in_ring = in_ring_guard.take();
+        let out_ring = out_ring_guard.take();
         self.cmd_ring.enqueue(command, false);
         barrier::mmio_write();
         self.ring_doorbell(0, 0);
 
         let result = self.wait_command_completion();
         if result.as_ref().is_err_and(|error| error.class_rejected()) {
+            // SAFETY: controller rejected Configure Endpoint before using the rings.
+            unsafe {
+                in_ring.free_confirmed();
+                out_ring.free_confirmed();
+            }
             return result.map(|_| ());
         }
         // Keep DMA reachable for detach if command ownership is uncertain.
@@ -372,7 +385,6 @@ impl super::XhciController {
             .expect("slot lives during synchronous command");
         slot.transfer_rings[in_dci - 1] = Some(in_ring);
         slot.transfer_rings[out_dci - 1] = Some(out_ring);
-        core::mem::forget(pages);
         result.map(|_| ())
     }
 

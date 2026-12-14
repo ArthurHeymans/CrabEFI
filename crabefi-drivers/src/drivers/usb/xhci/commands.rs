@@ -1,6 +1,7 @@
 //! xHCI command submission and event-ring processing.
 
-use super::{XhciError, raw_completion_code, raw_trb_type, read_event_control, read_event_trb};
+use super::{XhciError, raw_completion_code, raw_trb_type, read_event_control};
+use crate::barrier;
 use crate::time::Timeout;
 use xhci::ring::trb::{self, event};
 
@@ -17,7 +18,7 @@ impl super::XhciController {
             .enqueue_idx
             .checked_sub(1)
             .unwrap_or(self.cmd_ring.size - 2);
-        let expected = self.cmd_ring.base + (index * trb::BYTES) as u64;
+        let expected = self.cmd_ring.dma_base + (index * trb::BYTES) as u64;
 
         log::debug!(
             "xHCI: Waiting for command, dequeue_idx={}, expect_cycle={}",
@@ -26,8 +27,7 @@ impl super::XhciController {
         );
 
         while !timeout.is_expired() {
-            let erdp = self.event_ring.base + (self.event_ring.dequeue_idx * trb::BYTES) as u64;
-            let raw = read_event_trb(erdp, self.event_ring.cycle);
+            let raw = self.event_ring.poll_event();
 
             if let Some(raw) = raw {
                 log::debug!(
@@ -120,8 +120,7 @@ impl super::XhciController {
     ) -> Result<u32, XhciError> {
         let timeout = Timeout::from_ms(5000);
         while !timeout.is_expired() {
-            let erdp = self.event_ring.base + (self.event_ring.dequeue_idx * trb::BYTES) as u64;
-            if let Some(raw) = read_event_trb(erdp, self.event_ring.cycle) {
+            if let Some(raw) = self.event_ring.poll_event() {
                 self.event_ring.dequeue_idx += 1;
                 if self.event_ring.dequeue_idx >= self.event_ring.size {
                     self.event_ring.dequeue_idx = 0;
@@ -174,7 +173,10 @@ impl super::XhciController {
     /// called as infrequently as possible.
     #[inline]
     pub(super) fn update_erdp(&mut self) {
-        let new_erdp = self.event_ring.base + (self.event_ring.dequeue_idx * 16) as u64;
+        let new_erdp = self.event_ring.current_erdp_dma();
+        // Relinquishing consumed event-ring entries requires ordering prior
+        // CPU loads before the MMIO ERDP write.
+        barrier::mmio_general();
         self.registers
             .interrupter_register_set
             .interrupter_mut(0)

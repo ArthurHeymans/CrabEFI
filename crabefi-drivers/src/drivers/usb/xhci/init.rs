@@ -278,10 +278,12 @@ impl super::XhciController {
                 usb3_protocols: Self::usb3_protocols(mmio_base, hccparams1),
                 page_size,
                 context_size,
-                dcbaa: 0,
+                dcbaa: None,
+                scratchpad_array: None,
+                scratchpad_bufs: alloc::vec::Vec::new(),
                 num_scratchpad_bufs,
                 cmd_ring: TrbRing::empty(), // Will be initialized in init()
-                erst: 0,
+                erst: None,
                 event_ring: TrbRing::empty(), // Will be initialized in init()
                 control_buffer: None,
                 slots,
@@ -454,10 +456,10 @@ impl super::XhciController {
         // DCBAA[0] is reserved for scratchpad buffer array pointer
         // DCBAA[1..max_slots] are for device context pointers
         // One DCBAA entry per slot ID, entry 0 being the scratchpad array.
-        let dcbaa_pages = (self.slots.len() as u64 * 8).div_ceil(4096);
-        let dcbaa_mem = dma::allocate_pages(dcbaa_pages).ok_or(XhciError::AllocationFailed)?;
-        dcbaa_mem.fill(0);
-        self.dcbaa = dcbaa_mem.as_ptr() as u64;
+        let dcbaa_bytes = (self.slots.len() * 8).max(4096);
+        let dcbaa = self.alloc_control_dma(dcbaa_bytes)?;
+        let dcbaa_cpu = dcbaa.cpu_address();
+        let dcbaa_dma = dcbaa.dma_address();
 
         // Allocate scratchpad buffers if needed
         // This is CRITICAL - many controllers (especially Intel) will fail with HSE
@@ -470,61 +472,86 @@ impl super::XhciController {
             );
 
             // Allocate the scratchpad buffer array (array of u64 pointers)
-            let sp_array_size = (self.num_scratchpad_bufs as u64) * 8;
-            let sp_array_pages = sp_array_size.div_ceil(4096);
-            let sp_array_mem =
-                dma::allocate_pages(sp_array_pages).ok_or(XhciError::AllocationFailed)?;
-            sp_array_mem.fill(0);
-            let scratchpad_array = sp_array_mem.as_ptr() as u64;
+            let sp_array_bytes = (usize::from(self.num_scratchpad_bufs) * 8).max(4096);
+            let sp_array = self.alloc_control_dma(sp_array_bytes)?;
+            let sp_array_cpu = sp_array.cpu_address();
+            let sp_array_dma = sp_array.dma_address();
 
             // Allocate the actual scratchpad buffers (page-aligned, page-sized)
             // Each buffer must be page-aligned according to the controller's page size
             let page_size = self.page_size;
             for i in 0..self.num_scratchpad_bufs as usize {
-                // EFI only guarantees 4 KiB alignment. Retain enough pages
-                // to fit a controller-page-aligned interior buffer, including
-                // controllers which do not advertise support for 4 KiB pages.
-                let buf_pages = 2 * (u64::from(page_size) / 4096) - 1;
-                let buf_mem = dma::allocate_pages(buf_pages).ok_or(XhciError::AllocationFailed)?;
-                buf_mem.fill(0);
-                let buf_addr = scratchpad_address(buf_mem.as_ptr() as u64, page_size);
+                // EFI only guarantees 4 KiB CPU alignment, and a translated DMA
+                // domain can shift the device-side alignment. Reserve enough
+                // padding to fit a controller-page-aligned interior buffer for
+                // any translated DMA address.
+                let buf_bytes = (page_size as usize)
+                    .checked_mul(2)
+                    .and_then(|n| n.checked_sub(1))
+                    .ok_or(XhciError::AllocationFailed)?;
+                let buf = self.alloc_control_dma(buf_bytes)?;
+                let buf_dma_addr = scratchpad_address(buf.dma_address(), page_size);
+                let Some(buf_dma_end) = buf_dma_addr.checked_add(u64::from(page_size)) else {
+                    // SAFETY: allocation was never published to hardware.
+                    unsafe { buf.free_confirmed() };
+                    return Err(XhciError::AllocationFailed);
+                };
+                let Some(alloc_dma_end) = buf.dma_address().checked_add(buf.len() as u64) else {
+                    // SAFETY: allocation was never published to hardware.
+                    unsafe { buf.free_confirmed() };
+                    return Err(XhciError::AllocationFailed);
+                };
+                if buf_dma_addr < buf.dma_address() || buf_dma_end > alloc_dma_end {
+                    // SAFETY: allocation was never published to hardware.
+                    unsafe { buf.free_confirmed() };
+                    return Err(XhciError::AllocationFailed);
+                }
+                buf.sync_for_device(dma::DmaDirection::Bidirectional)?;
+                self.scratchpad_bufs.push(buf);
 
-                // Store pointer in scratchpad array
-                let sp_array_entry = (scratchpad_array + (i as u64 * 8)) as *mut u64;
+                // Store device-visible pointer in scratchpad array
+                let sp_array_entry = (sp_array_cpu + (i as u64 * 8)) as *mut u64;
                 unsafe {
-                    ptr::write_volatile(sp_array_entry, buf_addr);
+                    ptr::write_volatile(sp_array_entry, buf_dma_addr);
                 }
             }
+            sp_array.sync_for_device(dma::DmaDirection::ToDevice)?;
+            self.scratchpad_array = Some(sp_array);
 
-            // Store scratchpad array pointer in DCBAA[0]
-            let dcbaa_entry0 = self.dcbaa as *mut u64;
+            // Store scratchpad array DMA pointer in DCBAA[0]
+            let dcbaa_entry0 = dcbaa_cpu as *mut u64;
             unsafe {
-                ptr::write_volatile(dcbaa_entry0, scratchpad_array);
+                ptr::write_volatile(dcbaa_entry0, sp_array_dma);
             }
 
             log::debug!(
                 "xHCI: Scratchpad array at {:#x}, stored in DCBAA[0]",
-                scratchpad_array
+                sp_array_dma
             );
         }
 
-        // Publish DMA structures before programming their MMIO base address.
+        dcbaa.sync_for_device(dma::DmaDirection::ToDevice)?;
+        self.dcbaa = Some(dcbaa);
+
+        // Publish DCBAA and scratchpads before programming DCBAAP.
         barrier::mmio_write();
 
         let mut dcbaap =
             xhci::registers::operational::DeviceContextBaseAddressArrayPointerRegister::default();
-        dcbaap.set(self.dcbaa);
+        dcbaap.set(dcbaa_dma);
         self.registers.operational.dcbaap.write_volatile(dcbaap);
 
         // Allocate command ring (256 TRBs)
-        let cmd_ring_mem = dma::allocate_pages(1).ok_or(XhciError::AllocationFailed)?;
-        let cmd_ring_base = cmd_ring_mem.as_ptr() as u64;
-        self.cmd_ring = TrbRing::new(cmd_ring_base, 256);
+        let cmd_ring_dma = self.alloc_control_dma(4096)?;
+        self.cmd_ring = TrbRing::new(cmd_ring_dma, 256)?;
+
+        // Publish initialized command ring before programming CRCR.
+        barrier::mmio_write();
 
         // Set command ring pointer
         self.registers.operational.crcr.update_volatile(|crcr| {
             crcr.set_0_command_stop().set_0_command_abort();
-            crcr.set_command_ring_pointer(self.cmd_ring.base);
+            crcr.set_command_ring_pointer(self.cmd_ring.dma_base);
             if self.cmd_ring.cycle {
                 crcr.set_ring_cycle_state();
             } else {
@@ -533,23 +560,28 @@ impl super::XhciController {
         });
 
         // Allocate event ring (256 TRBs) - no link TRB for event rings
-        let event_ring_mem = dma::allocate_pages(1).ok_or(XhciError::AllocationFailed)?;
-        let event_ring_base = event_ring_mem.as_ptr() as u64;
-        self.event_ring = TrbRing::new_event_ring(event_ring_base, 256);
+        let event_ring_alloc = self.alloc_control_dma(4096)?;
+        self.event_ring = TrbRing::new_event_ring(event_ring_alloc, 256)?;
+        let event_ring_dma = self.event_ring.dma_base;
 
         // Allocate Event Ring Segment Table (ERST)
-        let erst_mem = dma::allocate_pages(1).ok_or(XhciError::AllocationFailed)?;
-        erst_mem.fill(0);
-        self.erst = erst_mem.as_ptr() as u64;
+        let erst = self.alloc_control_dma(4096)?;
+        let erst_cpu = erst.cpu_address();
+        let erst_dma = erst.dma_address();
 
         // Set up ERST entry (xHCI spec 6.5)
         // Structure: u64 base address, u32 size, u32 reserved
         unsafe {
-            let erst_base = self.erst as *mut u64;
-            let erst_size = (self.erst + 8) as *mut u32;
-            ptr::write_volatile(erst_base, event_ring_base); // Ring Segment Base Address (64-bit)
+            let erst_base = erst_cpu as *mut u64;
+            let erst_size = (erst_cpu + 8) as *mut u32;
+            ptr::write_volatile(erst_base, event_ring_dma); // Ring Segment Base Address (64-bit)
             ptr::write_volatile(erst_size, 256); // Ring Segment Size (32-bit, number of TRBs)
         }
+        erst.sync_for_device(dma::DmaDirection::ToDevice)?;
+        self.erst = Some(erst);
+
+        // Publish event ring and ERST before programming interrupter registers.
+        barrier::mmio_write();
 
         {
             let mut interrupter = self.registers.interrupter_register_set.interrupter_mut(0);
@@ -557,16 +589,19 @@ impl super::XhciController {
                 erstsz.set(1);
             });
             interrupter.erdp.update_volatile(|erdp| {
-                erdp.set_event_ring_dequeue_pointer(event_ring_base);
+                erdp.set_event_ring_dequeue_pointer(event_ring_dma);
                 erdp.clear_event_handler_busy();
             });
             interrupter.erstba.update_volatile(|erstba| {
-                erstba.set(self.erst);
+                erstba.set(erst_dma);
             });
             interrupter.iman.update_volatile(|iman| {
                 iman.set_0_interrupt_pending().set_interrupt_enable();
             });
         }
+
+        // Order all ring/table MMIO setup before starting the controller.
+        barrier::mmio_write();
 
         self.registers
             .operational
@@ -670,9 +705,9 @@ mod tests {
     fn scratchpad_alignment_fits_retained_allocation() {
         for bit in 0..16 {
             let size = 4096u32 << bit;
-            let allocation_len = 2 * u64::from(size) - 4096;
-            for offset in (0..u64::from(size)).step_by(4096) {
-                let base = 0x1_0000_0000 + offset;
+            let allocation_len = 2 * u64::from(size) - 1;
+            for offset in [0u64, 64, 4096, u64::from(size) - 64, u64::from(size) - 1] {
+                let base = 0x1_0000_0000 + (offset % u64::from(size));
                 let aligned = scratchpad_address(base, size);
                 assert_eq!(aligned % u64::from(size), 0);
                 assert!(aligned >= base);

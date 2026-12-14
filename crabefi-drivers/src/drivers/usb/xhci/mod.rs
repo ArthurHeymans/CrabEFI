@@ -88,6 +88,89 @@ pub(super) fn read_event_control(addr: u64) -> u32 {
 /// xHCI MMIO region size (64KB should cover all controllers)
 const XHCI_MMIO_SIZE: usize = 0x10000;
 
+/// Controller-owned DMA allocation for xHCI control structures (DCBAA,
+/// scratchpads, rings, ERST, and device/input contexts).
+///
+/// Unlike bare [`crate::dma::DmaBuffer`], dropping a `ControlDma` retains the
+/// allocation instead of freeing it automatically so timeout/ambiguous-failure
+/// paths never reclaim memory that hardware may still access. Call
+/// [`Self::free_confirmed`] only after proving the controller has stopped
+/// accessing the structure.
+pub(super) struct ControlDma(Option<core::mem::ManuallyDrop<crate::dma::DmaBuffer>>);
+
+impl ControlDma {
+    #[cfg(test)]
+    pub(super) const fn empty() -> Self {
+        Self(None)
+    }
+
+    pub(super) fn allocate(
+        byte_len: usize,
+        mask: crate::dma::DmaMask,
+        domain: crate::dma::DmaDomain,
+    ) -> Result<Self, XhciError> {
+        let buf = crate::dma::DmaBuffer::allocate_in_domain(byte_len, mask, domain)
+            .map_err(|_| XhciError::AllocationFailed)?;
+        // All xHCI control structures (DCBAA, ERST, TRB rings, Device/Input
+        // Contexts, Scratchpad Array) require at least 64-byte device alignment.
+        if !buf.dma_address().is_multiple_of(64) {
+            return Err(XhciError::AllocationFailed);
+        }
+        Ok(Self(Some(core::mem::ManuallyDrop::new(buf))))
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |b| b.len())
+    }
+
+    #[inline]
+    pub(super) fn cpu_address(&self) -> u64 {
+        self.0.as_ref().map_or(0, |b| b.cpu_address())
+    }
+
+    #[inline]
+    pub(super) fn dma_address(&self) -> u64 {
+        self.0.as_ref().map_or(0, |b| b.dma_address())
+    }
+
+    #[inline]
+    pub(super) fn sync_for_device(
+        &self,
+        direction: crate::dma::DmaDirection,
+    ) -> Result<(), XhciError> {
+        if let Some(buf) = &self.0 {
+            buf.sync_for_device(0..buf.len(), direction)
+                .map_err(|_| XhciError::NotReady)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn sync_for_cpu(
+        &self,
+        direction: crate::dma::DmaDirection,
+    ) -> Result<(), XhciError> {
+        if let Some(buf) = &self.0 {
+            buf.sync_for_cpu(0..buf.len(), direction)
+                .map_err(|_| XhciError::NotReady)?;
+        }
+        Ok(())
+    }
+
+    /// Free the underlying DMA allocation after confirming hardware no longer
+    /// references it (for example, unpublished rollback or confirmed Disable Slot).
+    ///
+    /// # Safety
+    ///
+    /// The controller must no longer read or write this allocation.
+    pub(super) unsafe fn free_confirmed(mut self) {
+        if let Some(buf) = self.0.take() {
+            let _ = core::mem::ManuallyDrop::into_inner(buf);
+        }
+    }
+}
+
 /// xHCI Controller
 pub struct XhciController {
     /// PCI address (bus:device.function)
@@ -109,13 +192,17 @@ pub struct XhciController {
     /// Context stride (32 or 64 bytes based on HCCPARAMS1.CSZ)
     context_size: u8,
     /// Device Context Base Address Array
-    dcbaa: u64,
+    dcbaa: Option<ControlDma>,
+    /// Scratchpad buffer pointer array (when `num_scratchpad_bufs > 0`)
+    scratchpad_array: Option<ControlDma>,
+    /// Scratchpad buffers retained for controller lifetime
+    scratchpad_bufs: alloc::vec::Vec<ControlDma>,
     /// Number of scratchpad buffers
     num_scratchpad_bufs: u16,
     /// Command ring
     cmd_ring: TrbRing,
     /// Event ring segment table
-    erst: u64,
+    erst: Option<ControlDma>,
     /// Event ring
     event_ring: TrbRing,
     /// Controller-owned EP0 staging, reused after completion or recovery.
@@ -224,10 +311,62 @@ impl XhciController {
         self.pci_address
     }
 
+    pub(super) fn dma_mask(&self) -> crate::dma::DmaMask {
+        if self
+            .registers
+            .capability
+            .hccparams1
+            .read_volatile()
+            .addressing_capability()
+        {
+            crate::dma::DmaMask::bits64()
+        } else {
+            crate::dma::DmaMask::bits32()
+        }
+    }
+
+    pub(super) fn alloc_control_dma(&self, byte_len: usize) -> Result<ControlDma, XhciError> {
+        let domain =
+            crate::drivers::pci::dma_domain(self.pci_address).ok_or(XhciError::NotReady)?;
+        ControlDma::allocate(byte_len, self.dma_mask(), domain)
+    }
+
     pub(super) fn discard_unregistered(mut self) {
         if !self.halt() {
             log::error!("xHCI: halt failed; retaining DMA allocations for unregistered controller");
             core::mem::forget(self);
+            return;
+        }
+        // SAFETY: `self.halt()` confirmed `USBSTS.HCH == 1`, so the controller
+        // is stopped and can no longer access any control DMA allocations.
+        unsafe {
+            if let Some(dcbaa) = self.dcbaa.take() {
+                dcbaa.free_confirmed();
+            }
+            if let Some(sp_array) = self.scratchpad_array.take() {
+                sp_array.free_confirmed();
+            }
+            for buf in self.scratchpad_bufs.drain(..) {
+                buf.free_confirmed();
+            }
+            if let Some(erst) = self.erst.take() {
+                erst.free_confirmed();
+            }
+            core::mem::replace(&mut self.cmd_ring, TrbRing::empty()).free_confirmed();
+            core::mem::replace(&mut self.event_ring, TrbRing::empty()).free_confirmed();
+            for slot in self.slots.drain(..).flatten() {
+                let UsbSlot {
+                    device_context,
+                    input_context,
+                    transfer_rings,
+                    ..
+                } = *slot;
+                device_context.free_confirmed();
+                input_context.free_confirmed();
+                for ring in transfer_rings.into_iter().flatten() {
+                    ring.free_confirmed();
+                }
+            }
         }
     }
 

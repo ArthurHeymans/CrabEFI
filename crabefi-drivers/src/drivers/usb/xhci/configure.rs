@@ -1,9 +1,8 @@
 //! xHCI endpoint configuration by device class.
 
 use super::super::controller::ConfigurationInfo;
-use super::{TrbRing, XhciError, slots::SlotPages};
+use super::{TrbRing, XhciError};
 use crate::barrier;
-use crate::dma;
 use xhci::context::EndpointType;
 use xhci::ring::trb::command;
 
@@ -253,16 +252,22 @@ impl super::XhciController {
         if slot.transfer_rings[in_dci - 1].is_some() || max_packet == 0 || max_burst == 3 {
             return Err(XhciError::InvalidParameter);
         }
-        let ring_mem = dma::allocate_pages(1).ok_or(XhciError::AllocationFailed)?;
-        let ring_addr = ring_mem.as_ptr() as u64;
-        let pages = SlotPages([ring_addr, 0, 0]);
-        let ring = TrbRing::new(ring_addr, 256);
-        let input = slot.input_context;
+        let ring_dma = self.alloc_control_dma(4096)?;
+        let mut ring_guard = super::ring::UnpublishedRing::new(TrbRing::new(ring_dma, 256)?);
+        let ring_dma_addr = ring_guard.dma_base();
+        let slot = self
+            .slots
+            .get_mut(slot_id as usize)
+            .and_then(|s| s.as_deref_mut())
+            .ok_or(XhciError::DeviceNotFound)?;
+        slot.sync_device_ctx_for_cpu()?;
+        let input = slot.input_ctx_ptr();
+        let input_dma = slot.input_ctx_dma();
         {
             unsafe {
                 core::ptr::write_bytes(input, 0, Self::input_context_len(context_size));
             }
-            Self::copy_device_slot_context(input, slot.device_context, context_size);
+            Self::copy_device_slot_context(input, slot.device_ctx_ptr(), context_size);
             let slot_ctx = Self::input_slot_context(input, context_size);
             slot_ctx.set_context_entries(slot_ctx.context_entries().max(in_dci as u8));
             let control = Self::input_control_context(input, context_size);
@@ -279,24 +284,28 @@ impl super::XhciController {
             ep_ctx.set_max_packet_size(max_packet);
             ep_ctx.set_max_burst_size(max_burst);
             ep_ctx.set_error_count(3);
-            ep_ctx.set_tr_dequeue_pointer(ring_addr);
+            ep_ctx.set_tr_dequeue_pointer(ring_dma_addr);
             ep_ctx.set_dequeue_cycle_state();
             ep_ctx.set_average_trb_length(max_packet);
             ep_ctx.set_max_endpoint_service_time_interval_payload_low(payload);
             ep_ctx.set_interval(xhci_interval);
         }
+        slot.sync_input_ctx_for_device()?;
 
         // Issue Configure Endpoint command
         let mut command = command::ConfigureEndpoint::new();
         command
-            .set_input_context_pointer(input as u64)
+            .set_input_context_pointer(input_dma)
             .set_slot_id(slot_id);
 
+        let ring = ring_guard.take();
         self.cmd_ring.enqueue(command, false);
         barrier::mmio_write();
         self.ring_doorbell(0, 0);
         let result = self.wait_command_completion();
         if result.as_ref().is_err_and(|error| error.class_rejected()) {
+            // SAFETY: controller rejected Configure Endpoint before using the ring.
+            unsafe { ring.free_confirmed() };
             return result.map(|_| ());
         }
         // On success the endpoint owns the ring. On ambiguous failure
@@ -304,7 +313,6 @@ impl super::XhciController {
         self.get_slot_mut(slot_id)
             .expect("slot lives during synchronous command")
             .transfer_rings[in_dci - 1] = Some(ring);
-        core::mem::forget(pages);
         result?;
 
         log::info!(
