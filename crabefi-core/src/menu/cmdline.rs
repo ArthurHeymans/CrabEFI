@@ -6,8 +6,8 @@ use crate::framebuffer_console::{
 };
 use crate::menu_common::{self, KeyPress, SerialWriter};
 use crate::time::delay_ms;
+use alloc::string::String;
 use core::fmt::Write;
-use heapless::String;
 
 /// Result of command line editing
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,11 +43,10 @@ pub(super) fn edit_cmdline(
     entry_name: &str,
     initial: &str,
     fb_console: &mut Option<FramebufferConsole>,
-) -> (EditResult, String<512>) {
+) -> (EditResult, String) {
     // Create a working buffer for editing
-    let mut buffer: String<512> = String::new();
-    let _ = buffer.push_str(initial);
-    let mut cursor_pos = buffer.len();
+    let mut buffer = String::from(initial);
+    let mut cursor_pos = buffer.chars().count();
 
     // Calculate scroll offset for long command lines
     let cols = fb_console.as_ref().map(|c| c.cols()).unwrap_or(80) as usize;
@@ -85,10 +84,10 @@ pub(super) fn edit_cmdline(
                         }
                         '\x08' | '\x7f' if cursor_pos > 0 => {
                             // Backspace - remove character before cursor
-                            let mut new_buffer: String<512> = String::new();
+                            let mut new_buffer = String::with_capacity(buffer.len());
                             for (i, ch) in buffer.chars().enumerate() {
                                 if i != cursor_pos - 1 {
-                                    let _ = new_buffer.push(ch);
+                                    new_buffer.push(ch);
                                 }
                             }
                             buffer = new_buffer;
@@ -100,45 +99,36 @@ pub(super) fn edit_cmdline(
                             cursor_pos = 0;
                             needs_redraw = true;
                         }
-                        '\x05' if cursor_pos != buffer.len() => {
+                        '\x05' if cursor_pos != buffer.chars().count() => {
                             // Ctrl+E - move to end
-                            cursor_pos = buffer.len();
+                            cursor_pos = buffer.chars().count();
                             needs_redraw = true;
                         }
-                        '\x0b' if cursor_pos < buffer.len() => {
+                        '\x0b' if cursor_pos < buffer.chars().count() => {
                             // Ctrl+K - delete to end of line
-                            let mut new_buffer: String<512> = String::new();
-                            for (i, ch) in buffer.chars().enumerate() {
-                                if i < cursor_pos {
-                                    let _ = new_buffer.push(ch);
-                                }
-                            }
-                            buffer = new_buffer;
+                            buffer = buffer.chars().take(cursor_pos).collect();
                             needs_redraw = true;
                         }
                         '\x15' if cursor_pos > 0 => {
                             // Ctrl+U - delete to beginning of line
-                            let mut new_buffer: String<512> = String::new();
-                            for (i, ch) in buffer.chars().enumerate() {
-                                if i >= cursor_pos {
-                                    let _ = new_buffer.push(ch);
-                                }
-                            }
-                            buffer = new_buffer;
+                            buffer = buffer.chars().skip(cursor_pos).collect();
                             cursor_pos = 0;
                             needs_redraw = true;
                         }
-                        _ if (c.is_ascii_graphic() || c == ' ') && buffer.len() < 511 => {
+                        _ if (c.is_ascii_graphic() || c == ' ')
+                            && buffer.len() < crabefi_ui::MAX_CMDLINE_LEN =>
+                        {
                             // Regular printable character - insert at cursor (ASCII only)
-                            let mut new_buffer: String<512> = String::new();
+                            let mut new_buffer = String::with_capacity(buffer.len() + 1);
+                            let char_len = buffer.chars().count();
                             for (i, ch) in buffer.chars().enumerate() {
                                 if i == cursor_pos {
-                                    let _ = new_buffer.push(c);
+                                    new_buffer.push(c);
                                 }
-                                let _ = new_buffer.push(ch);
+                                new_buffer.push(ch);
                             }
-                            if cursor_pos == buffer.len() {
-                                let _ = new_buffer.push(c);
+                            if cursor_pos == char_len {
+                                new_buffer.push(c);
                             }
                             buffer = new_buffer;
                             cursor_pos += 1;
@@ -156,7 +146,7 @@ pub(super) fn edit_cmdline(
                 }
                 KeyPress::Right => {
                     // Move cursor right
-                    if cursor_pos < buffer.len() {
+                    if cursor_pos < buffer.chars().count() {
                         cursor_pos += 1;
                         needs_redraw = true;
                     }
@@ -166,7 +156,7 @@ pub(super) fn edit_cmdline(
                     needs_redraw = true;
                 }
                 KeyPress::End => {
-                    cursor_pos = buffer.len();
+                    cursor_pos = buffer.chars().count();
                     needs_redraw = true;
                 }
                 // These have no meaning in the legacy single-line editor.
@@ -246,9 +236,9 @@ fn draw_cmdline_editor_static(
 
         // Header
         console.set_fg_color(TITLE_COLOR);
-        let mut header: String<128> = String::new();
+        let mut header = String::new();
         for _ in 0..cols {
-            let _ = header.push('=');
+            header.push('=');
         }
         console.set_position(0, 0);
         let _ = console.write_str(&header);
@@ -281,6 +271,13 @@ fn draw_cmdline_editor_static(
     }
 }
 
+/// Convert a character index in `s` into its byte offset (clamped to `s.len()`).
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx)
+}
+
 /// Draw just the edit line and length indicator (called on each change)
 fn draw_cmdline_editor_line(
     buffer: &str,
@@ -288,65 +285,60 @@ fn draw_cmdline_editor_line(
     edit_width: usize,
     fb_console: &mut Option<FramebufferConsole>,
 ) {
-    // Calculate visible portion of the buffer (scroll if needed)
-    let buffer_len = buffer.len();
-    let (visible_start, visible_end, display_cursor) = if buffer_len <= edit_width {
-        (0, buffer_len, cursor_pos)
+    // Calculate visible portion of the buffer in characters (scroll if needed)
+    let char_len = buffer.chars().count();
+    let (visible_start, visible_end, display_cursor) = if char_len <= edit_width {
+        (0, char_len, cursor_pos.min(char_len))
     } else if cursor_pos < edit_width / 2 {
-        // Cursor near start - show from beginning
         (0, edit_width, cursor_pos)
-    } else if cursor_pos > buffer_len.saturating_sub(edit_width / 2) {
-        // Cursor near end - show end portion
-        let start = buffer_len.saturating_sub(edit_width);
-        (start, buffer_len, cursor_pos - start)
+    } else if cursor_pos > char_len.saturating_sub(edit_width / 2) {
+        let start = char_len.saturating_sub(edit_width);
+        (start, char_len, cursor_pos.saturating_sub(start))
     } else {
-        // Cursor in middle - center the view
         let start = cursor_pos - edit_width / 2;
-        let end = start + edit_width;
-        (start, end.min(buffer_len), edit_width / 2)
+        let end = (start + edit_width).min(char_len);
+        (start, end, edit_width / 2)
     };
 
-    let visible_text = &buffer[visible_start..visible_end];
+    let visible_text =
+        &buffer[char_to_byte(buffer, visible_start)..char_to_byte(buffer, visible_end)];
+    let visible_chars = visible_end.saturating_sub(visible_start);
+    let cursor_byte = char_to_byte(visible_text, display_cursor);
+    let after_cursor_byte = char_to_byte(visible_text, display_cursor.saturating_add(1));
 
     // Serial output - position cursor at edit line (row 7)
     serial_driver::write_str("\x1b[7;1H"); // Row 7, column 1
     serial_driver::write_str("\x1b[K"); // Clear line
     serial_driver::write_str("\x1b[44m"); // Blue background
 
-    // Show scroll indicators
     if visible_start > 0 {
         serial_driver::write_str("<");
     } else {
         serial_driver::write_str(" ");
     }
 
-    // Draw text before cursor
-    if display_cursor > 0 {
-        serial_driver::write_str(&visible_text[..display_cursor]);
+    if cursor_byte > 0 {
+        serial_driver::write_str(&visible_text[..cursor_byte]);
     }
 
-    // Draw cursor position with inverse video
     serial_driver::write_str("\x1b[7m"); // Inverse
-    if display_cursor < visible_text.len() {
-        let cursor_char = &visible_text[display_cursor..display_cursor + 1];
-        serial_driver::write_str(cursor_char);
+    if cursor_byte < visible_text.len() {
+        serial_driver::write_str(&visible_text[cursor_byte..after_cursor_byte]);
     } else {
         serial_driver::write_str(" ");
     }
     serial_driver::write_str("\x1b[27m"); // Normal (but still blue bg)
 
-    // Draw text after cursor
-    if display_cursor < visible_text.len() {
-        serial_driver::write_str(&visible_text[display_cursor + 1..]);
+    if after_cursor_byte < visible_text.len() {
+        serial_driver::write_str(&visible_text[after_cursor_byte..]);
     }
 
-    // Pad to width and show scroll indicator
-    let displayed_len = visible_text.len() + 2; // +2 for scroll indicators
+    let displayed_len = visible_chars + 2; // +2 for scroll indicators
     for _ in displayed_len..edit_width {
         serial_driver::write_str(" ");
     }
 
-    if visible_end < buffer_len {
+    if visible_end < char_len {
         serial_driver::write_str(">");
     } else {
         serial_driver::write_str(" ");
@@ -357,46 +349,45 @@ fn draw_cmdline_editor_line(
     // Length indicator (row 12)
     serial_driver::write_str("\x1b[12;1H"); // Row 12
     serial_driver::write_str("\x1b[K"); // Clear line
-    let _ = write!(SerialWriter, "\x1b[33mLength: {}/512\x1b[0m", buffer_len);
+    let _ = write!(
+        SerialWriter,
+        "\x1b[33mLength: {}/{}\x1b[0m",
+        buffer.len(),
+        crabefi_ui::MAX_CMDLINE_LEN
+    );
 
     // Framebuffer output - only update edit line and length
     if let Some(console) = fb_console {
-        // Edit area with blue background (row 7)
         console.set_position(0, 7);
         console.set_colors(DEFAULT_FG, Color::new(0, 0, 128)); // Blue bg
 
-        // Scroll indicator left
         if visible_start > 0 {
             let _ = console.write_str("<");
         } else {
             let _ = console.write_str(" ");
         }
 
-        // Text before cursor
-        if display_cursor > 0 {
-            let _ = console.write_str(&visible_text[..display_cursor]);
+        if cursor_byte > 0 {
+            let _ = console.write_str(&visible_text[..cursor_byte]);
         }
 
-        // Cursor with highlight
         console.set_colors(HIGHLIGHT_FG, HIGHLIGHT_BG);
-        if display_cursor < visible_text.len() {
-            let _ = console.write_str(&visible_text[display_cursor..display_cursor + 1]);
+        if cursor_byte < visible_text.len() {
+            let _ = console.write_str(&visible_text[cursor_byte..after_cursor_byte]);
         } else {
             let _ = console.write_str(" ");
         }
         console.set_colors(DEFAULT_FG, Color::new(0, 0, 128));
 
-        // Text after cursor
-        if display_cursor < visible_text.len() {
-            let _ = console.write_str(&visible_text[display_cursor + 1..]);
+        if after_cursor_byte < visible_text.len() {
+            let _ = console.write_str(&visible_text[after_cursor_byte..]);
         }
 
-        // Pad and right scroll indicator
-        let displayed_len = visible_text.len() + 2;
+        let displayed_len = visible_chars + 2;
         for _ in displayed_len..edit_width {
             let _ = console.write_str(" ");
         }
-        if visible_end < buffer_len {
+        if visible_end < char_len {
             let _ = console.write_str(">");
         } else {
             let _ = console.write_str(" ");
@@ -406,8 +397,13 @@ fn draw_cmdline_editor_line(
         // Length indicator (row 12)
         console.set_position(0, 12);
         console.set_fg_color(Color::new(255, 255, 0)); // Yellow
-        let mut len_str: String<32> = String::new();
-        let _ = write!(len_str, "Length: {}/512    ", buffer_len); // Extra spaces to clear old longer values
+        let mut len_str = String::new();
+        let _ = write!(
+            len_str,
+            "Length: {}/{}    ",
+            buffer.len(),
+            crabefi_ui::MAX_CMDLINE_LEN
+        );
         let _ = console.write_str(&len_str);
         console.reset_colors();
     }

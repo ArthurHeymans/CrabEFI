@@ -1,71 +1,65 @@
 //! Boot Loader Specification Support
 //!
-//! This module implements Type #1 (text-based) entries from the Boot Loader
-//! Specification. It discovers and parses boot entries from `/loader/entries/`.
+//! Implements Type #1 (text-based) entries from the Boot Loader Specification,
+//! plus shared UAPI ordering (`vercmp`), default glob matching, and `.osrel`
+//! parsing for Type #2 (UKI) entries.
 //!
-//! Reference: https://uapi-group.org/specifications/specs/boot_loader_specification/
-//!
-//! # Directory Structure
-//!
-//! ```text
-//! /loader/
-//!     loader.conf          # Optional global configuration
-//!     entries/
-//!         *.conf           # Individual boot entry files
-//!     entries.srel         # Optional conformance marker
-//! ```
-//!
-//! # Entry Format Example
-//!
-//! ```ini
-//! title        Fedora 40
-//! version      6.8.0-300.fc40.x86_64
-//! linux        /vmlinuz-6.8.0-300.fc40.x86_64
-//! initrd       /initramfs-6.8.0-300.fc40.x86_64.img
-//! options      root=UUID=... quiet
-//! ```
+//! Reference: <https://uapi-group.org/specifications/specs/boot_loader_specification/>
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used,
+        clippy::expect_used
+    )
+)]
 
 pub mod entry;
+pub mod osrel;
+pub mod vercmp;
 
-#[cfg(any(target_arch = "x86_64", doc))]
-pub use entry::MAX_INITRDS;
-pub use entry::{BlsEntry, Initrds, LoaderConf};
+pub use entry::{BlsEntry, BlsParseError, Initrds, LoaderConf, LoaderTimeout, MAX_INITRDS};
+pub use osrel::OsRelease;
+pub use vercmp::vercmp;
 
+use crate::bounded;
 use crate::fs::boot::BootFilesystem;
+use alloc::format;
 use alloc::vec::Vec;
-use heapless::String;
+use core::cmp::Ordering;
 
-/// Maximum size of a .conf file we'll read
-const MAX_CONF_SIZE: usize = 4096;
+/// Maximum size of a `.conf` file we'll read (16 KiB).
+const MAX_CONF_SIZE: usize = 16 * 1024;
 
-/// Path to BLS entries directory
+/// Path to BLS entries directory.
 const ENTRIES_DIR: &str = "loader/entries";
 
-/// Path to loader.conf
+/// Path to `loader.conf`.
 const LOADER_CONF_PATH: &str = "loader/loader.conf";
 
-/// Error during BLS discovery
+/// Error during BLS discovery.
 #[derive(Debug)]
 pub enum BlsError {
-    /// Failed to read filesystem
+    /// Failed to read filesystem.
     FsError,
-    /// Directory not found
+    /// Directory not found.
     DirectoryNotFound,
-    /// No valid entries found
+    /// No valid entries found.
     NoEntries,
 }
 
-/// Discovered BLS entries with optional loader configuration
+/// Discovered BLS entries with optional loader configuration.
 #[derive(Debug)]
 pub struct BlsDiscovery {
-    /// Parsed boot entries
+    /// Parsed boot entries.
     pub entries: Vec<BlsEntry>,
-    /// Loader configuration (if loader.conf exists)
+    /// Loader configuration (if `loader.conf` exists).
     pub loader_conf: Option<LoaderConf>,
 }
 
 impl BlsDiscovery {
-    /// Create a new empty discovery result
+    /// Create a new empty discovery result.
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -73,30 +67,25 @@ impl BlsDiscovery {
         }
     }
 
-    /// Get the number of discovered entries
+    /// Get the number of discovered entries.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Check if no entries were found
+    /// Check if no entries were found.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Whether `loader.conf`'s `default` names `entry`: a glob over the
-    /// entry IDs, matched case-insensitively as in systemd-boot. False
-    /// without a default and for the `@saved` style special values.
+    /// Whether `loader.conf`'s `default` names `entry`.
     pub fn is_default(&self, entry: &BlsEntry) -> bool {
-        self.loader_conf.as_ref().is_some_and(|conf| {
-            let pattern = conf.default.as_str();
-            !pattern.is_empty()
-                && !pattern.starts_with('@')
-                && glob_match(pattern.as_bytes(), entry.id.as_bytes())
-        })
+        self.loader_conf
+            .as_ref()
+            .is_some_and(|conf| matches_type1_default(&conf.default, &entry.id))
     }
 
-    /// Get the timeout from loader.conf (or None)
-    pub fn timeout(&self) -> Option<u32> {
+    /// Get the timeout policy from `loader.conf`, if configured.
+    pub fn timeout(&self) -> Option<LoaderTimeout> {
         self.loader_conf.as_ref().and_then(|c| c.timeout)
     }
 }
@@ -107,57 +96,133 @@ impl Default for BlsDiscovery {
     }
 }
 
-/// Discover BLS entries on a boot filesystem
+/// Strip an ASCII suffix case-insensitively (e.g. `.conf` or `.CONF` on FAT).
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> &'a str {
+    let bytes = s.as_bytes();
+    let suf = suffix.as_bytes();
+    if let Some(prefix_len) = bytes.len().checked_sub(suf.len())
+        && bytes
+            .get(prefix_len..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(suf))
+        && let Some(stem) = s.get(..prefix_len)
+    {
+        return stem;
+    }
+    s
+}
+
+/// Match a `loader.conf` `default` pattern against a BLS Type #1 entry ID
+/// (stripping a single trailing `.conf` case-insensitively if present).
+pub fn matches_type1_default(pattern: &str, id: &str) -> bool {
+    let pattern = strip_ascii_suffix_ignore_case(pattern, ".conf");
+    matches_default_pattern(pattern, id)
+}
+
+/// Match a `loader.conf` `default` pattern against a BLS Type #2 UKI entry
+/// (matching either the full filename with `.efi` or the stem without `.efi`).
+pub fn matches_uki_default(pattern: &str, filename: &str, stem: &str) -> bool {
+    matches_default_pattern(pattern, filename) || matches_default_pattern(pattern, stem)
+}
+
+/// Whether a `loader.conf` `default` glob pattern matches `candidate`.
+pub fn matches_default_pattern(pattern: &str, candidate: &str) -> bool {
+    !pattern.is_empty()
+        && !pattern.starts_with('@')
+        && glob_match(pattern.as_bytes(), candidate.as_bytes())
+}
+
+/// Fields used to order two BLS entries (Type #1 or Type #2) per the UAPI spec.
+#[derive(Debug, Clone, Copy)]
+pub struct BlsOrderKey<'a> {
+    pub sort_key: &'a str,
+    pub machine_id: &'a str,
+    pub version: &'a str,
+    pub id: &'a str,
+    pub scan_order: usize,
+}
+
+/// Compare two BLS entries (Type #1 or Type #2) per the UAPI BLS specification:
 ///
-/// This function scans `/loader/entries/` for .conf files and parses them.
-///
-/// # Arguments
-///
-/// * `fs` - Filesystem to scan
-///
-/// # Returns
-///
-/// `BlsDiscovery` containing all valid entries found
+/// 1. Entries with a non-empty `sort-key` sort before those without.
+/// 2. When both have a `sort-key`, compare `sort-key` ascending, then
+///    `machine-id` ascending, then `version` descending (`vercmp`).
+/// 3. Otherwise (or on ties), compare `id` descending (`vercmp`), then
+///    `scan_order` ascending for deterministic tie-breaking.
+pub fn compare_bls_keys(a: BlsOrderKey<'_>, b: BlsOrderKey<'_>) -> Ordering {
+    let primary = match (a.sort_key.is_empty(), b.sort_key.is_empty()) {
+        (false, false) => a
+            .sort_key
+            .cmp(b.sort_key)
+            .then_with(|| a.machine_id.cmp(b.machine_id))
+            .then_with(|| vercmp(b.version, a.version)),
+        (false, true) => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        (true, true) => Ordering::Equal,
+    };
+
+    primary
+        .then_with(|| vercmp(b.id, a.id))
+        .then_with(|| a.scan_order.cmp(&b.scan_order))
+}
+
+/// Read `loader/loader.conf` (with optional `prefix`) if present and valid UTF-8.
+pub fn read_loader_conf(fs: &mut dyn BootFilesystem, prefix: &str) -> Option<LoaderConf> {
+    let loader_conf = format!("{prefix}{LOADER_CONF_PATH}");
+    let size = fs.file_size(&loader_conf).ok()?;
+    if size == 0 || size > MAX_CONF_SIZE as u64 {
+        return None;
+    }
+    let size = usize::try_from(size).ok()?;
+    let mut buf = bounded::alloc_zeroed(size)?;
+    let bytes_read = fs.read_file_all(&loader_conf, &mut buf).ok()?;
+    let content = core::str::from_utf8(buf.get(..bytes_read)?).ok()?;
+    let conf = LoaderConf::parse(content);
+    log::debug!("Parsed loader.conf: {:?}", conf);
+    Some(conf)
+}
+
+/// Discover BLS entries on a boot filesystem.
 pub fn discover_entries(fs: &mut dyn BootFilesystem) -> Result<BlsDiscovery, BlsError> {
     discover_entries_at(fs, "")
 }
 
+/// Discover BLS entries under `prefix` (e.g. `""` on an ESP or `"boot/"` on a root volume).
 pub fn discover_entries_at(
     fs: &mut dyn BootFilesystem,
     prefix: &str,
 ) -> Result<BlsDiscovery, BlsError> {
+    let loader_conf = read_loader_conf(fs, prefix);
+    discover_entries_with_conf(fs, prefix, loader_conf)
+}
+
+/// Discover BLS entries under `prefix` using an already-read `loader.conf`.
+pub fn discover_entries_with_conf(
+    fs: &mut dyn BootFilesystem,
+    prefix: &str,
+    loader_conf: Option<LoaderConf>,
+) -> Result<BlsDiscovery, BlsError> {
     let mut discovery = BlsDiscovery::new();
-    let mut loader_conf = String::<64>::new();
-    let mut entries_dir = String::<64>::new();
-    core::fmt::write(&mut loader_conf, format_args!("{prefix}{LOADER_CONF_PATH}"))
-        .map_err(|_| BlsError::FsError)?;
-    core::fmt::write(&mut entries_dir, format_args!("{prefix}{ENTRIES_DIR}"))
-        .map_err(|_| BlsError::FsError)?;
+    discovery.loader_conf = loader_conf;
 
-    // Try to read loader.conf
-    if let Ok(size) = fs.file_size(&loader_conf)
-        && size > 0
-        && size <= MAX_CONF_SIZE as u64
-    {
-        let mut buf = [0u8; MAX_CONF_SIZE];
-        if let Ok(bytes_read) = fs.read_file_all(&loader_conf, &mut buf)
-            && let Ok(content) = core::str::from_utf8(&buf[..bytes_read])
-        {
-            discovery.loader_conf = Some(LoaderConf::parse(content));
-            log::debug!("Parsed loader.conf: {:?}", discovery.loader_conf);
-        }
-    }
+    let entries_dir = format!("{prefix}{ENTRIES_DIR}");
 
-    // List .conf files in the entries directory using directory enumeration
-    // This is much faster than probing hardcoded filenames one-by-one
     if let Ok(conf_files) = fs.list_files(&entries_dir, ".conf") {
         log::debug!("Found {} .conf files in {}", conf_files.len(), entries_dir);
         for filename in conf_files.iter() {
-            let mut path: String<320> = String::new();
-            if core::fmt::write(&mut path, format_args!("{entries_dir}/{filename}")).is_err() {
+            // BLS spec requires skipping dotfiles.
+            if filename.starts_with('.') {
                 continue;
             }
+            let path = format!("{entries_dir}/{filename}");
             if let Some(mut entry) = try_load_entry(fs, path.as_str()) {
+                if !entry.matches_native_architecture() {
+                    log::debug!(
+                        "Skipping BLS entry '{}' for foreign architecture '{}'",
+                        entry.display_title(),
+                        entry.architecture
+                    );
+                    continue;
+                }
                 if discovery.entries.try_reserve(1).is_err() {
                     log::error!("BLS: out of heap; stopping discovery at {}", path);
                     break;
@@ -169,12 +234,22 @@ pub fn discover_entries_at(
     }
 
     crate::sort::sort_by(&mut discovery.entries, |a, b| {
-        let order = if !a.sort_key.is_empty() || !b.sort_key.is_empty() {
-            a.sort_key.cmp(&b.sort_key)
-        } else {
-            b.version.cmp(&a.version)
-        };
-        order.then_with(|| a.scan_order.cmp(&b.scan_order))
+        compare_bls_keys(
+            BlsOrderKey {
+                sort_key: &a.sort_key,
+                machine_id: &a.machine_id,
+                version: &a.version,
+                id: &a.id,
+                scan_order: a.scan_order,
+            },
+            BlsOrderKey {
+                sort_key: &b.sort_key,
+                machine_id: &b.machine_id,
+                version: &b.version,
+                id: &b.id,
+                scan_order: b.scan_order,
+            },
+        )
     });
 
     if discovery.is_empty() {
@@ -186,29 +261,24 @@ pub fn discover_entries_at(
     }
 }
 
-/// Try to load and parse a single BLS entry file
+/// Try to load and parse a single BLS entry file.
 fn try_load_entry(fs: &mut dyn BootFilesystem, path: &str) -> Option<BlsEntry> {
-    // Check if file exists and get size
     let size = fs.file_size(path).ok()?;
 
     if size == 0 || size > MAX_CONF_SIZE as u64 {
         return None;
     }
 
-    // Read file content
-    let mut buf = [0u8; MAX_CONF_SIZE];
+    let size = usize::try_from(size).ok()?;
+    let mut buf = bounded::alloc_zeroed(size)?;
     let bytes_read = fs.read_file_all(path, &mut buf).ok()?;
+    let content = core::str::from_utf8(buf.get(..bytes_read)?).ok()?;
 
-    // Parse as UTF-8
-    let content = core::str::from_utf8(&buf[..bytes_read]).ok()?;
-
-    // Parse the entry
     match BlsEntry::parse(content) {
         Ok(mut entry) => {
             let name = path.rsplit('/').next().unwrap_or(path);
-            let _ = entry
-                .id
-                .push_str(name.strip_suffix(".conf").unwrap_or(name));
+            let id = strip_ascii_suffix_ignore_case(name, ".conf");
+            bounded::set_truncated(&mut entry.id, id, entry::MAX_METADATA_LEN);
             log::debug!("Loaded BLS entry: {} ({})", entry.display_title(), path);
             Some(entry)
         }
@@ -223,40 +293,36 @@ fn try_load_entry(fs: &mut dyn BootFilesystem, path: &str) -> Option<BlsEntry> {
 /// byte), ignoring ASCII case, as systemd-boot matches entry IDs. Iterative,
 /// backtracking only to the last `*`: at most `pattern.len() * text.len()`
 /// steps.
-fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
-    let (mut p, mut t) = (0, 0);
-    // The last `*` and the text position it currently covers up to.
+pub fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
-    while t < text.len() {
+    while let Some(&tb) = text.get(t) {
         match pattern.get(p) {
             Some(b'*') => {
                 star = Some((p, t));
-                p += 1;
+                p = p.saturating_add(1);
             }
-            Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&text[t]) => {
-                p += 1;
-                t += 1;
+            Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&tb) => {
+                p = p.saturating_add(1);
+                t = t.saturating_add(1);
             }
             _ => match star {
                 Some((star_p, star_t)) => {
-                    star = Some((star_p, star_t + 1));
-                    p = star_p + 1;
-                    t = star_t + 1;
+                    let next_t = star_t.saturating_add(1);
+                    star = Some((star_p, next_t));
+                    p = star_p.saturating_add(1);
+                    t = next_t;
                 }
                 None => return false,
             },
         }
     }
-    pattern[p..].iter().all(|&c| c == b'*')
+    pattern
+        .get(p..)
+        .is_some_and(|tail| tail.iter().all(|&c| c == b'*'))
 }
 
-/// Check if a filesystem has BLS entries
-///
-/// Quick check: verifies the loader.conf or entries directory exists.
-///
-/// # Arguments
-///
-/// * `fs` - Filesystem to check
+/// Check if a filesystem has BLS entries.
 pub fn has_bls_entries(fs: &mut dyn BootFilesystem) -> bool {
     fs.file_size(LOADER_CONF_PATH).is_ok() || fs.list_files(ENTRIES_DIR, ".conf").is_ok()
 }
@@ -264,15 +330,16 @@ pub fn has_bls_entries(fs: &mut dyn BootFilesystem) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
 
     fn discovery(default: &str, ids: &[&str]) -> BlsDiscovery {
         let mut discovery = BlsDiscovery::new();
         let mut conf = LoaderConf::new();
-        let _ = conf.default.push_str(default);
+        conf.default = String::from(default);
         discovery.loader_conf = Some(conf);
         for id in ids {
             let mut entry = BlsEntry::new();
-            let _ = entry.id.push_str(id);
+            entry.id = String::from(*id);
             discovery.entries.push(entry);
         }
         discovery
@@ -294,6 +361,10 @@ mod tests {
             Some("01-archiso-linux")
         );
         assert_eq!(
+            default("01-archiso-linux.conf").as_deref(),
+            Some("01-archiso-linux")
+        );
+        assert_eq!(
             default("*speech*").as_deref(),
             Some("02-archiso-speech-linux")
         );
@@ -305,6 +376,71 @@ mod tests {
         assert_eq!(default("archiso"), None);
         assert_eq!(default("@saved"), None);
         assert_eq!(default(""), None);
+    }
+
+    #[test]
+    fn uki_default_matches_with_or_without_efi_suffix() {
+        assert!(matches_uki_default(
+            "nixos-*.efi",
+            "nixos-generation-428.efi",
+            "nixos-generation-428"
+        ));
+        assert!(matches_uki_default(
+            "nixos-generation-428",
+            "nixos-generation-428.efi",
+            "nixos-generation-428"
+        ));
+        assert!(!matches_uki_default(
+            "@saved",
+            "nixos-generation-428.efi",
+            "nixos-generation-428"
+        ));
+    }
+
+    #[test]
+    fn equal_sort_keys_order_by_newest_version_first() {
+        let mut entries = [
+            ("nixos-generation-9", "nixos", "Generation 9 NixOS 25.05", 0),
+            (
+                "nixos-generation-428",
+                "nixos",
+                "Generation 428 NixOS 25.05",
+                1,
+            ),
+            (
+                "nixos-generation-42",
+                "nixos",
+                "Generation 42 NixOS 25.05",
+                2,
+            ),
+        ];
+        crate::sort::sort_by(&mut entries, |a, b| {
+            compare_bls_keys(
+                BlsOrderKey {
+                    sort_key: a.1,
+                    machine_id: "",
+                    version: a.2,
+                    id: a.0,
+                    scan_order: a.3,
+                },
+                BlsOrderKey {
+                    sort_key: b.1,
+                    machine_id: "",
+                    version: b.2,
+                    id: b.0,
+                    scan_order: b.3,
+                },
+            )
+        });
+        let ids: Vec<&str> = entries.iter().map(|e| e.0).collect();
+        assert_eq!(
+            ids,
+            [
+                "nixos-generation-428",
+                "nixos-generation-42",
+                "nixos-generation-9",
+            ]
+        );
     }
 
     #[test]

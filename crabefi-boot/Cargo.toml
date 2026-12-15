@@ -29,3 +29,6 @@ smoltcp = { optional = true, version = "0.13", default-features = false, feature
   "socket-tcp",
 ] }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

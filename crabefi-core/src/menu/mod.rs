@@ -18,6 +18,7 @@
 mod cmdline;
 mod discovery;
 mod text;
+mod uki;
 
 pub use discovery::discover_boot_entries;
 pub(crate) use discovery::discover_entries;
@@ -168,8 +169,10 @@ impl BootEntry {
 pub struct BootMenu {
     /// Entries, selection and timeout, as the menus show them
     pub(crate) menu: crabefi_ui::BootMenu<BootEntry>,
-    /// `selected` is a `loader.conf` default, which the first one sets
+    /// `selected` is a `loader.conf` or `grub.cfg` default, which the first one sets
     default_chosen: bool,
+    /// Timeout policy discovered from `loader.conf`, if any
+    pub(crate) discovered_timeout: Option<crate::bls::LoaderTimeout>,
 }
 
 impl core::ops::Deref for BootMenu {
@@ -199,6 +202,7 @@ impl BootMenu {
         BootMenu {
             menu,
             default_chosen: false,
+            discovered_timeout: None,
         }
     }
 

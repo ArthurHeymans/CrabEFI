@@ -248,17 +248,17 @@ fn boot_menu(scenario: &str) -> BootMenu<DiskEntry> {
         let kind = match category {
             BootCategory::Uefi => BootEntryKind::Uefi,
             BootCategory::Bls => BootEntryKind::BlsLinux {
-                linux_path: path.try_into().unwrap(),
+                linux_path: path.into(),
                 initrd_paths: Default::default(),
-                cmdline: "root=LABEL=demo quiet".try_into().unwrap(),
+                cmdline: "root=LABEL=demo quiet".into(),
             },
             BootCategory::Grub => BootEntryKind::GrubLinux {
-                linux_path: "/vmlinuz-recovery".try_into().unwrap(),
+                linux_path: "/vmlinuz-recovery".into(),
                 initrd_paths: Default::default(),
-                cmdline: "root=LABEL=recovery".try_into().unwrap(),
+                cmdline: "root=LABEL=recovery".into(),
             },
             BootCategory::Payload => BootEntryKind::Payload {
-                path: path.try_into().unwrap(),
+                path: path.into(),
                 format: PayloadFormat::Elf,
             },
         };

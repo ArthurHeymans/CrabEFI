@@ -200,6 +200,8 @@ pub struct PeHeaders<'a> {
     pub opt_header_size: usize,
     /// Whether this is a PE32+ (64-bit) image
     pub is_pe32_plus: bool,
+    /// COFF machine type (e.g. AMD64, AArch64, RISC-V 64)
+    pub machine: u16,
     /// Number of sections
     pub num_sections: u16,
     /// Number of data directories
@@ -325,6 +327,36 @@ impl<'a> PeHeaders<'a> {
         }
     }
 
+    /// Whether this PE image targets the firmware's native CPU architecture.
+    pub fn is_native_machine(&self) -> bool {
+        self.machine == IMAGE_FILE_MACHINE_NATIVE
+    }
+
+    /// Return the `(file_offset, byte_len)` of a named PE section (up to 8-byte
+    /// null-padded COFF short name, e.g. `".osrel"` or `".uname"`).
+    ///
+    /// Uses `min(virtual_size, size_of_raw_data)` when `virtual_size` is nonzero
+    /// so trailing file-alignment NUL padding is excluded.
+    pub fn section_raw_range(&self, name: &str) -> Option<(u64, usize)> {
+        let target = name.as_bytes();
+        if target.is_empty() || target.len() > 8 {
+            return None;
+        }
+        let mut padded = [0u8; 8];
+        padded[..target.len()].copy_from_slice(target);
+        let section = self.sections().find(|s| s.name == padded)?;
+        let raw_size = section.size_of_raw_data;
+        let effective = if section.virtual_size != 0 {
+            section.virtual_size.min(raw_size)
+        } else {
+            raw_size
+        };
+        if effective == 0 || section.pointer_to_raw_data == 0 {
+            return None;
+        }
+        Some((u64::from(section.pointer_to_raw_data), effective as usize))
+    }
+
     /// Get section headers iterator
     pub fn sections(&self) -> impl Iterator<Item = &SectionHeader> {
         let section_size = core::mem::size_of::<SectionHeader>();
@@ -393,6 +425,7 @@ where
         opt_header_offset,
         opt_header_size,
         is_pe32_plus: nt_headers.is_type_64(),
+        machine: file_header.machine.get(LittleEndian).0,
         num_sections,
         num_data_dirs: optional_header.number_of_rva_and_sizes(),
         size_of_headers: optional_header.size_of_headers(),
