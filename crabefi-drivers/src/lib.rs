@@ -2,6 +2,8 @@
 //! async executor shared between CrabEFI and crabios.
 
 #![no_std]
+// Kani 0.68 bundles nightly-2026-08-20, before `core::mem::DropGuard` stabilized.
+#![cfg_attr(kani, feature(drop_guard))]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;

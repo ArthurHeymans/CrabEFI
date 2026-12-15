@@ -549,6 +549,8 @@ pub struct FatGeometry {
     active_fat: u8,
     mirrored: bool,
     fs_info_sector: Option<u32>,
+    volume_serial: Option<u32>,
+    volume_label: [u8; 11],
 }
 
 /// Mutable volume state retained across temporary device borrows.
@@ -667,6 +669,8 @@ pub struct FatFilesystem<'a> {
     active_fat: u8,
     mirrored: bool,
     fs_info_sector: Option<u32>,
+    volume_serial: Option<u32>,
+    volume_label: [u8; 11],
     state: FatVolumeState,
 }
 
@@ -888,31 +892,50 @@ impl<'a> FatFilesystem<'a> {
         if needed > sectors_per_fat as u64 * bytes_per_sector as u64 {
             return Err(FatError::InvalidBpb);
         }
-        let (active_fat, mirrored, fs_info_sector) = if fat_type == FatType::Fat32 {
-            let ebr = Fat32Ebr::read_from_prefix(&buffer[36..])
-                .map_err(|_| FatError::InvalidBpb)?
-                .0;
-            let mirrored = ebr.ext_flags & 0x80 == 0;
-            let active = if mirrored {
-                0
+        let (active_fat, mirrored, fs_info_sector, volume_serial, volume_label) =
+            if fat_type == FatType::Fat32 {
+                let ebr = Fat32Ebr::read_from_prefix(&buffer[36..])
+                    .map_err(|_| FatError::InvalidBpb)?
+                    .0;
+                let mirrored = ebr.ext_flags & 0x80 == 0;
+                let active = if mirrored {
+                    0
+                } else {
+                    (ebr.ext_flags & 0xf) as u8
+                };
+                if active >= bpb_num_fats
+                    || ebr.fs_version != 0
+                    || root_dir_sectors != 0
+                    || root_cluster < 2
+                    || root_cluster - 2 >= data_clusters
+                    || data_clusters + 1 >= 0x0fff_fff0
+                {
+                    return Err(FatError::InvalidBpb);
+                }
+                let fs_info = (ebr.fs_info > 0 && (ebr.fs_info as u32) < reserved_sectors)
+                    .then_some(ebr.fs_info as u32);
+                let (serial, label) = if ebr.boot_sig == 0x29 {
+                    (Some(ebr.volume_serial), ebr.volume_label)
+                } else {
+                    (None, [b' '; 11])
+                };
+                (active, mirrored, fs_info, serial, label)
             } else {
-                (ebr.ext_flags & 0xf) as u8
+                let (serial, label) = if buffer.get(38) == Some(&0x29) {
+                    let serial = buffer
+                        .get(39..43)
+                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                        .map(u32::from_le_bytes);
+                    let mut label = [b' '; 11];
+                    if let Some(src) = buffer.get(43..54) {
+                        label.copy_from_slice(src);
+                    }
+                    (serial, label)
+                } else {
+                    (None, [b' '; 11])
+                };
+                (0, true, None, serial, label)
             };
-            if active >= bpb_num_fats
-                || ebr.fs_version != 0
-                || root_dir_sectors != 0
-                || root_cluster < 2
-                || root_cluster - 2 >= data_clusters
-                || data_clusters + 1 >= 0x0fff_fff0
-            {
-                return Err(FatError::InvalidBpb);
-            }
-            let fs_info = (ebr.fs_info > 0 && (ebr.fs_info as u32) < reserved_sectors)
-                .then_some(ebr.fs_info as u32);
-            (active, mirrored, fs_info)
-        } else {
-            (0, true, None)
-        };
 
         log::info!(
             "FAT filesystem: {:?}, {} clusters, {} bytes/cluster",
@@ -956,6 +979,8 @@ impl<'a> FatFilesystem<'a> {
             active_fat,
             mirrored,
             fs_info_sector,
+            volume_serial,
+            volume_label,
             state: FatVolumeState::new(),
         };
         filesystem.check_mount_status()?;
@@ -1040,6 +1065,8 @@ impl<'a> FatFilesystem<'a> {
             active_fat: geometry.active_fat,
             mirrored: geometry.mirrored,
             fs_info_sector: geometry.fs_info_sector,
+            volume_serial: geometry.volume_serial,
+            volume_label: geometry.volume_label,
             state,
         })
     }
@@ -1142,6 +1169,23 @@ impl<'a> FatFilesystem<'a> {
             active_fat: self.active_fat,
             mirrored: self.mirrored,
             fs_info_sector: self.fs_info_sector,
+            volume_serial: self.volume_serial,
+            volume_label: self.volume_label,
+        }
+    }
+
+    /// Return the FAT volume serial number if present in the EBR.
+    pub const fn volume_serial(&self) -> Option<u32> {
+        self.volume_serial
+    }
+
+    /// Return the trimmed ASCII volume label if non-empty and not `"NO NAME"`.
+    pub fn volume_label(&self) -> Option<&str> {
+        let s = core::str::from_utf8(&self.volume_label).ok()?.trim_end();
+        if s.is_empty() || s.eq_ignore_ascii_case("NO NAME") {
+            None
+        } else {
+            Some(s)
         }
     }
 

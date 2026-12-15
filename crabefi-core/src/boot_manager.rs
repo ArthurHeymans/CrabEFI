@@ -409,12 +409,22 @@ fn show_boot_menu_once<const NATIVE: bool>(
         countdown.unwrap_or(0),
         firmware_ui_requested,
     );
-    // A headless menu normally never waits forever; after a refused choice
-    // it must, or its countdown would start an entry nobody chose.
-    let timeout_seconds = if countdown.is_some() {
-        timeout_seconds
-    } else {
+    // Combine UEFI Timeout with any discovered `loader.conf` timeout policy.
+    // A headless menu normally never waits forever; after a refused choice or
+    // `loader.conf` `timeout menu-force`, wait indefinitely for the user.
+    let timeout_seconds = if countdown.is_none() || firmware_ui_requested {
         0
+    } else {
+        match boot_menu.discovered_timeout {
+            Some(crate::bls::LoaderTimeout::MenuForce) => 0,
+            Some(crate::bls::LoaderTimeout::MenuHidden | crate::bls::LoaderTimeout::Seconds(0)) => {
+                // In CrabEFI `timeout_seconds == 0` disables autoboot; use 1s so
+                // `timeout 0` / `menu-hidden` still auto-boots promptly.
+                1
+            }
+            Some(crate::bls::LoaderTimeout::Seconds(secs)) => secs,
+            None => timeout_seconds,
+        }
     };
     boot_menu.set_timeout(timeout_seconds);
     // A timeout is an automatic boot: default to an entry it may start (a
@@ -866,9 +876,9 @@ fn boot_uefi_path(entry: &menu::BootEntry, path: &str) -> bool {
 #[cfg(target_arch = "x86_64")]
 fn boot_linux_entry<const NATIVE: bool>(
     entry: &menu::BootEntry,
-    linux_path: &heapless::String<128>,
-    initrd_paths: &crate::bls::Initrds,
-    cmdline: &heapless::String<512>,
+    linux_path: &str,
+    initrd_paths: &[alloc::string::String],
+    cmdline: &str,
 ) {
     // Defense in depth: Direct Linux boot entries should not appear in the menu
     // when Secure Boot is active (filtered in scan_partition_for_entries), but
@@ -900,10 +910,7 @@ fn boot_linux_entry<const NATIVE: bool>(
         if framebuffer.is_some() { "yes" } else { "no" }
     );
 
-    let paths = initrd_paths
-        .iter()
-        .map(|p| p.as_str())
-        .collect::<heapless::Vec<&str, { crate::bls::MAX_INITRDS }>>();
+    let paths: alloc::vec::Vec<&str> = initrd_paths.iter().map(|p| p.as_str()).collect();
     let loaded =
         crate::fs::boot::with_filesystem(entry.storage, &entry.partition, entry.filesystem, |fs| {
             crate::linux_boot::load_linux_from_fs::<NATIVE>(
@@ -926,7 +933,7 @@ fn boot_linux_entry<const NATIVE: bool>(
             // After the filesystem borrow: ReadyToBoot and measurement call
             // foreign code.
             if !NATIVE {
-                crate::efi::dma::measure_linux_start(&loaded, cmdline.as_str());
+                crate::efi::dma::measure_linux_start(&loaded, cmdline);
             }
             // The kernel gets no EFI runtime services and never calls
             // ExitBootServices, but it can still reach payload MM through
@@ -955,11 +962,7 @@ fn boot_linux_entry<const NATIVE: bool>(
 /// Boot a coreboot payload entry
 ///
 /// This uses the payload module to load and chainload another coreboot payload.
-fn boot_payload_entry(
-    entry: &menu::BootEntry,
-    path: &heapless::String<128>,
-    format: crate::payload::PayloadFormat,
-) {
+fn boot_payload_entry(entry: &menu::BootEntry, path: &str, format: crate::payload::PayloadFormat) {
     log::info!("Chainloading payload: {}", entry.name);
     log::info!("  Path: {}", path);
     log::info!("  Format: {:?}", format);

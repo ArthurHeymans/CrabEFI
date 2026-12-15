@@ -6,6 +6,7 @@
 
 use crate::fs::fat::{FatError, FatFilesystem};
 use crate::fs::gpt::Partition;
+use alloc::string::String as OwnedString;
 use alloc::vec::Vec;
 use crabefi_drivers::drivers::storage::{self, StorageId};
 use heapless::String;
@@ -38,6 +39,16 @@ pub trait BootFilesystem {
 
     fn list_files(&mut self, directory: &str, suffix: &str) -> Result<Names, ReadError>;
     fn list_subdirectories(&mut self, directory: &str) -> Result<Names, ReadError>;
+
+    /// Filesystem UUID string (e.g. ext4 `xxxxxxxx-xxxx-...` or FAT `XXXX-XXXX`), if available.
+    fn fs_uuid(&self) -> Option<OwnedString> {
+        None
+    }
+
+    /// Filesystem volume label, if available.
+    fn fs_label(&self) -> Option<OwnedString> {
+        None
+    }
 
     /// Read the whole file into caller-owned storage; never silently truncate.
     fn read_file_all(&mut self, path: &str, out: &mut [u8]) -> Result<usize, ReadError> {
@@ -94,6 +105,15 @@ impl BootFilesystem for FatFilesystem<'_> {
     fn list_subdirectories(&mut self, directory: &str) -> Result<Names, ReadError> {
         check_path(directory)?;
         Ok(FatFilesystem::list_subdirectories(self, directory)?)
+    }
+
+    fn fs_uuid(&self) -> Option<OwnedString> {
+        self.volume_serial()
+            .map(|s| alloc::format!("{:04X}-{:04X}", (s >> 16) as u16, (s & 0xffff) as u16))
+    }
+
+    fn fs_label(&self) -> Option<OwnedString> {
+        self.volume_label().map(OwnedString::from)
     }
 }
 

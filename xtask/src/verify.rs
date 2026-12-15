@@ -134,6 +134,30 @@ const WORKSPACE_KANI_HARNESSES: &[KaniHarness] = &[
         package: "crabefi-memmap",
         harness: "proofs::exact_cover_requires_an_exact_tiling",
     },
+    KaniHarness {
+        package: "crabefi-boot",
+        harness: "proofs::vercmp_is_reflexive_and_antisymmetric",
+    },
+    KaniHarness {
+        package: "crabefi-boot",
+        harness: "proofs::glob_match_is_panic_free_and_matches_wildcards",
+    },
+    KaniHarness {
+        package: "crabefi-boot",
+        harness: "proofs::grub_lexer_always_makes_progress_without_panicking",
+    },
+    KaniHarness {
+        package: "crabefi-boot",
+        harness: "proofs::grub_path_normalization_never_emits_traversal_or_nul",
+    },
+    KaniHarness {
+        package: "crabefi-boot",
+        harness: "proofs::grub_device_var_extraction_is_panic_free_and_valid",
+    },
+    KaniHarness {
+        package: "crabefi-boot",
+        harness: "proofs::bls_key_value_and_osrel_split_are_panic_free",
+    },
 ];
 
 /// Runtime image SVAM Kani harnesses run by exact name.
@@ -810,6 +834,7 @@ mod tests {
         for (pkg, rel) in [
             ("crabefi-bounds", "crabefi-bounds/src/proofs.rs"),
             ("crabefi-memmap", "crabefi-memmap/src/proofs.rs"),
+            ("crabefi-boot", "crabefi-boot/src/proofs.rs"),
         ] {
             for harness in extract_kani_proofs(&root.join(rel), "proofs::") {
                 expected_workspace.insert((pkg.to_owned(), harness));

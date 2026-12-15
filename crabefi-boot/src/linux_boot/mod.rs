@@ -536,6 +536,20 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
     let mut boot_params =
         bzimage::prepare_boot_params(memory, &bzimage, acpi_rsdp, framebuffer, CMDLINE_ADDR)?;
 
+    let max_cmdline = if bzimage.header.cmdline_size != 0 {
+        bzimage.header.cmdline_size as usize
+    } else {
+        255
+    };
+    if cmdline.len() > max_cmdline {
+        log::error!(
+            "Command line too long for kernel ({} bytes, kernel limit {} bytes)",
+            cmdline.len(),
+            max_cmdline
+        );
+        return Err(BzImageError::CmdLineTooLong.into());
+    }
+
     let cmdline_size = cmdline.len() as u64 + 1; // +1 for null terminator
     let params_size = core::mem::size_of::<BootParams>() as u64;
     let kernel_span = (pm_kernel_size as u64).max(u64::from(bzimage.header.init_size));

@@ -202,8 +202,9 @@ fn directory_listings_return_every_match() {
     assert!(files.iter().any(|name| name == "entry-47.conf"));
     let bls = crate::bls::discover_entries(&mut fat).unwrap();
     assert_eq!(bls.entries.len(), 48);
+    // UAPI BLS ordering sorts equal/empty sort-key & version entries by ID descending.
     for (index, entry) in bls.entries.iter().enumerate() {
-        assert_eq!(entry.id.as_str(), alloc::format!("entry-{index}"));
+        assert_eq!(entry.id.as_str(), alloc::format!("entry-{}", 47 - index));
     }
     let directories = fat.list_subdirectories("EFI").unwrap();
     assert_eq!(directories.len(), 24);

@@ -120,7 +120,7 @@ pub fn iso9660(data: &[u8]) {
     }
 }
 
-/// Parse BLS entries, loader.conf and grub.cfg text.
+/// Parse BLS entries, loader.conf, .osrel, and grub.cfg text.
 pub fn boot_config(data: &[u8]) {
     let Ok(text) = core::str::from_utf8(data) else {
         return;
@@ -128,8 +128,16 @@ pub fn boot_config(data: &[u8]) {
     if let Ok(entry) = crate::bls::BlsEntry::parse(text) {
         core::hint::black_box(entry.display_title());
     }
-    core::hint::black_box(crate::bls::LoaderConf::parse(text));
+    let conf = crate::bls::LoaderConf::parse(text);
+    core::hint::black_box(crate::bls::matches_default_pattern(&conf.default, text));
+    core::hint::black_box(crate::bls::OsRelease::parse(text));
+    let half = text.len() / 2;
+    if let Some((a, b)) = text.split_at_checked(half) {
+        core::hint::black_box(crate::bls::vercmp(a, b));
+    }
     let _ = crate::grub::parse_grub_content(text);
+    let mut norm = alloc::string::String::new();
+    let _ = crate::grub::lexer::normalize_grub_path(text, &mut norm, 512);
 }
 
 /// Render, split and rebuild a caller-supplied device path.
