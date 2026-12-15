@@ -111,6 +111,14 @@ pub enum SdhciError {
     GenericError,
 }
 
+/// Without CMD23 a card may flag the next address as out of range when
+/// Auto CMD12 stops a multi-block write at the last sector.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteResponse {
+    Normal,
+    StopAtCapacity,
+}
+
 /// SDHCI Controller
 pub struct SdhciController {
     /// Controller origin.
@@ -1222,9 +1230,9 @@ impl SdhciController {
         )
     }
 
-    fn recover_transfer(&mut self, count: u32, reset_cmd: bool) {
+    fn recover_transfer(&mut self, reset_cmd: bool) {
         self.recover_failed_dma(reset_cmd);
-        if count > 1 && !self.dma_quarantined {
+        if !self.dma_quarantined {
             // A rejected command never started a transfer. Auto CMD12 may
             // also have stopped one already. Only stop an active data phase.
             self.card_initialized = self.restore_transfer_state().is_ok();
@@ -1353,20 +1361,23 @@ impl SdhciController {
 
             if has_error {
                 log::error!("SDHCI: Transfer command error: {:#x}", error_status);
-                self.recover_transfer(count, true);
+                self.recover_transfer(true);
                 return Err(SdhciError::GenericError);
             }
 
             if is_complete {
-                if write && let Err(error) = Self::check_write_status(self.regs().response0.get()) {
-                    self.recover_transfer(count, true);
+                if write
+                    && let Err(error) =
+                        Self::check_write_status(self.regs().response0.get(), WriteResponse::Normal)
+                {
+                    self.recover_transfer(true);
                     return Err(error);
                 }
                 break;
             }
 
             if is_timeout {
-                self.recover_transfer(count, true);
+                self.recover_transfer(true);
                 return Err(SdhciError::CommandTimeout);
             }
 
@@ -1438,7 +1449,7 @@ impl SdhciController {
                     is_adma,
                 } => {
                     log::error!("SDHCI: Data transfer error: {:#x}", status);
-                    self.recover_transfer(count, false);
+                    self.recover_transfer(false);
 
                     if is_timeout {
                         return Err(SdhciError::DataTimeout);
@@ -1455,7 +1466,7 @@ impl SdhciController {
                     return Err(SdhciError::GenericError);
                 }
                 DataResult::Timeout => {
-                    self.recover_transfer(count, false);
+                    self.recover_transfer(false);
                     return Err(SdhciError::DataTimeout);
                 }
             }
@@ -1467,29 +1478,37 @@ impl SdhciController {
         if write {
             // Auto CMD12 returns R1 in RESP3. An error reported there can
             // clear before the next SEND_STATUS, so check both responses.
+            let response =
+                if count > 1 && start_lba.checked_add(u64::from(count)) == Some(self.num_blocks) {
+                    WriteResponse::StopAtCapacity
+                } else {
+                    WriteResponse::Normal
+                };
             let mut result = if count > 1 {
-                Self::check_write_status(self.regs().response3.get())
+                Self::check_write_status(self.regs().response3.get(), response)
             } else {
                 Ok(())
             };
             // Keep the first error but finish programming before another I/O.
             self.wait_for_transfer_state(|raw| {
-                result = result.and(Self::check_write_status(raw));
+                result = result.and(Self::check_write_status(raw, response));
             })?;
             return result;
         }
         Ok(())
     }
 
-    fn check_write_status(raw: u32) -> Result<(), SdhciError> {
+    fn check_write_status(raw: u32, response: WriteResponse) -> Result<(), SdhciError> {
         let status = LocalRegisterCopy::new(raw);
         if status.is_set(R1::WP_VIOLATION) || status.is_set(R1::CARD_IS_LOCKED) {
             return Err(SdhciError::WriteProtected);
         }
         // R1 reports some errors one command late. Fail the write rather
         // than acknowledging data after a rejected command or CRC error.
+        if response == WriteResponse::Normal && status.is_set(R1::OUT_OF_RANGE) {
+            return Err(SdhciError::GenericError);
+        }
         if [
-            R1::OUT_OF_RANGE,
             R1::ADDRESS_ERROR,
             R1::BLOCK_LEN_ERROR,
             R1::ERASE_SEQ_ERROR,
