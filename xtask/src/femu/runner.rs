@@ -18,6 +18,9 @@ use super::esp::EspCache;
 use super::report::{ProfileReport, Reporter};
 use super::{Milestone, Profile, StepAction, StepContext};
 
+#[cfg(test)]
+mod writes;
+
 const POST_HANDOFF_WINDOW_NS: u64 = 50_000_000;
 const POST_HANDOFF_MAX_STEPS: usize = 64;
 

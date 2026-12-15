@@ -1619,18 +1619,16 @@ pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Resul
                 failed += 1;
             }
         }
-        "directory-test" => {
-            match filesystem::validate(&result.output, matches!(config.storage, StorageType::Usb)) {
-                Ok(()) => {
-                    println!("[PASS] filesystem: directory and mutation/protection checks passed");
-                    passed += 1;
-                }
-                Err(error) => {
-                    println!("[FAIL] filesystem: {error}");
-                    failed += 1;
-                }
+        "directory-test" => match filesystem::validate(&result.output) {
+            Ok(()) => {
+                println!("[PASS] filesystem: directory and mutation checks passed");
+                passed += 1;
             }
-        }
+            Err(error) => {
+                println!("[FAIL] filesystem: {error}");
+                failed += 1;
+            }
+        },
         "device-path-test" => {
             // Check that the test app started
             if result.output.contains("Device Path Protocol Test Suite") {
@@ -1853,10 +1851,8 @@ pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Resul
 
     if app_name == "directory-test" {
         crate::disk::check_test_filesystem(disk_path)?;
-        if matches!(config.storage, StorageType::Usb) {
-            filesystem::verify_persisted_write(disk_path)?;
-            println!("[PASS] filesystem_persistence: independent payload readback passed");
-        }
+        filesystem::verify_persisted_write(disk_path)?;
+        println!("[PASS] filesystem_persistence: independent payload readback passed");
     }
     Ok(())
 }

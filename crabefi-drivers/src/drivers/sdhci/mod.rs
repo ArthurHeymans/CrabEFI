@@ -2,16 +2,18 @@
 //!
 //! This module provides a driver for SD/MMC cards connected via standard SDHCI
 //! controllers. It supports PCI-based SDHCI controllers and implements the
-//! SD card protocol for reading sectors.
+//! SD card protocol for sector I/O.
 
 mod logic;
 pub mod regs;
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaCoherency, DmaDirection, DmaMask};
+use crate::drivers::block::Transfer;
 use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
+use tock_registers::LocalRegisterCopy;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 
 use regs::*;
@@ -77,6 +79,8 @@ pub enum SdhciError {
     RecoveryFailed,
     /// No card present
     NoCard,
+    /// A card or the slot prohibits writes.
+    WriteProtected,
     /// Card initialization failed
     CardInitFailed,
     /// Command timeout
@@ -107,6 +111,14 @@ pub enum SdhciError {
     GenericError,
 }
 
+/// Without CMD23 a card may flag the next address as out of range when
+/// Auto CMD12 stops a multi-block write at the last sector.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteResponse {
+    Normal,
+    StopAtCapacity,
+}
+
 /// SDHCI Controller
 pub struct SdhciController {
     /// Controller origin.
@@ -133,6 +145,8 @@ pub struct SdhciController {
     card_present: bool,
     /// Card is initialized
     card_initialized: bool,
+    /// Card-level protection independent of the mechanical SD slot switch.
+    read_only: bool,
     /// Handoff quiesce state
     shutdown_state: ShutdownState,
     /// Set when CMD/DAT reset fails after a DMA error or timeout; prevents
@@ -230,6 +244,7 @@ impl SdhciController {
             ocr_voltage: 0,
             card_present: false,
             card_initialized: false,
+            read_only: true,
             shutdown_state: ShutdownState::Active,
             dma_quarantined: false,
             rca: 0,
@@ -560,6 +575,9 @@ impl SdhciController {
 
         // Build command register value
         let mut cmd_val = COMMAND::CMD_INDEX.val(cmd as u16);
+        if cmd == MMC_CMD_STOP_TRANSMISSION {
+            cmd_val += COMMAND::CMD_TYPE::Abort;
+        }
 
         match resp_type {
             MMC_RSP_NONE => {
@@ -897,6 +915,10 @@ impl SdhciController {
             Ok(()) => {
                 barrier::dma_read();
                 let ext_csd = &self.dma_buffer.as_slice()[..512];
+                // We never enable the eMMC write cache. If a previous stage
+                // left CACHE_CTRL enabled we cannot promise write-through.
+                const EXT_CSD_CACHE_CTRL: usize = 33;
+                self.read_only |= ext_csd[EXT_CSD_CACHE_CTRL] != 0;
                 let sec_count = u32::from_le_bytes([
                     ext_csd[EXT_CSD_SEC_COUNT],
                     ext_csd[EXT_CSD_SEC_COUNT + 1],
@@ -915,7 +937,10 @@ impl SdhciController {
                 log::error!("SDHCI: failed to read high-capacity eMMC EXT_CSD: {:?}", e);
                 return Err(e);
             }
-            Err(e) => log::warn!("SDHCI: failed to read legacy eMMC EXT_CSD: {:?}", e),
+            Err(e) => {
+                self.read_only = true;
+                log::warn!("SDHCI: failed to read legacy eMMC EXT_CSD: {:?}", e);
+            }
         }
 
         if self.num_blocks == 0 {
@@ -946,6 +971,8 @@ impl SdhciController {
             csd[3]
         );
 
+        // TMP_WRITE_PROTECT and PERM_WRITE_PROTECT are CSD bits 12 and 13.
+        self.read_only = logic::extract_bits(csd, 12, 2) != Some(0);
         let blocks = match self.media {
             SdhciMedia::Sd => logic::parse_sd_csd(csd),
             SdhciMedia::Emmc => logic::parse_mmc_csd(csd),
@@ -1144,6 +1171,24 @@ impl SdhciController {
         count: u32,
         buffer: &mut [u8],
     ) -> Result<(), SdhciError> {
+        self.transfer(start_lba, count, Transfer::Read(buffer))
+    }
+
+    pub(super) fn read_only(&self) -> bool {
+        self.read_only
+            || (self.media == SdhciMedia::Sd
+                && !self
+                    .regs()
+                    .present_state
+                    .is_set(PRESENT_STATE::WRITE_PROTECT))
+    }
+
+    pub(super) fn transfer(
+        &mut self,
+        start_lba: u64,
+        count: u32,
+        buffer: Transfer<'_>,
+    ) -> Result<(), SdhciError> {
         if self.shutdown_state != ShutdownState::Active
             || !self.card_initialized
             || self.dma_quarantined
@@ -1155,7 +1200,17 @@ impl SdhciController {
             });
         }
 
-        if count == 0 {
+        if self.use_card_detect && !self.detect_card() {
+            return Err(SdhciError::NoCard);
+        }
+        if buffer.is_write() && self.read_only() {
+            return Err(SdhciError::WriteProtected);
+        }
+        if count == 0
+            || start_lba
+                .checked_add(u64::from(count))
+                .is_none_or(|end| end > self.num_blocks)
+        {
             return Err(SdhciError::InvalidParameter);
         }
 
@@ -1166,62 +1221,83 @@ impl SdhciController {
             return Err(SdhciError::InvalidParameter);
         }
 
-        // For transfers larger than one page, do multiple transfers
-        if transfer_size > 4096 {
-            let sectors_per_page = 4096 / SD_BLOCK_SIZE as usize;
-            let mut remaining = count;
-            let mut current_lba = start_lba;
-            let mut byte_offset = 0usize;
-
-            while remaining > 0 {
-                let sectors_this_read = core::cmp::min(remaining, sectors_per_page as u32);
-                let byte_len = sectors_this_read as usize * SD_BLOCK_SIZE as usize;
-                let chunk = byte_offset
-                    .checked_add(byte_len)
-                    .and_then(|end| buffer.get_mut(byte_offset..end))
-                    .ok_or(SdhciError::InvalidParameter)?;
-                self.read_sectors_internal(current_lba, sectors_this_read, chunk)?;
-                remaining -= sectors_this_read;
-                current_lba += sectors_this_read as u64;
-                byte_offset += byte_len;
-            }
-            return Ok(());
-        }
-
-        self.read_sectors_internal(start_lba, count, buffer)
+        let limit = self.dma_buffer.len() as u32 / SD_BLOCK_SIZE;
+        buffer.chunks(
+            start_lba,
+            SD_BLOCK_SIZE as usize,
+            limit,
+            |lba, blocks, chunk| self.transfer_chunk(lba, blocks, chunk),
+        )
     }
 
-    /// Internal read sectors using SDMA
-    fn read_sectors_internal(
+    fn recover_transfer(&mut self, reset_cmd: bool) {
+        self.recover_failed_dma(reset_cmd);
+        if !self.dma_quarantined {
+            // A rejected command never started a transfer. Auto CMD12 may
+            // also have stopped one already. Only stop an active data phase.
+            self.card_initialized = self.restore_transfer_state().is_ok();
+        }
+    }
+
+    fn card_status(&mut self) -> Result<LocalRegisterCopy<u32, R1::Register>, SdhciError> {
+        let response =
+            self.send_command(MMC_CMD_SEND_STATUS, u32::from(self.rca) << 16, MMC_RSP_R1)?;
+        Ok(LocalRegisterCopy::new(response[0]))
+    }
+
+    fn restore_transfer_state(&mut self) -> Result<(), SdhciError> {
+        let status = self.card_status()?;
+        if status.matches_all(R1::CURRENT_STATE::Sending)
+            || status.matches_all(R1::CURRENT_STATE::Receiving)
+        {
+            self.send_command(MMC_CMD_STOP_TRANSMISSION, 0, MMC_RSP_R1B)?;
+        }
+        // The original operation has already failed. Only readiness matters.
+        self.wait_for_transfer_state(|_| {})
+    }
+
+    fn wait_for_transfer_state(&mut self, mut observe: impl FnMut(u32)) -> Result<(), SdhciError> {
+        let timeout = Timeout::from_ms(DATA_TIMEOUT_MS);
+        loop {
+            let status = self.card_status()?;
+            observe(status.get());
+            if status.matches_all(R1::CURRENT_STATE::Transfer) && status.is_set(R1::READY_FOR_DATA)
+            {
+                return Ok(());
+            }
+            if timeout.is_expired() {
+                return Err(SdhciError::DataTimeout);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    fn transfer_chunk(
         &mut self,
         start_lba: u64,
         count: u32,
-        buffer: &mut [u8],
+        buffer: Transfer<'_>,
     ) -> Result<(), SdhciError> {
-        let transfer_size = (count as usize)
-            .checked_mul(SD_BLOCK_SIZE as usize)
+        let address_unit = if self.high_capacity { 1 } else { SD_BLOCK_SIZE };
+        let arg = u32::try_from(start_lba)
+            .ok()
+            .and_then(|lba| lba.checked_mul(address_unit))
             .ok_or(SdhciError::InvalidParameter)?;
-        if count == 0 || buffer.len() != transfer_size || transfer_size > self.dma_buffer.len() {
-            return Err(SdhciError::InvalidParameter);
-        }
+        let write = buffer.is_write();
 
         // Wait for data inhibit to clear
         self.wait_inhibit(true)?;
 
-        // Setup DMA and send command (in a separate scope to release borrow)
+        buffer
+            .prepare(&mut self.dma_buffer)
+            .map_err(|_| SdhciError::DmaError)?;
         {
             let regs = self.regs();
 
             // Clear all pending interrupts
             regs.int_status.set(0xFFFFFFFF);
 
-            // Set DMA address (use our page-aligned buffer)
-            // SDMA only supports 32-bit addresses; verify buffer is below 4 GiB
-            let dma_addr = self.dma_buffer.dma_address();
-            self.dma_buffer
-                .sync_for_device(0..self.dma_buffer.len(), DmaDirection::FromDevice)
-                .map_err(|_| SdhciError::DmaError)?;
-            regs.sdma_addr.set(dma_addr as u32);
+            regs.sdma_addr.set(self.dma_buffer.dma_address() as u32);
 
             // Set block size with SDMA boundary (512KB)
             regs.block_size.write(
@@ -1232,9 +1308,12 @@ impl SdhciController {
             // Set block count
             regs.block_count.set(count as u16);
 
-            // Set transfer mode (SDMA, read, block count enable)
             let mut mode = TRANSFER_MODE::DMA_ENABLE::SET
-                + TRANSFER_MODE::DATA_DIRECTION::SET
+                + if write {
+                    TRANSFER_MODE::DATA_DIRECTION::Write
+                } else {
+                    TRANSFER_MODE::DATA_DIRECTION::Read
+                }
                 + TRANSFER_MODE::BLOCK_COUNT_ENABLE::SET;
 
             if count > 1 {
@@ -1242,21 +1321,12 @@ impl SdhciController {
             }
             regs.transfer_mode.write(mode);
 
-            // Calculate argument (LBA for SDHC, byte address for SDSC)
-            let arg = if self.high_capacity {
-                start_lba as u32
-            } else {
-                (start_lba * SD_BLOCK_SIZE as u64) as u32
-            };
-
-            // Set argument
             regs.argument.set(arg);
-
-            // Send read command
-            let cmd = if count > 1 {
-                MMC_CMD_READ_MULTIPLE_BLOCK
-            } else {
-                MMC_CMD_READ_SINGLE_BLOCK
+            let cmd = match (write, count) {
+                (false, 1) => MMC_CMD_READ_SINGLE_BLOCK,
+                (false, _) => MMC_CMD_READ_MULTIPLE_BLOCK,
+                (true, 1) => MMC_CMD_WRITE_BLOCK,
+                (true, _) => MMC_CMD_WRITE_MULTIPLE_BLOCK,
             };
 
             let cmd_val = COMMAND::CMD_INDEX.val(cmd as u16)
@@ -1290,17 +1360,24 @@ impl SdhciController {
             };
 
             if has_error {
-                log::error!("SDHCI: Read command error: {:#x}", error_status);
-                self.recover_failed_dma(true);
+                log::error!("SDHCI: Transfer command error: {:#x}", error_status);
+                self.recover_transfer(true);
                 return Err(SdhciError::GenericError);
             }
 
             if is_complete {
+                if write
+                    && let Err(error) =
+                        Self::check_write_status(self.regs().response0.get(), WriteResponse::Normal)
+                {
+                    self.recover_transfer(true);
+                    return Err(error);
+                }
                 break;
             }
 
             if is_timeout {
-                self.recover_failed_dma(true);
+                self.recover_transfer(true);
                 return Err(SdhciError::CommandTimeout);
             }
 
@@ -1372,7 +1449,7 @@ impl SdhciController {
                     is_adma,
                 } => {
                     log::error!("SDHCI: Data transfer error: {:#x}", status);
-                    self.recover_failed_dma(false);
+                    self.recover_transfer(false);
 
                     if is_timeout {
                         return Err(SdhciError::DataTimeout);
@@ -1389,24 +1466,68 @@ impl SdhciController {
                     return Err(SdhciError::GenericError);
                 }
                 DataResult::Timeout => {
-                    self.recover_failed_dma(false);
+                    self.recover_transfer(false);
                     return Err(SdhciError::DataTimeout);
                 }
             }
         }
 
-        self.dma_buffer
-            .sync_for_cpu(0..self.dma_buffer.len(), DmaDirection::FromDevice)
+        buffer
+            .complete(&self.dma_buffer)
             .map_err(|_| SdhciError::DmaError)?;
-        barrier::dma_read();
+        if write {
+            // Auto CMD12 returns R1 in RESP3. An error reported there can
+            // clear before the next SEND_STATUS, so check both responses.
+            let response =
+                if count > 1 && start_lba.checked_add(u64::from(count)) == Some(self.num_blocks) {
+                    WriteResponse::StopAtCapacity
+                } else {
+                    WriteResponse::Normal
+                };
+            let mut result = if count > 1 {
+                Self::check_write_status(self.regs().response3.get(), response)
+            } else {
+                Ok(())
+            };
+            // Keep the first error but finish programming before another I/O.
+            let ready = self.wait_for_transfer_state(|raw| {
+                result = result.and(Self::check_write_status(raw, response));
+            });
+            return result.and(ready);
+        }
+        Ok(())
+    }
 
-        let data = self
-            .dma_buffer
-            .as_slice()
-            .get(..transfer_size)
-            .ok_or(SdhciError::InvalidParameter)?;
-        buffer.copy_from_slice(data);
-
+    fn check_write_status(raw: u32, response: WriteResponse) -> Result<(), SdhciError> {
+        let status = LocalRegisterCopy::new(raw);
+        if status.is_set(R1::WP_VIOLATION) || status.is_set(R1::CARD_IS_LOCKED) {
+            return Err(SdhciError::WriteProtected);
+        }
+        // R1 reports some errors one command late. Fail the write rather
+        // than acknowledging data after a rejected command or CRC error.
+        if response == WriteResponse::Normal && status.is_set(R1::OUT_OF_RANGE) {
+            return Err(SdhciError::GenericError);
+        }
+        if [
+            R1::ADDRESS_ERROR,
+            R1::BLOCK_LEN_ERROR,
+            R1::ERASE_SEQ_ERROR,
+            R1::ERASE_PARAM,
+            R1::LOCK_UNLOCK_FAILED,
+            R1::COM_CRC_ERROR,
+            R1::ILLEGAL_COMMAND,
+            R1::CARD_ECC_FAILED,
+            R1::CC_ERROR,
+            R1::ERROR,
+            R1::CSD_OVERWRITE,
+            R1::WP_ERASE_SKIP,
+            R1::ERASE_RESET,
+        ]
+        .into_iter()
+        .any(|field| status.is_set(field))
+        {
+            return Err(SdhciError::GenericError);
+        }
         Ok(())
     }
 

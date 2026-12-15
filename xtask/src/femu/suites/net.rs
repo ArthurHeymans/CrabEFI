@@ -8,7 +8,7 @@ use femu_net::mac::RetainedRing;
 use femu_net::{
     IntelGbE, IntelGbEConfig, LinkMode, MacFamily, MeMode, NvmBank, UlpBoot, WireBackend,
 };
-use femu_pc::nvme::{Nvme, NvmeConfig, NvmeNamespaceConfig};
+use femu_nvme::{Nvme, NvmeConfig, NvmeNamespaceConfig};
 use femu_pc::test_board::TestBoard;
 use femu_pci::Bdf;
 

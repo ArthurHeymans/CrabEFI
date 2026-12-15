@@ -9,6 +9,80 @@
 mod range;
 pub use range::{BlockRange, BlockWriteError};
 
+use crate::dma::{DmaBuffer, DmaDirection, DmaError};
+
+/// The borrow determines both the DMA direction and which side gets copied.
+pub(super) enum Transfer<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+
+impl Transfer<'_> {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Read(data) => data.len(),
+            Self::Write(data) => data.len(),
+        }
+    }
+
+    pub fn is_write(&self) -> bool {
+        matches!(self, Self::Write(_))
+    }
+
+    fn direction(&self) -> DmaDirection {
+        match self {
+            Self::Read(_) => DmaDirection::FromDevice,
+            Self::Write(_) => DmaDirection::ToDevice,
+        }
+    }
+
+    /// Run one command at a time after the caller validates the whole range.
+    pub fn chunks<E>(
+        self,
+        mut lba: u64,
+        block_size: usize,
+        limit: u32,
+        mut issue: impl FnMut(u64, u32, Transfer<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let bytes = block_size * limit as usize;
+        let mut next = |chunk: Transfer<'_>| {
+            let count = (chunk.len() / block_size) as u32;
+            issue(lba, count, chunk)?;
+            lba += u64::from(count);
+            Ok(())
+        };
+        match self {
+            Self::Read(data) => data
+                .chunks_mut(bytes)
+                .try_for_each(|part| next(Transfer::Read(part))),
+            Self::Write(data) => data
+                .chunks(bytes)
+                .try_for_each(|part| next(Transfer::Write(part))),
+        }
+    }
+
+    pub fn prepare(&self, dma: &mut DmaBuffer) -> Result<(), DmaError> {
+        if let Self::Write(data) = self {
+            dma.range_mut(0..data.len())?.copy_from_slice(data);
+        }
+        // Non-coherent bounce buffers must transfer ownership as a whole,
+        // even for the final short command. Only copy the requested bytes.
+        dma.sync_for_device(0..dma.len(), self.direction())
+    }
+
+    pub fn complete(self, dma: &DmaBuffer) -> Result<(), DmaError> {
+        dma.sync_for_cpu(0..dma.len(), self.direction())?;
+        if let Self::Read(data) = self {
+            data.copy_from_slice(
+                dma.as_slice()
+                    .get(..data.len())
+                    .ok_or(DmaError::InvalidRange)?,
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Information about a block device.
 ///
 /// Maps closely to `EFI_BLOCK_IO_MEDIA` from the UEFI specification.

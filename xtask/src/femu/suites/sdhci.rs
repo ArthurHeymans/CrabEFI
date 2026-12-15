@@ -14,7 +14,7 @@ use femu_sdhci::{Card, EmmcCard, SDHCI_MMIO_LEN, SdCard, SdhciConfig, SdhciContr
 use crate::femu::{BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
-const AMD_FCH_EMMC_BASE: u64 = 0xfedd_5000;
+pub(crate) const AMD_FCH_EMMC_BASE: u64 = 0xfedd_5000;
 
 pub(crate) const SUITE: Suite = Suite {
     name: "sdhci",
@@ -29,7 +29,7 @@ fn non_zero_disk() -> Vec<u8> {
     disk
 }
 
-fn install_emmc_acpi(board: &mut TestBoard, hid: &str, base: u64) -> CorebootConfig {
+pub(crate) fn install_emmc_acpi(board: &mut TestBoard, hid: &str, base: u64) -> CorebootConfig {
     let dev = aml::device(
         b"EMMC",
         &aml::concat(&[
