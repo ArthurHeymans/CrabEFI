@@ -1,7 +1,7 @@
 //! Strict NVMe 1.4/2.0 controller and Linux quirk validation suite running CrabEFI in `femu`.
 
 use femu_bus::Clock;
-use femu_pc::nvme::{Nvme, NvmeConfig, NvmeFaultConfig, NvmeNamespaceConfig};
+use femu_nvme::{Nvme, NvmeConfig, NvmeFaultConfig, NvmeNamespaceConfig};
 use femu_pc::test_board::TestBoard;
 use femu_pci::{Bdf, StrictFunctionConfig};
 

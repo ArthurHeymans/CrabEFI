@@ -287,7 +287,7 @@ jobs:
           retention-days: 7
 
   test-femu-net:
-    name: Test x86_64 (femu Intel GbE and network boot)
+    name: Test x86_64 (femu network boot and GRUB disk writes)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -297,7 +297,7 @@ jobs:
       - name: Install Rust toolchain and ESP tools
         uses: ./.github/actions/setup-rust
         with:
-          packages: mtools dosfstools
+          packages: mtools dosfstools grub-common grub-efi-amd64-bin
       - name: Build network boot payload and SNP app
         run: |
           cargo build --locked --release -p crabefi-coreboot \
@@ -308,6 +308,10 @@ jobs:
         run: >-
           cargo run --locked --release --manifest-path xtask/Cargo.toml
           --features femu -- verify femu --suite net -j 2
+      - name: Verify GRUB save_env across firmware restarts
+        run: >-
+          cargo test --locked --release --manifest-path xtask/Cargo.toml
+          --features femu grub_recordfail -- --ignored --nocapture
 
   # ── x86_64 QEMU integration tests (sharded to avoid runner queueing) ──
   test-x86-storage:
