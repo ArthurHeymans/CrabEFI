@@ -14,7 +14,8 @@ const REQUIRED: [&str; 6] = [
     "Directory enumeration test PASSED!",
 ];
 
-pub(super) fn validate(output: &str, writable: bool) -> Result<()> {
+/// Every directory-test profile attaches a disposable, writable disk.
+pub(super) fn validate(output: &str) -> Result<()> {
     ensure!(
         !output.contains("[FAIL]") && !output.contains("test FAILED!"),
         "filesystem test reported a failure"
@@ -22,14 +23,9 @@ pub(super) fn validate(output: &str, writable: bool) -> Result<()> {
     for marker in REQUIRED {
         ensure!(output.contains(marker), "filesystem test missing {marker}");
     }
-    let (expected, unexpected) = if writable {
-        (MUTATION, READ_ONLY)
-    } else {
-        (READ_ONLY, MUTATION)
-    };
     ensure!(
-        output.matches(expected).count() == 1 && !output.contains(unexpected),
-        "filesystem test did not exercise the expected media protection"
+        output.matches(MUTATION).count() == 1 && !output.contains(READ_ONLY),
+        "filesystem test did not exercise writes on the writable disk"
     );
     Ok(())
 }
@@ -70,21 +66,18 @@ mod tests {
     }
 
     #[test]
-    fn requires_mutation_on_usb_and_protection_on_read_only_backends() {
+    fn requires_mutation_on_every_test_disk() {
         let writable = completed(MUTATION);
-        let read_only = completed(READ_ONLY);
-        validate(&writable, true).unwrap();
-        validate(&read_only, false).unwrap();
-        assert!(validate(&read_only, true).is_err());
-        assert!(validate(&writable, false).is_err());
+        validate(&writable).unwrap();
         for bad in [
+            completed(READ_ONLY),
             writable.replace(MUTATION, ""),
             writable.replace("Directory enumeration test PASSED!", ""),
             format!("{writable}\n{MUTATION}"),
             format!("{writable}\n[FAIL] close failed"),
             format!("{writable}\n{READ_ONLY}"),
         ] {
-            assert!(validate(&bad, true).is_err(), "accepted {bad}");
+            assert!(validate(&bad).is_err(), "accepted {bad}");
         }
     }
 }

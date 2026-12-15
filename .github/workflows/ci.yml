@@ -364,8 +364,11 @@ jobs:
           CRABEFI_EXTRA_NVME=6 ./crabefi test --elf "$ELF" --app hello --nvme --disable-kvm --timeout 180
           CRABEFI_EXTRA_NVME=1 CRABEFI_MULTI_NS_NVME=1 ./crabefi test --elf "$ELF" --app hello --nvme --disable-kvm --timeout 180
           ./crabefi test --elf "$ELF" --app directory-test --nvme --disable-kvm --timeout 180
-      - name: SDHCI storage (hello)
-        run: ./crabefi test --elf target/x86_64-unknown-none/release/crabefi --app hello --sdhci --disable-kvm --timeout 120
+      - name: SDHCI storage (hello, directory)
+        run: |
+          ELF=target/x86_64-unknown-none/release/crabefi
+          ./crabefi test --elf "$ELF" --app hello --sdhci --disable-kvm --timeout 120
+          ./crabefi test --elf "$ELF" --app directory-test --sdhci --disable-kvm --timeout 180
       - name: QMP USB hotplug and input (UI build)
         run: ./crabefi test --app usb-hotplug-test --disable-kvm --timeout 120
 
