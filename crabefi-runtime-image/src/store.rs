@@ -660,7 +660,8 @@ mod tests {
             VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
         let mut expected: [std::vec::Vec<u8>; 8] = core::array::from_fn(|_| std::vec::Vec::new());
         let mut random = 0x12345678u32;
-        for step in 0..256 {
+        let steps = if cfg!(miri) { 32 } else { 256 };
+        for step in 0..steps {
             random = random.wrapping_mul(1664525).wrapping_add(1013904223);
             let index = (random >> 24) as usize % expected.len();
             let len = if step % 5 == 0 {

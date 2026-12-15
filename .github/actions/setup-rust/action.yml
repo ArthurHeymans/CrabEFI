@@ -1,9 +1,38 @@
 name: Setup pinned Rust
-description: Install the workspace toolchain, components, and targets
+description: >-
+  Install the workspace toolchain, sccache, and cargo cache, and optionally
+  install apt packages without recommended bloat.
+
+inputs:
+  packages:
+    description: apt packages to install, space separated. Empty installs none.
+    default: ""
+  sccache:
+    description: Enable sccache backed by the GitHub Actions cache.
+    default: "true"
+  cache-targets:
+    description: Also cache compiled dependencies in target/ via rust-cache.
+    default: "false"
+  shared-key:
+    description: rust-cache shared key.
+    default: cargo-home
+  save-cache:
+    description: Save rust-cache at the end of the job (default branch only).
+    default: "false"
+
 runs:
   using: composite
   steps:
-    - shell: bash
+    - name: Configure Cargo environment
+      shell: bash
+      run: |
+        {
+          echo "CARGO_INCREMENTAL=0"
+          echo "CARGO_PROFILE_DEV_DEBUG=0"
+        } >> "$GITHUB_ENV"
+
+    - name: Install Rust toolchain
+      shell: bash
       run: |
         python3 - <<'PY'
         import os
@@ -22,3 +51,42 @@ runs:
         with open(os.environ["GITHUB_ENV"], "a") as env:
             env.write(f"RUSTUP_TOOLCHAIN={pin['channel']}\n")
         PY
+
+    - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      if: inputs.sccache == 'true'
+      with:
+        version: v0.19.0
+
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        cache-targets: ${{ inputs.cache-targets }}
+        shared-key: ${{ inputs.shared-key }}
+        save-if: >-
+          ${{ inputs.save-cache == 'true' &&
+              (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') }}
+
+    # Export RUSTC_WRAPPER after rust-cache so jobs with sccache disabled hash
+    # the same cargo-home lookup key as jobs that save it.
+    - name: Configure sccache environment
+      if: inputs.sccache == 'true'
+      shell: bash
+      run: |
+        {
+          echo "SCCACHE_GHA_ENABLED=true"
+          echo "RUSTC_WRAPPER=sccache"
+          # sccache caps client<->daemon frames at 8 MiB by default, which
+          # can be exceeded by large rustc JSON outputs during -Zbuild-std.
+          echo "SCCACHE_MAX_FRAME_LENGTH=4294967295"
+        } >> "$GITHUB_ENV"
+
+    - name: Install apt packages
+      if: inputs.packages != ''
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+      run: |
+        sudo apt-get update
+        # Skip recommended GUI, audio, and documentation packages (e.g.
+        # GStreamer, PulseAudio, SDL, coreboot-utils-doc) that CI never uses.
+        # shellcheck disable=SC2086
+        sudo apt-get install -y --no-install-recommends $PACKAGES

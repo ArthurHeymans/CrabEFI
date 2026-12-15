@@ -996,6 +996,70 @@ fn storage_security_test_passed(output: &str) -> bool {
         && !output.contains("[FAIL]")
 }
 
+/// How an early-stop marker is matched against captured QEMU output.
+#[derive(Clone, Copy, Debug)]
+enum StopMarker<'a> {
+    /// Match anywhere in the captured output.
+    Substring(&'a str),
+    /// Match only as a standalone trimmed line (e.g. to ignore kernel cmdline).
+    ExactLine(&'a str),
+}
+
+impl StopMarker<'_> {
+    fn matches(self, output: &str) -> bool {
+        match self {
+            Self::Substring(needle) => output.contains(needle),
+            Self::ExactLine(needle) => output.lines().any(|line| line.trim() == needle),
+        }
+    }
+}
+
+/// Serial markers that indicate a test app has finished and QEMU can be stopped
+/// early instead of waiting out the full timeout.
+///
+/// Apps that exit QEMU themselves (such as `image-exit-test`, `directory-test`,
+/// and `runtime-image-test`) return an empty slice so QEMU is allowed to exit
+/// cleanly on its own.
+fn early_stop_markers(app_name: &str) -> &'static [StopMarker<'static>] {
+    match app_name {
+        "hello" => &[StopMarker::Substring("EFI app executed successfully!")],
+        "mm-gate-test" => &[StopMarker::Substring("MMGATE DONE")],
+        "mm-seal-test" => &[StopMarker::Substring(
+            "payload MM did not end the firmware phase",
+        )],
+        "storage-security-test" => &[StopMarker::Substring("STORAGE SECURITY TEST COMPLETED")],
+        "secure-boot-test" => &[
+            StopMarker::Substring("All Secure Boot tests passed!"),
+            StopMarker::Substring("Some Secure Boot tests failed!"),
+        ],
+        "rng-test" => &[
+            StopMarker::Substring("All RNG tests passed!"),
+            StopMarker::Substring("Some RNG tests FAILED!"),
+        ],
+        "protocol-notify-test" => &[
+            StopMarker::Substring("All protocol notify tests passed!"),
+            StopMarker::Substring("Some protocol notify tests FAILED!"),
+        ],
+        "tcg-test" => &[
+            StopMarker::Substring("All TCG tests passed!"),
+            StopMarker::Substring("Some TCG tests failed!"),
+        ],
+        "device-path-test" => &[
+            StopMarker::Substring("All device path tests passed!"),
+            StopMarker::Substring("Some device path tests FAILED!"),
+        ],
+        "capsule-test" => &[
+            StopMarker::Substring("All capsule tests passed!"),
+            StopMarker::Substring("Some capsule tests failed!"),
+        ],
+        "grub-linux" => &[StopMarker::Substring("UROOT_BOOT_SUCCESS")],
+        app if crate::ext_linux_filesystem(app).is_some() => {
+            &[StopMarker::ExactLine(crate::disk::EXT_BOOT_SUCCESS)]
+        }
+        _ => &[],
+    }
+}
+
 /// Run integration tests in QEMU
 pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Result<()> {
     if app_name == "fwui-test" {
@@ -1024,7 +1088,8 @@ pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Resul
 
     // Run QEMU and capture output
     println!("Running tests in QEMU...\n");
-    let result = run_qemu_with_capture(config, disk_path, scenario)?;
+    let stop_markers = early_stop_markers(app_name);
+    let result = run_qemu_with_capture(config, disk_path, scenario, stop_markers)?;
 
     // Keep firmware memory metrics visible in successful CI runs.
     for line in result
@@ -1826,7 +1891,7 @@ pub fn run_uefi_sct_smoke_tests(
     println!("SCT reports: {}", report_dir.display());
     println!("Running SCT sequence in QEMU...\n");
 
-    let result = run_qemu_with_capture(config, disk_path, CaptureScenario::BootSmoke)?;
+    let result = run_qemu_with_capture(config, disk_path, CaptureScenario::BootSmoke, &[])?;
     fs::write(report_dir.join("serial.log"), &result.output)?;
     let image = crate::disk::mtools_esp_image(disk_path);
     for directory in ["::/Sct/Overall", "::/Sct/Log", "::/Sct/Report"] {
@@ -1926,7 +1991,11 @@ pub fn run_windows_boot_smoke_test(
         "CRABEFI: boot failed",
     ];
     validate_windows_markers(success_markers, &failure_markers)?;
-    let result = run_qemu_with_capture(config, disk_path, CaptureScenario::BootSmoke)?;
+    let stop_refs: Vec<StopMarker<'_>> = success_markers
+        .iter()
+        .map(|marker| StopMarker::Substring(marker.as_str()))
+        .collect();
+    let result = run_qemu_with_capture(config, disk_path, CaptureScenario::BootSmoke, &stop_refs)?;
 
     println!("\n=== Windows Boot Smoke Results ===");
     println!("Serial output captured: {} bytes", result.output.len());
@@ -2052,19 +2121,143 @@ fn run_qemu_with_capture(
     config: &QemuConfig,
     disk_path: &Path,
     scenario: CaptureScenario,
+    stop_markers: &[StopMarker<'_>],
 ) -> Result<TestResult> {
     let timeout = config.timeout_secs.unwrap_or(60);
 
     match (config.arch, config.machine) {
-        (Arch::X86_64, _) => run_qemu_with_capture_x86_64(config, disk_path, timeout, scenario),
+        (Arch::X86_64, _) => {
+            run_qemu_with_capture_x86_64(config, disk_path, timeout, scenario, stop_markers)
+        }
         (Arch::Aarch64, Machine::Sbsa) => {
-            run_qemu_with_capture_aarch64_sbsa(config, disk_path, timeout)
+            run_qemu_with_capture_aarch64_sbsa(config, disk_path, timeout, stop_markers)
         }
         (Arch::Aarch64, Machine::Virt) => {
-            run_qemu_with_capture_aarch64_virt(config, disk_path, timeout)
+            run_qemu_with_capture_aarch64_virt(config, disk_path, timeout, stop_markers)
         }
-        (Arch::Riscv64, _) => run_qemu_with_capture_riscv64(config, disk_path, timeout),
+        (Arch::Riscv64, _) => {
+            run_qemu_with_capture_riscv64(config, disk_path, timeout, stop_markers)
+        }
     }
+}
+
+/// Run a QEMU command while supervising its output, stopping early once any
+/// marker in `stop_markers` has appeared and output has been quiet briefly.
+fn run_qemu_supervised(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    stop_markers: &[StopMarker<'_>],
+) -> Result<TestResult> {
+    use std::io::Read;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().context("failed to execute QEMU")?;
+    let stdout_pipe = child.stdout.take().expect("stdout piped");
+    let stderr_pipe = child.stderr.take().expect("stderr piped");
+
+    let (tx, rx) = mpsc::channel::<(bool, Vec<u8>)>();
+    let spawn_reader = |mut pipe: Box<dyn Read + Send>, is_stderr: bool, tx: mpsc::Sender<_>| {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send((is_stderr, buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    };
+    let stdout_thread = spawn_reader(Box::new(stdout_pipe), false, tx.clone());
+    let stderr_thread = spawn_reader(Box::new(stderr_pipe), true, tx);
+
+    // Match GNU `timeout 0s`: zero disables the deadline.
+    let deadline = (timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(timeout_secs));
+    let quiet_grace = Duration::from_secs(1);
+    let max_post_marker = Duration::from_secs(3);
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut last_output = Instant::now();
+    let mut marker_seen_at: Option<Instant> = None;
+    let mut exited_cleanly = false;
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((is_stderr, chunk)) => {
+                if is_stderr {
+                    stderr.extend_from_slice(&chunk);
+                } else {
+                    stdout.extend_from_slice(&chunk);
+                }
+                last_output = Instant::now();
+                // Drain any additional buffered chunks without blocking.
+                while let Ok((is_stderr, chunk)) = rx.try_recv() {
+                    if is_stderr {
+                        stderr.extend_from_slice(&chunk);
+                    } else {
+                        stdout.extend_from_slice(&chunk);
+                    }
+                    last_output = Instant::now();
+                }
+                if !stop_markers.is_empty() && marker_seen_at.is_none() {
+                    let combined = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&stdout),
+                        String::from_utf8_lossy(&stderr)
+                    );
+                    if stop_markers.iter().any(|m| m.matches(&combined)) {
+                        marker_seen_at = Some(Instant::now());
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Ok(status) = child.wait() {
+                    exited_cleanly = status.success();
+                }
+                break;
+            }
+        }
+
+        if let Some(status) = child.try_wait()? {
+            exited_cleanly = status.success();
+            break;
+        }
+
+        let now = Instant::now();
+        if let Some(seen) = marker_seen_at
+            && (now.duration_since(last_output) >= quiet_grace
+                || now.duration_since(seen) >= max_post_marker)
+        {
+            cleanup_child(&mut child);
+            break;
+        }
+        if deadline.is_some_and(|d| now >= d) {
+            cleanup_child(&mut child);
+            break;
+        }
+    }
+
+    let _ = stdout_thread.join();
+    let _ = stderr_thread.join();
+    while let Ok((is_stderr, chunk)) = rx.try_recv() {
+        if is_stderr {
+            stderr.extend_from_slice(&chunk);
+        } else {
+            stdout.extend_from_slice(&chunk);
+        }
+    }
+
+    Ok(format_captured_output(&stdout, &stderr, exited_cleanly))
 }
 
 /// Run QEMU with capture for x86_64
@@ -2073,12 +2266,9 @@ fn run_qemu_with_capture_x86_64(
     disk_path: &Path,
     timeout: u64,
     scenario: CaptureScenario,
+    stop_markers: &[StopMarker<'_>],
 ) -> Result<TestResult> {
-    // Use the `timeout` command to enforce the timeout at the process level
-    let mut cmd = Command::new("timeout");
-    cmd.arg("--signal=KILL");
-    cmd.arg(format!("{}s", timeout));
-    cmd.arg("qemu-system-x86_64");
+    let mut cmd = Command::new("qemu-system-x86_64");
 
     // Build the rest of QEMU args
     cmd.args(["-machine", "q35"]);
@@ -2135,11 +2325,8 @@ fn run_qemu_with_capture_x86_64(
         None
     };
 
-    // Execute and capture output
-    let output = cmd.output().context("failed to execute QEMU via timeout")?;
-
-    // _swtpm is dropped here, killing the swtpm process
-    parse_qemu_output(&output)
+    // _swtpm is dropped after QEMU exits, killing the swtpm process
+    run_qemu_supervised(&mut cmd, timeout, stop_markers)
 }
 
 /// Run QEMU with capture for aarch64 (SBSA)
@@ -2147,6 +2334,7 @@ fn run_qemu_with_capture_aarch64_sbsa(
     config: &QemuConfig,
     disk_path: &Path,
     timeout: u64,
+    stop_markers: &[StopMarker<'_>],
 ) -> Result<TestResult> {
     // Validate: no SDHCI on SBSA
     if matches!(config.storage, StorageType::Sdhci) {
@@ -2158,10 +2346,7 @@ fn run_qemu_with_capture_aarch64_sbsa(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("TF-A flash path is required for aarch64 SBSA"))?;
 
-    let mut cmd = Command::new("timeout");
-    cmd.arg("--signal=KILL");
-    cmd.arg(format!("{}s", timeout));
-    cmd.arg("qemu-system-aarch64");
+    let mut cmd = Command::new("qemu-system-aarch64");
 
     // Machine setup
     cmd.args(["-machine", "sbsa-ref"]);
@@ -2194,12 +2379,7 @@ fn run_qemu_with_capture_aarch64_sbsa(
 
     cmd.args(["-d", "guest_errors"]);
 
-    // Execute and capture output
-    let output = cmd
-        .output()
-        .context("failed to execute QEMU (aarch64) via timeout")?;
-
-    parse_qemu_output(&output)
+    run_qemu_supervised(&mut cmd, timeout, stop_markers)
 }
 
 /// Run QEMU with capture for aarch64 (virt — FDT-based, single ROM)
@@ -2207,15 +2387,13 @@ fn run_qemu_with_capture_aarch64_virt(
     config: &QemuConfig,
     disk_path: &Path,
     timeout: u64,
+    stop_markers: &[StopMarker<'_>],
 ) -> Result<TestResult> {
     if matches!(config.storage, StorageType::Sdhci) {
         bail!("SDHCI storage is not supported on aarch64 virt");
     }
 
-    let mut cmd = Command::new("timeout");
-    cmd.arg("--signal=KILL");
-    cmd.arg(format!("{}s", timeout));
-    cmd.arg("qemu-system-aarch64");
+    let mut cmd = Command::new("qemu-system-aarch64");
 
     // Machine setup
     cmd.args(["-machine", "virt,secure=on,virtualization=on"]);
@@ -2240,12 +2418,7 @@ fn run_qemu_with_capture_aarch64_virt(
 
     cmd.args(["-d", "guest_errors"]);
 
-    // Execute and capture output
-    let output = cmd
-        .output()
-        .context("failed to execute QEMU (aarch64-virt) via timeout")?;
-
-    parse_qemu_output(&output)
+    run_qemu_supervised(&mut cmd, timeout, stop_markers)
 }
 
 /// Build QEMU command for riscv64 (QEMU virt)
@@ -2330,15 +2503,13 @@ fn run_qemu_with_capture_riscv64(
     config: &QemuConfig,
     disk_path: &Path,
     timeout: u64,
+    stop_markers: &[StopMarker<'_>],
 ) -> Result<TestResult> {
     if matches!(config.storage, StorageType::Sdhci) {
         bail!("SDHCI storage is not supported on riscv64 virt");
     }
 
-    let mut cmd = Command::new("timeout");
-    cmd.arg("--signal=KILL");
-    cmd.arg(format!("{}s", timeout));
-    cmd.arg("qemu-system-riscv64");
+    let mut cmd = Command::new("qemu-system-riscv64");
 
     // Machine setup
     cmd.args(["-machine", "virt"]);
@@ -2363,32 +2534,26 @@ fn run_qemu_with_capture_riscv64(
 
     cmd.args(["-d", "guest_errors"]);
 
-    // Execute and capture output
-    let output = cmd
-        .output()
-        .context("failed to execute QEMU (riscv64) via timeout")?;
-
-    parse_qemu_output(&output)
+    run_qemu_supervised(&mut cmd, timeout, stop_markers)
 }
 
-/// Parse QEMU output into a TestResult
-fn parse_qemu_output(output: &std::process::Output) -> Result<TestResult> {
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+/// Format captured QEMU stdout/stderr into a TestResult
+fn format_captured_output(stdout: &[u8], stderr: &[u8], exited_cleanly: bool) -> TestResult {
+    let stdout = String::from_utf8_lossy(stdout);
+    let stderr = String::from_utf8_lossy(stderr);
 
     // Combine stdout and stderr
-    let combined = format!("{}\n{}", stdout, stderr);
+    let combined = format!("{stdout}\n{stderr}");
 
     // Strip ANSI escape codes
     let ansi_re =
         Regex::new(r"\x1b\[[0-9;]*[mHJK]|\x1b\[\?[0-9]*[hl]|\x1b\[2J|\x1b\[\?25[hl]").unwrap();
     let clean_output = ansi_re.replace_all(&combined, "").to_string();
 
-    Ok(TestResult {
+    TestResult {
         output: clean_output,
-        // A timeout kills QEMU with SIGKILL: no status, or a nonzero one.
-        exited_cleanly: output.status.success(),
-    })
+        exited_cleanly,
+    }
 }
 
 #[cfg(test)]

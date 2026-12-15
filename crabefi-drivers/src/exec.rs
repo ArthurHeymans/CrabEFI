@@ -122,9 +122,17 @@ impl Background {
 
 /// Wait at least `us` microseconds, letting other tasks run meanwhile.
 pub async fn sleep_us(us: u64) {
-    let timeout = Timeout::from_us(us);
-    while !timeout.is_expired() {
+    #[cfg(miri)]
+    {
+        let _ = us;
         yield_now().await;
+    }
+    #[cfg(not(miri))]
+    {
+        let timeout = Timeout::from_us(us);
+        while !timeout.is_expired() {
+            yield_now().await;
+        }
     }
 }
 
