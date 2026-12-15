@@ -1,11 +1,6 @@
 //! Exercise DiskIO through the installed EFI ABI and a platform disk.
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
-extern crate alloc;
-
-#[path = "../../crabefi-boot/src/fs/fat_test_disk.rs"]
-mod fixture;
-
 use core::ffi::c_void;
 use core::ptr;
 
@@ -270,12 +265,42 @@ fn routes_reads_and_propagates_live_media_status() {
 }
 
 fn partition_writes_preserve_neighbors() {
+    use crabefi::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
     use crabefi::drivers::storage::{self, StorageId};
     use crabefi::efi::protocols::block_io::create_partition_block_io;
-    use fixture::PARTITION_START;
-    let device = Box::leak(Box::new(fixture::format(fixture::LAYOUTS[0])));
-    let size = device.block_size;
-    let mut expected = device.peek((PARTITION_START - 1) * size as u64, 6 * size);
+
+    struct RamDisk(Vec<u8>);
+    impl BlockDevice for RamDisk {
+        fn info(&self) -> BlockDeviceInfo {
+            BlockDeviceInfo {
+                block_size: BLOCK as u32,
+                num_blocks: (self.0.len() / BLOCK) as u64,
+                media_id: 0,
+                removable: false,
+                read_only: false,
+            }
+        }
+        fn read_blocks(&mut self, lba: u64, count: u32, data: &mut [u8]) -> Result<(), BlockError> {
+            self.validate_io(lba, count, data)?;
+            let start = lba as usize * BLOCK;
+            let len = count as usize * BLOCK;
+            data[..len].copy_from_slice(&self.0[start..start + len]);
+            Ok(())
+        }
+        fn write_blocks(&mut self, lba: u64, count: u32, data: &[u8]) -> Result<(), BlockError> {
+            self.validate_io(lba, count, data)?;
+            let start = lba as usize * BLOCK;
+            let len = count as usize * BLOCK;
+            self.0[start..start + len].copy_from_slice(&data[..len]);
+            Ok(())
+        }
+    }
+
+    // Four partition blocks with a guard block on either side.
+    const PARTITION_START: u64 = 1;
+    let size = BLOCK;
+    let mut expected = expected(0, 6 * BLOCK);
+    let device = Box::leak(Box::new(RamDisk(expected.clone())));
     // SAFETY: the registered platform device outlives the boot services.
     unsafe { storage::register_platform_block_devices(&mut [device]) };
     let id = StorageId::Platform { index: 0 };
@@ -320,10 +345,8 @@ fn partition_writes_preserve_neighbors() {
     assert!(source.iter().all(|&b| b == 0x5a));
     expected[size + 17..4 * size + 17].copy_from_slice(&source);
     let mut actual = vec![0; expected.len()];
-    storage::with_disk(id, |disk| {
-        disk.read_blocks(PARTITION_START - 1, 6, &mut actual)
-    })
-    .unwrap()
-    .unwrap();
+    storage::with_disk(id, |disk| disk.read_blocks(0, 6, &mut actual))
+        .unwrap()
+        .unwrap();
     assert_eq!(actual, expected);
 }
