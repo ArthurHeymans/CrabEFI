@@ -1237,7 +1237,8 @@ async fn run_boot<E: MenuEntry>(
                         && let Some(cmdline) = entry.get_cmdline()
                     {
                         if boot_layout(fb, false).side.is_some() {
-                            let mut editor = dialog::Editor::with_limit(cmdline, 511);
+                            let mut editor =
+                                dialog::Editor::with_limit(cmdline, crate::MAX_CMDLINE_LEN);
                             editor.space_commits = false;
                             state.edit = Some(editor);
                         } else {
@@ -1253,7 +1254,7 @@ async fn run_boot<E: MenuEntry>(
                                     "Command line (this boot only)",
                                     "Not saved. Enter boots with this command line.",
                                     cmdline,
-                                    511,
+                                    crate::MAX_CMDLINE_LEN,
                                     false,
                                     |_| Ok(()),
                                 )
@@ -1306,11 +1307,12 @@ fn apply_cmdline_and_boot<E: MenuEntry>(
     // Record the edit as the menu's one-shot override; the entry keeps its
     // discovered command line and the boot path applies this to a clone.
     if menu.entries.get(index).is_some_and(|e| e.has_cmdline()) {
-        let mut edited: heapless::String<512> = heapless::String::new();
+        let mut edited = alloc::string::String::new();
         for ch in text.chars() {
-            if edited.push(ch).is_err() {
+            if edited.len() + ch.len_utf8() > crate::MAX_CMDLINE_LEN {
                 break;
             }
+            edited.push(ch);
         }
         menu.set_edited_cmdline(index, edited);
     }
@@ -1502,11 +1504,10 @@ mod tests {
         );
         surface.set_pointer((0, 0));
         let mut menu = boot_menu(1);
-        let mut cmdline = heapless::String::new();
-        let _ = cmdline.push_str("console=ttyS0");
+        let cmdline = alloc::string::String::from("console=ttyS0");
         menu.entries[0].entry.kind = BootEntryKind::BlsLinux {
-            linux_path: heapless::String::new(),
-            initrd_paths: heapless::Vec::new(),
+            linux_path: alloc::string::String::new(),
+            initrd_paths: alloc::vec::Vec::new(),
             cmdline,
         };
         let mut task = core::pin::pin!(run_boot(&surface, &mut menu, 0));
@@ -1655,11 +1656,10 @@ mod tests {
         let mut pixels = std::vec![0; width as usize * height as usize];
         let fb = framebuffer(&mut pixels, width, height);
         let mut menu = boot_menu(1);
-        let mut cmdline = heapless::String::<512>::new();
-        while cmdline.push_str("é ünïcødé ").is_ok() {}
+        let cmdline = "é ünïcødé ".repeat(40);
         menu.entries[0].kind = BootEntryKind::BlsLinux {
-            linux_path: heapless::String::new(),
-            initrd_paths: heapless::Vec::new(),
+            linux_path: alloc::string::String::new(),
+            initrd_paths: alloc::vec::Vec::new(),
             cmdline,
         };
         let state = BState::new(1, 0, 0);
@@ -1670,23 +1670,13 @@ mod tests {
     fn editor_and_actions_remain_visible_with_long_paths_and_without_a_side_pane() {
         let mut menu = boot_menu(1);
         menu.entries[0].kind = BootEntryKind::BlsLinux {
-            linux_path: heapless::String::try_from("/very-long-kernel-path/".repeat(5).as_str())
-                .unwrap(),
-            initrd_paths: {
-                let mut paths = heapless::Vec::new();
-                paths
-                    .push(
-                        heapless::String::try_from("/very-long-initrd-path/".repeat(5).as_str())
-                            .unwrap(),
-                    )
-                    .unwrap();
-                paths
-            },
-            cmdline: heapless::String::try_from("console=ttyS0 root=/dev/sda1").unwrap(),
+            linux_path: "/very-long-kernel-path/".repeat(5),
+            initrd_paths: alloc::vec!["/very-long-initrd-path/".repeat(5)],
+            cmdline: alloc::string::String::from("console=ttyS0 root=/dev/sda1"),
         };
-        menu.entries[0].name =
-            heapless::String::try_from("Long entry name with enough text to wrap on a narrow pane")
-                .unwrap();
+        menu.entries[0].name = alloc::string::String::from(
+            "Long entry name with enough text to wrap on a narrow pane",
+        );
         for (width, height) in [
             (640, 400),
             (640, 480),

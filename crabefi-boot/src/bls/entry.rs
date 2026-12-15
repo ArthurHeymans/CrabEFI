@@ -3,47 +3,56 @@
 //! Parses individual Boot Loader Specification Type #1 entry files.
 //! These are text files in `/loader/entries/*.conf` format.
 //!
-//! Reference: https://uapi-group.org/specifications/specs/boot_loader_specification/
+//! Reference: <https://uapi-group.org/specifications/specs/boot_loader_specification/>
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used,
+        clippy::expect_used
+    )
+)]
 
-use heapless::String;
+use crate::bounded::{self, BoundError};
+use alloc::string::String;
+use alloc::vec::Vec;
 
-/// Maximum length for various BLS entry fields
-const MAX_TITLE_LEN: usize = 64;
-const MAX_VERSION_LEN: usize = 32;
-const MAX_PATH_LEN: usize = 128;
+/// Maximum byte length for display/metadata BLS fields (truncated at UTF-8 boundary).
+pub const MAX_METADATA_LEN: usize = 256;
+/// Maximum byte length for boot-critical file paths (entry rejected if exceeded).
+pub const MAX_PATH_LEN: usize = 512;
+/// Maximum byte length for the combined kernel command line (entry rejected if exceeded).
+pub const MAX_OPTIONS_LEN: usize = crabefi_ui::MAX_CMDLINE_LEN;
 /// The most initrds an entry may load (e.g. microcode, then the initramfs).
-pub const MAX_INITRDS: usize = 4;
+pub const MAX_INITRDS: usize = crabefi_ui::MAX_INITRDS;
 /// The initrds of an entry, in load order.
-pub type Initrds = heapless::Vec<String<MAX_PATH_LEN>, MAX_INITRDS>;
-const MAX_OPTIONS_LEN: usize = 512;
-const MAX_MACHINE_ID_LEN: usize = 33; // 32 hex chars + null
-const MAX_SORT_KEY_LEN: usize = 32;
+pub type Initrds = crabefi_ui::Initrds;
 
-/// A parsed BLS Type #1 entry
+/// A parsed BLS Type #1 entry.
 #[derive(Debug, Clone)]
 pub struct BlsEntry {
-    /// The entry ID: its file name without `.conf`, which `loader.conf`'s
-    /// `default` names
-    pub id: String<MAX_TITLE_LEN>,
-    /// Display title for the menu
-    pub title: String<MAX_TITLE_LEN>,
-    /// Kernel version string
-    pub version: String<MAX_VERSION_LEN>,
-    /// Path to the Linux kernel (relative to ESP root)
-    pub linux: String<MAX_PATH_LEN>,
-    /// The initrds, in order (relative to ESP root)
+    /// Entry ID: filename without `.conf`, which `loader.conf`'s `default` names.
+    pub id: String,
+    /// Display title for the menu.
+    pub title: String,
+    /// Kernel version string.
+    pub version: String,
+    /// Path to the Linux kernel (relative to ESP root).
+    pub linux: String,
+    /// The initrds, in order (relative to ESP root).
     pub initrds: Initrds,
-    /// Kernel command line options
-    pub options: String<MAX_OPTIONS_LEN>,
-    /// Machine ID (for sorting)
-    pub machine_id: String<MAX_MACHINE_ID_LEN>,
-    /// Sort key (for ordering entries)
-    pub sort_key: String<MAX_SORT_KEY_LEN>,
-    /// Device tree path (optional, mainly for ARM)
-    pub devicetree: String<MAX_PATH_LEN>,
-    /// Architecture (x64, ia32, arm, etc.)
-    pub architecture: String<8>,
-    /// Directory order, used as the tie-breaker when sorting boot entries.
+    /// Kernel command line options (multiple `options` lines joined with spaces).
+    pub options: String,
+    /// Machine ID (for sorting).
+    pub machine_id: String,
+    /// Sort key (for ordering entries).
+    pub sort_key: String,
+    /// Device tree path (optional, mainly for ARM/RISC-V).
+    pub devicetree: String,
+    /// Architecture (`x64`, `aa64`, `riscv64`, etc.).
+    pub architecture: String,
+    /// Directory order, used as the final tie-breaker when sorting boot entries.
     pub(super) scan_order: usize,
 }
 
@@ -54,14 +63,14 @@ impl Default for BlsEntry {
 }
 
 impl BlsEntry {
-    /// Create a new empty BLS entry
+    /// Create a new empty BLS entry.
     pub const fn new() -> Self {
         Self {
             id: String::new(),
             title: String::new(),
             version: String::new(),
             linux: String::new(),
-            initrds: heapless::Vec::new(),
+            initrds: Vec::new(),
             options: String::new(),
             machine_id: String::new(),
             sort_key: String::new(),
@@ -71,92 +80,108 @@ impl BlsEntry {
         }
     }
 
-    /// Check if this entry is valid (has required fields)
+    /// Check if this entry is valid (has required fields).
     pub fn is_valid(&self) -> bool {
-        // At minimum, we need a title and linux path
-        !self.title.is_empty() && !self.linux.is_empty()
+        (!self.title.is_empty() || !self.version.is_empty()) && !self.linux.is_empty()
     }
 
-    /// Get a display title, using version as fallback
+    /// Whether this entry's `architecture` field (if specified) matches the firmware's native arch.
+    pub fn matches_native_architecture(&self) -> bool {
+        if self.architecture.is_empty() {
+            return true;
+        }
+        #[cfg(target_arch = "x86_64")]
+        const NATIVE_ARCH: &str = "x64";
+        #[cfg(target_arch = "aarch64")]
+        const NATIVE_ARCH: &str = "aa64";
+        #[cfg(target_arch = "riscv64")]
+        const NATIVE_ARCH: &str = "riscv64";
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "riscv64"
+        )))]
+        const NATIVE_ARCH: &str = "";
+
+        !NATIVE_ARCH.is_empty() && self.architecture.eq_ignore_ascii_case(NATIVE_ARCH)
+    }
+
+    /// Get a display title, using version or id as fallback.
     pub fn display_title(&self) -> &str {
         if !self.title.is_empty() {
             &self.title
         } else if !self.version.is_empty() {
             &self.version
+        } else if !self.id.is_empty() {
+            &self.id
         } else {
             "Unknown"
         }
     }
 
-    /// Parse a BLS entry from text content
+    /// Parse a BLS entry from text content.
     ///
-    /// # Arguments
-    ///
-    /// * `content` - The text content of the .conf file
-    ///
-    /// # Returns
-    ///
-    /// A parsed `BlsEntry` if successful
+    /// Boot-critical fields (`linux`, `initrd`, `devicetree`, `options`) reject
+    /// the entry on overflow or invalid path traversal rather than silently truncating.
+    /// Display/metadata fields are truncated at a UTF-8 boundary if oversized.
     pub fn parse(content: &str) -> Result<Self, BlsParseError> {
         let mut entry = BlsEntry::new();
 
         for line in content.lines() {
-            let line = line.trim();
-
-            // Skip empty lines and comments
+            let line = line.trim_ascii();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
 
-            // Parse key-value pairs
             if let Some((key, value)) = split_key_value(line) {
                 match key {
                     "title" => {
-                        entry.title.clear();
-                        let _ = entry.title.push_str(value);
+                        bounded::set_truncated(&mut entry.title, value, MAX_METADATA_LEN);
                     }
                     "version" => {
-                        entry.version.clear();
-                        let _ = entry.version.push_str(value);
+                        bounded::set_truncated(&mut entry.version, value, MAX_METADATA_LEN);
                     }
                     "linux" => {
-                        entry.linux.clear();
-                        let _ = entry.linux.push_str(normalize_path(value));
+                        let path = validate_bls_path(value).ok_or(BlsParseError::InvalidPath)?;
+                        bounded::set_exact(&mut entry.linux, path, MAX_PATH_LEN)
+                            .map_err(map_path_err)?;
                     }
                     "initrd" => {
-                        // Each initrd line adds one, in order. An entry
-                        // missing one of its initrds can't boot right, so
-                        // too long a path or too many initrds reject it.
+                        if entry.initrds.len() >= MAX_INITRDS {
+                            return Err(BlsParseError::Initrd);
+                        }
+                        let norm = validate_bls_path(value).ok_or(BlsParseError::Initrd)?;
                         let mut path = String::new();
-                        path.push_str(normalize_path(value))
+                        bounded::set_exact(&mut path, norm, MAX_PATH_LEN)
                             .map_err(|_| BlsParseError::Initrd)?;
                         entry
                             .initrds
-                            .push(path)
-                            .map_err(|_| BlsParseError::Initrd)?;
+                            .try_reserve(1)
+                            .map_err(|_| BlsParseError::OutOfMemory)?;
+                        entry.initrds.push(path);
                     }
                     "options" => {
-                        entry.options.clear();
-                        let _ = entry.options.push_str(value);
+                        bounded::append_space_separated(&mut entry.options, value, MAX_OPTIONS_LEN)
+                            .map_err(|err| match err {
+                                BoundError::TooLong => BlsParseError::OptionsTooLong,
+                                BoundError::OutOfMemory => BlsParseError::OutOfMemory,
+                            })?;
                     }
                     "machine-id" => {
-                        entry.machine_id.clear();
-                        let _ = entry.machine_id.push_str(value);
+                        bounded::set_truncated(&mut entry.machine_id, value, MAX_METADATA_LEN);
                     }
                     "sort-key" => {
-                        entry.sort_key.clear();
-                        let _ = entry.sort_key.push_str(value);
+                        bounded::set_truncated(&mut entry.sort_key, value, MAX_METADATA_LEN);
                     }
                     "devicetree" => {
-                        entry.devicetree.clear();
-                        let _ = entry.devicetree.push_str(normalize_path(value));
+                        let path = validate_bls_path(value).ok_or(BlsParseError::InvalidPath)?;
+                        bounded::set_exact(&mut entry.devicetree, path, MAX_PATH_LEN)
+                            .map_err(map_path_err)?;
                     }
                     "architecture" => {
-                        entry.architecture.clear();
-                        let _ = entry.architecture.push_str(value);
+                        bounded::set_truncated(&mut entry.architecture, value, MAX_METADATA_LEN);
                     }
                     _ => {
-                        // Unknown key - ignore
                         log::trace!("Unknown BLS key: {}", key);
                     }
                 }
@@ -171,23 +196,39 @@ impl BlsEntry {
     }
 }
 
-/// Error parsing a BLS entry
-#[derive(Debug)]
-pub enum BlsParseError {
-    /// Missing required fields (title or linux)
-    MissingRequired,
-    /// An initrd path longer than supported, or more than [`MAX_INITRDS`]
-    Initrd,
+fn map_path_err(err: BoundError) -> BlsParseError {
+    match err {
+        BoundError::TooLong => BlsParseError::PathTooLong,
+        BoundError::OutOfMemory => BlsParseError::OutOfMemory,
+    }
 }
 
-/// Split a line into key and value
-///
-/// BLS uses whitespace to separate key from value.
-/// Example: "title    Fedora 40"
-fn split_key_value(line: &str) -> Option<(&str, &str)> {
-    let mut parts = line.splitn(2, |c: char| c.is_whitespace());
-    let key = parts.next()?.trim();
-    let value = parts.next()?.trim();
+/// Error parsing a BLS entry.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BlsParseError {
+    /// Missing required fields (title/version or linux).
+    MissingRequired,
+    /// An initrd path longer than supported, invalid, or more than [`MAX_INITRDS`].
+    Initrd,
+    /// A boot-critical path (`linux` or `devicetree`) contained NUL or `..`.
+    InvalidPath,
+    /// A boot-critical path (`linux` or `devicetree`) exceeded [`MAX_PATH_LEN`].
+    PathTooLong,
+    /// Combined `options` exceeded [`MAX_OPTIONS_LEN`].
+    OptionsTooLong,
+    /// Heap allocation failed.
+    OutOfMemory,
+}
+
+/// Split a line into key and value using ASCII whitespace.
+pub(crate) fn split_key_value(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_ascii();
+    let ws = line
+        .as_bytes()
+        .iter()
+        .position(|b| b.is_ascii_whitespace())?;
+    let key = line.get(..ws)?;
+    let value = line.get(ws..)?.trim_ascii();
 
     if key.is_empty() || value.is_empty() {
         None
@@ -196,30 +237,36 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Normalize a path from BLS format to our internal format
-///
-/// BLS uses forward slashes and paths relative to the boot partition root.
-/// We convert to backslashes for FAT filesystem compatibility.
-fn normalize_path(path: &str) -> &str {
-    // Remove leading slash if present
-    path.trim_start_matches('/')
+/// Validate and normalize a BLS path (strip leading `/`, reject empty, NUL, or `..`).
+fn validate_bls_path(path: &str) -> Option<&str> {
+    if path.as_bytes().contains(&0) {
+        return None;
+    }
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.split(['/', '\\']).any(|part| part == "..") {
+        return None;
+    }
+    Some(trimmed)
 }
 
-/// BLS loader.conf settings
+/// Timeout policy parsed from `loader.conf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoaderTimeout {
+    /// Boot default after `n` seconds (`0` means immediate autoboot).
+    Seconds(u32),
+    /// `menu-force`: always show menu and wait indefinitely.
+    MenuForce,
+    /// `menu-hidden`: boot default immediately without showing the menu.
+    MenuHidden,
+}
+
+/// BLS `loader.conf` settings consumed by CrabEFI.
 #[derive(Debug, Clone)]
 pub struct LoaderConf {
-    /// Default entry pattern (filename without .conf extension)
-    pub default: String<64>,
-    /// Timeout in seconds (0 = no timeout, empty = no timeout)
-    pub timeout: Option<u32>,
-    /// Console mode (keep, text, auto, max, etc.)
-    pub console_mode: String<16>,
-    /// Editor enabled (true/false/auto)
-    pub editor: bool,
-    /// Auto-entries generation
-    pub auto_entries: bool,
-    /// Auto-firmware reboot entries
-    pub auto_firmware: bool,
+    /// Raw default entry pattern (may include `.conf` or `.efi` suffix).
+    pub default: String,
+    /// Configured timeout policy, if any.
+    pub timeout: Option<LoaderTimeout>,
 }
 
 impl Default for LoaderConf {
@@ -229,30 +276,20 @@ impl Default for LoaderConf {
 }
 
 impl LoaderConf {
-    /// Create a new loader.conf with defaults
+    /// Create a new empty `loader.conf`.
     pub const fn new() -> Self {
         Self {
             default: String::new(),
             timeout: None,
-            console_mode: String::new(),
-            editor: true,
-            auto_entries: true,
-            auto_firmware: true,
         }
     }
 
-    /// Parse loader.conf content
-    ///
-    /// # Arguments
-    ///
-    /// * `content` - The text content of loader.conf
+    /// Parse `loader.conf` content.
     pub fn parse(content: &str) -> Self {
         let mut conf = LoaderConf::new();
 
         for line in content.lines() {
-            let line = line.trim();
-
-            // Skip empty lines and comments
+            let line = line.trim_ascii();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -260,33 +297,19 @@ impl LoaderConf {
             if let Some((key, value)) = split_key_value(line) {
                 match key {
                     "default" => {
-                        conf.default.clear();
-                        // Remove .conf extension if present
-                        let value = value.trim_end_matches(".conf");
-                        let _ = conf.default.push_str(value);
+                        bounded::set_truncated(&mut conf.default, value, MAX_METADATA_LEN);
                     }
                     "timeout" => {
-                        if value == "menu-force" || value == "menu-hidden" {
-                            conf.timeout = None;
+                        if value == "menu-force" {
+                            conf.timeout = Some(LoaderTimeout::MenuForce);
+                        } else if value == "menu-hidden" {
+                            conf.timeout = Some(LoaderTimeout::MenuHidden);
                         } else if let Ok(secs) = value.parse::<u32>() {
-                            conf.timeout = Some(secs);
+                            conf.timeout = Some(LoaderTimeout::Seconds(secs));
                         }
                     }
-                    "console-mode" => {
-                        conf.console_mode.clear();
-                        let _ = conf.console_mode.push_str(value);
-                    }
-                    "editor" => {
-                        conf.editor = value == "yes" || value == "true" || value == "1";
-                    }
-                    "auto-entries" => {
-                        conf.auto_entries = value == "yes" || value == "true" || value == "1";
-                    }
-                    "auto-firmware" => {
-                        conf.auto_firmware = value == "yes" || value == "true" || value == "1";
-                    }
                     _ => {
-                        log::trace!("Unknown loader.conf key: {}", key);
+                        log::trace!("Ignoring loader.conf key: {}", key);
                     }
                 }
             }
@@ -311,14 +334,78 @@ mod tests {
     }
 
     #[test]
-    fn rejects_initrds_that_dont_fit() {
+    fn rejects_initrds_and_traversal_paths() {
         let with = |initrds: &str| {
             BlsEntry::parse(&format!("title Arch\nlinux /vmlinuz-linux\n{initrds}")).map(|_| ())
         };
         let many = "initrd /a.img\n".repeat(MAX_INITRDS + 1);
-        assert!(matches!(with(&many), Err(BlsParseError::Initrd)));
+        assert_eq!(with(&many), Err(BlsParseError::Initrd));
         let long = format!("initrd /{}.img\n", "x".repeat(MAX_PATH_LEN));
-        assert!(matches!(with(&long), Err(BlsParseError::Initrd)));
+        assert_eq!(with(&long), Err(BlsParseError::Initrd));
         assert!(with(&"initrd /a.img\n".repeat(MAX_INITRDS)).is_ok());
+        assert_eq!(
+            BlsEntry::parse("title Bad\nlinux /boot/../vmlinuz\n").unwrap_err(),
+            BlsParseError::InvalidPath
+        );
+    }
+
+    #[test]
+    fn concatenates_multiple_options_lines_and_rejects_overflow() {
+        let entry = BlsEntry::parse(
+            "title NixOS\nlinux /efi/nixos/vmlinuz\noptions init=/nix/store/abc-nixos/init\noptions loglevel=4 quiet\n",
+        )
+        .unwrap();
+        assert_eq!(
+            entry.options,
+            "init=/nix/store/abc-nixos/init loglevel=4 quiet"
+        );
+
+        let huge = format!(
+            "title NixOS\nlinux /vmlinuz\noptions {}\n",
+            "a".repeat(MAX_OPTIONS_LEN + 1)
+        );
+        assert_eq!(
+            BlsEntry::parse(&huge).unwrap_err(),
+            BlsParseError::OptionsTooLong
+        );
+    }
+
+    #[test]
+    fn preserves_long_nixos_fields_and_truncates_oversized_metadata() {
+        let entry = BlsEntry::parse(
+            "\
+title NixOS
+version Generation 428 NixOS 25.05.20250512.abcdef0, Linux Kernel 6.12.28, Built on 2025-05-12
+linux /efi/nixos/5kg0k0b55f3mz75b7bl2fvkl0cqkzmam-linux-6.12.28-bzImage.efi
+initrd /efi/nixos/5kg0k0b55f3mz75b7bl2fvkl0cqkzmam-initrd-linux-6.12.28-initrd.efi
+options init=/nix/store/5kg0k0b55f3mz75b7bl2fvkl0cqkzmam-nixos-system-thinkpad-25.05.20250512.abcdef0/init loglevel=4
+sort-key nixos
+",
+        )
+        .unwrap();
+        assert_eq!(
+            entry.version,
+            "Generation 428 NixOS 25.05.20250512.abcdef0, Linux Kernel 6.12.28, Built on 2025-05-12"
+        );
+        assert_eq!(entry.sort_key, "nixos");
+
+        let overlong = "é".repeat(MAX_METADATA_LEN);
+        let entry = BlsEntry::parse(&format!("title T\nlinux /k\nversion {overlong}\n")).unwrap();
+        assert!(entry.version.len() <= MAX_METADATA_LEN);
+        assert!(!entry.version.is_empty());
+    }
+
+    #[test]
+    fn parses_loader_conf_default_and_timeout_modes() {
+        let conf = LoaderConf::parse("default nixos-generation-428.conf\ntimeout menu-force\n");
+        assert_eq!(conf.default, "nixos-generation-428.conf");
+        assert_eq!(conf.timeout, Some(LoaderTimeout::MenuForce));
+
+        let conf = LoaderConf::parse("default nixos-*.efi\ntimeout menu-hidden\n");
+        assert_eq!(conf.default, "nixos-*.efi");
+        assert_eq!(conf.timeout, Some(LoaderTimeout::MenuHidden));
+
+        let conf = LoaderConf::parse("timeout 3\n");
+        assert_eq!(conf.timeout, Some(LoaderTimeout::Seconds(3)));
     }
 }

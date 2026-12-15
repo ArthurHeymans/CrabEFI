@@ -9,7 +9,11 @@ use super::gpt::Partition;
 use crabefi_drivers::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError, BlockRange};
 use crabefi_drivers::drivers::storage::{self, StorageId};
 
-pub(super) struct ExtFilesystem(Ext4);
+pub(super) struct ExtFilesystem {
+    volume: Ext4,
+    uuid: Option<[u8; 16]>,
+    label: [u8; 16],
+}
 
 const SUPERBLOCK_OFFSET: u64 = 1024;
 const MAX_BLOCK_GROUPS: u64 = 8192;
@@ -93,7 +97,7 @@ impl ExtFilesystem {
         media: BlockDeviceInfo,
         discovery: bool,
     ) -> Option<Self> {
-        let reader = storage::with_disk(storage, |disk| {
+        let (reader, uuid, label) = storage::with_disk(storage, |disk| {
             if !same_fixed_media(media, disk.info()) {
                 return None;
             }
@@ -101,18 +105,32 @@ impl ExtFilesystem {
                 BlockRange::new(disk, partition.first_lba, partition.size_sectors()).ok()?;
             let mut superblock = [0; 1024];
             range.read(disk, SUPERBLOCK_OFFSET, &mut superblock).ok()?;
-            supported_superblock(&superblock, range.byte_len(disk).ok()?).then_some(
+            if !supported_superblock(&superblock, range.byte_len(disk).ok()?) {
+                return None;
+            }
+            let mut uuid = [0u8; 16];
+            uuid.copy_from_slice(&superblock[0x68..0x78]);
+            let uuid = (uuid != [0u8; 16]).then_some(uuid);
+            let mut label = [0u8; 16];
+            label.copy_from_slice(&superblock[0x78..0x88]);
+            Some((
                 PartitionReader {
                     storage,
                     range,
                     media,
                     reads_left: discovery.then_some(MAX_DISCOVERY_READS),
                 },
-            )
+                uuid,
+                label,
+            ))
         })
         .ok()??;
         match Ext4::load(Box::new(reader)) {
-            Ok(volume) => Some(Self(volume)),
+            Ok(volume) => Some(Self {
+                volume,
+                uuid,
+                label,
+            }),
             Err(err) => {
                 log::debug!(
                     "Cannot mount ext filesystem at LBA {}: {err}",
@@ -130,7 +148,10 @@ impl ExtFilesystem {
     ) -> Result<Names, ReadError> {
         let path = ext_path(directory)?;
         let mut names = Names::new();
-        let entries = self.0.read_dir(path.as_str()).map_err(ReadError::Ext)?;
+        let entries = self
+            .volume
+            .read_dir(path.as_str())
+            .map_err(ReadError::Ext)?;
         for entry in entries.take(MAX_DIRENTS) {
             let entry = entry.map_err(ReadError::Ext)?;
             let Ok(name) = entry.file_name().as_str() else {
@@ -167,7 +188,10 @@ fn ext_path(path: &str) -> Result<String<512>, ReadError> {
 impl BootFilesystem for ExtFilesystem {
     fn file_size(&mut self, path: &str) -> Result<u64, ReadError> {
         let path = ext_path(path)?;
-        let metadata = self.0.metadata(path.as_str()).map_err(ReadError::Ext)?;
+        let metadata = self
+            .volume
+            .metadata(path.as_str())
+            .map_err(ReadError::Ext)?;
         if !metadata.file_type().is_regular_file() {
             return Err(ReadError::NotAFile);
         }
@@ -181,7 +205,7 @@ impl BootFilesystem for ExtFilesystem {
         out: &mut [u8],
     ) -> Result<usize, ReadError> {
         let path = ext_path(path)?;
-        let mut file = self.0.open(path.as_str()).map_err(ReadError::Ext)?;
+        let mut file = self.volume.open(path.as_str()).map_err(ReadError::Ext)?;
         if offset >= file.metadata().len() || out.is_empty() {
             return Ok(0);
         }
@@ -205,6 +229,39 @@ impl BootFilesystem for ExtFilesystem {
 
     fn list_subdirectories(&mut self, directory: &str) -> Result<Names, ReadError> {
         self.list(directory, |_, kind| kind.is_dir())
+    }
+
+    fn fs_uuid(&self) -> Option<alloc::string::String> {
+        let u = self.uuid?;
+        Some(alloc::format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            u[0],
+            u[1],
+            u[2],
+            u[3],
+            u[4],
+            u[5],
+            u[6],
+            u[7],
+            u[8],
+            u[9],
+            u[10],
+            u[11],
+            u[12],
+            u[13],
+            u[14],
+            u[15],
+        ))
+    }
+
+    fn fs_label(&self) -> Option<alloc::string::String> {
+        let end = self
+            .label
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.label.len());
+        let s = core::str::from_utf8(&self.label[..end]).ok()?.trim();
+        (!s.is_empty()).then(|| alloc::string::String::from(s))
     }
 }
 

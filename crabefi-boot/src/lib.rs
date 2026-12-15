@@ -9,10 +9,13 @@ extern crate alloc;
 extern crate std;
 
 pub mod bls;
+pub mod bounded;
 pub mod fs;
 pub mod grub;
 #[cfg(target_arch = "x86_64")]
 pub mod linux_boot;
 #[cfg(feature = "net-boot")]
 pub mod net_boot;
+#[cfg(kani)]
+mod proofs;
 pub mod sort;

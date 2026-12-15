@@ -2,14 +2,16 @@
 //!
 //! The UI needs only what it shows. A host wraps [`BootEntry`] in its own
 //! entry type (devices, partitions) and exposes it through [`MenuEntry`].
-use alloc::string::String as OwnedString;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
-use heapless::{String, Vec};
 
 /// Maximum initrds of a direct Linux entry.
-pub const MAX_INITRDS: usize = 4;
+pub const MAX_INITRDS: usize = 8;
+/// Maximum byte length of a kernel command line accepted or edited in the UI.
+pub const MAX_CMDLINE_LEN: usize = 4096;
 /// The initrds of a direct Linux entry, in order.
-pub type Initrds = Vec<String<128>, MAX_INITRDS>;
+pub type Initrds = Vec<String>;
 
 /// Payload format type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,27 +34,27 @@ pub enum BootEntryKind {
     /// BLS Type #1 - direct Linux boot
     BlsLinux {
         /// Path to Linux kernel
-        linux_path: String<128>,
+        linux_path: String,
         /// The initrds, in order
         initrd_paths: Initrds,
         /// Kernel command line
-        cmdline: String<512>,
+        cmdline: String,
     },
     /// BLS Type #2 - Unified Kernel Image (still EFI)
     BlsUki,
     /// GRUB menu entry - direct Linux boot
     GrubLinux {
         /// Path to Linux kernel
-        linux_path: String<128>,
+        linux_path: String,
         /// The initrds, in order
         initrd_paths: Initrds,
         /// Kernel command line
-        cmdline: String<512>,
+        cmdline: String,
     },
     /// Coreboot payload (ELF or flat binary)
     Payload {
         /// Path to payload file
-        path: String<128>,
+        path: String,
         /// Payload format
         format: PayloadFormat,
     },
@@ -88,9 +90,9 @@ impl BootCategory {
 #[derive(Debug, Clone, Default)]
 pub struct BootEntry {
     /// Display name for the menu
-    pub name: String<64>,
+    pub name: String,
     /// Path to the EFI application (for UEFI entries)
-    pub path: String<128>,
+    pub path: String,
     /// Partition number (1-based)
     pub partition_num: u32,
     /// Boot entry kind (how to boot this entry)
@@ -100,7 +102,7 @@ pub struct BootEntry {
 }
 
 impl BootEntry {
-    /// An entry with the given name and path; strings are truncated to fit.
+    /// An entry with the given name and path.
     pub fn new(
         name: &str,
         path: &str,
@@ -108,15 +110,13 @@ impl BootEntry {
         kind: BootEntryKind,
         category: BootCategory,
     ) -> Self {
-        let mut entry = Self {
+        Self {
+            name: String::from(name),
+            path: String::from(path),
             partition_num,
             kind,
             category,
-            ..Self::default()
-        };
-        push_truncated(&mut entry.name, name);
-        push_truncated(&mut entry.path, path);
-        entry
+        }
     }
 
     /// Check if this is a direct Linux boot entry
@@ -143,7 +143,7 @@ impl BootEntry {
     }
 
     /// Get a reference to the command line, if any
-    pub fn get_cmdline(&self) -> Option<&String<512>> {
+    pub fn get_cmdline(&self) -> Option<&String> {
         match &self.kind {
             BootEntryKind::BlsLinux { cmdline, .. } | BootEntryKind::GrubLinux { cmdline, .. } => {
                 Some(cmdline)
@@ -153,7 +153,7 @@ impl BootEntry {
     }
 
     /// Get a mutable reference to the command line, if any
-    pub fn get_cmdline_mut(&mut self) -> Option<&mut String<512>> {
+    pub fn get_cmdline_mut(&mut self) -> Option<&mut String> {
         match &mut self.kind {
             BootEntryKind::BlsLinux { cmdline, .. } | BootEntryKind::GrubLinux { cmdline, .. } => {
                 Some(cmdline)
@@ -163,21 +163,13 @@ impl BootEntry {
     }
 }
 
-fn push_truncated<const N: usize>(out: &mut String<N>, text: &str) {
-    for ch in text.chars() {
-        if out.push(ch).is_err() {
-            break;
-        }
-    }
-}
-
 /// A host's boot entry: the shown [`BootEntry`] plus where it lives.
 pub trait MenuEntry: Deref<Target = BootEntry> + DerefMut {
     /// Label of the disk holding the entry, such as "NVMe 0".
-    fn disk_name(&self) -> OwnedString;
+    fn disk_name(&self) -> String;
     /// The disk as the details pane names it, telling controllers and
     /// namespaces apart where the short label does not.
-    fn disk_detail(&self) -> OwnedString {
+    fn disk_detail(&self) -> String {
         self.disk_name()
     }
     /// Whether two entries are on the same disk.
@@ -189,7 +181,7 @@ pub trait MenuEntry: Deref<Target = BootEntry> + DerefMut {
 pub struct DiskEntry {
     pub entry: BootEntry,
     pub disk: usize,
-    pub disk_name: OwnedString,
+    pub disk_name: String,
 }
 impl Deref for DiskEntry {
     type Target = BootEntry;
@@ -203,7 +195,7 @@ impl DerefMut for DiskEntry {
     }
 }
 impl MenuEntry for DiskEntry {
-    fn disk_name(&self) -> OwnedString {
+    fn disk_name(&self) -> String {
         self.disk_name.clone()
     }
     fn same_disk(&self, other: &Self) -> bool {
@@ -226,7 +218,7 @@ pub struct BootMenu<E> {
     /// The entry itself keeps its discovered command line; the edit is
     /// applied only to the clone handed to the boot path, and each menu
     /// showing starts by clearing any leftover edit.
-    edited_cmdline: Option<(usize, String<512>)>,
+    edited_cmdline: Option<(usize, String)>,
 }
 
 impl<E> Default for BootMenu<E> {
@@ -273,7 +265,7 @@ impl<E> BootMenu<E> {
     }
 
     /// Record a one-shot command-line edit for `index` (see `edited_cmdline`).
-    pub fn set_edited_cmdline(&mut self, index: usize, cmdline: String<512>) {
+    pub fn set_edited_cmdline(&mut self, index: usize, cmdline: String) {
         self.edited_cmdline = Some((index, cmdline));
     }
 
@@ -335,7 +327,7 @@ impl<E: MenuEntry> BootMenu<E> {
             && let Some(cmdline) = entry.get_cmdline_mut()
         {
             cmdline.clear();
-            let _ = cmdline.push_str(edited);
+            cmdline.push_str(edited);
         }
         Some(entry)
     }
@@ -355,7 +347,7 @@ mod one_shot_cmdline_tests {
                 BootEntryKind::BlsLinux {
                     linux_path: String::new(),
                     initrd_paths: Initrds::new(),
-                    cmdline: "quiet".try_into().unwrap(),
+                    cmdline: String::from("quiet"),
                 },
                 BootCategory::Bls,
             ),
@@ -389,7 +381,7 @@ mod one_shot_cmdline_tests {
     #[test]
     fn edited_cmdline_applies_only_to_the_boot_clone() {
         let mut menu = linux_menu();
-        menu.set_edited_cmdline(0, "quiet debug".try_into().unwrap());
+        menu.set_edited_cmdline(0, String::from("quiet debug"));
         assert_eq!(discovered(&menu), Some("quiet"));
         assert_eq!(menu.effective_cmdline(0), Some("quiet debug"));
         let boot_entry = menu.entry_for_boot(0).expect("entry 0 exists");
