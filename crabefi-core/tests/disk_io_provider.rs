@@ -1,5 +1,10 @@
-//! Exercise DiskIO through the installed EFI ABI on a mock revision-1 BlockIO provider.
+//! Exercise DiskIO through the installed EFI ABI and a platform disk.
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
+
+extern crate alloc;
+
+#[path = "../../crabefi-boot/src/fs/fat_test_disk.rs"]
+mod fixture;
 
 use core::ffi::c_void;
 use core::ptr;
@@ -161,6 +166,15 @@ fn routes_reads_and_propagates_live_media_status() {
         core::slice::from_raw_parts(base.add(range.start), range.len()).to_vec()
     };
 
+    // A read-only provider must see neither the partial-block read nor a write.
+    for len in [0, 7] {
+        assert_eq!(
+            unsafe { ((*disk).write_disk)(disk, 1, 13, len, base.cast()) },
+            Status::WRITE_PROTECTED
+        );
+    }
+    assert!(take_reads().is_empty());
+
     // Aligned whole blocks go straight into the caller's buffer.
     assert_eq!(read_disk(0, BLOCK, base), Status::SUCCESS);
     assert_eq!(take_reads(), [(0, BLOCK, base.addr())]);
@@ -248,6 +262,68 @@ fn routes_reads_and_propagates_live_media_status() {
     assert_eq!(read_disk(0, 0, ptr::null_mut()), Status::NO_MEDIA);
     assert!(take_reads().is_empty());
 
+    // Use the same process-local EFI allocator and handle database.
+    partition_writes_preserve_neighbors();
+
     // No further EFI calls use the process-local globals in this test binary.
     assert_eq!(unsafe { munmap(ram, SIZE) }, 0);
+}
+
+fn partition_writes_preserve_neighbors() {
+    use crabefi::drivers::storage::{self, StorageId};
+    use crabefi::efi::protocols::block_io::create_partition_block_io;
+    use fixture::PARTITION_START;
+    let device = Box::leak(Box::new(fixture::format(fixture::LAYOUTS[0])));
+    let size = device.block_size;
+    let mut expected = device.peek((PARTITION_START - 1) * size as u64, 6 * size);
+    // SAFETY: the registered platform device outlives the boot services.
+    unsafe { storage::register_platform_block_devices(&mut [device]) };
+    let id = StorageId::Platform { index: 0 };
+    let bio = create_partition_block_io(id, 1, PARTITION_START, 4, size as u32);
+    assert!(!bio.is_null());
+    let handle = boot_services::create_handle().unwrap();
+    assert_eq!(
+        boot_services::install_protocol(handle, &block_io::PROTOCOL_GUID, bio.cast()),
+        Status::SUCCESS
+    );
+    disk_io::install_disk_io_on_handle(handle);
+    let dio = boot_services::get_protocol_on_handle(handle, &disk_io::DISK_IO_PROTOCOL_GUID)
+        .cast::<disk_io::DiskIoProtocol>();
+    assert!(!dio.is_null());
+    let mut source = vec![0x5au8; 3 * size];
+    // SAFETY: both protocols are installed and every transfer fits `source`.
+    unsafe {
+        let ptr = source.as_mut_ptr().cast();
+        assert!(!(*(*bio).media).read_only);
+        assert_eq!(
+            ((*bio).write_blocks)(bio, 2, 0, size, ptr),
+            Status::MEDIA_CHANGED
+        );
+        assert_eq!(
+            ((*bio).write_blocks)(bio, 1, 0, size - 1, ptr),
+            Status::BAD_BUFFER_SIZE
+        );
+        assert_eq!(
+            ((*bio).write_blocks)(bio, 1, 3, 2 * size, ptr),
+            Status::INVALID_PARAMETER
+        );
+        assert_eq!(
+            ((*dio).write_disk)(dio, 1, (4 * size - 1) as u64, 2, ptr),
+            Status::INVALID_PARAMETER
+        );
+        assert_eq!(
+            ((*dio).write_disk)(dio, 1, 17, source.len(), ptr),
+            Status::SUCCESS
+        );
+        assert_eq!(((*bio).flush_blocks)(bio), Status::SUCCESS);
+    }
+    assert!(source.iter().all(|&b| b == 0x5a));
+    expected[size + 17..4 * size + 17].copy_from_slice(&source);
+    let mut actual = vec![0; expected.len()];
+    storage::with_disk(id, |disk| {
+        disk.read_blocks(PARTITION_START - 1, 6, &mut actual)
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(actual, expected);
 }

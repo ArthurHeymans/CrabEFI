@@ -57,14 +57,9 @@ const _: () = {
 /// the caller's buffer. Larger misaligned reads are bounced in chunks.
 const MAX_BOUNCE_BYTES: usize = 64 * 1024;
 
-/// How a byte-granular read maps onto BlockIO transfers.
-///
-/// Like EDK2's DiskIo, a read is split into an optional partial head block,
-/// whole middle blocks, and an optional partial tail block. Middle blocks
-/// are read straight into the caller's buffer when it satisfies `IoAlign`.
-/// Partial blocks, and middle blocks the caller's buffer cannot receive,
-/// pass through a bounce buffer of at most `MAX_BOUNCE_BYTES` (or one block,
-/// if that is larger), so temporary memory does not grow with the request.
+/// Both directions use the same read plan. Partial writes read the head or
+/// tail block first to preserve bytes outside the requested range. Misaligned
+/// whole blocks bounce in bounded chunks without a read-modify-write.
 #[derive(Debug, PartialEq, Eq)]
 struct ReadPlan {
     /// Offset of the first requested byte within the head block.
@@ -171,12 +166,47 @@ extern "efiapi" fn disk_io_read_disk(
     buffer_size: usize,
     buffer: *mut c_void,
 ) -> Status {
-    if this.is_null() || (buffer.is_null() && buffer_size != 0) {
+    transfer(this, media_id, offset, buffer_size, buffer, Operation::Read)
+}
+
+extern "efiapi" fn disk_io_write_disk(
+    this: *mut DiskIoProtocol,
+    media_id: u32,
+    offset: u64,
+    buffer_size: usize,
+    buffer: *mut c_void,
+) -> Status {
+    transfer(
+        this,
+        media_id,
+        offset,
+        buffer_size,
+        buffer,
+        Operation::Write,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Operation {
+    Read,
+    Write,
+}
+
+fn transfer(
+    this: *mut DiskIoProtocol,
+    media_id: u32,
+    offset: u64,
+    buffer_size: usize,
+    buffer: *mut c_void,
+    op: Operation,
+) -> Status {
+    if this.is_null() || buffer_size > isize::MAX as usize || (buffer.is_null() && buffer_size != 0)
+    {
         return Status::INVALID_PARAMETER;
     }
 
     log::trace!(
-        "DiskIO.ReadDisk(media={}, offset={:#x}, size={})",
+        "DiskIO.{op:?}Disk(media={}, offset={:#x}, size={})",
         media_id,
         offset,
         buffer_size
@@ -185,7 +215,7 @@ extern "efiapi" fn disk_io_read_disk(
     let handle = match INSTANCES.get(this) {
         Some(c) => c.handle,
         None => {
-            log::error!("DiskIO.ReadDisk: unknown protocol instance");
+            log::error!("DiskIO.{op:?}Disk: unknown protocol instance");
             return Status::INVALID_PARAMETER;
         }
     };
@@ -193,7 +223,7 @@ extern "efiapi" fn disk_io_read_disk(
     // Get the BlockIO protocol from the same handle
     let block_io_ptr = boot_services::get_protocol_on_handle(handle, &BLOCK_IO_PROTOCOL_GUID);
     if block_io_ptr.is_null() {
-        log::error!("DiskIO.ReadDisk: no BlockIO on handle {:?}", handle);
+        log::error!("DiskIO.{op:?}Disk: no BlockIO on handle {:?}", handle);
         return Status::DEVICE_ERROR;
     }
 
@@ -213,14 +243,14 @@ extern "efiapi" fn disk_io_read_disk(
         return Status::MEDIA_CHANGED;
     }
 
-    // An empty read transfers nothing; the UEFI interface does not reject it.
-    // A replaced medium is reported by the next read that reaches the device.
+    if (op == Operation::Write || buffer_size == 0) && media.media_present == 0 {
+        return Status::NO_MEDIA;
+    }
+    if op == Operation::Write && media.read_only != 0 {
+        return Status::WRITE_PROTECTED;
+    }
     if buffer_size == 0 {
-        return if media.media_present == 0 {
-            Status::NO_MEDIA
-        } else {
-            Status::SUCCESS
-        };
+        return Status::SUCCESS;
     }
 
     // IoAlign is zero or one for unrestricted buffers, otherwise a power of two.
@@ -229,10 +259,14 @@ extern "efiapi" fn disk_io_read_disk(
         return Status::DEVICE_ERROR;
     }
 
-    // Removable devices can discover removal or replacement in ReadBlocks.
-    // Let them report media status before checking their current LBA bounds.
-    let last_block =
-        (media.removable_media == 0 && media.media_present != 0).then_some(media.last_block);
+    // Reads can probe removable media to discover a replacement. For writes,
+    // validate the entire span before modifying even the first partial block.
+    let last_block = match op {
+        Operation::Write => Some(media.last_block),
+        Operation::Read => {
+            (media.removable_media == 0 && media.media_present != 0).then_some(media.last_block)
+        }
+    };
     let Some(plan) = ReadPlan::new(
         offset,
         buffer_size,
@@ -253,7 +287,7 @@ extern "efiapi" fn disk_io_read_disk(
         let size = plan.bounce_blocks * block;
         let Some(bounce) = Bounce::new(size, io_align) else {
             log::error!(
-                "DiskIO.ReadDisk: failed to allocate {} bytes for bounce buffer",
+                "DiskIO.{op:?}Disk: failed to allocate {} bytes for bounce buffer",
                 size
             );
             return Status::OUT_OF_RESOURCES;
@@ -267,24 +301,41 @@ extern "efiapi" fn disk_io_read_disk(
         })
     };
 
-    let dest = buffer.cast::<u8>();
-    // LBA holding the next unread byte. Only called while done < buffer_size,
-    // so offset + done never passes the last requested byte.
+    let write = |lba: u64, size: usize, src: *mut u8| {
+        boot_services::with_image_callback(|| unsafe {
+            ((*block_io).write_blocks)(block_io, media_id, lba, size, src.cast())
+        })
+    };
     let lba_at = |done: usize| (offset + done as u64) / u64::from(media.block_size);
-    let mut done = 0usize;
-
-    if plan.head_len != 0 {
-        let status = read(lba_at(0), block, scratch);
+    let partial = |done: usize, within: usize, len: usize| {
+        let lba = lba_at(done);
+        let status = read(lba, block, scratch);
         if status != Status::SUCCESS {
             return status;
         }
-        // SAFETY: the bounce buffer holds a whole block and the caller's
-        // buffer holds buffer_size >= head_len bytes.
+        // SAFETY: the plan bounds both ranges and scratch owns a separate block.
         unsafe {
-            core::ptr::copy_nonoverlapping(scratch.add(plan.head_offset), dest, plan.head_len);
+            let caller = buffer.cast::<u8>().add(done);
+            let part = scratch.add(within);
+            match op {
+                Operation::Read => {
+                    core::ptr::copy_nonoverlapping(part, caller, len);
+                    Status::SUCCESS
+                }
+                Operation::Write => {
+                    core::ptr::copy_nonoverlapping(caller, part, len);
+                    write(lba, block, scratch)
+                }
+            }
         }
-        done = plan.head_len;
+    };
+    if plan.head_len != 0 {
+        let status = partial(0, plan.head_offset, plan.head_len);
+        if status != Status::SUCCESS {
+            return status;
+        }
     }
+    let mut done = plan.head_len;
 
     let mut remaining = plan.middle_blocks;
     while remaining != 0 {
@@ -295,46 +346,33 @@ extern "efiapi" fn disk_io_read_disk(
         };
         let size = blocks * block;
         // SAFETY: done + size <= buffer_size.
-        let target = unsafe { dest.add(done) };
-        let status = read(
-            lba_at(done),
-            size,
-            if plan.bounce_middle { scratch } else { target },
-        );
+        let caller = unsafe { buffer.cast::<u8>().add(done) };
+        let aligned = if plan.bounce_middle { scratch } else { caller };
+        let status = match op {
+            Operation::Read => read(lba_at(done), size, aligned),
+            Operation::Write => {
+                if plan.bounce_middle {
+                    // SAFETY: the bounce buffer holds at least `blocks` blocks.
+                    unsafe { core::ptr::copy_nonoverlapping(caller, scratch, size) };
+                }
+                write(lba_at(done), size, aligned)
+            }
+        };
         if status != Status::SUCCESS {
             return status;
         }
-        if plan.bounce_middle {
+        if plan.bounce_middle && op == Operation::Read {
             // SAFETY: the bounce buffer holds bounce_blocks >= blocks blocks.
-            unsafe { core::ptr::copy_nonoverlapping(scratch, target, size) };
+            unsafe { core::ptr::copy_nonoverlapping(scratch, caller, size) };
         }
         done += size;
         remaining -= blocks;
     }
 
     if plan.tail_len != 0 {
-        let status = read(lba_at(done), block, scratch);
-        if status != Status::SUCCESS {
-            return status;
-        }
-        // SAFETY: done + tail_len == buffer_size, and the bounce buffer holds
-        // a whole block.
-        unsafe { core::ptr::copy_nonoverlapping(scratch, dest.add(done), plan.tail_len) };
+        return partial(done, 0, plan.tail_len);
     }
-
     Status::SUCCESS
-}
-
-/// Write to the disk (not supported - read only for boot)
-extern "efiapi" fn disk_io_write_disk(
-    _this: *mut DiskIoProtocol,
-    _media_id: u32,
-    _offset: u64,
-    _buffer_size: usize,
-    _buffer: *mut c_void,
-) -> Status {
-    log::debug!("DiskIO.WriteDisk: not supported (read-only)");
-    Status::WRITE_PROTECTED
 }
 
 /// Install DiskIO protocol on a handle that already has BlockIO
