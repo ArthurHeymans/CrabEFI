@@ -25,12 +25,13 @@ pub fn rdtsc() -> u64 {
 }
 
 /// Miri cannot run inline assembly. Host tests under Miri get a counter that
-/// advances on every read, like a running TSC.
+/// advances on every read, like a running TSC (0.1 ms per read at the default
+/// 2 GHz placeholder frequency so timeout loops stay fast under interpretation).
 #[cfg(miri)]
 pub fn rdtsc() -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};
     static TSC: AtomicU64 = AtomicU64::new(0);
-    TSC.fetch_add(1_000, Ordering::Relaxed)
+    TSC.fetch_add(200_000, Ordering::Relaxed)
 }
 
 /// Halt the CPU until the next interrupt.

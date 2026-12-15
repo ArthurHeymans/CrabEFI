@@ -369,9 +369,17 @@ pub fn delay_us(us: u64) {
     if let Some(timer) = TIMING.get().platform {
         return timer.stall(us);
     }
-    let deadline = Timeout::from_us(us);
-    while !deadline.is_expired() {
-        core::hint::spin_loop();
+    #[cfg(miri)]
+    {
+        let _ = us;
+        let _ = read_counter();
+    }
+    #[cfg(not(miri))]
+    {
+        let deadline = Timeout::from_us(us);
+        while !deadline.is_expired() {
+            core::hint::spin_loop();
+        }
     }
 }
 

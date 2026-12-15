@@ -33,6 +33,9 @@ pub(crate) enum VerifyCommand {
         /// Run only a single named fuzz target (default: all)
         #[arg(long)]
         target: Option<String>,
+        /// Maximum number of fuzz targets to run in parallel
+        #[arg(short = 'j', long)]
+        jobs: Option<usize>,
     },
     /// Run standalone host regression tests for coreboot/driver logic and CFR
     FeatureTests,
@@ -247,7 +250,11 @@ pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
     match command {
         VerifyCommand::Kani { group } => run_kani(root, group),
         VerifyCommand::Miri => run_miri(root),
-        VerifyCommand::Fuzz { seconds, target } => run_fuzz(root, seconds, target.as_deref()),
+        VerifyCommand::Fuzz {
+            seconds,
+            target,
+            jobs,
+        } => run_fuzz(root, seconds, target.as_deref(), jobs),
         VerifyCommand::FeatureTests => run_feature_tests(root),
         VerifyCommand::Host => run_host(root),
         VerifyCommand::Fast => run_fast(root),
@@ -294,7 +301,7 @@ fn run_kani(root: &Path, group: KaniGroup) -> Result<()> {
         for entry in WORKSPACE_KANI_HARNESSES {
             ci_group(&format!("{} {}", entry.package, entry.harness), || {
                 let mut cmd = Command::new("cargo");
-                cmd.current_dir(root).args([
+                cmd.current_dir(root).env_remove("RUSTC_WRAPPER").args([
                     "kani",
                     "-p",
                     entry.package,
@@ -314,14 +321,16 @@ fn run_kani(root: &Path, group: KaniGroup) -> Result<()> {
         for harness in SVAM_KANI_HARNESSES {
             ci_group(&format!("crabefi-runtime-image {harness}"), || {
                 let mut cmd = Command::new("cargo");
-                cmd.current_dir(&runtime_dir).args([
-                    "kani",
-                    "--exact",
-                    "--harness",
-                    harness,
-                    "--output-format",
-                    "terse",
-                ]);
+                cmd.current_dir(&runtime_dir)
+                    .env_remove("RUSTC_WRAPPER")
+                    .args([
+                        "kani",
+                        "--exact",
+                        "--harness",
+                        harness,
+                        "--output-format",
+                        "terse",
+                    ]);
                 run_checked(&mut cmd, "cargo kani (svam)")
             })?;
         }
@@ -385,6 +394,7 @@ fn run_miri(root: &Path) -> Result<()> {
     for args in workspace_runs {
         let mut cmd = Command::new("cargo");
         cmd.current_dir(root)
+            .env_remove("RUSTC_WRAPPER")
             .env("MIRIFLAGS", &miriflags)
             .args(*args);
         run_checked(&mut cmd, "cargo miri test")?;
@@ -401,6 +411,7 @@ fn run_miri(root: &Path) -> Result<()> {
         let manifest_path = root.join(manifest);
         let mut cmd = Command::new("cargo");
         cmd.current_dir(&outside)
+            .env_remove("RUSTC_WRAPPER")
             .env("MIRIFLAGS", &miriflags)
             .args([&toolchain, "miri", "test", "--locked", "--manifest-path"])
             .arg(&manifest_path)
@@ -411,7 +422,7 @@ fn run_miri(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_fuzz(root: &Path, seconds: u64, filter: Option<&str>) -> Result<()> {
+fn run_fuzz(root: &Path, seconds: u64, filter: Option<&str>, jobs: Option<usize>) -> Result<()> {
     let selected: Vec<&FuzzTarget> = match filter {
         Some(name) => {
             let Some(found) = FUZZ_TARGETS.iter().find(|t| t.name == name) else {
@@ -440,35 +451,104 @@ fn run_fuzz(root: &Path, seconds: u64, filter: Option<&str>) -> Result<()> {
         .args(["fuzz", "build", "-O", "--target", &host]);
     run_checked(&mut build, "cargo fuzz build")?;
 
+    let default_jobs = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(1);
+    let max_jobs = jobs.unwrap_or(default_jobs).clamp(1, selected.len().max(1));
     let time_arg = format!("-max_total_time={seconds}");
-    for target in selected {
-        let corpus = temp_root.join(target.name);
-        let artifacts = fuzz_dir.join("artifacts").join(target.name);
-        fs::create_dir_all(&corpus)
-            .with_context(|| format!("create corpus dir {}", corpus.display()))?;
-        fs::create_dir_all(&artifacts)
-            .with_context(|| format!("create artifacts dir {}", artifacts.display()))?;
 
-        let max_len_arg = format!("-max_len={}", target.max_len);
-        let artifact_prefix = format!("-artifact_prefix=artifacts/{}/", target.name);
-        let seeds = format!("seeds/{}", target.name);
+    // Resolve Cargo's target directory so CARGO_TARGET_DIR and build.target-dir
+    // are honored when locating the built libFuzzer binaries.
+    let meta_output = Command::new("cargo")
+        .current_dir(&fuzz_dir)
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .output()
+        .context("failed to run cargo metadata in fuzz/")?;
+    ensure!(
+        meta_output.status.success(),
+        "cargo metadata in fuzz/ failed with {}",
+        meta_output.status
+    );
+    let meta: serde_json::Value = serde_json::from_slice(&meta_output.stdout)
+        .context("failed to parse cargo metadata output in fuzz/")?;
+    let target_dir = PathBuf::from(
+        meta["target_directory"]
+            .as_str()
+            .context("cargo metadata missing target_directory")?,
+    );
 
-        ci_group(&format!("fuzz {}", target.name), || {
-            let mut cmd = Command::new("cargo");
-            cmd.current_dir(&fuzz_dir)
-                .args(["fuzz", "run", "-O", "--target", &host, target.name])
-                .arg(&corpus)
-                .args([
-                    &seeds,
-                    "--",
-                    &time_arg,
-                    &max_len_arg,
-                    "-rss_limit_mb=4096",
-                    &artifact_prefix,
-                    "-print_final_stats=1",
-                ]);
-            run_checked(&mut cmd, "cargo fuzz run")
-        })?;
+    // Run the already-built libFuzzer binaries in parallel batches so a 4-core
+    // CI runner finishes 7×60s targets in ~2 minutes instead of 7+ minutes.
+    let bin_dir = target_dir.join(&host).join("release");
+    let mut failures = Vec::new();
+    for chunk in selected.chunks(max_jobs) {
+        let mut results: Vec<(&str, Result<std::process::Output>)> =
+            Vec::with_capacity(chunk.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|target| {
+                    let bin = bin_dir.join(target.name);
+                    let corpus = temp_root.join(target.name);
+                    let artifacts = fuzz_dir.join("artifacts").join(target.name);
+                    let fuzz_dir = &fuzz_dir;
+                    let time_arg = &time_arg;
+                    scope.spawn(move || -> (&str, Result<std::process::Output>) {
+                        let res = (|| {
+                            fs::create_dir_all(&corpus).with_context(|| {
+                                format!("create corpus dir {}", corpus.display())
+                            })?;
+                            fs::create_dir_all(&artifacts).with_context(|| {
+                                format!("create artifacts dir {}", artifacts.display())
+                            })?;
+                            let max_len_arg = format!("-max_len={}", target.max_len);
+                            let artifact_prefix =
+                                format!("-artifact_prefix=artifacts/{}/", target.name);
+                            let seeds = format!("seeds/{}", target.name);
+
+                            let mut cmd = Command::new(&bin);
+                            cmd.current_dir(fuzz_dir)
+                                .env("ASAN_OPTIONS", "detect_odr_violation=0")
+                                .arg(time_arg)
+                                .arg(&max_len_arg)
+                                .arg("-rss_limit_mb=4096")
+                                .arg(&artifact_prefix)
+                                .arg("-print_final_stats=1")
+                                .arg(&corpus)
+                                .arg(&seeds);
+                            cmd.output()
+                                .with_context(|| format!("failed to run {}", bin.display()))
+                        })();
+                        (target.name, res)
+                    })
+                })
+                .collect();
+            for handle in handles {
+                results.push(handle.join().expect("fuzz worker thread panicked"));
+            }
+        });
+
+        for (name, outcome) in results {
+            ci_group(&format!("fuzz {name}"), || match outcome {
+                Ok(output) => {
+                    use std::io::Write;
+                    let _ = std::io::stdout().write_all(&output.stdout);
+                    let _ = std::io::stderr().write_all(&output.stderr);
+                    if !output.status.success() {
+                        failures.push(format!("{name} exited with {}", output.status));
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    failures.push(format!("{name}: {err:#}"));
+                    Ok(())
+                }
+            })?;
+        }
+    }
+
+    if !failures.is_empty() {
+        bail!("fuzzing failed: {}", failures.join(", "));
     }
 
     Ok(())

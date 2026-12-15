@@ -148,13 +148,21 @@ fn allocator_failures_do_not_publish_partial_slabs_or_consume_reservations() {
 #[test]
 fn payload_budget_bounds_growth_without_imposing_a_fixed_32_slot_limit() {
     let mut pool = FilePool::new();
-    let slots = (POOL_BUDGET / SLOT_COST / SLOTS_PER_SLAB) * SLOTS_PER_SLAB;
+    let budget = if cfg!(miri) {
+        // Keep > 32 slots to exercise multi-slab growth and the exact budget cap
+        // without allocating hundreds of slabs under Miri.
+        3 * SLOTS_PER_SLAB * SLOT_COST
+    } else {
+        POOL_BUDGET
+    };
+    pool.budget = budget;
+    let slots = (budget / SLOT_COST / SLOTS_PER_SLAB) * SLOTS_PER_SLAB;
     assert!(slots > 32);
     for _ in 0..slots {
         pool.reserve().unwrap();
     }
     assert!(matches!(pool.reserve(), Err(Status::OUT_OF_RESOURCES)));
     assert_eq!(pool.handles.len(), slots);
-    assert!(slots * SLOT_COST <= POOL_BUDGET);
-    assert!((slots + SLOTS_PER_SLAB) * SLOT_COST > POOL_BUDGET);
+    assert!(slots * SLOT_COST <= budget);
+    assert!((slots + SLOTS_PER_SLAB) * SLOT_COST > budget);
 }

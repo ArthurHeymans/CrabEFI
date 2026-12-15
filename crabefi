@@ -9,6 +9,11 @@ set -e
 # Get the directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# Reuse a prebuilt xtask binary when CI provides one.
+if [ -n "${CRABEFI_XTASK_BIN:-}" ] && [ -x "$CRABEFI_XTASK_BIN" ]; then
+  exec "$CRABEFI_XTASK_BIN" --project-dir "$SCRIPT_DIR" "$@"
+fi
+
 # Run xtask from within its own directory. The workspace
 # rust-toolchain.toml pins the compiler for xtask and firmware alike.
 cd "$SCRIPT_DIR/xtask"

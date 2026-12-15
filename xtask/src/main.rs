@@ -236,6 +236,10 @@ enum Commands {
         #[arg(long)]
         coreboot_rom: Option<String>,
 
+        /// Path to a prebuilt CrabEFI ELF (skips rebuilding CrabEFI and its runtime image)
+        #[arg(long, conflicts_with = "coreboot_rom")]
+        elf: Option<PathBuf>,
+
         /// Test app to run (default: hello)
         ///
         /// Use "grub-linux" for the GRUB + Linux boot-chain test.
@@ -430,6 +434,7 @@ fn main() -> Result<()> {
         ),
         Commands::Test {
             coreboot_rom,
+            elf,
             app,
             ahci,
             nvme,
@@ -446,6 +451,7 @@ fn main() -> Result<()> {
             windows_success_markers,
         } => cmd_test(
             coreboot_rom,
+            elf,
             &app,
             ahci,
             nvme,
@@ -867,6 +873,7 @@ fn windows_source_media_dir(
 #[allow(clippy::too_many_arguments)]
 fn cmd_test(
     coreboot_rom: Option<String>,
+    elf: Option<PathBuf>,
     app: &str,
     ahci: bool,
     nvme: bool,
@@ -942,6 +949,12 @@ fn cmd_test(
             coreboot_rom: PathBuf::from(rom),
             tfa_flash: None,
         }
+    } else if let Some(elf_path) = elf {
+        let crabefi_elf = resolve_project_path(&elf_path);
+        if !crabefi_elf.is_file() {
+            bail!("prebuilt CrabEFI ELF not found: {}", crabefi_elf.display());
+        }
+        rom::prepare_rom(&crabefi_elf, temp_dir.path(), arch, machine)?
     } else {
         // Build CrabEFI first
         let features = test_payload_features(app);

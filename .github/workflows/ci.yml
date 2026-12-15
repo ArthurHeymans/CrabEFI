@@ -8,22 +8,25 @@ permissions:
   contents: read
 env:
   CARGO_TERM_COLOR: always
+# Cancel superseded PR runs; let default-branch runs finish so caches are saved.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 # Use Ubuntu 24.04 for x86 firmware tests and their asset jobs. Some 26.04
 # runners did not index the Ubuntu archives, so apt could not find QEMU.
 jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
+        with:
+          sccache: "false"
       - name: Check formatting
         run: |
           cargo fmt --all --check
@@ -35,6 +38,7 @@ jobs:
           for manifest in "$GITHUB_WORKSPACE"/test-apps/*/Cargo.toml; do
             cargo fmt --manifest-path "$manifest" -- --check
           done
+
   fuzz:
     name: Fuzz parsers
     runs-on: ubuntu-latest
@@ -45,11 +49,13 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
+        with:
+          sccache: "false"
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
         with:
           tool: cargo-fuzz
-      - name: Fuzz each parser for one minute
+      - name: Fuzz each parser for one minute (parallel)
         run: ./crabefi verify fuzz --seconds 60
       - name: Upload crashing inputs
         if: failure()
@@ -57,6 +63,7 @@ jobs:
         with:
           name: fuzz-artifacts
           path: fuzz/artifacts
+
   kani:
     name: Kani proofs
     runs-on: ubuntu-latest
@@ -65,10 +72,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # v1
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
         with:
-          kani-version: '0.68.0'
-          command: cargo +stable run -q --manifest-path xtask/Cargo.toml -- --project-dir . verify kani --group workspace
+          sccache: "false"
+      - name: Restore cached Kani
+        id: kani-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Install Kani rustc toolchain
+        if: steps.kani-cache.outputs.cache-hit == 'true'
+        run: |
+          tc="$(cat ~/.kani/kani-0.68.0/rust-toolchain-version)"
+          rustup toolchain install --profile minimal "$tc"
+          ln -sfn "$(rustc +"$tc" --print sysroot)" ~/.kani/kani-0.68.0/toolchain
+      - name: Run all Kani proofs (workspace + SVAM)
+        run: ./crabefi verify kani --group all
+
   miri:
     name: Miri (host tests)
     runs-on: ubuntu-latest
@@ -79,29 +109,20 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
+        with:
+          sccache: "false"
       - name: Install Miri
         run: |
           rustup component add miri
           cargo miri setup
       - name: Run host tests under Miri
         run: ./crabefi verify miri
-  verify-svam:
-    name: Verify runtime address mapping
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - uses: model-checking/kani-github-action@69d357bade1eb7b32bc3fc3d5c3d173c5bfa5237 # v1
-        with:
-          kani-version: '0.68.0'
-          command: cargo +stable run -q --manifest-path xtask/Cargo.toml -- --project-dir . verify kani --group svam
+
   audit:
     name: Dependency audit
     runs-on: ubuntu-latest
     continue-on-error: true
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -128,6 +149,7 @@ jobs:
             echo "== $lock"
             cargo-audit audit --no-fetch --db "$RUNNER_TEMP/advisory-db" --file "$lock"
           done
+
   coreboot-feature-tests:
     name: Coreboot feature regression tests
     runs-on: ubuntu-latest
@@ -138,8 +160,13 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
+        with:
+          cache-targets: "true"
+          shared-key: host-test
+          save-cache: "true"
       - name: Run host verification suite
         run: ./crabefi verify host
+
   # ── x86_64 ────────────────────────────────────────────────────────────
   clippy:
     name: Clippy (x86_64)
@@ -153,7 +180,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Run clippy
         run: |
-          ./crabefi build --arch x86-64
+          ./crabefi audit-runtime --arch x86-64
           RUNTIME_IMAGE_PATH="$PWD/target/runtime/x86_64/runtime.img" \
           RUNTIME_IMAGE_SHA256="$(tr -d '\n' < target/runtime/x86_64/sha256)" \
           cargo -Z build-std=core,compiler_builtins,alloc \
@@ -170,6 +197,7 @@ jobs:
             clippy --release --target x86_64-unknown-none -- -D warnings
       - name: Run clippy on xtask
         run: cargo clippy --manifest-path xtask/Cargo.toml -- -D warnings
+
   # ── i686 (shared crates used by 32-bit consumers such as crabios) ─────
   clippy-i686:
     name: Clippy (i686 shared crates)
@@ -191,6 +219,7 @@ jobs:
             -Z build-std-features=compiler-builtins-mem \
             -p crabefi-memmap -p crabefi-ui \
             --target i686-unknown-none -- -D warnings
+
   build:
     name: Build (x86_64)
     runs-on: ubuntu-latest
@@ -201,6 +230,10 @@ jobs:
           persist-credentials: false
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
+        with:
+          save-cache: "true"
+      - name: Build xtask for downstream test jobs
+        run: cargo build --locked --release --manifest-path xtask/Cargo.toml
       - name: Build coreboot payload with Cargo-only runtime
         shell: bash
         run: |
@@ -214,8 +247,12 @@ jobs:
             exit 1
           fi
       - name: Build release
+        env:
+          CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask/target/release/crabefi-xtask
         run: ./crabefi build --arch x86-64
       - name: Build and check both x86 entry variants
+        env:
+          CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask/target/release/crabefi-xtask
         run: |
           ./crabefi build --arch x86-64 --entry64
           ./crabefi check-x86-entry coreboot target/x86_64-unknown-none/release/crabefi \
@@ -228,6 +265,12 @@ jobs:
             build --release \
             --manifest-path ci/fixtures/library-consumer/Cargo.toml \
             --target x86_64-unknown-none
+      - name: Upload xtask binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: xtask-bin
+          path: xtask/target/release/crabefi-xtask
+          retention-days: 7
       - name: Upload CrabEFI ELF
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -242,6 +285,7 @@ jobs:
           name: crabefi-linuxboot-elf
           path: target/entry64/x86_64-unknown-none/release/crabefi
           retention-days: 7
+
   test-femu-net:
     name: Test x86_64 (femu Intel GbE and network boot)
     runs-on: ubuntu-24.04
@@ -250,14 +294,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-      - name: Install ESP tools
-        run: |
-          sources=/etc/apt/sources.list.d/ubuntu.sources
-          apt=(sudo apt-get -o "Dir::Etc::sourcelist=$sources"
-               -o Dir::Etc::sourceparts=-)
-          "${apt[@]}" update
-          "${apt[@]}" install -y mtools dosfstools
+      - name: Install Rust toolchain and ESP tools
+        uses: ./.github/actions/setup-rust
+        with:
+          packages: mtools dosfstools
       - name: Build network boot payload and SNP app
         run: |
           cargo build --locked --release -p crabefi-coreboot \
@@ -269,76 +309,150 @@ jobs:
           cargo run --locked --release --manifest-path xtask/Cargo.toml
           --features femu -- verify femu --suite net -j 2
 
-  # x86_64 Integration tests with QEMU
-  test-usb:
-    name: Test x86_64 (USB Storage)
+  # ── x86_64 QEMU integration tests (sharded to avoid runner queueing) ──
+  test-x86-storage:
+    name: Test x86_64 (Storage and USB)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
+    env:
+      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask-bin/crabefi-xtask
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Rust toolchains
+      - name: Install Rust toolchain and test dependencies
         uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+        with:
+          packages: qemu-system-x86 mtools dosfstools zstd coreboot-utils
+      - name: Download xtask binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: xtask-bin
+          path: xtask-bin
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Run integration tests (USB)
+          path: target
+      - name: Prepare xtask binary
+        run: chmod +x "$CRABEFI_XTASK_BIN"
+      - name: USB storage (hello, image-exit, directory)
         run: |
           set -o pipefail
-          ./crabefi test --app hello --disable-kvm --timeout 120 | tee qemu.log
+          ELF=target/x86_64-unknown-none/release/crabefi
+          ./crabefi test --elf "$ELF" --app hello --disable-kvm --timeout 120 | tee qemu.log
           {
             echo '## Q35 runtime memory report'
             grep -F 'MEMORY_REPORT' qemu.log || true
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Test nested image Exit and cleanup
-        run: ./crabefi test --app image-exit-test --disable-kvm --timeout 120
-      - name: Test USB filesystem mutations and on-disk consistency
-        run: >-
-          ./crabefi test --app directory-test --disable-kvm --timeout 180
-  test-usb-hotplug:
-    name: Test x86_64 (USB Hotplug)
+          ./crabefi test --elf "$ELF" --app image-exit-test --disable-kvm --timeout 120
+          ./crabefi test --elf "$ELF" --app directory-test --disable-kvm --timeout 180
+      - name: AHCI storage (hello, directory)
+        run: |
+          ELF=target/x86_64-unknown-none/release/crabefi
+          ./crabefi test --elf "$ELF" --app hello --ahci --disable-kvm --timeout 120
+          ./crabefi test --elf "$ELF" --app directory-test --ahci --disable-kvm --timeout 180
+      - name: NVMe storage (hello, multi-controller, multi-namespace, directory)
+        run: |
+          ELF=target/x86_64-unknown-none/release/crabefi
+          ./crabefi test --elf "$ELF" --app hello --nvme --disable-kvm --timeout 120
+          CRABEFI_EXTRA_NVME=6 ./crabefi test --elf "$ELF" --app hello --nvme --disable-kvm --timeout 180
+          CRABEFI_EXTRA_NVME=1 CRABEFI_MULTI_NS_NVME=1 ./crabefi test --elf "$ELF" --app hello --nvme --disable-kvm --timeout 180
+          ./crabefi test --elf "$ELF" --app directory-test --nvme --disable-kvm --timeout 180
+      - name: SDHCI storage (hello)
+        run: ./crabefi test --elf target/x86_64-unknown-none/release/crabefi --app hello --sdhci --disable-kvm --timeout 120
+      - name: QMP USB hotplug and input (UI build)
+        run: ./crabefi test --app usb-hotplug-test --disable-kvm --timeout 120
+
+  test-x86-protocols:
+    name: Test x86_64 (Protocols, Security, TCG)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: build
+    env:
+      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask-bin/crabefi-xtask
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Rust toolchains
+      - name: Install Rust toolchain and test dependencies
         uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+        with:
+          packages: qemu-system-x86 mtools dosfstools zstd coreboot-utils swtpm sbsigntool
+      - name: Download xtask binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: xtask-bin
+          path: xtask-bin
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Test QMP USB hotplug and input in an EFI app
-        run: ./crabefi test --app usb-hotplug-test --disable-kvm --timeout 120
-  test-debug-assertions:
-    name: Test x86_64 (payload debug assertions)
+          path: target
+      - name: Prepare xtask binary
+        run: |
+          chmod +x "$CRABEFI_XTASK_BIN"
+          swtpm --version
+      - name: RNG and protocol notify tests
+        run: |
+          ELF=target/x86_64-unknown-none/release/crabefi
+          ./crabefi test --elf "$ELF" --app rng-test --disable-kvm --timeout 120
+          ./crabefi test --elf "$ELF" --app protocol-notify-test --disable-kvm --timeout 120
+      - name: Capsule update tests
+        run: ./crabefi test --elf target/x86_64-unknown-none/release/crabefi --app capsule-test --disable-kvm --timeout 120
+      - name: TCG protocol tests (TIS and CRB)
+        run: |
+          ELF=target/x86_64-unknown-none/release/crabefi
+          ./crabefi test --elf "$ELF" --app tcg-test --disable-kvm --timeout 120
+          CRABEFI_TPM=crb ./crabefi test --elf "$ELF" --app tcg-test --disable-kvm --timeout 120
+      - name: Secure Boot tests
+        run: |
+          ELF=target/x86_64-unknown-none/release/crabefi
+          ./crabefi test --elf "$ELF" --app secure-boot-test --disable-kvm --timeout 120
+          ./crabefi test --elf "$ELF" --app secure-boot-auth-test --disable-kvm --timeout 300
+      - name: Device Path conversion tests
+        run: ./crabefi test --elf target/x86_64-unknown-none/release/crabefi --app device-path-test --disable-kvm --timeout 120
+      - name: Storage security API and pass-through tests
+        run: |
+          cargo build --locked --release --target x86_64-unknown-uefi \
+            --manifest-path test-apps/storage-security-test/Cargo.toml \
+            --features hardware-security-probes
+          ./crabefi test --elf target/x86_64-unknown-none/release/crabefi --app storage-security-test --disable-kvm --timeout 120
+
+  test-x86-runtime:
+    name: Test x86_64 (Runtime image and debug assertions)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    needs: build
+    env:
+      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask-bin/crabefi-xtask
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Rust toolchains
+      - name: Install Rust toolchain and test dependencies
         uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+        with:
+          packages: qemu-system-x86 mtools dosfstools zstd coreboot-utils
+      - name: Download xtask binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: xtask-bin
+          path: xtask-bin
+      - name: Download CrabEFI ELF
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: crabefi-elf
+          path: target
+      - name: Prepare xtask binary
+        run: chmod +x "$CRABEFI_XTASK_BIN"
+      - name: Validate runtime image boundary and variable services
+        run: ./crabefi test --elf target/x86_64-unknown-none/release/crabefi --app runtime-image-test --disable-kvm --timeout 120
+      - name: Replay applies an interrupted authenticated append once
+        run: ./crabefi test --app runtime-replay-interrupt-test --disable-kvm --timeout 180
+      - name: Test on-demand USB and the external boot policy
+        run: ./crabefi test --app boot-policy-test --disable-kvm --timeout 120
       # Release firmware drops the check that no firmware borrow is live
       # across a foreign call. Keep it in the payload for nested StartImage,
       # LoadImage from disk and an image's ExitBootServices console output.
@@ -346,46 +460,32 @@ jobs:
         env:
           CRABEFI_DEBUG_ASSERTIONS: "1"
         run: ./crabefi test --app image-exit-test --disable-kvm --timeout 180
-  test-runtime-image:
-    name: Test x86_64 (separate runtime image)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: build
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
-      - name: Validate runtime image boundary and variable services
-        run: ./crabefi test --app runtime-image-test --disable-kvm --timeout 120
-      - name: Replay applies an interrupted authenticated append once
-        run: ./crabefi test --app runtime-replay-interrupt-test --disable-kvm --timeout 180
-      - name: Test on-demand USB and the external boot policy
-        run: ./crabefi test --app boot-policy-test --disable-kvm --timeout 120
+
   test-payload-mm:
     name: Test x86_64 (payload MM)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
     needs: build
     env:
       # Variables and firmware writes go through crabefi-mm in SMM; the flash
       # only accepts writes from SMM (firmware/coreboot-qemu-q35-payload-mm).
       CRABEFI_PAYLOAD_MM: "1"
+      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask-bin/crabefi-xtask
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Rust toolchains
+      - name: Install Rust toolchain and test dependencies
         uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils openssl
+        with:
+          packages: qemu-system-x86 mtools dosfstools zstd coreboot-utils openssl
+      - name: Download xtask binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: xtask-bin
+          path: xtask-bin
+      - name: Prepare xtask binary
+        run: chmod +x "$CRABEFI_XTASK_BIN"
       - name: Check the mandatory payload MM ELF audit
         run: cargo test --locked --manifest-path xtask/Cargo.toml --test payload_mm_audit -- --ignored
       - name: Clippy on the payload MM build
@@ -395,244 +495,24 @@ jobs:
             -Z build-std-features=compiler-builtins-mem \
             clippy --release --target x86_64-unknown-none --no-default-features --features mm \
             -- -D warnings
+      - name: Build default payload MM ELF once
+        run: ./crabefi build --arch x86-64
       - name: Runtime services and deferred replay through payload MM
-        run: ./crabefi test --app runtime-image-test --disable-kvm --timeout 180
+        run: ./crabefi test --elf target/x86_64-unknown-none/release/crabefi --app runtime-image-test --disable-kvm --timeout 180
       - name: Firmware-only MM commands are closed to boot options
-        run: ./crabefi test --app mm-gate-test --disable-kvm --timeout 180
+        run: ./crabefi test --elf target/x86_64-unknown-none/release/crabefi --app mm-gate-test --disable-kvm --timeout 180
+      - name: Capsules through payload MM
+        run: ./crabefi test --elf target/x86_64-unknown-none/release/crabefi --app capsule-test --disable-kvm --timeout 180
+      - name: Secure Boot through payload MM
+        run: ./crabefi test --elf target/x86_64-unknown-none/release/crabefi --app secure-boot-test --disable-kvm --timeout 180
       - name: A lost READY_TO_BOOT stops the boot
         run: ./crabefi test --app mm-seal-test --disable-kvm --timeout 60
       - name: Boot policy with SMM-only flash writes
         run: ./crabefi test --app boot-policy-test --disable-kvm --timeout 180
-      - name: Capsules through payload MM
-        run: ./crabefi test --app capsule-test --disable-kvm --timeout 180
       - name: A/B firmware updates, rollback and confirmation
         run: ./crabefi test --app ab-update-test --disable-kvm --timeout 180
-      - name: Secure Boot through payload MM
-        run: ./crabefi test --app secure-boot-test --disable-kvm --timeout 180
-  test-ahci:
-    name: Test x86_64 (AHCI Storage)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: build
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Run integration tests (AHCI)
-        run: ./crabefi test --app hello --ahci --disable-kvm --timeout 120
-      - name: Test AHCI filesystem write protection
-        run: >-
-          ./crabefi test --app directory-test --ahci --disable-kvm --timeout 180
-  test-nvme:
-    name: Test x86_64 (NVMe Storage)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: build
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Run integration tests (NVMe)
-        run: ./crabefi test --app hello --nvme --disable-kvm --timeout 120
-      - name: Boot from the seventh NVMe controller
-        run: CRABEFI_EXTRA_NVME=6 ./crabefi test --app hello --nvme --disable-kvm --timeout 180
-      - name: Publish all namespaces on an NVMe controller with ten namespaces
-        env:
-          CRABEFI_EXTRA_NVME: '1'
-          CRABEFI_MULTI_NS_NVME: '1'
-        run: ./crabefi test --app hello --nvme --disable-kvm --timeout 180
-      - name: Test NVMe filesystem write protection
-        run: >-
-          ./crabefi test --app directory-test --nvme --disable-kvm --timeout 180
-  test-sdhci:
-    name: Test x86_64 (SD Card Storage)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: build
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Run integration tests (SDHCI)
-        run: ./crabefi test --app hello --sdhci --disable-kvm --timeout 120
-  test-rng:
-    name: Test x86_64 (Protocol tests)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: build
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Run RNG protocol tests
-        run: ./crabefi test --app rng-test --disable-kvm --timeout 120
-      - name: Run protocol notify tests
-        run: ./crabefi test --app protocol-notify-test --disable-kvm --timeout 120
-  test-capsule:
-    name: Test x86_64 (Capsule Update)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: build
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Run capsule update tests
-        run: ./crabefi test --app capsule-test --disable-kvm --timeout 120
-  test-tcg:
-    name: Test x86_64 (TCG Protocol)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: build
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils swtpm
-          swtpm --version
-      - name: Download CrabEFI ELF
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Run TCG protocol tests
-        run: ./crabefi test --app tcg-test --disable-kvm --timeout 120
-      - name: Run TCG protocol tests over CRB
-        run: CRABEFI_TPM=crb ./crabefi test --app tcg-test --disable-kvm --timeout 120
-  test-secure-boot:
-    name: Test x86_64 (Secure Boot test app)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: build
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils sbsigntool
-      - name: Download CrabEFI ELF
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Run Secure Boot variable tests
-        run: ./crabefi test --app secure-boot-test --disable-kvm --timeout 120
-      - name: Run Secure Boot key hierarchy and image verification tests
-        run: ./crabefi test --app secure-boot-auth-test --disable-kvm --timeout 300
-  test-device-path:
-    name: Test x86_64 (Device Path test app)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: build
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Run device path conversion tests
-        run: ./crabefi test --app device-path-test --disable-kvm --timeout 120
-  test-storage-security:
-    name: Test x86_64 (Storage security test app)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    needs: build
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Build opt-in hardware security probes
-        run: >-
-          cargo build --locked --release --target x86_64-unknown-uefi
-          --manifest-path test-apps/storage-security-test/Cargo.toml
-          --features hardware-security-probes
-      - name: Run storage security API and pass-through tests
-        run: ./crabefi test --app storage-security-test --disable-kvm --timeout 120
-  # ── UEFI SCT smoke subset ─────────────────────────────────────────────
+
+  # ── UEFI SCT ──────────────────────────────────────────────────────────
   build-sct-assets-x86_64:
     name: Build SCT Assets x86_64
     runs-on: ubuntu-24.04
@@ -651,7 +531,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y curl p7zip-full
+          sudo apt-get install -y --no-install-recommends curl p7zip-full
       - name: Build SCT assets
         if: steps.cache.outputs.cache-hit != 'true'
         run: ci/build-sct-assets.sh --arch x86_64
@@ -661,91 +541,93 @@ jobs:
           name: sct-assets-x86_64
           path: sct-assets/x86_64/
           retention-days: 7
-  test-uefi-sct-smoke:
-    name: Test x86_64 (UEFI SCT smoke)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    needs: [build, build-sct-assets-x86_64]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
-      - name: Download SCT assets
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: sct-assets-x86_64
-          path: sct-assets/x86_64/
-      - name: Run UEFI SCT smoke subset
-        run: >-
-          ./crabefi test --app uefi-sct-smoke --sct-assets-dir sct-assets/x86_64 --disable-kvm --timeout 300
-      - name: Upload SCT smoke evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: sct-smoke-reports
-          path: target/sct-reports/smoke/
-          retention-days: 14
-          if-no-files-found: warn
+
   # Selected passing cases, not full protocol compliance. Required gaps remain
   # documented in docs/UEFI_CONFORMANCE.md and characterization sequences.
-  test-uefi-sct-profiles:
-    name: Test x86_64 (SCT ${{ matrix.profile }})
+  test-uefi-sct:
+    name: Test x86_64 (UEFI SCT ${{ matrix.shard }})
     runs-on: ubuntu-24.04
     needs: [build, build-sct-assets-x86_64]
     timeout-minutes: 30
+    env:
+      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask-bin/crabefi-xtask
     strategy:
       fail-fast: false
       matrix:
-        profile:
-          - boot-memory
-          - boot-services
-          - device-path
-          - block-io
-          - filesystem
-          - hii-string
-          - variables
+        include:
+          - shard: core
+            profiles: "smoke boot-memory boot-services device-path"
+          - shard: storage-and-vars
+            profiles: "block-io filesystem hii-string variables"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Rust toolchains
+      - name: Install Rust toolchain and test dependencies
         uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+        with:
+          sccache: "false"
+          packages: qemu-system-x86 mtools dosfstools zstd coreboot-utils
+      - name: Download xtask binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: xtask-bin
+          path: xtask-bin
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
+          path: target
       - name: Download SCT assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: sct-assets-x86_64
           path: sct-assets/x86_64/
-      - name: Run selected SCT cases under TCG
-        run: >-
-          ./crabefi test --app uefi-sct-smoke --sct-assets-dir sct-assets/x86_64 --sct-sequence ci/sct/${{ matrix.profile }}.seq --sct-report-dir target/sct-reports/${{ matrix.profile }} --disable-kvm --timeout 900
+      - name: Run SCT profiles in parallel under TCG
+        env:
+          PROFILES: ${{ matrix.profiles }}
+        run: |
+          chmod +x "$CRABEFI_XTASK_BIN"
+          ELF=target/x86_64-unknown-none/release/crabefi
+          logdir="$RUNNER_TEMP/sct-logs"
+          mkdir -p "$logdir"
+          declare -A pids
+          for profile in $PROFILES; do
+            if [[ "$profile" == "smoke" ]]; then
+              ./crabefi test --elf "$ELF" --app uefi-sct-smoke \
+                --sct-assets-dir sct-assets/x86_64 --disable-kvm --timeout 300 \
+                >"$logdir/$profile.log" 2>&1 &
+            else
+              ./crabefi test --elf "$ELF" --app uefi-sct-smoke \
+                --sct-assets-dir sct-assets/x86_64 \
+                --sct-sequence "ci/sct/${profile}.seq" \
+                --sct-report-dir "target/sct-reports/${profile}" \
+                --disable-kvm --timeout 900 \
+                >"$logdir/$profile.log" 2>&1 &
+            fi
+            pids[$profile]=$!
+          done
+          failed=0
+          for profile in $PROFILES; do
+            rc=0
+            wait "${pids[$profile]}" || rc=$?
+            echo "::group::SCT ${profile} (exit ${rc})"
+            cat "$logdir/$profile.log"
+            echo "::endgroup::"
+            if [[ "$rc" -ne 0 ]]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
       - name: Upload SCT evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: sct-${{ matrix.profile }}-reports
-          path: target/sct-reports/${{ matrix.profile }}/
+          name: sct-${{ matrix.shard }}-reports
+          path: target/sct-reports/
           retention-days: 14
           if-no-files-found: warn
+
   # ── Optional Windows Boot Manager smoke test ─────────────────────────────
   # Opt-in trusted pushes only. WinPE media comes from authenticated private
   # storage, never an Actions cache or artifact (base caches are readable by
@@ -758,26 +640,32 @@ jobs:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && vars.ENABLE_WINDOWS_SMOKE == 'true'
     env:
       WINDOWS_SMOKE_SUCCESS_MARKER: ${{ vars.WINDOWS_SMOKE_SUCCESS_MARKER || 'CRABEFI_WINDOWS_BOOT_SMOKE_SUCCESS' }}
+      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask-bin/crabefi-xtask
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Rust toolchains
+      - name: Install Rust toolchain and test dependencies
         uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd coreboot-utils
+        with:
+          sccache: "false"
+          packages: qemu-system-x86 mtools dosfstools zstd coreboot-utils
+      - name: Download xtask binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: xtask-bin
+          path: xtask-bin
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
+          path: target
       - name: Fetch private WinPE smoke media
         env:
           MEDIA_URL: ${{ secrets.WINDOWS_SMOKE_MEDIA_URL }}
           MEDIA_TOKEN: ${{ secrets.WINDOWS_SMOKE_MEDIA_TOKEN }}
         run: |
+          chmod +x "$CRABEFI_XTASK_BIN"
           test -n "$MEDIA_URL" && test -n "$MEDIA_TOKEN" || {
             echo 'Windows smoke requires private media URL and token secrets' >&2
             exit 1
@@ -791,7 +679,8 @@ jobs:
             --directory "$RUNNER_TEMP/winpe-media" --no-same-owner --no-same-permissions
       - name: Run Windows Boot Manager smoke test
         run: |
-          ./crabefi test --app windows-boot-smoke \
+          ./crabefi test --elf target/x86_64-unknown-none/release/crabefi \
+            --app windows-boot-smoke \
             --windows-media-dir "$RUNNER_TEMP/winpe-media" \
             --windows-success-marker "$WINDOWS_SMOKE_SUCCESS_MARKER" \
             --nvme \
@@ -800,6 +689,7 @@ jobs:
       - name: Remove private media
         if: always()
         run: rm -rf "$RUNNER_TEMP/winpe-media" "$RUNNER_TEMP/winpe-media.tar.gz"
+
   # ── GRUB + Linux boot-chain ─────────────────────────────────────────
   build-boot-assets-x86_64:
     name: Build Boot Assets x86_64 (GRUB + Linux)
@@ -824,7 +714,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bc flex bison libelf-dev \
+          sudo apt-get install -y --no-install-recommends build-essential bc flex bison libelf-dev \
               curl xz-utils grub-common grub-efi-amd64-bin
       - name: Build boot assets
         if: steps.cache.outputs.cache-hit != 'true'
@@ -835,6 +725,7 @@ jobs:
           name: boot-assets-x86_64
           path: boot-assets/x86_64/
           retention-days: 7
+
   build-boot-assets-aarch64:
     name: Build Boot Assets aarch64 (GRUB + Linux)
     runs-on: ubuntu-latest
@@ -858,7 +749,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bc flex bison libelf-dev \
+          sudo apt-get install -y --no-install-recommends build-essential bc flex bison libelf-dev \
               curl xz-utils grub-common gcc-aarch64-linux-gnu
       - name: Build boot assets
         if: steps.cache.outputs.cache-hit != 'true'
@@ -869,34 +760,42 @@ jobs:
           name: boot-assets-aarch64
           path: boot-assets/aarch64/
           retention-days: 7
+
   test-grub-linux:
     name: Test x86_64 (GRUB + Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     needs: [build, build-boot-assets-x86_64]
+    env:
+      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask-bin/crabefi-xtask
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Rust toolchains
+      - name: Install Rust toolchain and test dependencies
         uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 mtools dosfstools zstd \
-            coreboot-utils e2fsprogs busybox-static cpio
+        with:
+          packages: qemu-system-x86 mtools dosfstools zstd coreboot-utils e2fsprogs busybox-static cpio
+      - name: Download xtask binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: xtask-bin
+          path: xtask-bin
       - name: Download CrabEFI ELF
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: crabefi-elf
-          path: target/x86_64-unknown-none/release/
+          path: target
       - name: Download boot assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: boot-assets-x86_64
           path: boot-assets/x86_64/
       - name: Run GRUB + Linux boot-chain test
-        run: ./crabefi test --app grub-linux --boot-assets-dir boot-assets/x86_64 --disable-kvm --timeout 180
+        run: |
+          chmod +x "$CRABEFI_XTASK_BIN"
+          ./crabefi test --elf target/x86_64-unknown-none/release/crabefi \
+            --app grub-linux --boot-assets-dir boot-assets/x86_64 --disable-kvm --timeout 180
       - name: Run native ext4 Linux boot smoke test
         run: |
           ./crabefi test --app ext4-linux --boot-assets-dir boot-assets/x86_64 \
@@ -907,33 +806,7 @@ jobs:
       - name: Test native FAT recovery and no-EFI handoff
         run: |
           ./crabefi test --app native-only-fat-linux --disable-kvm --timeout 180
-  test-grub-linux-aarch64:
-    name: Test aarch64/sbsa (GRUB + Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    needs: [build-aarch64, build-boot-assets-aarch64]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-arm mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF (aarch64)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf-aarch64
-          path: target/aarch64-unknown-none/release/
-      - name: Download boot assets
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: boot-assets-aarch64
-          path: boot-assets/aarch64/
-      - name: Run GRUB + Linux boot-chain test (aarch64/sbsa)
-        run: ./crabefi test --arch aarch64 --machine sbsa --app grub-linux --boot-assets-dir boot-assets/aarch64 --nvme --disable-kvm --timeout 180
+
   # ── aarch64 ───────────────────────────────────────────────────────────
   clippy-aarch64:
     name: Clippy (aarch64)
@@ -947,7 +820,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Run clippy
         run: |
-          ./crabefi build --arch aarch64 --machine sbsa
+          ./crabefi audit-runtime --arch aarch64
           RUNTIME_IMAGE_PATH="$PWD/target/runtime/aarch64/runtime.img" \
           RUNTIME_IMAGE_SHA256="$(tr -d '\n' < target/runtime/aarch64/sha256)" \
           cargo -Z build-std=core,compiler_builtins,alloc \
@@ -957,6 +830,7 @@ jobs:
           cargo -Z build-std=core,compiler_builtins,alloc \
             -Z build-std-features=compiler-builtins-mem \
             clippy --release --target aarch64-unknown-none -- -D warnings
+
   build-aarch64:
     name: Build (aarch64)
     runs-on: ubuntu-latest
@@ -984,52 +858,7 @@ jobs:
             target/aarch64-unknown-none/release/crabefi
             target/runtime/aarch64/
           retention-days: 7
-  # aarch64 SBSA Integration tests with QEMU
-  test-nvme-aarch64:
-    name: Test aarch64/sbsa (NVMe Storage)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    needs: build-aarch64
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-arm mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF (aarch64)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf-aarch64
-          path: target/aarch64-unknown-none/release/
-      - name: Run integration tests (NVMe, aarch64/sbsa)
-        run: ./crabefi test --arch aarch64 --machine sbsa --app hello --nvme --disable-kvm --timeout 120
-  test-rng-aarch64:
-    name: Test aarch64/sbsa (RNG Protocol)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    needs: build-aarch64
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-arm mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF (aarch64)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf-aarch64
-          path: target/aarch64-unknown-none/release/
-      - name: Run RNG protocol tests (aarch64/sbsa)
-        run: ./crabefi test --arch aarch64 --machine sbsa --app rng-test --nvme --disable-kvm --timeout 120
-  # ── aarch64 virt (FDT) ────────────────────────────────────────────────
+
   build-aarch64-virt:
     name: Build (aarch64/virt)
     runs-on: ubuntu-latest
@@ -1050,28 +879,46 @@ jobs:
             target/aarch64-unknown-none/release/crabefi
             target/runtime/aarch64/
           retention-days: 7
-  test-nvme-aarch64-virt:
-    name: Test aarch64/virt (NVMe Storage)
+
+  test-aarch64:
+    name: Test aarch64 (SBSA and virt)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: build-aarch64-virt
+    needs: [build-aarch64, build-aarch64-virt, build-boot-assets-aarch64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Rust toolchains
+      - name: Install Rust toolchain and test dependencies
         uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-arm mtools dosfstools zstd coreboot-utils
-      - name: Download CrabEFI ELF (aarch64-virt)
+        with:
+          packages: qemu-system-arm ipxe-qemu mtools dosfstools zstd coreboot-utils
+      - name: Download CrabEFI ELF (aarch64/sbsa)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: crabefi-elf-aarch64
+          path: target/sbsa
+      - name: Download CrabEFI ELF (aarch64/virt)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: crabefi-elf-aarch64-virt
-          path: target/aarch64-unknown-none/release/
-      - name: Run integration tests (NVMe, aarch64/virt)
-        run: ./crabefi test --arch aarch64 --machine virt --app hello --nvme --disable-kvm --timeout 120
+          path: target/virt
+      - name: Download boot assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: boot-assets-aarch64
+          path: boot-assets/aarch64/
+      - name: Run integration tests (aarch64/sbsa)
+        run: |
+          ELF=target/sbsa/aarch64-unknown-none/release/crabefi
+          ./crabefi test --elf "$ELF" --arch aarch64 --machine sbsa --app hello --nvme --disable-kvm --timeout 120
+          ./crabefi test --elf "$ELF" --arch aarch64 --machine sbsa --app rng-test --nvme --disable-kvm --timeout 120
+          ./crabefi test --elf "$ELF" --arch aarch64 --machine sbsa --app grub-linux --boot-assets-dir boot-assets/aarch64 --nvme --disable-kvm --timeout 180
+      - name: Run integration test (aarch64/virt)
+        run: |
+          ./crabefi test --elf target/virt/aarch64-unknown-none/release/crabefi \
+            --arch aarch64 --machine virt --app hello --nvme --disable-kvm --timeout 120
+
   # ── riscv64 ──────────────────────────────────────────────────────────
   clippy-riscv64:
     name: Clippy (riscv64)
@@ -1085,7 +932,7 @@ jobs:
         uses: ./.github/actions/setup-rust
       - name: Run clippy
         run: |
-          ./crabefi build --arch riscv64
+          ./crabefi audit-runtime --arch riscv64
           RUNTIME_IMAGE_PATH="$PWD/target/runtime/riscv64/runtime.img" \
           RUNTIME_IMAGE_SHA256="$(tr -d '\n' < target/runtime/riscv64/sha256)" \
           cargo -Z build-std=core,compiler_builtins,alloc \
@@ -1095,6 +942,7 @@ jobs:
           cargo -Z build-std=core,compiler_builtins,alloc \
             -Z build-std-features=compiler-builtins-mem \
             clippy --release --target riscv64gc-unknown-none-elf -- -D warnings
+
   build-riscv64:
     name: Build (riscv64)
     runs-on: ubuntu-latest
@@ -1152,33 +1000,7 @@ jobs:
             target/riscv64gc-unknown-none-elf/release/crabefi
             target/runtime/riscv64/
           retention-days: 7
-  # riscv64 boot test with QEMU
-  # No UEFI test apps (no riscv64gc-unknown-uefi target) — verifies CrabEFI
-  # boots and initializes on coreboot + OpenSBI + QEMU virt.
-  test-boot-riscv64:
-    name: Test riscv64 (Boot)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    needs: build-riscv64
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchains
-        uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-riscv mtools dosfstools zstd \
-            coreboot-utils binutils-riscv64-linux-gnu
-          qemu-system-riscv64 --version
-      - name: Download CrabEFI ELF (riscv64)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf-riscv64
-          path: target/riscv64gc-unknown-none-elf/release/
-      - name: Run integration test (riscv64/virt)
-        run: ./crabefi test --arch riscv64 --app hello --disable-kvm --timeout 120
+
   build-boot-assets-riscv64:
     name: Build Boot Assets riscv64 (GRUB + Linux)
     runs-on: ubuntu-latest
@@ -1202,7 +1024,7 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bc flex bison libelf-dev \
+          sudo apt-get install -y --no-install-recommends build-essential bc flex bison libelf-dev \
               curl xz-utils grub-common gcc-riscv64-linux-gnu
       - name: Build boot assets
         if: steps.cache.outputs.cache-hit != 'true'
@@ -1213,8 +1035,10 @@ jobs:
           name: boot-assets-riscv64
           path: boot-assets/riscv64/
           retention-days: 7
-  test-grub-linux-riscv64:
-    name: Test riscv64 (GRUB + Linux)
+
+  # riscv64 boot and GRUB + Linux tests with QEMU
+  test-riscv64:
+    name: Test riscv64 (Boot and GRUB + Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     needs: [build-riscv64, build-boot-assets-riscv64]
@@ -1222,23 +1046,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: Install Rust toolchains
+      - name: Install Rust toolchain and test dependencies
         uses: ./.github/actions/setup-rust
-      - name: Install test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-system-riscv mtools dosfstools zstd \
-            coreboot-utils binutils-riscv64-linux-gnu
-          qemu-system-riscv64 --version
+        with:
+          packages: qemu-system-riscv mtools dosfstools zstd coreboot-utils binutils-riscv64-linux-gnu
       - name: Download CrabEFI ELF (riscv64)
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: crabefi-elf-riscv64
-          path: target/riscv64gc-unknown-none-elf/release/
+          path: target
       - name: Download boot assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: boot-assets-riscv64
           path: boot-assets/riscv64/
-      - name: Run GRUB + Linux boot-chain test (riscv64/virt)
-        run: ./crabefi test --arch riscv64 --app grub-linux --boot-assets-dir boot-assets/riscv64 --disable-kvm --timeout 180
+      - name: Run integration tests (riscv64/virt)
+        run: |
+          qemu-system-riscv64 --version
+          ELF=target/riscv64gc-unknown-none-elf/release/crabefi
+          ./crabefi test --elf "$ELF" --arch riscv64 --app hello --disable-kvm --timeout 120
+          ./crabefi test --elf "$ELF" --arch riscv64 --app grub-linux --boot-assets-dir boot-assets/riscv64 --disable-kvm --timeout 180
