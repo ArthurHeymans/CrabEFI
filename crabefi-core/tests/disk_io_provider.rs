@@ -267,31 +267,45 @@ fn routes_reads_and_propagates_live_media_status() {
 fn partition_writes_preserve_neighbors() {
     use crabefi::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
     use crabefi::drivers::storage::{self, StorageId};
-    use crabefi::efi::protocols::block_io::create_partition_block_io;
+    use crabefi::efi::protocols::block_io::{create_disk_block_io, create_partition_block_io};
+    use std::{cell::Cell, rc::Rc};
 
-    struct RamDisk(Vec<u8>);
+    #[derive(Clone, Copy)]
+    enum Access {
+        Writable,
+        RejectNextWrite,
+        ReadOnly,
+    }
+    struct RamDisk {
+        data: Vec<u8>,
+        access: Rc<Cell<Access>>,
+    }
     impl BlockDevice for RamDisk {
         fn info(&self) -> BlockDeviceInfo {
             BlockDeviceInfo {
                 block_size: BLOCK as u32,
-                num_blocks: (self.0.len() / BLOCK) as u64,
+                num_blocks: (self.data.len() / BLOCK) as u64,
                 media_id: 0,
                 removable: false,
-                read_only: false,
+                read_only: matches!(self.access.get(), Access::ReadOnly),
             }
         }
         fn read_blocks(&mut self, lba: u64, count: u32, data: &mut [u8]) -> Result<(), BlockError> {
             self.validate_io(lba, count, data)?;
             let start = lba as usize * BLOCK;
             let len = count as usize * BLOCK;
-            data[..len].copy_from_slice(&self.0[start..start + len]);
+            data[..len].copy_from_slice(&self.data[start..start + len]);
             Ok(())
         }
         fn write_blocks(&mut self, lba: u64, count: u32, data: &[u8]) -> Result<(), BlockError> {
             self.validate_io(lba, count, data)?;
+            if !matches!(self.access.get(), Access::Writable) {
+                self.access.set(Access::ReadOnly);
+                return Err(BlockError::WriteProtected);
+            }
             let start = lba as usize * BLOCK;
             let len = count as usize * BLOCK;
-            self.0[start..start + len].copy_from_slice(&data[..len]);
+            self.data[start..start + len].copy_from_slice(&data[..len]);
             Ok(())
         }
     }
@@ -300,10 +314,16 @@ fn partition_writes_preserve_neighbors() {
     const PARTITION_START: u64 = 1;
     let size = BLOCK;
     let mut expected = expected(0, 6 * BLOCK);
-    let device = Box::leak(Box::new(RamDisk(expected.clone())));
+    let access = Rc::new(Cell::new(Access::Writable));
+    let device = Box::leak(Box::new(RamDisk {
+        data: expected.clone(),
+        access: access.clone(),
+    }));
     // SAFETY: the registered platform device outlives the boot services.
     unsafe { storage::register_platform_block_devices(&mut [device]) };
     let id = StorageId::Platform { index: 0 };
+    let raw = create_disk_block_io(id, 6, size as u32);
+    assert!(!raw.is_null());
     let bio = create_partition_block_io(id, 1, PARTITION_START, 4, size as u32);
     assert!(!bio.is_null());
     let handle = boot_services::create_handle().unwrap();
@@ -341,6 +361,16 @@ fn partition_writes_preserve_neighbors() {
             Status::SUCCESS
         );
         assert_eq!(((*bio).flush_blocks)(bio), Status::SUCCESS);
+
+        // Like USB DATA PROTECT, the failed command itself reveals the change.
+        assert!(!(*(*raw).media).read_only);
+        access.set(Access::RejectNextWrite);
+        assert_eq!(
+            ((*bio).write_blocks)(bio, 1, 0, size, ptr),
+            Status::WRITE_PROTECTED
+        );
+        assert!((*(*bio).media).read_only);
+        assert!((*(*raw).media).read_only);
     }
     assert!(source.iter().all(|&b| b == 0x5a));
     expected[size + 17..4 * size + 17].copy_from_slice(&source);

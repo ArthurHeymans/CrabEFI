@@ -168,6 +168,9 @@ fn transfer(
         }
     })
     .flatten();
+    if matches!(buffer, Buffer::Write(_)) && result == Err(BlockError::WriteProtected) {
+        refresh_write_protection(ctx);
+    }
     if let Err(error) = result {
         log::error!(
             "BlockIO.{op} {:?} LBA {absolute} ({count} blocks): {error}",
@@ -175,6 +178,27 @@ fn transfer(
         );
     }
     status(result)
+}
+
+/// USB can discover DATA PROTECT during WRITE. Reborrow the disk to see
+/// the updated provider state, not the snapshot taken before the command.
+/// A protected range alone does not make the entire medium read-only.
+fn refresh_write_protection(ctx: BlockIoContext) {
+    let Ok(info) = storage::with_disk(ctx.storage, |disk| disk.info()) else {
+        return;
+    };
+    if info.media_id != ctx.generation || !info.read_only {
+        return;
+    }
+    INSTANCES.for_each(|protocol, other| {
+        if other.storage == ctx.storage
+            && other.generation == ctx.generation
+            && !protocol.media.is_null()
+        {
+            // SAFETY: firmware owns this live media allocation, as in mark_usb_removed.
+            unsafe { (*protocol.media.cast_mut()).read_only = true };
+        }
+    });
 }
 
 extern "efiapi" fn block_io_flush_blocks(this: *mut BlockIoProtocol) -> Status {
