@@ -1490,10 +1490,10 @@ impl SdhciController {
                 Ok(())
             };
             // Keep the first error but finish programming before another I/O.
-            self.wait_for_transfer_state(|raw| {
+            let ready = self.wait_for_transfer_state(|raw| {
                 result = result.and(Self::check_write_status(raw, response));
-            })?;
-            return result;
+            });
+            return result.and(ready);
         }
         Ok(())
     }
