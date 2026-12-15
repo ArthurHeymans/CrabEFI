@@ -16,12 +16,20 @@ register_bitfields! [
     /// SD and MMC R1 card status, distinct from host interrupt status.
     pub R1 [
         READY_FOR_DATA OFFSET(8) NUMBITS(1) [],
-        CURRENT_STATE OFFSET(9) NUMBITS(4) [Transfer = 4],
+        CURRENT_STATE OFFSET(9) NUMBITS(4) [Transfer = 4, Sending = 5, Receiving = 6, Programming = 7],
+        ERASE_RESET OFFSET(13) NUMBITS(1) [],
+        WP_ERASE_SKIP OFFSET(15) NUMBITS(1) [],
+        CSD_OVERWRITE OFFSET(16) NUMBITS(1) [],
         ERROR OFFSET(19) NUMBITS(1) [],
         CC_ERROR OFFSET(20) NUMBITS(1) [],
         CARD_ECC_FAILED OFFSET(21) NUMBITS(1) [],
+        ILLEGAL_COMMAND OFFSET(22) NUMBITS(1) [],
+        COM_CRC_ERROR OFFSET(23) NUMBITS(1) [],
+        LOCK_UNLOCK_FAILED OFFSET(24) NUMBITS(1) [],
         CARD_IS_LOCKED OFFSET(25) NUMBITS(1) [],
         WP_VIOLATION OFFSET(26) NUMBITS(1) [],
+        ERASE_PARAM OFFSET(27) NUMBITS(1) [],
+        ERASE_SEQ_ERROR OFFSET(28) NUMBITS(1) [],
         BLOCK_LEN_ERROR OFFSET(29) NUMBITS(1) [],
         ADDRESS_ERROR OFFSET(30) NUMBITS(1) [],
         OUT_OF_RANGE OFFSET(31) NUMBITS(1) []
@@ -170,7 +178,7 @@ register_bitfields! [
         /// Auto CMD23 Enable
         AUTO_CMD23 OFFSET(3) NUMBITS(1) [],
         /// Data Transfer Direction (1=read, 0=write)
-        DATA_DIRECTION OFFSET(4) NUMBITS(1) [],
+        DATA_DIRECTION OFFSET(4) NUMBITS(1) [Write = 0, Read = 1],
         /// Multi Block Select
         MULTI_BLOCK OFFSET(5) NUMBITS(1) []
     ],

@@ -1224,15 +1224,43 @@ impl SdhciController {
 
     fn recover_transfer(&mut self, count: u32, reset_cmd: bool) {
         self.recover_failed_dma(reset_cmd);
-        // A host reset does not take the card out of a multi-block transfer.
-        // Auto CMD12 is not guaranteed to have run on an error path.
-        if count > 1
-            && !self.dma_quarantined
-            && self
-                .send_command(MMC_CMD_STOP_TRANSMISSION, 0, MMC_RSP_R1B)
-                .is_err()
+        if count > 1 && !self.dma_quarantined {
+            // A rejected command never started a transfer. Auto CMD12 may
+            // also have stopped one already. Only stop an active data phase.
+            self.card_initialized = self.restore_transfer_state().is_ok();
+        }
+    }
+
+    fn card_status(&mut self) -> Result<LocalRegisterCopy<u32, R1::Register>, SdhciError> {
+        let response =
+            self.send_command(MMC_CMD_SEND_STATUS, u32::from(self.rca) << 16, MMC_RSP_R1)?;
+        Ok(LocalRegisterCopy::new(response[0]))
+    }
+
+    fn restore_transfer_state(&mut self) -> Result<(), SdhciError> {
+        let status = self.card_status()?;
+        if status.matches_all(R1::CURRENT_STATE::Sending)
+            || status.matches_all(R1::CURRENT_STATE::Receiving)
         {
-            self.card_initialized = false;
+            self.send_command(MMC_CMD_STOP_TRANSMISSION, 0, MMC_RSP_R1B)?;
+        }
+        // The original operation has already failed. Only readiness matters.
+        self.wait_for_transfer_state(|_| {})
+    }
+
+    fn wait_for_transfer_state(&mut self, mut observe: impl FnMut(u32)) -> Result<(), SdhciError> {
+        let timeout = Timeout::from_ms(DATA_TIMEOUT_MS);
+        loop {
+            let status = self.card_status()?;
+            observe(status.get());
+            if status.matches_all(R1::CURRENT_STATE::Transfer) && status.is_set(R1::READY_FOR_DATA)
+            {
+                return Ok(());
+            }
+            if timeout.is_expired() {
+                return Err(SdhciError::DataTimeout);
+            }
+            core::hint::spin_loop();
         }
     }
 
@@ -1273,7 +1301,11 @@ impl SdhciController {
             regs.block_count.set(count as u16);
 
             let mut mode = TRANSFER_MODE::DMA_ENABLE::SET
-                + TRANSFER_MODE::DATA_DIRECTION.val(u16::from(!write))
+                + if write {
+                    TRANSFER_MODE::DATA_DIRECTION::Write
+                } else {
+                    TRANSFER_MODE::DATA_DIRECTION::Read
+                }
                 + TRANSFER_MODE::BLOCK_COUNT_ENABLE::SET;
 
             if count > 1 {
@@ -1433,40 +1465,51 @@ impl SdhciController {
             .complete(&self.dma_buffer)
             .map_err(|_| SdhciError::DmaError)?;
         if write {
-            // Programming errors can be reported after the host's data phase.
-            let timeout = Timeout::from_ms(DATA_TIMEOUT_MS);
-            loop {
-                let response =
-                    self.send_command(MMC_CMD_SEND_STATUS, u32::from(self.rca) << 16, MMC_RSP_R1)?;
-                let status = Self::check_write_status(response[0])?;
-                if status.is_set(R1::READY_FOR_DATA)
-                    && status.matches_all(R1::CURRENT_STATE::Transfer)
-                {
-                    break;
-                }
-                if timeout.is_expired() {
-                    return Err(SdhciError::DataTimeout);
-                }
-            }
+            // Auto CMD12 returns R1 in RESP3. An error reported there can
+            // clear before the next SEND_STATUS, so check both responses.
+            let mut result = if count > 1 {
+                Self::check_write_status(self.regs().response3.get())
+            } else {
+                Ok(())
+            };
+            // Keep the first error but finish programming before another I/O.
+            self.wait_for_transfer_state(|raw| {
+                result = result.and(Self::check_write_status(raw));
+            })?;
+            return result;
         }
         Ok(())
     }
 
-    fn check_write_status(raw: u32) -> Result<LocalRegisterCopy<u32, R1::Register>, SdhciError> {
+    fn check_write_status(raw: u32) -> Result<(), SdhciError> {
         let status = LocalRegisterCopy::new(raw);
         if status.is_set(R1::WP_VIOLATION) || status.is_set(R1::CARD_IS_LOCKED) {
             return Err(SdhciError::WriteProtected);
         }
-        if status.is_set(R1::OUT_OF_RANGE)
-            || status.is_set(R1::ADDRESS_ERROR)
-            || status.is_set(R1::BLOCK_LEN_ERROR)
-            || status.is_set(R1::CARD_ECC_FAILED)
-            || status.is_set(R1::CC_ERROR)
-            || status.is_set(R1::ERROR)
+        // R1 reports some errors one command late. Fail the write rather
+        // than acknowledging data after a rejected command or CRC error.
+        if [
+            R1::OUT_OF_RANGE,
+            R1::ADDRESS_ERROR,
+            R1::BLOCK_LEN_ERROR,
+            R1::ERASE_SEQ_ERROR,
+            R1::ERASE_PARAM,
+            R1::LOCK_UNLOCK_FAILED,
+            R1::COM_CRC_ERROR,
+            R1::ILLEGAL_COMMAND,
+            R1::CARD_ECC_FAILED,
+            R1::CC_ERROR,
+            R1::ERROR,
+            R1::CSD_OVERWRITE,
+            R1::WP_ERASE_SKIP,
+            R1::ERASE_RESET,
+        ]
+        .into_iter()
+        .any(|field| status.is_set(field))
         {
             return Err(SdhciError::GenericError);
         }
-        Ok(status)
+        Ok(())
     }
 
     /// Get the number of blocks on the card
