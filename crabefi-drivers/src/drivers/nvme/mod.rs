@@ -7,6 +7,7 @@ pub mod logic;
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDirection, DmaDomain, DmaMask};
+use crate::drivers::block::Transfer;
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::{self, BarType, PciAddress, PciBar, PciDevice};
 use crate::exec;
@@ -161,6 +162,8 @@ mod admin_cmd {
 
 /// NVMe I/O commands
 mod io_cmd {
+    pub const FLUSH: u8 = 0x00;
+    pub const WRITE: u8 = 0x01;
     pub const READ: u8 = 0x02;
 }
 
@@ -179,6 +182,9 @@ const COMMAND_TIMEOUT_MS: u64 = 5000;
 const SHUTDOWN_TIMEOUT_MS: u64 = 5000;
 /// Maximum retries for I/O reads that fail with `DNR=0` (retryable error).
 const IO_READ_MAX_RETRIES: u8 = 3;
+const NSATTR_WRITE_PROTECTED: u8 = 1;
+/// Generic Command Status, Namespace Is Write Protected.
+pub(super) const NAMESPACE_WRITE_PROTECTED: u8 = 0x20;
 /// Cap on sequential `1..=NN` namespace scan when CNS `0x02` is unsupported.
 const MAX_SEQUENTIAL_NSID_SCAN: u32 = 1024;
 /// NVMe 1.1 `VS` register value; Identify CNS `0x02` (Active NSID List) was
@@ -481,6 +487,8 @@ pub struct NvmeNamespace {
     pub num_blocks: u64,
     /// Block size in bytes
     pub block_size: u32,
+    /// Namespace Write Protected, Identify Namespace NSATTR bit 0.
+    pub read_only: bool,
 }
 
 /// Doorbell registers start at this MMIO offset (NVMe §3.1).
@@ -1530,6 +1538,7 @@ impl NvmeController {
             nsid,
             num_blocks: ns.nsze,
             block_size,
+            read_only: ns.nsattr & NSATTR_WRITE_PROTECTED != 0,
         };
         let size_mb = namespace
             .num_blocks
@@ -1572,6 +1581,24 @@ impl NvmeController {
         num_sectors: u32,
         buffer: &mut [u8],
     ) -> Result<(), NvmeError> {
+        self.transfer(nsid, start_lba, num_sectors, Transfer::Read(buffer))
+    }
+
+    pub(super) fn flush(&mut self, nsid: u32) -> Result<(), NvmeError> {
+        let mut cmd = SubmissionQueueEntry::new();
+        cmd.set_opcode(io_cmd::FLUSH);
+        cmd.nsid = nsid;
+        let cid = self.submit_io_command(cmd)?;
+        self.wait_completion(1, cid).map(|_| ())
+    }
+
+    pub(super) fn transfer(
+        &mut self,
+        nsid: u32,
+        start_lba: u64,
+        num_sectors: u32,
+        buffer: Transfer<'_>,
+    ) -> Result<(), NvmeError> {
         let ns = self
             .get_namespace(nsid)
             .ok_or(NvmeError::InvalidNamespace)?;
@@ -1599,53 +1626,23 @@ impl NvmeController {
             .map_or(staging_len, |mdts| staging_len.min(mdts));
         let chunk_limit = sectors_per_chunk(block_size, max_chunk_bytes)
             .ok_or(NvmeError::UnsupportedLbaFormat)?;
-        let mut remaining = num_sectors;
-        let mut current_lba = start_lba;
-        let mut byte_offset = 0usize;
-        while remaining != 0 {
-            let chunk = remaining.min(chunk_limit);
-            let chunk_len = (chunk as usize)
-                .checked_mul(block_size)
-                .ok_or(NvmeError::InvalidParameter)?;
-            let end = byte_offset
-                .checked_add(chunk_len)
-                .ok_or(NvmeError::InvalidParameter)?;
-            let chunk_buffer = buffer
-                .get_mut(byte_offset..end)
-                .ok_or(NvmeError::InvalidParameter)?;
-            self.read_sectors_internal(nsid, current_lba, chunk, chunk_buffer)?;
-            remaining -= chunk;
-            current_lba += u64::from(chunk);
-            byte_offset = end;
-        }
-        Ok(())
+        buffer.chunks(start_lba, block_size, chunk_limit, |lba, count, chunk| {
+            self.transfer_chunk(nsid, lba, count, chunk)
+        })
     }
 
-    /// Internal read function that uses the page-aligned DMA buffer.
-    ///
-    /// The caller MUST ensure that `num_sectors * block_size <= 4096` (one page),
-    /// as the DMA buffer is exactly one page. This is enforced by an assertion.
-    fn read_sectors_internal(
+    fn transfer_chunk(
         &mut self,
         nsid: u32,
         start_lba: u64,
         num_sectors: u32,
-        buffer: &mut [u8],
+        buffer: Transfer<'_>,
     ) -> Result<(), NvmeError> {
-        let block_size = self
-            .get_namespace(nsid)
-            .ok_or(NvmeError::InvalidNamespace)?
-            .block_size as usize;
-        let transfer_size = (num_sectors as usize)
-            .checked_mul(block_size)
-            .ok_or(NvmeError::InvalidParameter)?;
-        if num_sectors == 0 || num_sectors > 65536 || buffer.len() != transfer_size {
-            return Err(NvmeError::InvalidParameter);
-        }
+        let transfer_size = buffer.len();
         self.ensure_dma_available()?;
 
         let (prp1, prp2) = {
-            let staging = self.staging.as_ref().ok_or(NvmeError::NotReady)?;
+            let staging = self.staging.as_mut().ok_or(NvmeError::NotReady)?;
             if transfer_size > staging.len() {
                 return Err(NvmeError::InvalidParameter);
             }
@@ -1667,14 +1664,16 @@ impl NvmeController {
             self.prp_list
                 .sync_for_device(0..self.prp_list.len(), DmaDirection::ToDevice)
                 .map_err(|_| NvmeError::DmaError)?;
-            staging
-                .sync_for_device(0..staging.len(), DmaDirection::FromDevice)
-                .map_err(|_| NvmeError::DmaError)?;
+            buffer.prepare(staging).map_err(|_| NvmeError::DmaError)?;
             (prps.prp1, prps.prp2)
         };
 
         let mut cmd = SubmissionQueueEntry::new();
-        cmd.set_opcode(io_cmd::READ);
+        cmd.set_opcode(if buffer.is_write() {
+            io_cmd::WRITE
+        } else {
+            io_cmd::READ
+        });
         cmd.nsid = nsid;
         cmd.prp1 = prp1;
         cmd.prp2 = prp2;
@@ -1688,7 +1687,8 @@ impl NvmeController {
             if !entry.is_error() {
                 break;
             }
-            if entry.is_retryable_io_error() && attempt < IO_READ_MAX_RETRIES {
+            if !buffer.is_write() && entry.is_retryable_io_error() && attempt < IO_READ_MAX_RETRIES
+            {
                 log::warn!(
                     "NVMe {}: retryable read error (SCT={}, SC={:#x}) on NSID {} LBA {}, retrying ({}/{})",
                     self.pci_address,
@@ -1707,14 +1707,7 @@ impl NvmeController {
             ));
         }
         let staging = self.staging.as_ref().ok_or(NvmeError::NotReady)?;
-        staging
-            .sync_for_cpu(0..staging.len(), DmaDirection::FromDevice)
-            .map_err(|_| NvmeError::DmaError)?;
-        let data = staging
-            .as_slice()
-            .get(..transfer_size)
-            .ok_or(NvmeError::InvalidParameter)?;
-        buffer.copy_from_slice(data);
+        buffer.complete(staging).map_err(|_| NvmeError::DmaError)?;
         Ok(())
     }
 

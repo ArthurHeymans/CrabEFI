@@ -9,6 +9,7 @@ pub mod regs;
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDirection, DmaMask};
+use crate::drivers::block::Transfer;
 use crate::drivers::pci::{self, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
@@ -234,6 +235,36 @@ impl Default for ReceivedFis {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WritePolicy {
+    ReadOnly,
+    WriteThrough,
+    Flush,
+    FlushExt,
+}
+
+impl WritePolicy {
+    fn identify(words: &[u16; 256], addressing: AtaAddressing) -> Self {
+        let commands = LocalRegisterCopy::new(words[83]);
+        let features = LocalRegisterCopy::new(words[82]);
+        if commands.matches_all(IDENTIFY_COMMANDS::VALIDITY::Valid) {
+            if addressing == AtaAddressing::Lba48
+                && commands.is_set(IDENTIFY_COMMANDS::FLUSH_CACHE_EXT)
+            {
+                return Self::FlushExt;
+            }
+            if commands.is_set(IDENTIFY_COMMANDS::FLUSH_CACHE) {
+                return Self::Flush;
+            }
+            if !features.is_set(IDENTIFY_FEATURES::WRITE_CACHE) {
+                return Self::WriteThrough;
+            }
+        }
+        // Never accept writes if we cannot establish durability.
+        Self::ReadOnly
+    }
+}
+
 /// AHCI Port state
 pub struct AhciPort {
     /// Port number
@@ -250,6 +281,7 @@ pub struct AhciPort {
     pub sector_size: u32,
     /// ATA address encoding selected from IDENTIFY DEVICE.
     addressing: Option<AtaAddressing>,
+    write_policy: WritePolicy,
     /// An external SATA (eSATA) port: PxCMD.ESP on an HBA with CAP.SXS, as
     /// Linux decides.
     pub esata: bool,
@@ -260,6 +292,10 @@ pub struct AhciPort {
 }
 
 impl AhciPort {
+    pub(super) fn read_only(&self) -> bool {
+        self.write_policy == WritePolicy::ReadOnly
+    }
+
     /// The medium can change: optical and other ATAPI packet devices.
     pub fn removable_media(&self) -> bool {
         self.device_type == DeviceType::Satapi
@@ -753,6 +789,7 @@ impl AhciController {
             sector_count: 0,
             sector_size: 512,
             addressing: None,
+            write_policy: WritePolicy::ReadOnly,
             esata: {
                 // SAFETY: the HBA registers mapped at probe time.
                 let hba = unsafe { &*(self.mmio_base as *const AhciHbaRegisters) };
@@ -1032,6 +1069,7 @@ impl AhciController {
             .map_err(|_| AhciError::UnsupportedAddressing)?;
         let geometry = identify_geometry(identify_array).ok_or(AhciError::UnsupportedAddressing)?;
         port.addressing = Some(geometry.addressing);
+        port.write_policy = WritePolicy::identify(identify_array, geometry.addressing);
         port.sector_count = geometry.sector_count;
         port.sector_size = geometry.sector_size;
 
@@ -1308,6 +1346,16 @@ impl AhciController {
         num_sectors: u32,
         buffer: &mut [u8],
     ) -> Result<(), AhciError> {
+        self.transfer(port_index, start_lba, num_sectors, Transfer::Read(buffer))
+    }
+
+    pub(super) fn transfer(
+        &mut self,
+        port_index: usize,
+        start_lba: u64,
+        num_sectors: u32,
+        buffer: Transfer<'_>,
+    ) -> Result<(), AhciError> {
         if num_sectors == 0 {
             return Err(AhciError::InvalidParameter);
         }
@@ -1337,28 +1385,25 @@ impl AhciController {
             Self::MAX_SATA_SECTORS_PER_CMD
         };
 
-        let mut remaining = num_sectors;
-        let mut lba = start_lba;
-        let mut buf_offset: usize = 0;
-
-        while remaining > 0 {
-            let chunk = remaining.min(max_chunk);
-            let buf_ptr = unsafe { buffer.as_mut_ptr().add(buf_offset) };
-
-            self.read_chunk_with_retry(port_index, device_type, lba, chunk, buf_ptr, sector_size)?;
-
-            remaining -= chunk;
-            lba += chunk as u64;
-            buf_offset = buf_offset
-                .checked_add(
-                    (chunk as usize)
-                        .checked_mul(sector_size as usize)
-                        .ok_or(AhciError::InvalidParameter)?,
-                )
-                .ok_or(AhciError::InvalidParameter)?;
-        }
-
-        Ok(())
+        buffer.chunks(
+            start_lba,
+            sector_size as usize,
+            max_chunk,
+            |lba, count, chunk| {
+                match chunk {
+                    Transfer::Read(data) => self.read_chunk_with_retry(
+                        port_index,
+                        device_type,
+                        lba,
+                        count,
+                        data,
+                        sector_size,
+                    ),
+                    // A failed command may already have written part of the range.
+                    Transfer::Write(_) => self.transfer_sata(port_index, lba, count, chunk),
+                }
+            },
+        )
     }
 
     /// Read a single chunk with retry logic
@@ -1368,7 +1413,7 @@ impl AhciController {
         device_type: DeviceType,
         lba: u64,
         num_sectors: u32,
-        buffer: *mut u8,
+        buffer: &mut [u8],
         sector_size: u32,
     ) -> Result<(), AhciError> {
         let mut attempt = 1;
@@ -1376,7 +1421,7 @@ impl AhciController {
             let result = if device_type == DeviceType::Satapi {
                 self.read_sectors_atapi(port_index, lba, num_sectors, buffer, sector_size)
             } else {
-                self.read_sectors_sata(port_index, lba, num_sectors, buffer)
+                self.transfer_sata(port_index, lba, num_sectors, Transfer::Read(buffer))
             };
 
             match result {
@@ -1433,19 +1478,61 @@ impl AhciController {
         }
     }
 
-    /// Read sectors from a SATA device using READ DMA EXT
-    fn read_sectors_sata(
+    pub(super) fn flush(&self, port_index: usize) -> Result<(), AhciError> {
+        let port = self
+            .get_port(port_index)
+            .ok_or(AhciError::InvalidParameter)?;
+        let mut fis = FisRegH2D::new();
+        fis.command = match port.write_policy {
+            WritePolicy::ReadOnly | WritePolicy::WriteThrough => return Ok(()),
+            WritePolicy::Flush => ATA_CMD_FLUSH_CACHE,
+            WritePolicy::FlushExt => ATA_CMD_FLUSH_CACHE_EXT,
+        };
+        self.issue_sata(port, fis, None)
+    }
+
+    fn issue_sata(
+        &self,
+        port: &AhciPort,
+        fis: FisRegH2D,
+        data: Option<(&DmaBuffer, &Transfer<'_>)>,
+    ) -> Result<(), AhciError> {
+        let slot = self
+            .find_free_slot(port.port_num)
+            .ok_or(AhciError::PortNotReady)?;
+        // SAFETY: this inactive slot owns a DMA header and table for the port.
+        let (header, table) = unsafe {
+            (
+                &mut *port.command_header_ptr(slot),
+                &mut *port.command_table_ptr(slot),
+            )
+        };
+        header.dw0 = 0;
+        header.set_cfl(5);
+        header.prdbc = 0;
+        *table = CommandTable::default();
+        if let Some((bounce, transfer)) = data {
+            header.set_write(transfer.is_write());
+            header.set_prdtl(1);
+            table.prdt[0].set_address(bounce.dma_address());
+            table.prdt[0].set_byte_count(bounce.len() as u32, true)?;
+        }
+        // SAFETY: CFIS holds a full register FIS with byte alignment.
+        unsafe { table.cfis.as_mut_ptr().cast::<FisRegH2D>().write(fis) };
+        self.issue_command(port, slot)
+    }
+
+    fn transfer_sata(
         &mut self,
         port_index: usize,
         start_lba: u64,
         num_sectors: u32,
-        buffer: *mut u8,
+        buffer: Transfer<'_>,
     ) -> Result<(), AhciError> {
         let port = self
             .ports
             .get(port_index)
             .ok_or(AhciError::InvalidParameter)?;
-        let port_num = port.port_num;
         let addressing = port.addressing.ok_or(AhciError::UnsupportedAddressing)?;
         if !read_range_valid(addressing, port.sector_count, start_lba, num_sectors) {
             return Err(AhciError::InvalidParameter);
@@ -1453,31 +1540,18 @@ impl AhciController {
         let byte_count = num_sectors
             .checked_mul(port.sector_size)
             .ok_or(AhciError::InvalidParameter)?;
-        let cmd_list = port.cmd_list_dma.cpu_address() as *mut CommandHeader;
-        let cmd_tables = port.cmd_tables_dma.cpu_address() as *mut u8;
-        let bounce = self.allocate_dma(byte_count as usize)?;
-        bounce
-            .sync_for_device(0..bounce.len(), DmaDirection::FromDevice)
+        let mut bounce = self.allocate_dma(byte_count as usize)?;
+        buffer
+            .prepare(&mut bounce)
             .map_err(|_| AhciError::DmaError)?;
-        let slot = self
-            .find_free_slot(port_num)
-            .ok_or(AhciError::PortNotReady)?;
-        let header = unsafe { &mut *cmd_list.add(slot as usize) };
-        header.dw0 = 0;
-        header.set_cfl(5);
-        header.set_write(false);
-        header.set_prdtl(1);
-        header.prdbc = 0;
-        let table = unsafe {
-            &mut *(cmd_tables.add(slot as usize * core::mem::size_of::<CommandTable>())
-                as *mut CommandTable)
-        };
-        *table = CommandTable::default();
         let encoded = encode_read_fis(addressing, start_lba, num_sectors)
             .ok_or(AhciError::InvalidParameter)?;
-        let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
-        *fis = FisRegH2D::new();
-        fis.command = encoded.command;
+        let mut fis = FisRegH2D::new();
+        fis.command = match (&buffer, addressing) {
+            (Transfer::Read(_), _) => encoded.command,
+            (Transfer::Write(_), AtaAddressing::Lba28) => ATA_CMD_WRITE_DMA,
+            (Transfer::Write(_), AtaAddressing::Lba48) => ATA_CMD_WRITE_DMA_EXT,
+        };
         fis.lba0 = encoded.lba[0];
         fis.lba1 = encoded.lba[1];
         fis.lba2 = encoded.lba[2];
@@ -1487,21 +1561,9 @@ impl AhciController {
         fis.device = encoded.device;
         fis.count_l = encoded.count_low;
         fis.count_h = encoded.count_high;
-        table.prdt[0].set_address(bounce.dma_address());
-        table.prdt[0].set_byte_count(byte_count, true)?;
-        let result = self.issue_command(port, slot);
+        let result = self.issue_sata(port, fis, Some((&bounce, &buffer)));
         let bounce = Self::finish_dma_command(bounce, result)?;
-        bounce
-            .sync_for_cpu(0..bounce.len(), DmaDirection::FromDevice)
-            .map_err(|_| AhciError::DmaError)?;
-        unsafe {
-            ptr::copy_nonoverlapping(
-                bounce.cpu_address() as *const u8,
-                buffer,
-                byte_count as usize,
-            )
-        };
-        Ok(())
+        buffer.complete(&bounce).map_err(|_| AhciError::DmaError)
     }
 
     /// Read sectors from a SATAPI device using ATAPI PACKET
@@ -1510,7 +1572,7 @@ impl AhciController {
         port_index: usize,
         start_lba: u64,
         num_sectors: u32,
-        buffer: *mut u8,
+        buffer: &mut [u8],
         sector_size: u32,
     ) -> Result<(), AhciError> {
         let port = self
@@ -1567,13 +1629,7 @@ impl AhciController {
         bounce
             .sync_for_cpu(0..bounce.len(), DmaDirection::FromDevice)
             .map_err(|_| AhciError::DmaError)?;
-        unsafe {
-            ptr::copy_nonoverlapping(
-                bounce.cpu_address() as *const u8,
-                buffer,
-                byte_count as usize,
-            )
-        };
+        buffer.copy_from_slice(bounce.as_slice());
         Ok(())
     }
 

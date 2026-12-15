@@ -11,6 +11,16 @@ use tock_registers::registers::{ReadOnly, ReadWrite};
 // ============================================================================
 
 register_bitfields! [
+    u16,
+    pub IDENTIFY_COMMANDS [
+        FLUSH_CACHE OFFSET(12) NUMBITS(1) [],
+        FLUSH_CACHE_EXT OFFSET(13) NUMBITS(1) [],
+        VALIDITY OFFSET(14) NUMBITS(2) [Valid = 1]
+    ],
+    pub IDENTIFY_FEATURES [WRITE_CACHE OFFSET(5) NUMBITS(1) []]
+];
+
+register_bitfields! [
     u32,
     /// Host Capabilities (CAP) Register
     pub CAP [
@@ -472,6 +482,9 @@ pub const FIS_TYPE_DEV_BITS: u8 = 0xA1;
 
 /// Write DMA Extended (48-bit LBA)
 pub const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
+pub const ATA_CMD_WRITE_DMA: u8 = 0xca;
+pub const ATA_CMD_FLUSH_CACHE: u8 = 0xe7;
+pub const ATA_CMD_FLUSH_CACHE_EXT: u8 = 0xea;
 
 /// Identify Device
 pub const ATA_CMD_IDENTIFY: u8 = 0xEC;

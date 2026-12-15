@@ -12,7 +12,7 @@ use core::num::NonZeroU64;
 use heapless::String;
 
 use crate::cell::Local;
-use crate::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
+use crate::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError, Transfer};
 use crate::drivers::pci::PciAddress;
 use crate::drivers::{ahci, nvme, sdhci, usb};
 
@@ -117,7 +117,7 @@ pub fn devices() -> Vec<StorageDevice> {
                         nsid: namespace.nsid,
                     },
                     pci: Some(pci),
-                    info: fixed_disk_info(namespace.num_blocks, namespace.block_size),
+                    info: nvme_disk_info(namespace),
                     external: false,
                     label: label(format_args!("NVMe ns{}", namespace.nsid)),
                 });
@@ -234,15 +234,8 @@ fn with_disk_dyn(id: StorageId, f: &mut dyn FnMut(&mut dyn BlockDevice)) -> Resu
             nsid,
         } => nvme::with_controller(controller_id, |controller| {
             let namespace = controller.get_namespace(nsid)?;
-            let info = fixed_disk_info(namespace.num_blocks, namespace.block_size);
-            f(&mut Disk::new(
-                info,
-                ReadOnly(|lba, count, buffer: &mut [u8]| {
-                    controller
-                        .read_sectors(nsid, lba, count, buffer)
-                        .map_err(io_failed(id, "read", lba))
-                }),
-            ));
+            let info = nvme_disk_info(namespace);
+            f(&mut Disk::new(id, info, NvmeDisk { controller, nsid }));
             Some(())
         }),
         StorageId::Ahci {
@@ -251,14 +244,7 @@ fn with_disk_dyn(id: StorageId, f: &mut dyn FnMut(&mut dyn BlockDevice)) -> Resu
         } => ahci::with_controller(controller_id, |controller| {
             let port_info = controller.get_port(port)?;
             let info = ahci_disk_info(port_info);
-            f(&mut Disk::new(
-                info,
-                ReadOnly(|lba, count, buffer: &mut [u8]| {
-                    controller
-                        .read_sectors_into(port, lba, count, buffer)
-                        .map_err(io_failed(id, "read", lba))
-                }),
-            ));
+            f(&mut Disk::new(id, info, AhciDisk { controller, port }));
             Some(())
         }),
         StorageId::Usb {
@@ -271,14 +257,7 @@ fn with_disk_dyn(id: StorageId, f: &mut dyn FnMut(&mut dyn BlockDevice)) -> Resu
             attachment_id,
             |device, controller| {
                 let info = usb_disk_info(device);
-                f(&mut Disk::new(
-                    info,
-                    UsbDisk {
-                        id,
-                        device,
-                        controller,
-                    },
-                ));
+                f(&mut Disk::new(id, info, UsbDisk { device, controller }));
                 Some(())
             },
         ),
@@ -287,14 +266,7 @@ fn with_disk_dyn(id: StorageId, f: &mut dyn FnMut(&mut dyn BlockDevice)) -> Resu
                 return None;
             }
             let info = sdhci_disk_info(controller);
-            f(&mut Disk::new(
-                info,
-                ReadOnly(|lba, count, buffer: &mut [u8]| {
-                    controller
-                        .read_sectors(lba, count, buffer)
-                        .map_err(io_failed(id, "read", lba))
-                }),
-            ));
+            f(&mut Disk::new(id, info, controller));
             Some(())
         }),
         StorageId::Platform { index } => Some(PLATFORM_BLOCK_DEVICES.with_mut(|devices| {
@@ -309,80 +281,100 @@ fn with_disk_dyn(id: StorageId, f: &mut dyn FnMut(&mut dyn BlockDevice)) -> Resu
     .ok_or(BlockError::NoMedia)
 }
 
-/// Log a failed driver transfer and convert the driver error.
-fn io_failed<E>(id: StorageId, op: &'static str, lba: u64) -> impl FnOnce(E) -> BlockError
-where
-    E: core::fmt::Debug + Into<BlockError>,
-{
-    move |error| {
-        log::error!("{:?}: {} failed at LBA {}: {:?}", id, op, lba, error);
-        error.into()
-    }
-}
-
 /// Driver-specific block transfers behind a [`Disk`].
 ///
 /// Parameters are already validated and buffers are trimmed to whole blocks.
 trait Driver {
-    fn read(&mut self, lba: u64, count: u32, buffer: &mut [u8]) -> Result<(), BlockError>;
+    type Error: core::fmt::Debug + Into<BlockError>;
+    fn transfer(&mut self, lba: u64, count: u32, buffer: Transfer<'_>) -> Result<(), Self::Error>;
+    fn flush(&mut self) -> Result<(), Self::Error>;
+}
 
-    fn write(&mut self, _lba: u64, _count: u32, _buffer: &[u8]) -> Result<(), BlockError> {
-        Err(BlockError::WriteProtected)
+struct NvmeDisk<'a> {
+    controller: &'a mut nvme::NvmeController,
+    nsid: u32,
+}
+
+impl Driver for NvmeDisk<'_> {
+    type Error = nvme::NvmeError;
+    fn transfer(&mut self, lba: u64, count: u32, buffer: Transfer<'_>) -> Result<(), Self::Error> {
+        self.controller.transfer(self.nsid, lba, count, buffer)
     }
 
-    fn flush(&mut self) -> Result<(), BlockError> {
-        Ok(())
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.controller.flush(self.nsid)
     }
 }
 
-/// A driver that only implements reads.
-struct ReadOnly<F>(F);
+struct AhciDisk<'a> {
+    controller: &'a mut ahci::AhciController,
+    port: usize,
+}
 
-impl<F> Driver for ReadOnly<F>
-where
-    F: FnMut(u64, u32, &mut [u8]) -> Result<(), BlockError>,
-{
-    fn read(&mut self, lba: u64, count: u32, buffer: &mut [u8]) -> Result<(), BlockError> {
-        (self.0)(lba, count, buffer)
+impl Driver for AhciDisk<'_> {
+    type Error = ahci::AhciError;
+    fn transfer(&mut self, lba: u64, count: u32, buffer: Transfer<'_>) -> Result<(), Self::Error> {
+        self.controller.transfer(self.port, lba, count, buffer)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.controller.flush(self.port)
+    }
+}
+
+impl Driver for &mut sdhci::SdhciController {
+    type Error = sdhci::SdhciError;
+    fn transfer(&mut self, lba: u64, count: u32, buffer: Transfer<'_>) -> Result<(), Self::Error> {
+        sdhci::SdhciController::transfer(self, lba, count, buffer)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        // Each write waits for card programming to finish. Caching is disabled.
+        Ok(())
     }
 }
 
 /// A USB mass storage device with the controller it is attached to.
 struct UsbDisk<'a> {
-    id: StorageId,
     device: &'a mut usb::UsbMassStorage,
     controller: &'a mut dyn usb::UsbController,
 }
 
 impl Driver for UsbDisk<'_> {
-    fn read(&mut self, lba: u64, count: u32, buffer: &mut [u8]) -> Result<(), BlockError> {
-        self.device
-            .read_sectors_generic(self.controller, lba, count, buffer)
-            .map_err(io_failed(self.id, "read", lba))
+    type Error = usb::mass_storage::MassStorageError;
+    fn transfer(&mut self, lba: u64, count: u32, buffer: Transfer<'_>) -> Result<(), Self::Error> {
+        match buffer {
+            Transfer::Read(data) => {
+                self.device
+                    .read_sectors_generic(self.controller, lba, count, data)
+            }
+            Transfer::Write(data) => {
+                self.device
+                    .write_sectors_generic(self.controller, lba, count, data)
+            }
+        }
     }
 
-    fn write(&mut self, lba: u64, count: u32, buffer: &[u8]) -> Result<(), BlockError> {
-        self.device
-            .write_sectors_generic(self.controller, lba, count, buffer)
-            .map_err(io_failed(self.id, "write", lba))
-    }
-
-    fn flush(&mut self) -> Result<(), BlockError> {
-        self.device
-            .synchronize_cache(self.controller)
-            .map_err(io_failed(self.id, "cache flush", 0))
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.device.synchronize_cache(self.controller)
     }
 }
 
 /// A driver device borrowed for one [`with_disk()`] call.
 struct Disk<D> {
+    id: StorageId,
     info: BlockDeviceInfo,
     driver: D,
 }
 
 impl<D: Driver> Disk<D> {
-    fn new(info: BlockDeviceInfo, driver: D) -> Self {
-        Self { info, driver }
+    fn new(id: StorageId, info: BlockDeviceInfo, driver: D) -> Self {
+        Self { id, info, driver }
+    }
+
+    fn io_failed(&self, op: &str, lba: u64, error: D::Error) -> BlockError {
+        log::error!("{:?}: {op} failed at LBA {lba}: {error:?}", self.id);
+        error.into()
     }
 }
 
@@ -400,7 +392,9 @@ impl<D: Driver> BlockDevice for Disk<D> {
             .checked_mul(self.info.block_size as usize)
             .and_then(|len| buffer.get_mut(..len))
             .ok_or(BlockError::InvalidParameter)?;
-        self.driver.read(lba, count, buffer)
+        self.driver
+            .transfer(lba, count, Transfer::Read(buffer))
+            .map_err(|e| self.io_failed("read", lba, e))
     }
 
     fn write_blocks(&mut self, lba: u64, count: u32, buffer: &[u8]) -> Result<(), BlockError> {
@@ -415,13 +409,17 @@ impl<D: Driver> BlockDevice for Disk<D> {
             .checked_mul(self.info.block_size as usize)
             .and_then(|len| buffer.get(..len))
             .ok_or(BlockError::InvalidParameter)?;
-        self.driver.write(lba, count, buffer)
+        self.driver
+            .transfer(lba, count, Transfer::Write(buffer))
+            .map_err(|e| self.io_failed("write", lba, e))
     }
 
     fn flush(&mut self) -> Result<(), BlockError> {
         // Protection may have changed after earlier writes were accepted.
         // Permanently read-only drivers already provide a no-op flush.
-        self.driver.flush()
+        self.driver
+            .flush()
+            .map_err(|e| self.io_failed("cache flush", 0, e))
     }
 }
 
@@ -437,9 +435,17 @@ fn fixed_disk_info(num_blocks: u64, block_size: u32) -> BlockDeviceInfo {
     }
 }
 
+fn nvme_disk_info(ns: &nvme::NvmeNamespace) -> BlockDeviceInfo {
+    BlockDeviceInfo {
+        read_only: ns.read_only,
+        ..fixed_disk_info(ns.num_blocks, ns.block_size)
+    }
+}
+
 fn ahci_disk_info(port: &ahci::AhciPort) -> BlockDeviceInfo {
     BlockDeviceInfo {
         removable: port.removable_media(),
+        read_only: port.read_only(),
         ..fixed_disk_info(port.sector_count, port.sector_size)
     }
 }
@@ -481,6 +487,7 @@ fn usb_disk_info(device: &usb::UsbMassStorage) -> BlockDeviceInfo {
 fn sdhci_disk_info(controller: &sdhci::SdhciController) -> BlockDeviceInfo {
     BlockDeviceInfo {
         removable: controller.removable(),
+        read_only: controller.read_only(),
         ..fixed_disk_info(controller.num_blocks(), controller.block_size())
     }
 }
@@ -506,6 +513,9 @@ impl From<nvme::NvmeError> for BlockError {
     fn from(e: nvme::NvmeError) -> Self {
         match e {
             nvme::NvmeError::InvalidNamespace => BlockError::NoMedia,
+            nvme::NvmeError::CommandFailed(0, nvme::NAMESPACE_WRITE_PROTECTED) => {
+                BlockError::WriteProtected
+            }
             nvme::NvmeError::InvalidParameter => BlockError::InvalidParameter,
             _ => BlockError::DeviceError,
         }
@@ -537,6 +547,7 @@ impl From<sdhci::SdhciError> for BlockError {
     fn from(e: sdhci::SdhciError) -> Self {
         match e {
             sdhci::SdhciError::NoCard => BlockError::NoMedia,
+            sdhci::SdhciError::WriteProtected => BlockError::WriteProtected,
             sdhci::SdhciError::InvalidParameter => BlockError::InvalidParameter,
             sdhci::SdhciError::NotInitialized => BlockError::NoMedia,
             _ => BlockError::DeviceError,
@@ -554,11 +565,9 @@ mod tests {
     }
 
     impl Driver for CachedWrites {
-        fn read(&mut self, _: u64, _: u32, _: &mut [u8]) -> Result<(), BlockError> {
-            unreachable!("this test only writes and flushes")
-        }
-
-        fn write(&mut self, _: u64, _: u32, _: &[u8]) -> Result<(), BlockError> {
+        type Error = BlockError;
+        fn transfer(&mut self, _: u64, _: u32, buffer: Transfer<'_>) -> Result<(), BlockError> {
+            assert!(buffer.is_write());
             self.pending = true;
             Ok(())
         }
@@ -580,6 +589,7 @@ mod tests {
                 ..fixed_disk_info(1, 512)
             };
             let mut disk = Disk::new(
+                StorageId::Platform { index: 0 },
                 info,
                 CachedWrites {
                     pending: false,
@@ -591,6 +601,7 @@ mod tests {
 
             // A later borrow observes protection, but retains the same cache.
             let mut disk = Disk::new(
+                disk.id,
                 BlockDeviceInfo {
                     read_only: true,
                     ..info
@@ -611,14 +622,5 @@ mod tests {
             );
             assert_eq!(disk.driver.pending, fail_flush);
         }
-    }
-
-    #[test]
-    fn permanently_read_only_driver_flush_remains_a_no_op() {
-        let mut disk = Disk::new(
-            fixed_disk_info(1, 512),
-            ReadOnly(|_, _, _: &mut [u8]| Ok(())),
-        );
-        assert_eq!(disk.flush(), Ok(()));
     }
 }
