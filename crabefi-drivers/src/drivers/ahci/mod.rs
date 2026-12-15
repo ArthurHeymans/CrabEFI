@@ -1308,6 +1308,13 @@ impl AhciController {
         let data = &buffer.as_slice()[..8];
         let last_lba = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
         let block_size = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+        if block_size == 0 {
+            log::warn!(
+                "AHCI Port {}: ATAPI reported zero block size",
+                port.port_num
+            );
+            return Err(AhciError::UnsupportedAddressing);
+        }
 
         port.sector_count = (last_lba as u64) + 1;
         port.sector_size = block_size;
