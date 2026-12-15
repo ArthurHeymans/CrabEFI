@@ -21,7 +21,7 @@ crabefi-ui = { path = "../crabefi-ui" }
 ext4-view = { version = "1.0", default-features = false, optional = true }
 heapless = { workspace = true }
 log = { workspace = true }
-smoltcp = { optional = true, version = "0.13", default-features = false, features = [
+smoltcp = { optional = true, version = "0.14", default-features = false, features = [
   "alloc",
   "medium-ethernet",
   "proto-ipv4",
