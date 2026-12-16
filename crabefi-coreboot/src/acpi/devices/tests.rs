@@ -36,7 +36,7 @@ fn interpreter() -> Interpreter<CrabEfiHandler> {
     let interpreter = Interpreter::new(handler, 2, registers, None);
     // The checked-in AML is generated from the adjacent, reviewable ASL.
     interpreter
-        .load_table(&include_bytes!("../../tests/fixtures/peripherals.aml")[36..])
+        .load_table(&include_bytes!("../../../tests/fixtures/peripherals.aml")[36..])
         .unwrap();
     interpreter
 }

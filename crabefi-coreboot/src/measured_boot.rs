@@ -1,7 +1,7 @@
 //! Select the TPM event log family and continue the firmware's log.
 
 #[cfg(target_arch = "x86_64")]
-use crate::acpi;
+use crate::acpi::tpm as acpi_tpm;
 use crate::tables;
 
 pub(crate) fn event_log(cb_info: &tables::CorebootInfo) -> crabefi::TpmEventLogConfig<'_> {
@@ -77,7 +77,7 @@ fn detect_tpm(
     // A CRB TPM, such as an AMD fTPM, is described by the TPM2 table:
     // its _CRS names the command buffers, not the registers.
     // SAFETY: coreboot identity maps its ACPI tables.
-    if let Some(tpm2) = unsafe { acpi::find_tpm2_table(rsdp) }
+    if let Some(tpm2) = unsafe { acpi_tpm::find_tpm2_table(rsdp) }
         && let Some(start) = tpm2.crb_start()
     {
         return Some(DiscoveredTpm::Crb {
@@ -86,7 +86,7 @@ fn detect_tpm(
         });
     }
 
-    if let Some((tpm_hid, device)) = acpi::TIS_TPM_IDS
+    if let Some((tpm_hid, device)) = acpi_tpm::TIS_TPM_IDS
         .iter()
         .find_map(|hid| acpi_info.find_device(hid).map(|device| (*hid, device)))
         && device.mmio_base <= 0xfed4_0000
@@ -147,7 +147,7 @@ pub(crate) fn discover_tpm(
                 tpm.format = crabefi::TpmLogFormat::Sha1Only;
                 if tpm.existing_log.is_none() {
                     // SAFETY: coreboot maps the TCPA table and its log for the boot.
-                    tpm.existing_log = unsafe { acpi::find_tcpa_event_log(rsdp) };
+                    tpm.existing_log = unsafe { acpi_tpm::find_tcpa_event_log(rsdp) };
                 }
                 tpm.tpm1_tis_base = Some(base);
                 tpm.tpm2_device = crabefi::Tpm2DeviceConfig::None;
@@ -172,7 +172,7 @@ pub(crate) fn discover_tpm(
         if tpm.existing_log.is_none()
             && tpm.format != crabefi::TpmLogFormat::Sha1Only
             // SAFETY: coreboot maps the TPM2 table and its log for the boot.
-            && let Some(log) = unsafe { acpi::find_tpm2_event_log(rsdp) }
+            && let Some(log) = unsafe { acpi_tpm::find_tpm2_event_log(rsdp) }
         {
             tpm.existing_log = Some(log);
             tpm.format = crabefi::TpmLogFormat::CryptoAgile;
@@ -180,7 +180,7 @@ pub(crate) fn discover_tpm(
         if tpm.log_area.is_none() {
             // SAFETY: coreboot's ACPI tables are identity mapped RAM.
             tpm.log_area = unsafe {
-                acpi::allocate_tpm2_log_area(
+                acpi_tpm::allocate_tpm2_log_area(
                     rsdp,
                     crabefi::efi::tcg::event_log::DEFAULT_EVENT_LOG_SIZE,
                 )
