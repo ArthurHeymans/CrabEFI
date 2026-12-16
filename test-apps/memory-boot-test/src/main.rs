@@ -2,8 +2,9 @@
 //! caller instead of loaded from a disk.
 //!
 //! Prints its load options, checks that its device handle carries the memory
-//! mapped device path of the staged buffer, exits Boot Services and reports on
-//! COM1. It then spins: the caller ends the run on the COM1 marker.
+//! mapped device path of the staged buffer and that its file path is relative
+//! to that device, exits Boot Services and reports on COM1. It then spins: the
+//! caller ends the run on the COM1 marker.
 
 #![no_std]
 #![no_main]
@@ -78,6 +79,20 @@ fn memory_mapped_device(bs: &BootServices, device: Handle) -> bool {
         )
     };
     first != 0 && last > first
+}
+
+/// UEFI defines FilePath relative to DeviceHandle. The memory node is the
+/// whole device path, so nothing but the end node remains.
+fn relative_file_path(image: &loaded_image::Protocol) -> bool {
+    let path = image.file_path;
+    if path.is_null() {
+        return false;
+    }
+    // SAFETY: the firmware owns this path for the life of the image.
+    let node = unsafe { &*path };
+    node.r#type == device_path::TYPE_END
+        && node.sub_type == device_path::End::SUBTYPE_ENTIRE
+        && u16::from_le_bytes(node.length) == 4
 }
 
 /// Write to COM1 directly; ConOut is gone after ExitBootServices.
@@ -159,6 +174,10 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, st: *mut SystemTable) -> 
     print_str(st, "\r\n");
     if !memory_mapped_device(bs, device) {
         return fail(st, "device handle has no memory-mapped device path");
+    }
+    // SAFETY: LoadedImage is installed for this image.
+    if !relative_file_path(unsafe { &*image }) {
+        return fail(st, "file path is not relative to the device handle");
     }
     match exit_boot_services(handle, bs) {
         Ok(()) => serial(PASSED),

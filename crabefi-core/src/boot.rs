@@ -436,9 +436,9 @@ impl LoadedBootImage {
     /// measurement and lifecycle as any other image. LoadImage copies both
     /// `source` and `file_path`.
     ///
-    /// LoadImage derives LoadedImage.DeviceHandle from `file_path`. Devices
-    /// without a file system or a device path leave it NULL; then it is set
-    /// to `device`, which shim and GRUB use to find their configuration.
+    /// LoadImage derives LoadedImage.DeviceHandle from `file_path`. A
+    /// platform block device without a device path leaves it NULL; then it is
+    /// set to `device`, which shim and GRUB use to find their configuration.
     pub(crate) fn load(
         source: &[u8],
         file_path: *mut r_efi::protocols::device_path::Protocol,

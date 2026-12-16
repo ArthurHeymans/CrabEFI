@@ -332,24 +332,41 @@ pub(super) extern "efiapi" fn load_image(
         );
     }
 
-    // Resolve buffer-loaded images against their supplied full path too: the
-    // firmware parent itself has no filesystem device to inherit.
+    // Resolve the supplied path to the device it names and the path relative
+    // to that device, as UEFI defines DeviceHandle and FilePath: first a file
+    // system, then, for buffer loads as edk2 does, any handle whose device
+    // path prefixes it (such as memory holding the image). An image read from
+    // a file system keeps the handle that supplied it. The firmware parent
+    // itself has no device to inherit.
     if !owned_path.is_null() {
-        let mut remaining = owned_path;
-        let mut resolved = core::ptr::null_mut();
-        let mut guid = super::super::protocols::simple_file_system::SIMPLE_FILE_SYSTEM_GUID;
-        let located =
-            super::protocols_db::locate_device_path(&mut guid, &mut remaining, &mut resolved);
+        let locate = |mut guid: r_efi::efi::Guid| {
+            let mut remaining = owned_path;
+            let mut handle = core::ptr::null_mut();
+            (super::protocols_db::locate_device_path(&mut guid, &mut remaining, &mut handle)
+                == Status::SUCCESS)
+                .then_some((handle, remaining))
+        };
+        let resolved = locate(super::super::protocols::simple_file_system::SIMPLE_FILE_SYSTEM_GUID)
+            .or_else(|| match source {
+                ImageSource::Buffer { .. } => {
+                    locate(super::super::protocols::device_path::DEVICE_PATH_PROTOCOL_GUID)
+                }
+                ImageSource::DevicePath { .. } => None,
+            });
         // SAFETY: both paths point within our co-owned allocation; the interface
         // is not yet published and will retain these bytes until UnloadImage.
         unsafe {
-            if located == Status::SUCCESS {
-                (*loaded_image_protocol).device_handle = resolved;
+            if let Some((handle, remaining)) = resolved {
+                (*loaded_image_protocol).device_handle = handle;
                 (*loaded_image_protocol).file_path = remaining;
             } else {
                 (*loaded_image_protocol).file_path = owned_path;
             }
         }
+    }
+    // SAFETY: the protocol is ours until it is installed below.
+    if unsafe { (*loaded_image_protocol).device_handle.is_null() } {
+        log::warn!("BS.LoadImage: no DeviceHandle; the image cannot open its boot device");
     }
 
     // Install the LoadedImageProtocol on the handle
