@@ -13,17 +13,16 @@ mod nvstore;
 
 use core::arch::global_asm;
 use core::ffi::c_void;
-use core::ptr::{
-    addr_of, addr_of_mut, read_unaligned, read_volatile, write_unaligned, write_volatile,
-};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::ops::Range;
+use core::ptr::{addr_of, addr_of_mut, read_unaligned, write_unaligned};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crabefi_runtime_abi::{BridgeRequest, MAX_VARIABLE_NAME_LEN, bridge_operation};
 
 use crate::efi;
 use crate::mm_protocol::{
-    COMM_MAGIC, COMM_VERSION, DATA_OFFSET, NAME_CAPACITY, NAME_OFFSET, Request, STATUS_BUSY,
-    STATUS_PENDING, command,
+    COMM_MAGIC, COMM_VERSION, CommBuffer, DATA_OFFSET, NAME_CAPACITY, NAME_OFFSET, REQUEST_SIZE,
+    Request, STATUS_BUSY, STATUS_PENDING, command,
 };
 use crate::services;
 use crate::state::{self, MM_RUNTIME_LATCH, Phase};
@@ -359,13 +358,10 @@ extern "sysv64" fn mm_runtime(_argument: *mut u8) {
     if !context.ready {
         return;
     }
-    let comm = context.config.comm_base;
-    let header_ptr = comm as *mut Request;
+    let comm = comm_buffer(&context.config);
     // Claim the request before reading anything else: from here on ring 0
     // leaves the buffer alone until the status below answers it.
-    // SAFETY: comm_base was checked at init not to overlap SMRAM we own and
-    // is page aligned, so its status word is an aligned u64.
-    let status = unsafe { AtomicU64::from_ptr(addr_of_mut!((*header_ptr).status)) };
+    let status = comm.status();
     if status
         .compare_exchange(
             STATUS_PENDING,
@@ -377,9 +373,10 @@ extern "sysv64" fn mm_runtime(_argument: *mut u8) {
     {
         return; // Not addressed to us.
     }
-    // SAFETY: as above; ring 0 owns this memory, so read it once and work on
-    // the copy.
-    let request = unsafe { read_volatile(header_ptr) };
+    // Ring 0 owns this memory, so read it once and work on the copy.
+    let mut header = [0u8; REQUEST_SIZE];
+    comm.read(0, &mut header);
+    let request = Request::from_bytes(&header);
     if request.magic != COMM_MAGIC {
         status.store(
             efi::Status::INVALID_PARAMETER.as_usize() as u64,
@@ -393,40 +390,33 @@ extern "sysv64" fn mm_runtime(_argument: *mut u8) {
     } else {
         dispatch(&context.config, &mut reply)
     };
-    // SAFETY: as above; the status is stored last, with release ordering.
-    unsafe {
-        write_volatile(addr_of_mut!((*header_ptr).guid), reply.guid);
-        write_volatile(addr_of_mut!((*header_ptr).attributes), reply.attributes);
-        write_volatile(addr_of_mut!((*header_ptr).name_size), reply.name_size);
-        write_volatile(addr_of_mut!((*header_ptr).data_size), reply.data_size);
-        write_volatile(
-            addr_of_mut!((*header_ptr).maximum_storage),
-            reply.maximum_storage,
-        );
-        write_volatile(
-            addr_of_mut!((*header_ptr).remaining_storage),
-            reply.remaining_storage,
-        );
-        write_volatile(
-            addr_of_mut!((*header_ptr).maximum_variable),
-            reply.maximum_variable,
-        );
-    }
+    // The reply fields only; the status is stored last, with release ordering.
+    comm.write(REPLY.start as u64, &reply.to_bytes()[REPLY]);
     status.store(answer.as_usize() as u64, Ordering::Release);
 }
 
-fn copy_in(source: u64, target: &mut [u8]) {
-    for (i, byte) in target.iter_mut().enumerate() {
-        // SAFETY: callers bound `source..source+len` inside the comm buffer.
-        *byte = unsafe { read_volatile((source + i as u64) as *const u8) };
-    }
+/// Bytes of [`Request`] MM answers in: `guid` through `maximum_variable`.
+const REPLY: Range<usize> =
+    core::mem::offset_of!(Request, guid)..core::mem::offset_of!(Request, offset);
+
+/// The communication buffer `init` accepted.
+fn comm_buffer(config: &InitConfig) -> CommBuffer {
+    // SAFETY: init checked that comm_base..comm_base + comm_size does not
+    // overlap SMRAM we own and holds more than the request header; coreboot
+    // hands it out page aligned.
+    unsafe { CommBuffer::new(config.comm_base, config.comm_size) }
 }
 
-fn copy_out(source: &[u8], target: u64) {
-    for (i, &byte) in source.iter().enumerate() {
-        // SAFETY: callers bound `target..target+len` inside the comm buffer.
-        unsafe { write_volatile((target + i as u64) as *mut u8, byte) };
-    }
+/// Copy from `offset` in the communication buffer; callers keep the range
+/// inside it.
+fn copy_in(config: &InitConfig, offset: u64, target: &mut [u8]) {
+    comm_buffer(config).read(offset, target);
+}
+
+/// Copy to `offset` in the communication buffer; callers keep the range
+/// inside it.
+fn copy_out(config: &InitConfig, source: &[u8], offset: u64) {
+    comm_buffer(config).write(offset, source);
 }
 
 /// Copy the request name (terminated, at most NAME_CAPACITY bytes) into SMRAM.
@@ -439,7 +429,7 @@ fn load_name(config: &InitConfig, request: &Request, name: &mut [u16]) -> Result
     let bytes = bytes
         .get_mut(..size)
         .ok_or(efi::Status::INVALID_PARAMETER)?;
-    copy_in(config.comm_base + NAME_OFFSET, bytes);
+    copy_in(config, NAME_OFFSET, bytes);
     name.fill(0);
     for (unit, b) in name.iter_mut().zip(bytes.as_chunks::<2>().0) {
         *unit = u16::from_le_bytes(*b);
@@ -483,7 +473,7 @@ fn firmware_flash(
         else {
             return efi::Status::BAD_BUFFER_SIZE;
         };
-        copy_in(config.comm_base + DATA_OFFSET, chunk);
+        copy_in(config, DATA_OFFSET, chunk);
         flash.program(offset, chunk)
     };
     if done {
@@ -625,7 +615,7 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
             if !flash.read(request.offset, chunk) {
                 return efi::Status::DEVICE_ERROR;
             }
-            copy_out(chunk, config.comm_base + DATA_OFFSET);
+            copy_out(config, chunk, DATA_OFFSET);
             efi::Status::SUCCESS
         }
         command::SET_FIRMWARE_VARIABLE => {
@@ -639,7 +629,7 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
             let Some(data) = data.get_mut(..size) else {
                 return efi::Status::INVALID_PARAMETER;
             };
-            copy_in(config.comm_base + DATA_OFFSET, data);
+            copy_in(config, DATA_OFFSET, data);
             set_firmware_variable(request, name, data)
         }
         command::AUTH_TIMESTAMP => {
@@ -690,7 +680,7 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
             if status == efi::Status::SUCCESS
                 && let Some(data) = data.get(..size)
             {
-                copy_out(data, config.comm_base + DATA_OFFSET);
+                copy_out(config, data, DATA_OFFSET);
             }
             status
         }
@@ -707,7 +697,7 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
                     *b = unit.to_le_bytes();
                 }
                 if let Some(bytes) = bytes.get(..size) {
-                    copy_out(bytes, config.comm_base + NAME_OFFSET);
+                    copy_out(config, bytes, NAME_OFFSET);
                 }
                 request.guid = *guid.as_bytes();
             }
@@ -724,7 +714,7 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
             let Some(staged) = data.get_mut(..size) else {
                 return efi::Status::OUT_OF_RESOURCES;
             };
-            copy_in(config.comm_base + DATA_OFFSET, staged);
+            copy_in(config, DATA_OFFSET, staged);
             services::set_variable(
                 name.as_mut_ptr(),
                 &mut guid,

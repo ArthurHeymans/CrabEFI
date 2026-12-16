@@ -13,7 +13,7 @@ pub fn read_time(config: TimeConfig, out: &mut efi::Time) -> Result<(), efi::Sta
     }
     // SAFETY: initialization accepts PL031 only with a declared retained MMIO
     // range, and the data register is a readable 32-bit register at offset 0.
-    let seconds = unsafe { (config.base as *const u32).read_volatile() };
+    let seconds = unsafe { crate::mmio::read32(config.base) };
     crate::services::time_from_unix(u64::from(seconds), out)
 }
 

@@ -7,7 +7,7 @@
 //! `cfi.pflash01` command set; with `secure=on` QEMU accepts flash writes
 //! only from SMM.
 
-use core::ptr::{read_volatile, write_volatile};
+use crate::mmio::{read8, write8};
 
 const CFI_READ_ARRAY: u8 = 0xff;
 const CFI_WRITE_BYTE: u8 = 0x10;
@@ -176,8 +176,9 @@ impl Flash {
             .is_some_and(|end| end <= self.limit())
     }
 
-    fn ptr(&self, offset: u64) -> *mut u8 {
-        (self.base + offset) as *mut u8
+    /// Address of `offset` in the memory-mapped flash window.
+    fn address(&self, offset: u64) -> u64 {
+        self.base + offset
     }
 
     pub fn read(&self, offset: u64, buf: &mut [u8]) -> bool {
@@ -194,7 +195,7 @@ impl Flash {
         }
         for (i, byte) in buf.iter_mut().enumerate() {
             // SAFETY: inside the memory-mapped flash window checked above.
-            *byte = unsafe { read_volatile(self.ptr(offset + i as u64)) };
+            *byte = unsafe { read8(self.address(offset + i as u64)) };
         }
         true
     }
@@ -218,16 +219,16 @@ impl Flash {
         while block < offset + len {
             // SAFETY: flash command cycles inside the checked window.
             unsafe {
-                write_volatile(self.ptr(block), CFI_ERASE_SETUP);
-                write_volatile(self.ptr(block), CFI_ERASE_CONFIRM);
+                write8(self.address(block), CFI_ERASE_SETUP);
+                write8(self.address(block), CFI_ERASE_CONFIRM);
             }
             block += ERASE_BLOCK;
         }
         // SAFETY: as above.
-        unsafe { write_volatile(self.ptr(offset), CFI_READ_ARRAY) };
+        unsafe { write8(self.address(offset), CFI_READ_ARRAY) };
         (0..len).all(|i| {
             // SAFETY: as above.
-            unsafe { read_volatile(self.ptr(offset + i)) == 0xff }
+            unsafe { read8(self.address(offset + i)) == 0xff }
         })
     }
 
@@ -240,7 +241,7 @@ impl Flash {
         self.program_raw(offset, data)
             && data.iter().enumerate().all(|(i, &byte)| {
                 // SAFETY: inside the window checked by program_raw.
-                unsafe { read_volatile(self.ptr(offset + i as u64)) == byte }
+                unsafe { read8(self.address(offset + i as u64)) == byte }
             })
     }
 
@@ -275,7 +276,7 @@ impl Flash {
         }
         self.program_raw(offset, &[value]) && {
             // SAFETY: inside the window checked by program_raw.
-            let now = unsafe { read_volatile(self.ptr(offset)) };
+            let now = unsafe { read8(self.address(offset)) };
             now & !value == 0
         }
     }
@@ -285,16 +286,16 @@ impl Flash {
             return false;
         }
         for (i, &byte) in data.iter().enumerate() {
-            let target = self.ptr(offset + i as u64);
+            let target = self.address(offset + i as u64);
             // SAFETY: flash command cycles inside the checked window.
             unsafe {
-                write_volatile(target, CFI_WRITE_BYTE);
-                write_volatile(target, byte);
+                write8(target, CFI_WRITE_BYTE);
+                write8(target, byte);
             }
         }
         if !data.is_empty() {
             // SAFETY: as above.
-            unsafe { write_volatile(self.ptr(offset), CFI_READ_ARRAY) };
+            unsafe { write8(self.address(offset), CFI_READ_ARRAY) };
         }
         true
     }

@@ -16,6 +16,7 @@ mod entry;
 #[cfg(all(feature = "mm", target_arch = "x86_64", target_os = "none"))]
 mod mm;
 mod mm_protocol;
+mod mmio;
 #[cfg(all(target_arch = "x86_64", not(feature = "mm")))]
 mod proxy;
 mod services;
