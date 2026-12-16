@@ -15,10 +15,6 @@ pub mod arch;
 pub(crate) use crabefi_boot::bls;
 #[allow(unused_imports)]
 pub(crate) use crabefi_drivers::barrier;
-#[allow(
-    dead_code,
-    reason = "the boot manager selects an explicit path rather than the ESP fallback"
-)]
 pub(crate) mod boot;
 pub mod boot_event_log;
 mod boot_manager;
@@ -43,10 +39,6 @@ pub use crabefi_drivers::exec;
 #[cfg(feature = "fb-log")]
 pub(crate) mod fb_log;
 pub mod fdt;
-#[allow(
-    dead_code,
-    reason = "menus use a subset of the text drawing primitives"
-)]
 pub(crate) mod framebuffer_console;
 pub use crabefi_boot::fs;
 #[cfg(test)]
@@ -64,10 +56,6 @@ pub mod heap;
 pub(crate) use crabefi_boot::linux_boot;
 pub mod logger;
 pub mod menu;
-#[allow(
-    dead_code,
-    reason = "dialog and line helpers depend on the enabled settings menus"
-)]
 pub(crate) mod menu_common;
 #[cfg(feature = "net-boot")]
 pub mod net_boot;

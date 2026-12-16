@@ -4,8 +4,6 @@
 //!
 //! - `install_block_io_protocols()` — install BlockIO, DiskIO and DevicePath
 //!   protocols for a disk and all its partitions
-//! - `try_boot_from_esp()` — install SimpleFileSystem on the ESP and load and
-//!   execute the EFI bootloader
 
 #[cfg(feature = "tpm")]
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -208,35 +206,6 @@ fn scan_partitions(
             fs::gpt::read_mbr_partitions(disk)
         }
     }
-}
-
-/// Try to boot from an ESP partition
-///
-/// Mounts the ESP as SimpleFileSystem, installs it together with DevicePath,
-/// BlockIO and DiskIO protocols on a new handle, then loads and executes the
-/// EFI bootloader.
-///
-/// # Arguments
-/// * `esp` - ESP partition info
-/// * `partition_num` - 1-based partition number of the ESP
-/// * `path_info` - Device path info for protocol installation
-/// * `storage` - Disk holding the ESP
-/// * `block_size` - Block size of the disk in bytes
-pub fn try_boot_from_esp(
-    esp: &fs::gpt::Partition,
-    partition_num: u32,
-    path_info: &DevicePathInfo,
-    storage: StorageId,
-    block_size: u32,
-) -> bool {
-    try_boot_path_from_esp(
-        esp,
-        partition_num,
-        path_info,
-        storage,
-        block_size,
-        crate::menu::EFI_BOOT_PATH,
-    )
 }
 
 /// Honor the selected entry's path rather than silently loading the fallback.

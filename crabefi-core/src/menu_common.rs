@@ -445,6 +445,10 @@ pub fn draw_status_message(
 ///
 /// Clears the screen, displays the `prompt` in yellow and the
 /// `instruction` below it, then waits for Y (true) or N/Escape (false).
+#[cfg_attr(
+    not(any(feature = "cfr", feature = "secure-boot")),
+    expect(dead_code, reason = "only the CFR and Secure Boot text menus confirm")
+)]
 pub fn confirm_dialog(
     fb_console: &mut Option<FramebufferConsole>,
     prompt: &str,

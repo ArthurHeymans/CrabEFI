@@ -492,12 +492,7 @@ fn draw_category_separator(
             let _ = console.write_str("-");
         }
 
-        // Clear rest of line
-        let (col, _) = console.position();
-        let term_cols = console.cols();
-        for _ in col..term_cols {
-            let _ = console.write_str(" ");
-        }
+        menu_common::clear_line_remainder(console);
 
         console.reset_colors();
     }
@@ -551,12 +546,7 @@ fn draw_entry(
 
         let _ = write!(console, "{}. {} {}", index + 1, marker, desc);
 
-        // Clear rest of line with spaces
-        let (col, _) = console.position();
-        let cols = console.cols();
-        for _ in col..cols {
-            let _ = console.write_str(" ");
-        }
+        menu_common::clear_line_remainder(console);
 
         console.reset_colors();
     }
