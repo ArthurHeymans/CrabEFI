@@ -123,8 +123,8 @@ pub(super) fn flush_spt(
         cmd: TXD_CMD_IFCS,
         ..Default::default()
     };
-    // SAFETY: TDH caught TDT; the reserved tail slot belongs to software.
-    unsafe { core::ptr::write_volatile(rings.tx_desc_ptr(slot), desc) };
+    // TDH caught TDT; the reserved tail slot belongs to software.
+    rings.tx_ring.cells()[slot].set(desc);
     barrier::mmio_write();
     let next = ((slot + 1) % NUM_TX_DESC) as u32;
     mmio.write32(tail, next);
