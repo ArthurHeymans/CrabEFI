@@ -271,22 +271,15 @@ pub fn release_claim(index: usize) {
 }
 
 /// Register a newly probed network controller.
-pub fn register_device(dev: Box<dyn NetDevice + Send>) -> Result<(), NetError> {
-    NET_CONTROLLERS
-        .register(dev, |mut d| {
-            let _ = d.stop();
-        })
-        .map_err(|e| {
-            log::error!("Net: failed to register controller: {e}");
-            NetError::OutOfResources
-        })
-}
-
 pub(crate) fn register_controller(
-    _addr: PciAddress,
+    addr: PciAddress,
     dev: Box<dyn NetDevice + Send>,
-) -> Result<(), ()> {
-    register_device(dev).map_err(|_| ())
+) -> Result<(), crate::drivers::RegisterError> {
+    NET_CONTROLLERS.register(dev, |mut d| {
+        let _ = d.stop();
+    })?;
+    log::info!("Net: controller at {} registered", addr);
+    Ok(())
 }
 
 /// Number of registered network controllers.

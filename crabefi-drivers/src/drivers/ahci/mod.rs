@@ -9,6 +9,7 @@ pub mod regs;
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDirection, DmaMask};
+use crate::drivers::RegisterError;
 use crate::drivers::block::Transfer;
 use crate::drivers::pci::{self, PciDevice};
 use crate::exec;
@@ -2203,9 +2204,7 @@ static AHCI_CONTROLLERS: super::ControllerRegistry<AhciController> =
     super::ControllerRegistry::new("AHCI");
 
 /// Bring up an AHCI controller and its ports without publishing it.
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub async fn init_controller(dev: &pci::PciDevice) -> Result<AhciController, ()> {
+pub async fn init_controller(dev: &pci::PciDevice) -> Result<AhciController, AhciError> {
     log::info!(
         "Initializing AHCI controller at {}: {:04x}:{:04x}",
         dev.address,
@@ -2213,22 +2212,15 @@ pub async fn init_controller(dev: &pci::PciDevice) -> Result<AhciController, ()>
         dev.device_id
     );
 
-    AhciController::new(dev).await.map_err(|e| {
-        log::error!(
-            "Failed to initialize AHCI controller at {}: {:?}",
-            dev.address,
-            e
-        );
-    })
+    AhciController::new(dev).await
 }
 
 /// Publish a controller from [`init_controller`] for block I/O.
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub fn register_controller(address: pci::PciAddress, controller: AhciController) -> Result<(), ()> {
-    AHCI_CONTROLLERS
-        .register(controller, AhciController::discard_unregistered)
-        .map_err(|e| log::error!("AHCI: not registering controller at {}: {}", address, e))?;
+pub fn register_controller(
+    address: pci::PciAddress,
+    controller: AhciController,
+) -> Result<(), RegisterError> {
+    AHCI_CONTROLLERS.register(controller, AhciController::discard_unregistered)?;
     log::info!("AHCI controller at {} initialized", address);
     Ok(())
 }

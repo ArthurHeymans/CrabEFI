@@ -7,6 +7,7 @@ pub mod logic;
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDirection, DmaDomain, DmaMask};
+use crate::drivers::RegisterError;
 use crate::drivers::block::Transfer;
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::{self, BarType, PciAddress, PciBar, PciDevice};
@@ -1973,9 +1974,7 @@ static NVME_CONTROLLERS: super::ControllerRegistry<NvmeController> =
     super::ControllerRegistry::new("NVMe");
 
 /// Bring up an NVMe controller and its namespaces without publishing it.
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub async fn init_controller(dev: &pci::PciDevice) -> Result<NvmeController, ()> {
+pub async fn init_controller(dev: &pci::PciDevice) -> Result<NvmeController, NvmeError> {
     log::info!(
         "Initializing NVMe controller at {}: {:04x}:{:04x}",
         dev.address,
@@ -1983,22 +1982,15 @@ pub async fn init_controller(dev: &pci::PciDevice) -> Result<NvmeController, ()>
         dev.device_id
     );
 
-    NvmeController::new(dev).await.map_err(|e| {
-        log::error!(
-            "Failed to initialize NVMe controller at {}: {:?}",
-            dev.address,
-            e
-        );
-    })
+    NvmeController::new(dev).await
 }
 
 /// Publish a controller from [`init_controller`] for block I/O.
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub fn register_controller(address: pci::PciAddress, controller: NvmeController) -> Result<(), ()> {
-    NVME_CONTROLLERS
-        .register(controller, NvmeController::discard_unregistered)
-        .map_err(|e| log::error!("NVMe: not registering controller at {}: {}", address, e))?;
+pub fn register_controller(
+    address: pci::PciAddress,
+    controller: NvmeController,
+) -> Result<(), RegisterError> {
+    NVME_CONTROLLERS.register(controller, NvmeController::discard_unregistered)?;
     log::info!("NVMe controller at {} initialized", address);
     Ok(())
 }

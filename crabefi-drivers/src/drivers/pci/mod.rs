@@ -855,10 +855,22 @@ pub fn print_devices() {
     }
 }
 
+/// Why [`set_ecam_regions`] rejected an explicit ECAM configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcamConfigError {
+    /// The region fails [`crate::platform::PciEcamRegion::is_valid`].
+    Invalid(crate::platform::PciEcamRegion),
+    /// The region overlaps an earlier region of the same segment.
+    Overlaps(crate::platform::PciEcamRegion),
+    /// The region exceeds [`crate::platform::MAX_ECAM_REGIONS`].
+    TooMany(crate::platform::PciEcamRegion),
+}
+
 /// Store validated, non-overlapping ECAM allocations for PCI initialization.
-// Failure details are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub fn set_ecam_regions(regions: &[crate::platform::PciEcamRegion]) -> Result<(), ()> {
+///
+/// A rejected configuration clears the regions and still counts as
+/// configured, so PCI initialization does not fall back to legacy I/O CAM.
+pub fn set_ecam_regions(regions: &[crate::platform::PciEcamRegion]) -> Result<(), EcamConfigError> {
     let mut validated = heapless::Vec::<
         crate::platform::PciEcamRegion,
         { crate::platform::MAX_ECAM_REGIONS },
@@ -869,13 +881,22 @@ pub fn set_ecam_regions(regions: &[crate::platform::PciEcamRegion]) -> Result<()
                 && current.bus_start <= region.bus_end
                 && region.bus_start <= current.bus_end
         });
-        if !region.is_valid() || overlaps || validated.push(region).is_err() {
-            log::error!("PCI: rejected explicit ECAM configuration at {:?}", region);
+        let rejected = if !region.is_valid() {
+            Some(EcamConfigError::Invalid(region))
+        } else if overlaps {
+            Some(EcamConfigError::Overlaps(region))
+        } else if validated.push(region).is_err() {
+            Some(EcamConfigError::TooMany(region))
+        } else {
+            None
+        };
+        if let Some(error) = rejected {
+            log::error!("PCI: rejected explicit ECAM configuration: {:?}", error);
             PCI.with_mut(|pci| {
                 pci.ecam_regions.clear();
                 pci.ecam_configured = true;
             });
-            return Err(());
+            return Err(error);
         }
     }
     PCI.with_mut(|pci| {

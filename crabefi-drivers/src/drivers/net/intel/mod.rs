@@ -1265,10 +1265,8 @@ pub fn probe_pci(device: &PciDevice) -> bool {
 
 /// PCI driver entry point: initialize a matched Intel Ethernet controller
 /// in its lazy stopped state.
-pub(crate) async fn init_controller(device: &PciDevice) -> Result<Box<dyn NetDevice + Send>, ()> {
-    IntelNic::probe_and_create(device)
-        .map(|nic| Box::new(nic) as Box<dyn NetDevice + Send>)
-        .map_err(|e| {
-            log::warn!("IntelNet {}: init failed: {:?}", device.address, e);
-        })
+pub(crate) async fn init_controller(
+    device: &PciDevice,
+) -> Result<Box<dyn NetDevice + Send>, NetError> {
+    IntelNic::probe_and_create(device).map(|nic| Box::new(nic) as Box<dyn NetDevice + Send>)
 }

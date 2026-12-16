@@ -11,6 +11,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use super::PciDevice;
+use crate::drivers::RegisterError;
 use crate::exec::{self, BoxFuture};
 
 /// Publishes an initialized controller so the rest of the firmware can use it.
@@ -18,34 +19,79 @@ use crate::exec::{self, BoxFuture};
 /// Returned by [`PciDriver::init`] so that hardware bring-up of all devices can
 /// run concurrently while registration (which assigns controller indices)
 /// still happens in PCI enumeration order.
-pub type Registration = Box<dyn FnOnce() -> Result<(), ()>>;
+pub type Registration = Box<dyn FnOnce() -> Result<(), RegisterError>>;
 
 /// Defer `register` of a successfully initialized controller.
-fn registration<C: 'static>(
+fn registration<C: 'static, E: Into<InitError>>(
     device: &PciDevice,
-    controller: Result<C, ()>,
-    register: fn(super::PciAddress, C) -> Result<(), ()>,
-) -> Result<Registration, DriverError> {
-    let controller = controller.map_err(|()| DriverError::InitFailed)?;
+    controller: Result<C, E>,
+    register: fn(super::PciAddress, C) -> Result<(), RegisterError>,
+) -> Result<Registration, InitError> {
+    let controller = controller.map_err(Into::into)?;
     let address = device.address;
     Ok(Box::new(move || register(address, controller)))
 }
 
-/// Error type for driver operations
+/// Why a driver could not bring up a device, in the driver's own terms.
+///
+/// The variants hold the errors inline: a full heap is one of the failures
+/// reported here, so reporting must not allocate.
 #[derive(Debug)]
-pub enum DriverError {
-    /// Device initialization failed
-    InitFailed,
-    /// Device shutdown failed
-    ShutdownFailed,
+pub enum InitError {
+    Nvme(nvme::NvmeError),
+    Ahci(ahci::AhciError),
+    Usb(usb::UsbInitError),
+    Sdhci(sdhci::SdhciError),
+    #[cfg(feature = "net")]
+    IntelNet(crate::drivers::net::NetError),
+    #[cfg(feature = "net")]
+    I40e(crate::drivers::net::i40e::I40eInitError),
 }
 
-impl core::fmt::Display for DriverError {
+macro_rules! init_error_from {
+    ($($(#[$attr:meta])* $variant:ident($error:ty)),* $(,)?) => {$(
+        $(#[$attr])*
+        impl From<$error> for InitError {
+            fn from(error: $error) -> Self {
+                Self::$variant(error)
+            }
+        }
+    )*};
+}
+
+init_error_from!(
+    Nvme(nvme::NvmeError),
+    Ahci(ahci::AhciError),
+    Usb(usb::UsbInitError),
+    Sdhci(sdhci::SdhciError),
+    #[cfg(feature = "net")]
+    IntelNet(crate::drivers::net::NetError),
+    #[cfg(feature = "net")]
+    I40e(crate::drivers::net::i40e::I40eInitError),
+);
+
+impl core::fmt::Display for InitError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::InitFailed => write!(f, "initialization failed"),
-            Self::ShutdownFailed => write!(f, "shutdown failed"),
+            Self::Nvme(e) => write!(f, "{e:?}"),
+            Self::Ahci(e) => write!(f, "{e:?}"),
+            Self::Usb(e) => write!(f, "{e:?}"),
+            Self::Sdhci(e) => write!(f, "{e:?}"),
+            #[cfg(feature = "net")]
+            Self::IntelNet(e) => write!(f, "{e:?}"),
+            #[cfg(feature = "net")]
+            Self::I40e(e) => write!(f, "{e}"),
         }
+    }
+}
+
+/// A driver could not quiesce its devices.
+#[derive(Debug)]
+pub struct ShutdownError;
+
+impl core::fmt::Display for ShutdownError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "shutdown failed")
     }
 }
 
@@ -111,10 +157,7 @@ pub trait PciDriver: Sync {
     ///
     /// # Arguments
     /// * `device` - The PCI device to initialize
-    fn init<'a>(
-        &'a self,
-        device: &'a PciDevice,
-    ) -> BoxFuture<'a, Result<Registration, DriverError>>;
+    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>>;
 
     /// Shutdown all devices managed by this driver
     ///
@@ -122,7 +165,7 @@ pub trait PciDriver: Sync {
     /// 1. Stop all pending I/O operations
     /// 2. Disable interrupts
     /// 3. Put hardware into a safe state
-    fn shutdown(&self) -> Result<(), DriverError>;
+    fn shutdown(&self) -> Result<(), ShutdownError>;
 }
 
 // ============================================================================
@@ -153,17 +196,14 @@ impl PciDriver for NvmePciDriver {
         true // Accept all NVMe controllers
     }
 
-    fn init<'a>(
-        &'a self,
-        device: &'a PciDevice,
-    ) -> BoxFuture<'a, Result<Registration, DriverError>> {
+    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
         Box::pin(async move {
             let controller = nvme::init_controller(device).await;
             registration(device, controller, nvme::register_controller)
         })
     }
 
-    fn shutdown(&self) -> Result<(), DriverError> {
+    fn shutdown(&self) -> Result<(), ShutdownError> {
         nvme::shutdown();
         Ok(())
     }
@@ -191,17 +231,14 @@ impl PciDriver for AhciPciDriver {
         true // Accept all AHCI controllers
     }
 
-    fn init<'a>(
-        &'a self,
-        device: &'a PciDevice,
-    ) -> BoxFuture<'a, Result<Registration, DriverError>> {
+    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
         Box::pin(async move {
             let controller = ahci::init_controller(device).await;
             registration(device, controller, ahci::register_controller)
         })
     }
 
-    fn shutdown(&self) -> Result<(), DriverError> {
+    fn shutdown(&self) -> Result<(), ShutdownError> {
         ahci::shutdown();
         Ok(())
     }
@@ -243,17 +280,14 @@ impl PciDriver for UsbPciDriver {
             || (cfg!(feature = "xhci") && controller_type == super::UsbType::Xhci)
     }
 
-    fn init<'a>(
-        &'a self,
-        device: &'a PciDevice,
-    ) -> BoxFuture<'a, Result<Registration, DriverError>> {
+    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
         Box::pin(async move {
             let controller = usb::init_controller(device).await;
             registration(device, controller, usb::register_controller)
         })
     }
 
-    fn shutdown(&self) -> Result<(), DriverError> {
+    fn shutdown(&self) -> Result<(), ShutdownError> {
         usb::shutdown();
         Ok(())
     }
@@ -281,18 +315,15 @@ impl PciDriver for SdhciPciDriver {
         true
     }
 
-    fn init<'a>(
-        &'a self,
-        device: &'a PciDevice,
-    ) -> BoxFuture<'a, Result<Registration, DriverError>> {
+    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
         Box::pin(async move {
             let controller = sdhci::init_controller(device).await;
             registration(device, controller, sdhci::register_controller)
         })
     }
 
-    fn shutdown(&self) -> Result<(), DriverError> {
-        sdhci::shutdown_pci().map_err(|_| DriverError::ShutdownFailed)
+    fn shutdown(&self) -> Result<(), ShutdownError> {
+        sdhci::shutdown_pci().map_err(|_| ShutdownError)
     }
 }
 
@@ -320,17 +351,14 @@ impl PciDriver for IntelNetPciDriver {
         crate::drivers::net::intel::probe_pci(device)
     }
 
-    fn init<'a>(
-        &'a self,
-        device: &'a PciDevice,
-    ) -> BoxFuture<'a, Result<Registration, DriverError>> {
+    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
         Box::pin(async move {
             let controller = crate::drivers::net::intel::init_controller(device).await;
             registration(device, controller, crate::drivers::net::register_controller)
         })
     }
 
-    fn shutdown(&self) -> Result<(), DriverError> {
+    fn shutdown(&self) -> Result<(), ShutdownError> {
         crate::drivers::net::shutdown();
         Ok(())
     }
@@ -353,17 +381,14 @@ impl PciDriver for I40eNetPciDriver {
         crate::drivers::net::i40e::probe_pci(device)
     }
 
-    fn init<'a>(
-        &'a self,
-        device: &'a PciDevice,
-    ) -> BoxFuture<'a, Result<Registration, DriverError>> {
+    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
         Box::pin(async move {
             let controller = crate::drivers::net::i40e::init_controller(device).await;
             registration(device, controller, crate::drivers::net::register_controller)
         })
     }
 
-    fn shutdown(&self) -> Result<(), DriverError> {
+    fn shutdown(&self) -> Result<(), ShutdownError> {
         crate::drivers::net::shutdown();
         Ok(())
     }
@@ -461,11 +486,12 @@ pub fn bind_all(devices: &[&PciDevice]) -> usize {
         .filter_map(|(device, initialized)| {
             let (driver_index, register) = initialized?;
             let name = PCI_DRIVERS[driver_index].name();
-            if register().is_err() {
+            if let Err(e) = register() {
                 log::error!(
-                    "PCI {}: {} driver registration failed",
+                    "PCI {}: {} driver registration failed: {}",
                     device.address,
-                    name
+                    name,
+                    e
                 );
                 return None;
             }

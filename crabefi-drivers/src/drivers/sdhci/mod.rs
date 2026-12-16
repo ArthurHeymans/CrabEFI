@@ -9,6 +9,7 @@ pub mod regs;
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaCoherency, DmaDirection, DmaMask};
+use crate::drivers::RegisterError;
 use crate::drivers::block::Transfer;
 use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
@@ -1633,9 +1634,7 @@ static SDHCI_CONTROLLERS: super::ControllerRegistry<SdhciController> =
     super::ControllerRegistry::new("SDHCI");
 
 /// Bring up an SDHCI controller and its card without publishing it.
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub async fn init_controller(dev: &pci::PciDevice) -> Result<SdhciController, ()> {
+pub async fn init_controller(dev: &pci::PciDevice) -> Result<SdhciController, SdhciError> {
     log::info!(
         "Initializing SDHCI controller at {}: {:04x}:{:04x}",
         dev.address,
@@ -1643,22 +1642,15 @@ pub async fn init_controller(dev: &pci::PciDevice) -> Result<SdhciController, ()
         dev.device_id
     );
 
-    SdhciController::new(dev).await.map_err(|e| {
-        log::error!(
-            "Failed to initialize SDHCI controller at {}: {:?}",
-            dev.address,
-            e
-        );
-    })
+    SdhciController::new(dev).await
 }
 
 /// Publish a controller from [`init_controller`] for block I/O.
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub fn register_controller(address: PciAddress, controller: SdhciController) -> Result<(), ()> {
-    SDHCI_CONTROLLERS
-        .register(controller, SdhciController::discard_unregistered)
-        .map_err(|e| log::error!("SDHCI: not registering controller at {}: {}", address, e))?;
+pub fn register_controller(
+    address: PciAddress,
+    controller: SdhciController,
+) -> Result<(), RegisterError> {
+    SDHCI_CONTROLLERS.register(controller, SdhciController::discard_unregistered)?;
     log::info!("SDHCI controller at {} initialized", address);
     Ok(())
 }

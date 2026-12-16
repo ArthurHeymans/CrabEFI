@@ -40,6 +40,7 @@ pub use mass_storage::UsbMassStorage;
 pub use xhci::{XhciController, XhciError};
 
 use crate::dma;
+use crate::drivers::RegisterError;
 use crate::drivers::pci;
 use alloc::boxed::Box;
 use spin::Mutex;
@@ -156,30 +157,20 @@ fn store_controller<T>(
     discard: impl FnOnce(T),
     name: &str,
     address: pci::PciAddress,
-) -> Result<(), ()> {
+) -> Result<(), RegisterError> {
     // Grow the list first, so a full heap never strands controller pages.
     let mut controllers = ALL_CONTROLLERS.lock();
     if controllers.try_reserve(1).is_err() {
         drop(controllers);
-        log::error!(
-            "USB: out of heap registering {} controller at {}",
-            name,
-            address
-        );
         discard(controller);
-        return Err(());
+        return Err(RegisterError::OutOfHeap);
     }
     const { assert!(mem::align_of::<T>() <= 4096) };
     let pages = mem::size_of::<T>().div_ceil(4096).max(1);
     let Some(alloc) = dma::allocate_pages(pages as u64) else {
         drop(controllers);
-        log::error!(
-            "USB: out of pages registering {} controller at {}",
-            name,
-            address
-        );
         discard(controller);
-        return Err(());
+        return Err(RegisterError::OutOfPages);
     };
     let controller_ptr = alloc.as_mut_ptr() as *mut T;
     unsafe { ptr::write(controller_ptr, controller) };
@@ -187,7 +178,7 @@ fn store_controller<T>(
         crate::exec::spawn(port::buses());
     }
     controllers.push(wrap(controller_ptr));
-    log::info!("  {} controller initialized", name);
+    log::info!("  {} controller at {} initialized", name, address);
     Ok(())
 }
 
@@ -215,14 +206,26 @@ fn companion_slot(address: pci::PciAddress) -> (u16, u8, u8) {
     (address.segment(), address.bus(), address.device())
 }
 
+/// Why a USB host controller did not come up.
+#[derive(Debug)]
+pub enum UsbInitError {
+    #[cfg(feature = "xhci")]
+    Xhci(XhciError),
+    Ehci(UsbError),
+    Ohci(UsbError),
+    Uhci(UsbError),
+    /// This build has no driver for the programming interface.
+    Unsupported {
+        prog_if: u8,
+    },
+}
+
 /// Bring up a USB host controller without registering it.
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub async fn init_controller(dev: &pci::PciDevice) -> Result<InitializedController, ()> {
+pub async fn init_controller(dev: &pci::PciDevice) -> Result<InitializedController, UsbInitError> {
     /// Helper macro to reduce per-controller-type boilerplate.
     /// Logs init and calls the constructor.
     macro_rules! init_usb_controller {
-        ($name:expr, $ty:ty, $variant:ident) => {{
+        ($name:expr, $ty:ty, $variant:ident, $error:path) => {{
             log::info!(
                 "Initializing {} controller at {}: {:04x}:{:04x}",
                 $name,
@@ -233,24 +236,24 @@ pub async fn init_controller(dev: &pci::PciDevice) -> Result<InitializedControll
             <$ty>::new(dev)
                 .await
                 .map(|c| InitializedController::$variant(Box::new(c)))
-                .map_err(|e| log::error!("  Failed to init {} at {}: {:?}", $name, dev.address, e))
+                .map_err($error)
         }};
     }
 
     let slot = companion_slot(dev.address);
     match dev.prog_if {
         #[cfg(feature = "xhci")]
-        0x30 => init_usb_controller!("xHCI", XhciController, Xhci),
+        0x30 => init_usb_controller!("xHCI", XhciController, Xhci, UsbInitError::Xhci),
         0x20 => {
             while COMPANIONS_INITIALIZING.borrow().contains(&slot) {
                 crate::exec::yield_now().await;
             }
-            init_usb_controller!("EHCI", ehci::EhciController, Ehci)
+            init_usb_controller!("EHCI", ehci::EhciController, Ehci, UsbInitError::Ehci)
         }
         0x10 | 0x00 => {
             COMPANIONS_INITIALIZING.borrow_mut().push(slot);
             let controller = if dev.prog_if == 0x10 {
-                init_usb_controller!("OHCI", ohci::OhciController, Ohci)
+                init_usb_controller!("OHCI", ohci::OhciController, Ohci, UsbInitError::Ohci)
             } else {
                 init_uhci(dev).await
             };
@@ -261,19 +264,12 @@ pub async fn init_controller(dev: &pci::PciDevice) -> Result<InitializedControll
             });
             controller
         }
-        _ => {
-            log::debug!(
-                "Unknown USB controller prog_if {:#x} at {}",
-                dev.prog_if,
-                dev.address
-            );
-            Err(())
-        }
+        prog_if => Err(UsbInitError::Unsupported { prog_if }),
     }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, ()> {
+async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, UsbInitError> {
     log::info!(
         "Initializing UHCI controller at {}: {:04x}:{:04x}",
         dev.address,
@@ -283,22 +279,21 @@ async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, ()> {
     uhci::UhciController::new(dev)
         .await
         .map(|c| InitializedController::Uhci(Box::new(c)))
-        .map_err(|e| log::error!("  Failed to init UHCI at {}: {:?}", dev.address, e))
+        .map_err(UsbInitError::Uhci)
 }
 
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, ()> {
-    log::debug!("UHCI controller at {} is not supported here", dev.address);
-    Err(())
+async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, UsbInitError> {
+    Err(UsbInitError::Unsupported {
+        prog_if: dev.prog_if,
+    })
 }
 
 /// Register a controller from [`init_controller`] for device access.
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
 pub fn register_controller(
     address: pci::PciAddress,
     controller: InitializedController,
-) -> Result<(), ()> {
+) -> Result<(), RegisterError> {
     match controller {
         #[cfg(feature = "xhci")]
         InitializedController::Xhci(c) => store_controller(
