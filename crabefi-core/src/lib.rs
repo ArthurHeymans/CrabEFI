@@ -63,6 +63,8 @@ pub mod heap;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use crabefi_boot::linux_boot;
 pub mod logger;
+mod memory_boot;
+pub use memory_boot::{StagedImage, StagedImageError};
 pub mod menu;
 #[allow(
     dead_code,
@@ -525,7 +527,50 @@ mod linker_range_tests {
 /// crabefi::init_platform(config); // never returns
 /// ```
 pub fn init_platform(config: PlatformConfig) -> ! {
-    init_platform_inner::<false>(config)
+    init_platform_inner(config, BootManager::<false>)
+}
+
+/// Initialize UEFI and dispatch a single caller-staged image, without driving hardware.
+pub fn init_memory_boot<'a>(config: PlatformConfig<'a>, image: StagedImage<'a>) -> ! {
+    assert!(config.peripherals.is_empty() && config.block_devices.is_empty());
+    assert!(config.console_input.is_none());
+    init_platform_inner(config, image)
+}
+
+/// What the shared setup prepares for.
+#[derive(PartialEq, Eq)]
+enum Mode {
+    /// EFI services and the boot manager.
+    Uefi,
+    /// Native Linux boot without EFI services.
+    Native,
+    /// EFI services for one staged application; no keyboards, no hardware.
+    Staged,
+}
+
+/// What a boot sets up and runs once the shared environment is up. Each
+/// public entry point uses one, so a memory boot links no boot manager.
+trait BootTail {
+    const MODE: Mode;
+    fn run(self, config: PlatformConfig<'_>) -> !;
+}
+
+/// Discover hardware and boot devices, then run the boot manager: the
+/// UEFI one, or the native Linux one if `NATIVE`.
+struct BootManager<const NATIVE: bool>;
+
+impl<const NATIVE: bool> BootTail for BootManager<NATIVE> {
+    const MODE: Mode = if NATIVE { Mode::Native } else { Mode::Uefi };
+    fn run(self, config: PlatformConfig<'_>) -> ! {
+        finish_platform_boot::<NATIVE>(config)
+    }
+}
+
+impl BootTail for StagedImage<'_> {
+    const MODE: Mode = Mode::Staged;
+    fn run(self, _: PlatformConfig<'_>) -> ! {
+        memory_boot::run(self)
+    }
 }
 
 /// Start the x86-64 native Linux boot menu without publishing EFI services.
@@ -538,7 +583,7 @@ pub fn init_platform(config: PlatformConfig) -> ! {
     not(feature = "secure-boot-enforced")
 ))]
 pub fn init_native_platform(config: PlatformConfig) -> ! {
-    init_platform_inner::<true>(config)
+    init_platform_inner(config, BootManager::<true>)
 }
 
 /// Initialize native boot memory before optional platform discovery.
@@ -573,7 +618,7 @@ fn prepare_native_memory_inner(config: &mut PlatformConfig<'_>) {
     );
 }
 
-fn init_platform_inner<const NATIVE: bool>(mut config: PlatformConfig) -> ! {
+fn init_platform_inner<T: BootTail>(mut config: PlatformConfig, tail: T) -> ! {
     // ---- 1. Install exception / interrupt vectors ----
     //
     // On aarch64: without this, VBAR_ELx defaults to 0x0 and any exception
@@ -748,12 +793,14 @@ fn init_platform_inner<const NATIVE: bool>(mut config: PlatformConfig) -> ! {
     }
 
     // Native keyboard registration allocates, even without a platform keyboard.
-    if NATIVE {
+    if T::MODE == Mode::Native {
         prepare_native_memory_inner(&mut config);
     }
 
     // ---- 8. Initialize keyboard subsystem ----
-    drivers::keyboard_common::init();
+    if T::MODE != Mode::Staged {
+        drivers::keyboard_common::init();
+    }
     if let Some(input) = config.console_input.take() {
         // SAFETY: init_platform() is -> !, so the platform's console input
         // lives for the entire firmware lifetime.
@@ -771,7 +818,7 @@ fn init_platform_inner<const NATIVE: bool>(mut config: PlatformConfig) -> ! {
     // ---- 9. Initialize the boot environment ----
     // Both modes need the allocator for DMA and Linux's E820 map. Only
     // UEFI mode installs system tables, protocols and a runtime image.
-    if NATIVE {
+    if T::MODE == Mode::Native {
         if let Some(fb) = config.framebuffer {
             handoff::store_framebuffer(fb);
         }
@@ -797,7 +844,7 @@ fn init_platform_inner<const NATIVE: bool>(mut config: PlatformConfig) -> ! {
     // an EFI Configuration Table for fwupd/LVFS discovery. Delivery flags and
     // OsIndicationsSupported are finalized after persistence is initialized.
     let firmware_info = handoff::get().efi_fw_info;
-    if !NATIVE {
+    if T::MODE != Mode::Native {
         if let Some(fw_info) = firmware_info {
             efi::esrt::install_esrt(&fw_info, false);
             log::info!("ESRT installed for firmware updates");
@@ -806,6 +853,10 @@ fn init_platform_inner<const NATIVE: bool>(mut config: PlatformConfig) -> ! {
         log::info!("EFI System Table at: {:p}", efi::get_system_table());
     }
 
+    tail.run(config)
+}
+
+fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'_>) -> ! {
     // ---- 12. Discover PCI ECAM and initialize PCI ----
     //
     // Priority: explicit platform regions, then all ACPI MCFG allocations,

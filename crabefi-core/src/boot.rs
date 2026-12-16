@@ -513,6 +513,21 @@ impl LoadedBootImage {
         Ok(Self { handle, protocol })
     }
 
+    /// Publish `options` as LoadedImage.LoadOptions. They are `'static`
+    /// because the started image may keep using them.
+    pub(crate) fn set_load_options(&mut self, options: &'static mut [u16]) {
+        let size = u32::try_from(size_of_val(options)).unwrap_or(u32::MAX);
+        // SAFETY: the protocol is live until the image is started or unloaded,
+        // and the options outlive the image.
+        unsafe {
+            efi::protocols::loaded_image::set_load_options(
+                self.protocol,
+                options.as_mut_ptr().cast(),
+                size,
+            );
+        }
+    }
+
     /// StartImage, recording `TS_CRABEFI_OS_LOADER_START`.
     pub(crate) fn start(self) -> Result<(), Status> {
         let bs = boot_services::get_boot_services();
