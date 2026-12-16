@@ -496,14 +496,8 @@ impl super::XhciController {
         )));
         self.pending_parents[slot_id as usize] = None;
 
-        // SAFETY: the slot index is checked above and DCBAA is controller-owned.
         let dcbaa = self.dcbaa.as_ref().ok_or(XhciError::NotReady)?;
-        unsafe {
-            core::ptr::write_volatile(
-                (dcbaa.cpu_address() as *mut u64).add(slot_id as usize),
-                device_ctx_dma_addr,
-            )
-        };
+        dcbaa.cells::<u64>()[usize::from(slot_id)].set(device_ctx_dma_addr);
         dcbaa.sync_for_device(DmaDirection::ToDevice)?;
         let mut command = command::AddressDevice::new();
         command
@@ -542,15 +536,8 @@ impl super::XhciController {
             && let Some(slot) = entry.take()
         {
             if disabled {
-                // SAFETY: slot_id is within the DCBAA. The slot owns these
-                // one-page allocations, and Disable Slot stopped DMA to them.
                 if let Some(dcbaa) = &self.dcbaa {
-                    unsafe {
-                        core::ptr::write_volatile(
-                            (dcbaa.cpu_address() as *mut u64).add(slot_id as usize),
-                            0,
-                        );
-                    }
+                    dcbaa.cells::<u64>()[usize::from(slot_id)].set(0);
                     let _ = dcbaa.sync_for_device(DmaDirection::ToDevice);
                 }
                 let UsbSlot {
@@ -559,6 +546,8 @@ impl super::XhciController {
                     transfer_rings,
                     ..
                 } = *slot;
+                // SAFETY: the slot owns these one-page allocations, and
+                // Disable Slot stopped DMA to them.
                 unsafe {
                     device_context.free_confirmed();
                     input_context.free_confirmed();

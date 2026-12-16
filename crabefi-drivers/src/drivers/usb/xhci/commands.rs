@@ -1,6 +1,6 @@
 //! xHCI command submission and event-ring processing.
 
-use super::{XhciError, raw_completion_code, raw_trb_type, read_event_control};
+use super::{XhciError, raw_completion_code, raw_trb_type};
 use crate::barrier;
 use crate::time::Timeout;
 use xhci::ring::trb::{self, event};
@@ -77,7 +77,7 @@ impl super::XhciController {
         log::warn!(
             "xHCI: Command timeout, USBSTS={:?}, event_ring[0].control={:#x}",
             usbsts,
-            read_event_control(self.event_ring.base)
+            self.event_ring.trb(0)[3].get()
         );
 
         Err(XhciError::Timeout)

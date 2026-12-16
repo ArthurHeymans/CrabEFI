@@ -489,4 +489,15 @@ impl<T: FromBytes + IntoBytes> DmaCell<T> {
     }
 }
 
+impl<T: FromBytes + IntoBytes, const N: usize> DmaCell<[T; N]> {
+    /// View an array cell as an array of element cells, so each element is
+    /// its own access.
+    #[inline]
+    pub fn as_array_of_cells(&self) -> &[DmaCell<T>; N] {
+        // SAFETY: `DmaCell<[T; N]>` has the layout of `[T; N]`, which has the
+        // layout of `[DmaCell<T>; N]`.
+        unsafe { &*core::ptr::from_ref(self).cast::<[DmaCell<T>; N]>() }
+    }
+}
+
 const _: () = assert!(PAGE_SIZE_USIZE as u64 == PAGE_SIZE);

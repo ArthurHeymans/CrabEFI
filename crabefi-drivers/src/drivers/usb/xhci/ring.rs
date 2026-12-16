@@ -2,7 +2,7 @@
 
 use super::{ControlDma, RawTrb, XhciError, read_event_trb};
 use crate::barrier;
-use crate::dma::DmaDirection;
+use crate::dma::{DmaCell, DmaDirection};
 use core::ptr;
 use xhci::ring::trb::{self, Link};
 
@@ -10,8 +10,6 @@ use xhci::ring::trb::{self, Link};
 pub struct TrbRing {
     /// Backing DMA allocation (retained across timeouts unless freed explicitly).
     dma: Option<ControlDma>,
-    /// CPU-accessible base address of the ring.
-    pub(super) base: u64,
     /// Device-visible DMA base address of the ring.
     pub(super) dma_base: u64,
     /// Current enqueue pointer index
@@ -29,7 +27,6 @@ impl TrbRing {
     pub(super) const fn empty() -> Self {
         Self {
             dma: None,
-            base: 0,
             dma_base: 0,
             enqueue_idx: 0,
             dequeue_idx: 0,
@@ -67,7 +64,6 @@ impl TrbRing {
 
         Ok(Self {
             dma: Some(dma),
-            base,
             dma_base,
             enqueue_idx: 0,
             dequeue_idx: 0,
@@ -99,7 +95,6 @@ impl TrbRing {
 
         Ok(Self {
             dma: Some(dma),
-            base,
             dma_base,
             enqueue_idx: 0,
             dequeue_idx: 0,
@@ -127,6 +122,21 @@ impl TrbRing {
         }
     }
 
+    /// The four dwords of TRB `idx`: parameter low and high, status, control.
+    #[inline]
+    pub(super) fn trb(&self, idx: usize) -> &[DmaCell<u32>; 4] {
+        self.dma
+            .as_ref()
+            .map_or(&[][..], ControlDma::cells::<RawTrb>)[idx]
+            .as_array_of_cells()
+    }
+
+    /// The 64-bit parameter of TRB `idx` as one cell.
+    #[inline]
+    fn trb_parameter(&self, idx: usize) -> &DmaCell<u64> {
+        &self.dma.as_ref().map_or(&[][..], ControlDma::cells::<u64>)[2 * idx]
+    }
+
     /// Device-visible address of the current event-ring dequeue pointer.
     #[inline]
     pub(super) fn current_erdp_dma(&self) -> u64 {
@@ -139,8 +149,7 @@ impl TrbRing {
         if let Some(dma) = &self.dma {
             let _ = dma.sync_for_cpu(DmaDirection::FromDevice);
         }
-        let cpu_addr = self.base + (self.dequeue_idx * trb::BYTES) as u64;
-        read_event_trb(cpu_addr, self.cycle)
+        read_event_trb(self.trb(self.dequeue_idx), self.cycle)
     }
 
     /// Enqueue a TRB onto the ring, returning its device-visible DMA address.
@@ -155,42 +164,32 @@ impl TrbRing {
     /// processing a partially-built multi-TRB TD.
     pub(super) fn enqueue<T: Into<RawTrb>>(&mut self, trb: T, defer_cycle: bool) -> u64 {
         let raw = trb.into();
-        let offset = (self.enqueue_idx * trb::BYTES) as u64;
-        let cpu_addr = self.base + offset;
-        let dma_addr = self.dma_base + offset;
-        let entry = cpu_addr as *mut u32;
+        let idx = self.enqueue_idx;
+        let dma_addr = self.dma_base + (idx * trb::BYTES) as u64;
+        let entry = self.trb(idx);
 
         let cycle_bit = u32::from(if defer_cycle { !self.cycle } else { self.cycle });
 
         // Preserve CrabEFI's publication policy: parameter and status first.
-        unsafe {
-            ptr::write_volatile(
-                entry as *mut u64,
-                u64::from(raw[0]) | (u64::from(raw[1]) << 32),
-            );
-            ptr::write_volatile(entry.add(2), raw[2]);
-        }
+        self.trb_parameter(idx)
+            .set(u64::from(raw[0]) | (u64::from(raw[1]) << 32));
+        entry[2].set(raw[2]);
         barrier::dma_write();
         // Publish ownership through the cycle-bearing control dword last.
-        unsafe { ptr::write_volatile(entry.add(3), (raw[3] & !1) | cycle_bit) };
+        entry[3].set((raw[3] & !1) | cycle_bit);
         self.sync_to_device();
 
         self.enqueue_idx += 1;
 
         if self.enqueue_idx >= self.size - 1 {
-            let link_control = (self.base + ((self.size - 1) * trb::BYTES + 12) as u64) as *mut u32;
+            let link_control = &self.trb(self.size - 1)[3];
             barrier::dma_write();
-            let control = unsafe { ptr::read_volatile(link_control) };
-            unsafe {
-                ptr::write_volatile(
-                    link_control,
-                    if self.cycle {
-                        control | 1
-                    } else {
-                        control & !1
-                    },
-                )
-            };
+            let control = link_control.get();
+            link_control.set(if self.cycle {
+                control | 1
+            } else {
+                control & !1
+            });
             barrier::dma_write();
             self.sync_to_device();
 
@@ -211,19 +210,19 @@ impl TrbRing {
     /// The `cycle_at_enqueue` parameter is the ring's cycle state at the time
     /// the deferred TRB was enqueued.
     pub(super) fn commit_deferred_trb(&self, trb_dma_addr: u64, cycle_at_enqueue: bool) {
-        let offset = trb_dma_addr - self.dma_base;
-        let control_ptr = (self.base + offset + 12) as *mut u32;
+        let idx = ((trb_dma_addr - self.dma_base) / trb::BYTES as u64) as usize;
+        let control_cell = &self.trb(idx)[3];
 
         // Ensure the whole TD is visible before publishing its first TRB.
         barrier::dma_write();
 
-        let control = unsafe { ptr::read_volatile(control_ptr) };
+        let control = control_cell.get();
         let new_control = if cycle_at_enqueue {
             control | 1
         } else {
             control & !1
         };
-        unsafe { ptr::write_volatile(control_ptr, new_control) };
+        control_cell.set(new_control);
         self.sync_to_device();
     }
 }

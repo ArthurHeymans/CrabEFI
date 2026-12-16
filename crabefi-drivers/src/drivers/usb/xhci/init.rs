@@ -8,7 +8,6 @@ use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::{self, PciDevice};
 use crate::exec;
 use crate::time::Timeout;
-use core::ptr;
 use xhci::extended_capabilities::{self, ExtendedCapability};
 use xhci::registers::capability::CapabilityParameters1;
 use xhci::registers::operational::PortStatusAndControlRegister;
@@ -458,7 +457,6 @@ impl super::XhciController {
         // One DCBAA entry per slot ID, entry 0 being the scratchpad array.
         let dcbaa_bytes = (self.slots.len() * 8).max(4096);
         let dcbaa = self.alloc_control_dma(dcbaa_bytes)?;
-        let dcbaa_cpu = dcbaa.cpu_address();
         let dcbaa_dma = dcbaa.dma_address();
 
         // Allocate scratchpad buffers if needed
@@ -474,7 +472,6 @@ impl super::XhciController {
             // Allocate the scratchpad buffer array (array of u64 pointers)
             let sp_array_bytes = (usize::from(self.num_scratchpad_bufs) * 8).max(4096);
             let sp_array = self.alloc_control_dma(sp_array_bytes)?;
-            let sp_array_cpu = sp_array.cpu_address();
             let sp_array_dma = sp_array.dma_address();
 
             // Allocate the actual scratchpad buffers (page-aligned, page-sized)
@@ -510,19 +507,13 @@ impl super::XhciController {
                 self.scratchpad_bufs.push(buf);
 
                 // Store device-visible pointer in scratchpad array
-                let sp_array_entry = (sp_array_cpu + (i as u64 * 8)) as *mut u64;
-                unsafe {
-                    ptr::write_volatile(sp_array_entry, buf_dma_addr);
-                }
+                sp_array.cells::<u64>()[i].set(buf_dma_addr);
             }
             sp_array.sync_for_device(dma::DmaDirection::ToDevice)?;
             self.scratchpad_array = Some(sp_array);
 
             // Store scratchpad array DMA pointer in DCBAA[0]
-            let dcbaa_entry0 = dcbaa_cpu as *mut u64;
-            unsafe {
-                ptr::write_volatile(dcbaa_entry0, sp_array_dma);
-            }
+            dcbaa.cells::<u64>()[0].set(sp_array_dma);
 
             log::debug!(
                 "xHCI: Scratchpad array at {:#x}, stored in DCBAA[0]",
@@ -566,17 +557,12 @@ impl super::XhciController {
 
         // Allocate Event Ring Segment Table (ERST)
         let erst = self.alloc_control_dma(4096)?;
-        let erst_cpu = erst.cpu_address();
         let erst_dma = erst.dma_address();
 
         // Set up ERST entry (xHCI spec 6.5)
         // Structure: u64 base address, u32 size, u32 reserved
-        unsafe {
-            let erst_base = erst_cpu as *mut u64;
-            let erst_size = (erst_cpu + 8) as *mut u32;
-            ptr::write_volatile(erst_base, event_ring_dma); // Ring Segment Base Address (64-bit)
-            ptr::write_volatile(erst_size, 256); // Ring Segment Size (32-bit, number of TRBs)
-        }
+        erst.cells::<u64>()[0].set(event_ring_dma); // Ring Segment Base Address (64-bit)
+        erst.cells::<u32>()[2].set(256); // Ring Segment Size (32-bit, number of TRBs)
         erst.sync_for_device(dma::DmaDirection::ToDevice)?;
         self.erst = Some(erst);
 
