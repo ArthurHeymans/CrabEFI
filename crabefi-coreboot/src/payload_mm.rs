@@ -6,7 +6,9 @@
 //! coreboot accepts exactly one load per boot. This runs before any third-party
 //! code, so nothing else can claim the payload MM area first.
 
-use core::ptr::{addr_of, addr_of_mut, read_volatile};
+use core::ptr::{addr_of, addr_of_mut};
+
+use crabefi::drivers::mmio::MmioRegion;
 
 use crate::tables::{BootMediaInfo, PayloadMmInfo, SpiFlashInfo};
 
@@ -108,10 +110,11 @@ fn flash_mapping(
 
 fn fmap_signature_at(address: u64) -> bool {
     let mut signature = [0u8; 8];
-    for (i, byte) in signature.iter_mut().enumerate() {
-        // SAFETY: inside the flash window mapped right below 4 GiB.
-        *byte = unsafe { read_volatile((address + i as u64) as *const u8) };
-    }
+    // SAFETY: inside the flash window mapped right below 4 GiB.
+    let Ok(flash) = (unsafe { MmioRegion::try_new(address, signature.len()) }) else {
+        return false;
+    };
+    flash.read_bytes(0, &mut signature);
     &signature == b"__FMAP__"
 }
 /// Keep the request buffer across ExitBootServices (after allocator init).
@@ -181,24 +184,32 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     ))
 }
 
+/// FMAP header size.
+const FMAP_HEADER_SIZE: usize = 56;
+/// FMAP area entry size.
+const FMAP_AREA_SIZE: usize = 42;
+/// Most FMAP areas `walk_fmap` visits.
+const FMAP_MAX_AREAS: usize = 64;
+
 /// Visit every FMAP area (name, offset, size) of the FMAP at `fmap` in the
 /// memory-mapped flash.
-fn walk_fmap(fmap: *const u8, mut f: impl FnMut(&[u8], u32, u32)) -> Option<()> {
-    let read = |offset: usize, buf: &mut [u8]| {
-        for (i, byte) in buf.iter_mut().enumerate() {
-            // SAFETY: the FMAP lies in the memory-mapped flash coreboot described.
-            *byte = unsafe { read_volatile(fmap.add(offset + i)) };
-        }
-    };
-    let mut header = [0u8; 56];
-    read(0, &mut header);
+fn walk_fmap(fmap: u64, mut f: impl FnMut(&[u8], u32, u32)) -> Option<()> {
+    // SAFETY: the FMAP header lies in the memory-mapped flash coreboot
+    // described.
+    let header_region = unsafe { MmioRegion::try_new(fmap, FMAP_HEADER_SIZE) }.ok()?;
+    let mut header = [0u8; FMAP_HEADER_SIZE];
+    header_region.read_bytes(0, &mut header);
     if &header[..8] != b"__FMAP__" {
         return None;
     }
-    let areas = u16::from_le_bytes([header[54], header[55]]) as usize;
-    for i in 0..areas.min(64) {
-        let mut area = [0u8; 42];
-        read(56 + i * 42, &mut area);
+    let areas = (u16::from_le_bytes([header[54], header[55]]) as usize).min(FMAP_MAX_AREAS);
+    // SAFETY: a valid header is followed by its `areas` entries in the same
+    // flash mapping.
+    let fmap =
+        unsafe { MmioRegion::try_new(fmap, FMAP_HEADER_SIZE + areas * FMAP_AREA_SIZE) }.ok()?;
+    for i in 0..areas {
+        let mut area = [0u8; FMAP_AREA_SIZE];
+        fmap.read_bytes((FMAP_HEADER_SIZE + i * FMAP_AREA_SIZE) as u64, &mut area);
         let name = &area[8..40];
         let len = name.iter().position(|&b| b == 0).unwrap_or(32);
         f(&name[..len], read_u32(&area, 0)?, read_u32(&area, 4)?);
@@ -215,14 +226,11 @@ pub fn for_each_fmap_area(
         0 => flash_mapping(boot_media, None)?.0,
         base => base,
     };
-    walk_fmap(
-        (base + boot_media.fmap_offset) as *const u8,
-        |name, offset, size| {
-            if let Ok(name) = core::str::from_utf8(name) {
-                f(name, offset, size);
-            }
-        },
-    )
+    walk_fmap(base + boot_media.fmap_offset, |name, offset, size| {
+        if let Ok(name) = core::str::from_utf8(name) {
+            f(name, offset, size);
+        }
+    })
 }
 
 /// Read `buf.len()` bytes at flash `offset` from the memory-mapped flash.
@@ -242,24 +250,25 @@ pub fn read_flash(boot_media: BootMediaInfo, offset: u32, buf: &mut [u8]) -> boo
     if u64::from(offset) + buf.len() as u64 > size {
         return false;
     }
-    for (i, byte) in buf.iter_mut().enumerate() {
-        // SAFETY: inside the flash window mapped below 4 GiB (checked above).
-        *byte = unsafe { read_volatile((base + u64::from(offset) + i as u64) as *const u8) };
+    if buf.is_empty() {
+        return true;
     }
+    // SAFETY: inside the flash window mapped below 4 GiB (checked above).
+    let Ok(flash) = (unsafe { MmioRegion::try_new(base + u64::from(offset), buf.len()) }) else {
+        return false;
+    };
+    flash.read_bytes(0, buf);
     true
 }
 
 /// Find an FMAP area (offset, size) in the memory-mapped flash.
 fn fmap_area(flash_base: u64, fmap_offset: u64, name: &[u8]) -> Option<(u64, u64)> {
     let mut found = None;
-    walk_fmap(
-        (flash_base + fmap_offset) as *const u8,
-        |area, offset, size| {
-            if found.is_none() && area == name {
-                found = Some((u64::from(offset), u64::from(size)));
-            }
-        },
-    )?;
+    walk_fmap(flash_base + fmap_offset, |area, offset, size| {
+        if found.is_none() && area == name {
+            found = Some((u64::from(offset), u64::from(size)));
+        }
+    })?;
     found
 }
 
