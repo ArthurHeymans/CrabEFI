@@ -347,6 +347,25 @@ jobs:
           cargo run --locked --release --manifest-path xtask/Cargo.toml
           --features femu -- verify femu --suite memory-boot
 
+  # Firmware-built TPM2 tables, TIS, CRB and I2C TPMs, and the ACPI log
+  # area CrabEFI publishes.
+  test-femu-tpm:
+    name: Test x86_64 (femu TPM measured boot)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+      - name: Build the default payload
+        run: cargo build --locked -p crabefi-coreboot --release --target x86_64-unknown-none
+      - name: Measure boot into femu TPMs
+        run: >-
+          cargo run --locked --release --manifest-path xtask/Cargo.toml
+          --features femu -- verify femu --suite tpm -j 4
+
   # ── x86_64 QEMU integration tests (sharded to avoid runner queueing) ──
   test-x86-storage:
     name: Test x86_64 (Storage and USB)
