@@ -16,8 +16,8 @@ use femu_pc::coreboot::{CbFramebuffer, CorebootConfig};
 use femu_pc::test_board::TestBoard;
 
 use crate::femu::{
-    BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, SharedMmio, StepAction, StepContext,
-    Suite,
+    Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, SharedMmio, StepAction,
+    StepContext, Suite,
 };
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
@@ -31,6 +31,8 @@ const I2C2_BASE: u32 = 0xfedc_4000;
 pub(crate) const SUITE: Suite = Suite {
     name: "i2c",
     description: "DesignWare I2C, HID-over-I2C, ELAN 34/39-byte touchpads, AMD GPIO, and faults",
+    build: Build::Default,
+    efi_app: None,
     profiles: PROFILES,
 };
 

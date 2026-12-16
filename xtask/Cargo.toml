@@ -13,7 +13,7 @@ name = "crabefi-xtask"
 path = "src/main.rs"
 
 [features]
-femu = ["dep:femu-ahci", "dep:femu-amd", "dep:femu-bus", "dep:femu-i2c", "dep:femu-i40e", "dep:femu-net", "dep:femu-nvme", "dep:femu-pc", "dep:femu-pci", "dep:femu-sdhci", "dep:femu-spi", "dep:femu-usb"]
+femu = ["dep:femu-ahci", "dep:femu-amd", "dep:femu-bus", "dep:femu-i2c", "dep:femu-i40e", "dep:femu-net", "dep:femu-nvme", "dep:femu-pc", "dep:femu-pci", "dep:femu-sdhci", "dep:femu-spi", "dep:femu-usb", "dep:femu-x86"]
 
 [dependencies]
 femu-i40e = { optional = true, git = "https://github.com/ArthurHeymans/femu.git", rev = "cf7ee6eb0650269524ab985093862800146697a2", version = "0.1.0" }
@@ -40,3 +40,4 @@ femu-sdhci = { git = "https://github.com/ArthurHeymans/femu.git", rev = "cf7ee6e
 femu-spi = { git = "https://github.com/ArthurHeymans/femu.git", rev = "cf7ee6eb0650269524ab985093862800146697a2", optional = true, version = "0.1.0" }
 femu-usb = { git = "https://github.com/ArthurHeymans/femu.git", rev = "cf7ee6eb0650269524ab985093862800146697a2", optional = true, version = "0.1.0" }
 femu-nvme = { git = "https://github.com/ArthurHeymans/femu.git", rev = "cf7ee6eb0650269524ab985093862800146697a2", version = "0.1.0", optional = true }
+femu-x86 = { git = "https://github.com/ArthurHeymans/femu.git", rev = "cf7ee6eb0650269524ab985093862800146697a2", version = "0.1.0", optional = true }

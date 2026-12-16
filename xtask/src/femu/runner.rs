@@ -13,7 +13,7 @@ use femu_pc::coreboot::{LoadSegment, build_coreboot_machine, build_coreboot_mach
 use femu_pc::test_board::{SerialCapture, TestBoard};
 use femu_pc::uart::Uart;
 
-use super::elf::LoadedElf;
+use super::elf::{EntryAbi, LoadedElf};
 use super::esp::EspCache;
 use super::report::{ProfileReport, Reporter};
 use super::{Milestone, Profile, StepAction, StepContext};
@@ -28,6 +28,8 @@ const POST_HANDOFF_MAX_STEPS: usize = 64;
 #[derive(Clone, Copy)]
 pub(crate) struct SelectedProfile {
     pub(crate) suite: &'static str,
+    /// The suite's EFI application, if it does not use the default ESP.
+    pub(crate) efi_app: Option<&'static str>,
     pub(crate) profile: &'static Profile,
 }
 
@@ -166,6 +168,7 @@ pub(crate) fn run_all(
 
     let segments = elf.as_load_segments();
     let entry = elf.entry();
+    let abi = elf.abi();
     let reporter = Reporter::new();
     let next_idx = AtomicUsize::new(0);
     let reports: Mutex<Vec<ProfileReport>> = Mutex::new(Vec::with_capacity(selected.len()));
@@ -184,7 +187,7 @@ pub(crate) fn run_all(
                     let Some(&item) = selected.get(idx) else {
                         break;
                     };
-                    let report = run_profile(item, segs, entry, esp_cache)?;
+                    let report = run_profile(item, segs, entry, abi, esp_cache)?;
                     rep.emit(&report);
                     out.lock().expect("reports mutex poisoned").push(report);
                 }
@@ -219,15 +222,15 @@ fn run_profile(
     item: SelectedProfile,
     segments: &[LoadSegment<'_>],
     entry: u64,
+    abi: EntryAbi,
     esp_cache: &EspCache,
 ) -> Result<ProfileReport> {
     let profile = item.profile;
-    use crate::femu::suites::net;
-    let payload = match (item.suite == net::SUITE.name, profile.needs_esp) {
-        (true, false) => Some(esp_cache.raw_app(net::DEFAULT_EFI_APP)?),
-        (true, true) => Some(esp_cache.get_app(net::DEFAULT_EFI_APP)?),
-        (false, true) => Some(esp_cache.get()?),
-        (false, false) => None,
+    let payload = match (item.efi_app, profile.needs_esp) {
+        (Some(app), false) => Some(esp_cache.raw_app(app)?),
+        (Some(app), true) => Some(esp_cache.get_app(app)?),
+        (None, true) => Some(esp_cache.get()?),
+        (None, false) => None,
     };
 
     let started = Instant::now();
@@ -254,6 +257,9 @@ fn run_profile(
             entry,
         ),
     };
+    if abi == EntryAbi::Entry64 {
+        super::entry64::enter_long_mode(&mut machine);
+    }
 
     let mut scanner = IncrementalScanner::new();
     let mut stop_reason: Option<String> = None;

@@ -1,6 +1,7 @@
 //! Shared `femu` hardware/driver validation harness and suite registry.
 
 pub(crate) mod elf;
+mod entry64;
 pub(crate) mod esp;
 pub(crate) mod report;
 pub(crate) mod runner;
@@ -10,7 +11,7 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use femu_bus::{Clock, Device, Width};
 use femu_pc::coreboot::CorebootConfig;
 use femu_pc::test_board::{IoPeripheral, MmioPeripheral, TestBoard};
@@ -38,7 +39,22 @@ pub(crate) struct RunOptions<'a> {
 pub(crate) struct Suite {
     pub(crate) name: &'static str,
     pub(crate) description: &'static str,
+    /// The CrabEFI build the profiles need.
+    pub(crate) build: Build,
+    /// EFI application the profiles boot, raw or on an ESP per
+    /// [`Profile::needs_esp`]; `None` uses `image-exit-test` on an ESP.
+    pub(crate) efi_app: Option<&'static str>,
     pub(crate) profiles: &'static [Profile],
+}
+
+/// The CrabEFI build a suite runs against. Only `Default` suites run without
+/// `--suite`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Build {
+    /// `target/x86_64-unknown-none/release/crabefi` as `./crabefi build` makes it.
+    Default,
+    /// Built with `--features net-boot`.
+    NetBoot,
 }
 
 /// Stop condition governing when a profile has reached its target state.
@@ -284,6 +300,11 @@ pub(crate) fn run_femu_suites(opts: RunOptions<'_>) -> Result<()> {
     let default_elf = opts.root.join("target/x86_64-unknown-none/release/crabefi");
     let elf_path = opts.elf.unwrap_or(&default_elf);
     let elf = LoadedElf::load(elf_path)?;
+    ensure!(
+        elf.abi() != elf::EntryAbi::Entry64 || !elf.overlaps(entry64::SCRATCH),
+        "{} overlaps the entry64 caller's page tables",
+        elf_path.display()
+    );
     let esp_cache = EspCache::new(opts.root, opts.efi_app);
 
     runner::run_all(&selected, &elf, &esp_cache, opts.jobs)
@@ -292,7 +313,7 @@ pub(crate) fn run_femu_suites(opts: RunOptions<'_>) -> Result<()> {
 fn select_profiles(
     requested_suites: &[String],
     requested_profile: Option<&str>,
-    include_opt_in: bool,
+    list_all: bool,
 ) -> Result<Vec<SelectedProfile>> {
     for name in requested_suites {
         if !SUITES.iter().any(|s| s.name == name) {
@@ -305,11 +326,10 @@ fn select_profiles(
     }
 
     let active_suites: Vec<&Suite> = if requested_suites.is_empty() {
-        // `net` requires a CrabEFI ELF built with `--features net`; keep it
-        // opt-in via `--suite net` (while still showing it in `--list`).
+        // Opt-in suites still show in `--list`.
         SUITES
             .iter()
-            .filter(|s| include_opt_in || s.name != suites::net::SUITE.name)
+            .filter(|s| list_all || s.build == Build::Default)
             .collect()
     } else {
         SUITES
@@ -333,6 +353,7 @@ fn select_profiles(
                 };
                 matched.then_some(SelectedProfile {
                     suite: suite.name,
+                    efi_app: suite.efi_app,
                     profile,
                 })
             })

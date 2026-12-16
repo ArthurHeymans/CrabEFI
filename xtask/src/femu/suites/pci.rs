@@ -10,7 +10,7 @@ use femu_pci::{
 };
 use femu_usb::{MassStorage, PortPath, UsbSpeed, XhciConfig, XhciController};
 
-use crate::femu::{BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
+use crate::femu::{Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
 const ECAM_BASE: u64 = 0xb000_0000;
@@ -20,6 +20,8 @@ const XHCI_STICKY_STATUS: u16 = 0x8900 & STATUS_W1C_MASK;
 pub(crate) const SUITE: Suite = Suite {
     name: "pci",
     description: "PCI/PCIe CAM/ECAM enumeration, W1C status, BAR quirks, CRS, and handoff quiesce",
+    build: Build::Default,
+    efi_app: None,
     profiles: PROFILES,
 };
 
