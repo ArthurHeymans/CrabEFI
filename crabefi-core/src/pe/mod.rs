@@ -61,6 +61,10 @@ const IMAGE_REL_BASED_DIR64: u16 = 10;
 const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
 
 /// Data directory index for the Certificate Table (Security Directory)
+#[cfg_attr(
+    not(any(test, feature = "secure-boot", feature = "tpm")),
+    expect(dead_code, reason = "Authenticode hashing reads it")
+)]
 pub const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
 
 /// Data directory index for base relocations
@@ -78,9 +82,20 @@ struct BaseRelocationBlockHeader {
 }
 
 /// Size of a data directory entry
+#[cfg_attr(
+    not(any(test, feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
+    expect(
+        dead_code,
+        reason = "Authenticode and the fuzzer read data directories"
+    )
+)]
 pub const DATA_DIRECTORY_ENTRY_SIZE: usize = 8;
 
 /// Offset of checksum field in optional header (same for PE32 and PE32+)
+#[cfg_attr(
+    not(any(feature = "secure-boot", feature = "tpm")),
+    expect(dead_code, reason = "Authenticode hashing reads it")
+)]
 pub const CHECKSUM_FIELD_OFFSET: usize = 64;
 
 /// Maximum reasonable image size (256 MB) to prevent DoS
@@ -196,19 +211,42 @@ pub struct PeHeaders<'a> {
     data: &'a [u8],
     /// Offset of the optional header from start of file
     pub opt_header_offset: usize,
-    /// Size of the optional header
-    pub opt_header_size: usize,
     /// Whether this is a PE32+ (64-bit) image
+    #[cfg_attr(
+        not(any(test, feature = "tpm", feature = "fuzzing")),
+        expect(
+            dead_code,
+            reason = "TCG image-load events and the fuzzer read the image base"
+        )
+    )]
     pub is_pe32_plus: bool,
     /// COFF machine type (e.g. AMD64, AArch64, RISC-V 64)
     pub machine: u16,
     /// Number of sections
     pub num_sections: u16,
     /// Number of data directories
+    #[cfg_attr(
+        not(any(test, feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
+        expect(
+            dead_code,
+            reason = "Authenticode and the fuzzer read data directories"
+        )
+    )]
     pub num_data_dirs: u32,
     /// Size of headers
+    #[cfg_attr(
+        not(any(test, feature = "secure-boot", feature = "tpm")),
+        expect(dead_code, reason = "Authenticode hashing reads it")
+    )]
     pub size_of_headers: u32,
     /// Offset where data directories start
+    #[cfg_attr(
+        not(any(test, feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
+        expect(
+            dead_code,
+            reason = "Authenticode and the fuzzer read data directories"
+        )
+    )]
     pub data_dirs_offset: usize,
     /// Offset where section headers start
     pub sections_offset: usize,
@@ -276,11 +314,22 @@ fn image_code_pages(
 
 impl<'a> PeHeaders<'a> {
     /// Get the offset of the checksum field from start of file
+    #[cfg_attr(
+        not(any(feature = "secure-boot", feature = "tpm")),
+        expect(dead_code, reason = "Authenticode hashing reads it")
+    )]
     pub fn checksum_offset(&self) -> usize {
         self.opt_header_offset + CHECKSUM_FIELD_OFFSET
     }
 
     /// Get the offset of a specific data directory entry from start of file
+    #[cfg_attr(
+        not(any(test, feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
+        expect(
+            dead_code,
+            reason = "Authenticode and the fuzzer read data directories"
+        )
+    )]
     pub fn data_directory_offset(&self, index: usize) -> Option<usize> {
         if index >= self.num_data_dirs as usize {
             return None;
@@ -289,6 +338,13 @@ impl<'a> PeHeaders<'a> {
     }
 
     /// Get a data directory entry by index
+    #[cfg_attr(
+        not(any(test, feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
+        expect(
+            dead_code,
+            reason = "Authenticode and the fuzzer read data directories"
+        )
+    )]
     pub fn data_directory(&self, index: usize) -> Option<(u32, u32)> {
         let offset = self.data_directory_offset(index)?;
         if offset + DATA_DIRECTORY_ENTRY_SIZE > self.data.len() {
@@ -313,6 +369,13 @@ impl<'a> PeHeaders<'a> {
     }
 
     /// Get the preferred image base recorded in the optional header.
+    #[cfg_attr(
+        not(any(test, feature = "tpm", feature = "fuzzing")),
+        expect(
+            dead_code,
+            reason = "TCG image-load events and the fuzzer read the image base"
+        )
+    )]
     pub fn preferred_image_base(&self) -> u64 {
         if self.is_pe32_plus {
             self.data
@@ -423,7 +486,6 @@ where
     Ok(PeHeaders {
         data,
         opt_header_offset,
-        opt_header_size,
         is_pe32_plus: nt_headers.is_type_64(),
         machine: file_header.machine.get(LittleEndian).0,
         num_sections,
