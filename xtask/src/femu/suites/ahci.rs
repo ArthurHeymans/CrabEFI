@@ -12,13 +12,15 @@ use femu_bus::Clock;
 use femu_pc::test_board::TestBoard;
 use femu_pci::{Bdf, Identity, QuiescePolicy, StrictFunctionConfig};
 
-use crate::femu::{BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
+use crate::femu::{Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
 
 pub(crate) const SUITE: Suite = Suite {
     name: "ahci",
     description: "AHCI 1.3.1 Intel PCS/SSS, COMRESET debounce, ATAPI, 32-bit BOHC, and quiesce",
+    build: Build::Default,
+    efi_app: None,
     profiles: PROFILES,
 };
 

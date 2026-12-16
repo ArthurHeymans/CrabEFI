@@ -5,7 +5,7 @@ use femu_nvme::{Nvme, NvmeConfig, NvmeFaultConfig, NvmeNamespaceConfig};
 use femu_pc::test_board::TestBoard;
 use femu_pci::{Bdf, StrictFunctionConfig};
 
-use crate::femu::{BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
+use crate::femu::{Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
 const NVME_MAX_INSTRUCTIONS: u64 = 160_000_000;
@@ -13,6 +13,8 @@ const NVME_MAX_INSTRUCTIONS: u64 = 160_000_000;
 pub(crate) const SUITE: Suite = Suite {
     name: "nvme",
     description: "NVMe 1.4/2.0 strict PRP/MDTS, CRTO/DSTRD, Linux quirks, sparse 4K NS, and quiesce",
+    build: Build::Default,
+    efi_app: None,
     profiles: PROFILES,
 };
 

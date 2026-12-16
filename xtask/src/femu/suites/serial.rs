@@ -14,8 +14,8 @@ use femu_pci::Bdf;
 use femu_usb::UhciController;
 
 use crate::femu::{
-    BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, SharedIo, SharedMmio, StepAction,
-    StepContext, Suite,
+    Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, SharedIo, SharedMmio,
+    StepAction, StepContext, Suite,
 };
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
@@ -25,6 +25,8 @@ const FLOATING_BUDGET_INSNS: u64 = 15_000_000;
 pub(crate) const SUITE: Suite = Suite {
     name: "serial",
     description: "16550A TX backpressure, AMD FCH MMIO stride32, floating UARTs, and ANSI RX",
+    build: Build::Default,
+    efi_app: None,
     profiles: PROFILES,
 };
 

@@ -9,8 +9,8 @@ use femu_pc::i8042::{AuxDeviceKind, AuxFaults, I8042, I8042Config, SynapticsConf
 use femu_pc::test_board::TestBoard;
 
 use crate::femu::{
-    BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, SharedIo, StepAction, StepContext,
-    Suite,
+    Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, SharedIo, StepAction,
+    StepContext, Suite,
 };
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
@@ -20,6 +20,8 @@ const FB_ADDR: u64 = 0x0700_0000;
 pub(crate) const SUITE: Suite = Suite {
     name: "i8042",
     description: "PS/2 KBC timing/resend quirks, ChromeEC AUX inhibit, IntelliMouse, and Synaptics",
+    build: Build::Default,
+    efi_app: None,
     profiles: PROFILES,
 };
 

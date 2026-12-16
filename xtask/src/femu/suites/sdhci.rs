@@ -11,7 +11,7 @@ use femu_pc::test_board::TestBoard;
 use femu_pci::{Bdf, StrictFunctionConfig};
 use femu_sdhci::{Card, EmmcCard, SDHCI_MMIO_LEN, SdCard, SdhciConfig, SdhciController};
 
-use crate::femu::{BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
+use crate::femu::{Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const AMD_FCH_EMMC_BASE: u64 = 0xfedd_5000;
@@ -19,6 +19,8 @@ pub(crate) const AMD_FCH_EMMC_BASE: u64 = 0xfedd_5000;
 pub(crate) const SUITE: Suite = Suite {
     name: "sdhci",
     description: "SDHCI v2/v3 SDHC/SDSC, HS rollback, PCIe bridge, AMD FCH MMIO eMMC, and quiesce",
+    build: Build::Default,
+    efi_app: None,
     profiles: PROFILES,
 };
 

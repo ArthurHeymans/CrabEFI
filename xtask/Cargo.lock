@@ -844,6 +844,7 @@ dependencies = [
  "femu-sdhci",
  "femu-spi",
  "femu-usb",
+ "femu-x86",
  "object",
  "regex",
  "rustc-demangle",

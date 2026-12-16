@@ -12,7 +12,7 @@ use femu_nvme::{Nvme, NvmeConfig, NvmeNamespaceConfig};
 use femu_pc::test_board::TestBoard;
 use femu_pci::Bdf;
 
-use crate::femu::{BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
+use crate::femu::{Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
 const NET_MAX_INSTRUCTIONS: u64 = 180_000_000;
@@ -26,6 +26,8 @@ pub(crate) const DEFAULT_EFI_APP: &str =
 pub(crate) const SUITE: Suite = Suite {
     name: "net",
     description: "Intel e1000, igb and i40e: SNP, diskless DHCP/TFTP boot and fault recovery",
+    build: Build::NetBoot,
+    efi_app: Some(DEFAULT_EFI_APP),
     profiles: PROFILES,
 };
 
