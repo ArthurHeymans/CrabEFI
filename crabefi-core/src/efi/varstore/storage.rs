@@ -187,20 +187,18 @@ impl SpiStorageBackend {
 
 #[cfg(feature = "spi-flash")]
 fn read_mapped_flash(phys_base: u64, offset: u32, buffer: &mut [u8]) -> Result<()> {
+    if buffer.is_empty() {
+        return Ok(());
+    }
     let start = phys_base
         .checked_add(offset as u64)
         .ok_or(StorageError::InvalidArgument)?;
-
-    for (i, byte) in buffer.iter_mut().enumerate() {
-        let addr = start
-            .checked_add(i as u64)
-            .ok_or(StorageError::InvalidArgument)?;
-        // SAFETY: `phys_base` is provided by the platform as a valid
-        // CPU-visible read mapping for this firmware-storage region. Reads are
-        // byte-wise volatile so NOR/MMIO mappings are not optimized away.
-        *byte = unsafe { core::ptr::read_volatile(addr as *const u8) };
-    }
-
+    // SAFETY: `phys_base` is provided by the platform as a valid CPU-visible
+    // read mapping for this firmware-storage region.
+    let flash = unsafe { crate::drivers::mmio::MmioRegion::try_new(start, buffer.len()) }
+        .map_err(|_| StorageError::InvalidArgument)?;
+    // Byte-wise reads, as a NOR flash mapping may only decode byte cycles.
+    flash.read_bytes(0, buffer);
     Ok(())
 }
 

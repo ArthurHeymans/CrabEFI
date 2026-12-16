@@ -42,10 +42,8 @@ pub unsafe fn install_ns_trampoline() {
     // SAFETY: caller provides exclusive execution and guarantees this RAM and
     // continuation are accessible on both sides of the platform transition.
     unsafe {
-        let buf = TRAMPOLINE_BUF.get().cast::<u32>();
-        for (index, instruction) in TRAMPOLINE_CODE.iter().copied().enumerate() {
-            core::ptr::write_volatile(buf.add(index), instruction);
-        }
+        let buf = TRAMPOLINE_BUF.get();
+        buf.write(TRAMPOLINE_CODE);
         super::cache::sync_instruction_cache(buf as u64, core::mem::size_of_val(&TRAMPOLINE_CODE));
         // A real ABI call accounts for LR/caller-saved registers, memory and
         // stack effects. The old inline BLR incorrectly claimed nomem/nostack
