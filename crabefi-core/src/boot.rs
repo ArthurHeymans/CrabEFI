@@ -401,10 +401,7 @@ fn execute_bootloader(
     device_handle: r_efi::efi::Handle,
     load_options: &[u8],
 ) -> Result<(), Status> {
-    // StartImage ends payload MM's firmware phase right before the image runs.
-    use core::ptr;
     use efi::allocator::free_pool;
-    use efi::protocols::loaded_image::LOADED_IMAGE_PROTOCOL_GUID;
 
     let device_dp =
         boot_services::get_protocol_on_handle(device_handle, &DEVICE_PATH_PROTOCOL_GUID);
@@ -413,72 +410,120 @@ fn execute_bootloader(
         let _ = free_pool(image.buffer);
         return Err(Status::OUT_OF_RESOURCES);
     }
-
-    // Use the same authentication, measurement, protocol ownership, and execution
-    // lifecycle as subsequently loaded children. LoadImage copies both buffers.
-    let bs = unsafe { &*boot_services::get_boot_services() };
-    let mut image_handle = ptr::null_mut();
-    crate::timestamp::record(crate::timestamp::TS_CRABEFI_OS_LOADER_LOAD);
-    // SAFETY: both buffers are live for this call; LoadImage receives a valid
-    // firmware handle and writes the new handle to image_handle.
-    let status = unsafe {
-        (bs.load_image)(
-            r_efi::efi::Boolean::TRUE,
-            efi::get_firmware_handle(),
-            full_path,
-            image.buffer.cast(),
-            image.len,
-            &mut image_handle,
-        )
-    };
+    // SAFETY: the pool buffer holds the image.len bytes read from the file.
+    let source = unsafe { core::slice::from_raw_parts(image.buffer, image.len) };
+    let loaded = LoadedBootImage::load(source, full_path, device_handle);
     let _ = free_pool(image.buffer);
     let _ = free_pool(full_path.cast());
-    if status != Status::SUCCESS {
-        // SECURITY_VIOLATION still returns a loaded, never-startable image.
-        if !image_handle.is_null() {
-            // SAFETY: LoadImage wrote this handle for the rejected image.
-            let _ = unsafe { (bs.unload_image)(image_handle) };
-        }
-        return Err(status);
-    }
-
-    // LoadImage derives LoadedImage.DeviceHandle by resolving the device path it
-    // was given. A platform-provided block device has no device path protocol,
-    // so that resolution fails and DeviceHandle is left NULL. Restore the handle
-    // this bootloader was read from: shim and GRUB use it to locate their own
-    // config and modules.
-    let loaded_image =
-        boot_services::get_protocol_on_handle(image_handle, &LOADED_IMAGE_PROTOCOL_GUID)
-            as *mut r_efi::protocols::loaded_image::Protocol;
-    if !loaded_image.is_null() && unsafe { (*loaded_image).device_handle.is_null() } {
-        // SAFETY: the protocol is installed on the image handle we just created
-        // and remains live until UnloadImage/StartImage teardown.
-        unsafe { (*loaded_image).device_handle = device_handle };
-        log::info!("LoadedImage.DeviceHandle restored to {device_handle:?}");
-    }
-
-    if !load_options.is_empty()
-        && let Err(status) = boot_services::set_image_load_options(image_handle, load_options)
-    {
-        // SAFETY: image_handle came from a successful LoadImage.
-        let _ = unsafe { (bs.unload_image)(image_handle) };
-        return Err(status);
-    }
+    let loaded = loaded?.with_load_options(load_options)?;
 
     log::info!("Executing bootloader...");
-    crate::timestamp::record(crate::timestamp::TS_CRABEFI_OS_LOADER_START);
-    // No exit-data consumer at this level; StartImage frees any returned data.
-    // SAFETY: image_handle came from a successful LoadImage; no exit data is requested.
-    let status = unsafe { (bs.start_image)(image_handle, ptr::null_mut(), ptr::null_mut()) };
+    let status = loaded.start();
     log::info!("Bootloader returned with status: {:?}", status);
-    if status == Status::SUCCESS {
-        Ok(())
-    } else {
-        // StartImage can also fail before invoking the application. If it did
-        // run, its automatic teardown already removed the handle.
-        // SAFETY: image_handle is the loaded image from this invocation.
-        let _ = unsafe { (bs.unload_image)(image_handle) };
-        Err(status)
+    status
+}
+
+/// A boot image that LoadImage accepted and that has not been started.
+///
+/// Boot Services are called through the table pointer for each call: StartImage
+/// rewrites the table's CRC, so no reference to the table may span it.
+pub(crate) struct LoadedBootImage {
+    handle: r_efi::efi::Handle,
+}
+
+impl LoadedBootImage {
+    /// LoadImage `source` as a boot selection, with the same authentication,
+    /// measurement and lifecycle as any other image. LoadImage copies both
+    /// `source` and `file_path`.
+    ///
+    /// LoadImage derives LoadedImage.DeviceHandle from `file_path`. Devices
+    /// without a file system or a device path leave it NULL; then it is set
+    /// to `device`, which shim and GRUB use to find their configuration.
+    pub(crate) fn load(
+        source: &[u8],
+        file_path: *mut r_efi::protocols::device_path::Protocol,
+        device: r_efi::efi::Handle,
+    ) -> Result<Self, Status> {
+        use efi::protocols::loaded_image::LOADED_IMAGE_PROTOCOL_GUID;
+
+        let bs = boot_services::get_boot_services();
+        let mut handle = core::ptr::null_mut();
+        crate::timestamp::record(crate::timestamp::TS_CRABEFI_OS_LOADER_LOAD);
+        // SAFETY: the table is installed for this boot; both buffers are live
+        // for the call, and LoadImage writes the new handle to `handle`.
+        let status = unsafe {
+            ((*bs).load_image)(
+                r_efi::efi::Boolean::TRUE,
+                efi::get_firmware_handle(),
+                file_path,
+                source.as_ptr().cast_mut().cast(),
+                source.len(),
+                &mut handle,
+            )
+        };
+        if status != Status::SUCCESS {
+            // SECURITY_VIOLATION still returns a loaded, never-startable image.
+            if !handle.is_null() {
+                // SAFETY: LoadImage wrote this handle for the rejected image.
+                let _ = unsafe { ((*bs).unload_image)(handle) };
+            }
+            return Err(status);
+        }
+        let protocol = boot_services::get_protocol_on_handle(handle, &LOADED_IMAGE_PROTOCOL_GUID)
+            .cast::<r_efi::protocols::loaded_image::Protocol>();
+        if protocol.is_null() {
+            // SAFETY: `handle` came from the successful LoadImage call.
+            let _ = unsafe { ((*bs).unload_image)(handle) };
+            return Err(Status::PROTOCOL_ERROR);
+        }
+        // SAFETY: LoadImage installed the protocol on the new handle; it
+        // stays installed until the image is started or unloaded.
+        unsafe {
+            if (*protocol).device_handle.is_null() {
+                (*protocol).device_handle = device;
+                log::info!("LoadedImage.DeviceHandle set to {device:?}");
+            }
+        }
+        Ok(Self { handle })
+    }
+
+    /// Set LoadedImage.LoadOptions to a copy of `load_options`; empty leaves
+    /// them unset. On failure the image is unloaded.
+    pub(crate) fn with_load_options(self, load_options: &[u8]) -> Result<Self, Status> {
+        if load_options.is_empty() {
+            return Ok(self);
+        }
+        match boot_services::set_image_load_options(self.handle, load_options) {
+            Ok(()) => Ok(self),
+            Err(status) => {
+                let bs = boot_services::get_boot_services();
+                // SAFETY: the handle came from a successful LoadImage and was
+                // never started.
+                let _ = unsafe { ((*bs).unload_image)(self.handle) };
+                Err(status)
+            }
+        }
+    }
+
+    /// StartImage, recording `TS_CRABEFI_OS_LOADER_START`.
+    pub(crate) fn start(self) -> Result<(), Status> {
+        let bs = boot_services::get_boot_services();
+        crate::timestamp::record(crate::timestamp::TS_CRABEFI_OS_LOADER_START);
+        // No exit-data consumer at this level; StartImage frees any returned data.
+        // SAFETY: the handle came from a successful LoadImage; no exit data is
+        // requested.
+        let status = unsafe {
+            ((*bs).start_image)(self.handle, core::ptr::null_mut(), core::ptr::null_mut())
+        };
+        if status == Status::SUCCESS {
+            Ok(())
+        } else {
+            // StartImage can also fail before invoking the application. If it
+            // did run, its automatic teardown already removed the handle.
+            // SAFETY: the handle is the loaded image from this invocation.
+            let _ = unsafe { ((*bs).unload_image)(self.handle) };
+            Err(status)
+        }
     }
 }
 
