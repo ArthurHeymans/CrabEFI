@@ -21,6 +21,7 @@ use super::types::{
     SHA1_DIGEST_SIZE, TPM_ALG_SHA1, TPM_ALG_SHA256, TPM_ALG_SHA384, TPM_ALG_SHA512, TaggedDigest,
     TcgError, digest_size_for_algorithm,
 };
+use crate::drivers::mmio::MmioRegion;
 use crate::platform::{Tpm2Device, TpmDigest, TpmError, TpmPcrBanks};
 
 // ============================================================================
@@ -30,14 +31,17 @@ use crate::platform::{Tpm2Device, TpmDigest, TpmError, TpmPcrBanks};
 /// Standard TIS MMIO base address on x86.
 pub const TIS_BASE_ADDRESS: u64 = 0xFED4_0000;
 
+/// Size of one TIS locality page.
+const TIS_LOCALITY_SIZE: usize = 0x1000;
+
 /// TIS register: Access control.
-const TPM_ACCESS: usize = 0x000;
+const TPM_ACCESS: u64 = 0x000;
 /// TIS register: Status / control.
-const TPM_STS: usize = 0x018;
+const TPM_STS: u64 = 0x018;
 /// TIS register: Data FIFO (read/write command and response bytes).
-const TPM_DATA_FIFO: usize = 0x024;
+const TPM_DATA_FIFO: u64 = 0x024;
 /// TIS register: Device ID / Vendor ID.
-const TPM_DID_VID: usize = 0xF00;
+const TPM_DID_VID: u64 = 0xF00;
 
 // TPM_ACCESS bits
 const ACCESS_VALID: u8 = 1 << 7;
@@ -52,7 +56,7 @@ const STS_COMMAND_READY: u8 = 1 << 6;
 const STS_DATA_AVAIL: u8 = 1 << 4;
 const STS_EXPECT: u8 = 1 << 3;
 const STS_GO: u8 = 1 << 5;
-const STS_CANCEL_OFFSET: usize = TPM_STS + 3;
+const STS_CANCEL_OFFSET: u64 = TPM_STS + 3;
 const STS_CANCEL: u8 = 1;
 
 // TPM response codes
@@ -107,55 +111,6 @@ fn tpm_wait_expired(start_us: u64, timeout_us: u64) -> bool {
 }
 
 // ============================================================================
-// TIS MMIO Register Access
-// ============================================================================
-
-/// Read a byte from a TIS MMIO register.
-///
-/// # Safety
-///
-/// `base` must point to a valid TIS MMIO region.
-#[inline]
-unsafe fn tis_read8(base: u64, offset: usize) -> u8 {
-    let addr = (base + offset as u64) as *const u8;
-    unsafe { core::ptr::read_volatile(addr) }
-}
-
-/// Write a byte to a TIS MMIO register.
-///
-/// # Safety
-///
-/// `base` must point to a valid TIS MMIO region.
-#[inline]
-unsafe fn tis_write8(base: u64, offset: usize, val: u8) {
-    let addr = (base + offset as u64) as *mut u8;
-    unsafe { core::ptr::write_volatile(addr, val) }
-}
-
-/// Read a 32-bit value from a TIS MMIO register.
-///
-/// # Safety
-///
-/// `base` must point to a valid TIS MMIO region.
-#[inline]
-unsafe fn tis_read32(base: u64, offset: usize) -> u32 {
-    let addr = (base + offset as u64) as *const u32;
-    unsafe { core::ptr::read_volatile(addr) }
-}
-
-/// Read the TIS burst count from TPM_STS+1/TPM_STS+2.
-///
-/// # Safety
-///
-/// `base` must point to a valid TIS MMIO region.
-#[inline]
-unsafe fn tis_read_burst_count(base: u64) -> usize {
-    let lo = unsafe { tis_read8(base, TPM_STS + 1) } as u16;
-    let hi = unsafe { tis_read8(base, TPM_STS + 2) } as u16;
-    ((hi << 8) | lo) as usize
-}
-
-// ============================================================================
 // TPM TIS Driver
 // ============================================================================
 
@@ -169,8 +124,8 @@ pub trait TpmTransport {
 /// The TIS FIFO in MMIO, locality 0, which is the default for
 /// firmware-level TPM access.
 pub struct TisMmio {
-    /// MMIO base address for locality 0.
-    base: u64,
+    /// Locality 0 register page.
+    regs: MmioRegion,
 }
 
 /// A TPM 2.0 device on any transport, with its cached capabilities.
@@ -205,8 +160,22 @@ pub struct Tpm12Tis {
 
 impl TisMmio {
     /// Open the common TIS transport without assuming a TPM command family.
+    ///
+    /// # Safety
+    ///
+    /// `base` must point to a valid TIS MMIO region.
     unsafe fn open(base: u64) -> Result<Self, TcgError> {
-        let did_vid = unsafe { tis_read32(base, TPM_DID_VID) };
+        // TPM_DID_VID is read as one 32-bit register.
+        if !base.is_multiple_of(4) {
+            log::error!("TPM TIS base {:#x} is not 4-byte aligned", base);
+            return Err(TcgError::InternalError);
+        }
+        // SAFETY: the caller guarantees `base` is a TIS locality page.
+        let regs = unsafe { MmioRegion::try_new(base, TIS_LOCALITY_SIZE) }.map_err(|e| {
+            log::error!("TPM TIS base {:#x} unusable: {}", base, e);
+            TcgError::InternalError
+        })?;
+        let did_vid = regs.read32(TPM_DID_VID);
         if did_vid == 0xFFFF_FFFF || did_vid == 0 {
             log::info!(
                 "No TPM device detected at {:#x} (DID_VID={:#x})",
@@ -223,28 +192,31 @@ impl TisMmio {
             (did_vid >> 16) & 0xFFFF,
         );
 
-        let mut tpm = Self { base };
-        unsafe { tpm.request_locality()? };
+        let tpm = Self { regs };
+        tpm.request_locality()?;
         Ok(tpm)
     }
 
+    /// Read the TIS burst count from TPM_STS+1/TPM_STS+2.
+    fn burst_count(&self) -> usize {
+        let lo = self.regs.read8(TPM_STS + 1) as u16;
+        let hi = self.regs.read8(TPM_STS + 2) as u16;
+        ((hi << 8) | lo) as usize
+    }
+
     /// Request access to locality 0.
-    ///
-    /// # Safety
-    ///
-    /// `self.base` must be a valid TIS MMIO region.
-    unsafe fn request_locality(&mut self) -> Result<(), TcgError> {
-        let access = unsafe { tis_read8(self.base, TPM_ACCESS) };
+    fn request_locality(&self) -> Result<(), TcgError> {
+        let access = self.regs.read8(TPM_ACCESS);
         if access & (ACCESS_VALID | ACCESS_ACTIVE_LOCALITY) == ACCESS_VALID | ACCESS_ACTIVE_LOCALITY
         {
             return Ok(()); // Already have it
         }
 
-        unsafe { tis_write8(self.base, TPM_ACCESS, ACCESS_REQUEST_USE) };
+        self.regs.write8(TPM_ACCESS, ACCESS_REQUEST_USE);
 
         let start_us = crate::logger::get_us_since_boot();
         while !tpm_wait_expired(start_us, TPM_TIMEOUT_A_US) {
-            let access = unsafe { tis_read8(self.base, TPM_ACCESS) };
+            let access = self.regs.read8(TPM_ACCESS);
             if access & (ACCESS_VALID | ACCESS_ACTIVE_LOCALITY)
                 == ACCESS_VALID | ACCESS_ACTIVE_LOCALITY
             {
@@ -260,11 +232,11 @@ impl TisMmio {
     /// Wait for TPM_STS to indicate command ready.
     fn wait_command_ready(&self) -> Result<(), TcgError> {
         // Write commandReady to abort any previous command.
-        unsafe { tis_write8(self.base, TPM_STS, STS_COMMAND_READY) };
+        self.regs.write8(TPM_STS, STS_COMMAND_READY);
 
         let start_us = crate::logger::get_us_since_boot();
         while !tpm_wait_expired(start_us, TPM_TIMEOUT_B_US) {
-            let sts = unsafe { tis_read8(self.base, TPM_STS) };
+            let sts = self.regs.read8(TPM_STS);
             if sts & STS_COMMAND_READY != 0 {
                 return Ok(());
             }
@@ -278,16 +250,16 @@ impl TisMmio {
     fn wait_burst_count(&self) -> Result<usize, TcgError> {
         let start_us = crate::logger::get_us_since_boot();
         while !tpm_wait_expired(start_us, TPM_TIMEOUT_D_US) {
-            let burst = unsafe { tis_read_burst_count(self.base) };
+            let burst = self.burst_count();
             if burst > 0 {
                 return Ok(burst);
             }
             core::hint::spin_loop();
         }
 
-        let sts = unsafe { tis_read8(self.base, TPM_STS) };
-        let burst = unsafe { tis_read_burst_count(self.base) };
-        let access = unsafe { tis_read8(self.base, TPM_ACCESS) };
+        let sts = self.regs.read8(TPM_STS);
+        let burst = self.burst_count();
+        let access = self.regs.read8(TPM_ACCESS);
         log::error!(
             "TPM TIS: timeout waiting for burst count (access={:#x}, sts={:#x}, burst={})",
             access,
@@ -300,14 +272,14 @@ impl TisMmio {
     fn wait_command_accepted(&self) -> Result<(), TcgError> {
         let start_us = crate::logger::get_us_since_boot();
         while !tpm_wait_expired(start_us, TPM_TIMEOUT_C_US) {
-            let sts = unsafe { tis_read8(self.base, TPM_STS) };
+            let sts = self.regs.read8(TPM_STS);
             if sts & STS_VALID != 0 && sts & STS_EXPECT == 0 {
                 return Ok(());
             }
             core::hint::spin_loop();
         }
 
-        let sts = unsafe { tis_read8(self.base, TPM_STS) };
+        let sts = self.regs.read8(TPM_STS);
         log::error!(
             "TPM TIS: timeout waiting for command acceptance (sts={:#x})",
             sts
@@ -316,7 +288,7 @@ impl TisMmio {
     }
 
     fn finish_command(&self) {
-        unsafe { tis_write8(self.base, TPM_STS, STS_COMMAND_READY) };
+        self.regs.write8(TPM_STS, STS_COMMAND_READY);
     }
 
     /// Send a raw TPM command and receive the response.
@@ -340,7 +312,7 @@ impl TisMmio {
             while written < cmd.len() {
                 let burst = self.wait_burst_count()?.min(cmd.len() - written);
                 for &byte in &cmd[written..written + burst] {
-                    unsafe { tis_write8(self.base, TPM_DATA_FIFO, byte) };
+                    self.regs.write8(TPM_DATA_FIFO, byte);
                 }
                 written += burst;
             }
@@ -357,13 +329,13 @@ impl TisMmio {
         }
 
         // 3. Assert tpmGo
-        unsafe { tis_write8(self.base, TPM_STS, STS_GO) };
+        self.regs.write8(TPM_STS, STS_GO);
 
         // 4. Wait for dataAvail
         let mut data_available = false;
         let start_us = crate::logger::get_us_since_boot();
         while !tpm_wait_expired(start_us, TPM_TIMEOUT_MAX_US) {
-            let sts = unsafe { tis_read8(self.base, TPM_STS) };
+            let sts = self.regs.read8(TPM_STS);
             if sts & (STS_VALID | STS_DATA_AVAIL) == (STS_VALID | STS_DATA_AVAIL) {
                 data_available = true;
                 break;
@@ -378,11 +350,11 @@ impl TisMmio {
         }
         if !data_available {
             log::warn!("TPM TIS: command timed out; requesting cancellation");
-            unsafe { tis_write8(self.base, STS_CANCEL_OFFSET, STS_CANCEL) };
+            self.regs.write8(STS_CANCEL_OFFSET, STS_CANCEL);
 
             let cancel_start_us = crate::logger::get_us_since_boot();
             while !tpm_wait_expired(cancel_start_us, TPM_TIMEOUT_B_US) {
-                let sts = unsafe { tis_read8(self.base, TPM_STS) };
+                let sts = self.regs.read8(TPM_STS);
                 if sts & (STS_VALID | STS_DATA_AVAIL) == (STS_VALID | STS_DATA_AVAIL) {
                     data_available = true;
                     break;
@@ -408,10 +380,9 @@ impl TisMmio {
                     return Err(e);
                 }
             };
+            // The FIFO is one register: every byte is a read of the same offset.
             for _ in 0..burst {
-                response[offset] = unsafe {
-                    core::ptr::read_volatile((self.base + TPM_DATA_FIFO as u64) as *const u8)
-                };
+                response[offset] = self.regs.read8(TPM_DATA_FIFO);
                 offset += 1;
             }
         }
@@ -438,10 +409,9 @@ impl TisMmio {
                     return Err(e);
                 }
             };
+            // The FIFO is one register: every byte is a read of the same offset.
             for _ in 0..burst {
-                response[offset] = unsafe {
-                    core::ptr::read_volatile((self.base + TPM_DATA_FIFO as u64) as *const u8)
-                };
+                response[offset] = self.regs.read8(TPM_DATA_FIFO);
                 offset += 1;
             }
         }

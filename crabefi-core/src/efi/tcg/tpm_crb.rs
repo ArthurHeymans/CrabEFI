@@ -12,6 +12,7 @@
 
 use super::tpm_tis::TpmTransport;
 use super::types::TcgError;
+use crate::drivers::mmio::MmioRegion;
 use crate::platform::CrbStart;
 
 // Locality registers.
@@ -33,6 +34,8 @@ const CTRL_CMD_LADDR: u64 = 0x5c;
 const CTRL_CMD_HADDR: u64 = 0x60;
 const CTRL_RSP_SIZE: u64 = 0x64;
 const CTRL_RSP_ADDR: u64 = 0x68;
+/// Bytes of the register page the driver touches, up to `CTRL_RSP_ADDR`.
+const REGISTERS_SIZE: usize = CTRL_RSP_ADDR as usize + 8;
 const CTRL_REQ_CMD_READY: u32 = 1 << 0;
 const CTRL_REQ_GO_IDLE: u32 = 1 << 1;
 const CTRL_STS_ERROR: u32 = 1 << 0;
@@ -47,116 +50,16 @@ const TIMEOUT_B_US: u64 = 2_000_000;
 const TIMEOUT_C_US: u64 = 750_000;
 const TIMEOUT_MAX_US: u64 = 90_000_000;
 
-/// The CRB registers of locality 0 and the buffers they describe.
-pub struct CrbMmio {
-    base: u64,
-    start: CrbStart,
-    command: u64,
-    command_size: u32,
-    response: u64,
-    response_size: u32,
-    /// Whether the TPM has completed a command through this transport.
-    answered: bool,
-}
+/// The CRB registers of locality 0.
+struct CrbRegisters(MmioRegion);
 
-impl CrbMmio {
-    /// Open the CRB interface whose control area is at `control_area`.
-    ///
-    /// # Safety
-    ///
-    /// `control_area` must be the control area of a CRB TPM, its register
-    /// page and the buffers it names must be mapped, and nothing else may
-    /// use the TPM while this transport exists.
-    pub unsafe fn open(control_area: u64, start: CrbStart) -> Result<Self, TcgError> {
-        let base = control_area
-            .checked_sub(CONTROL_AREA)
-            .ok_or(TcgError::InternalError)?;
-        let mut crb = Self {
-            base,
-            start,
-            command: 0,
-            command_size: 0,
-            response: 0,
-            response_size: 0,
-            answered: false,
-        };
-        if start == CrbStart::Crb {
-            crb.request_locality()?;
-            // An idle TPM (Intel PTT) may not retain the buffer registers.
-            crb.command_ready()?;
-        }
-
-        crb.command =
-            u64::from(crb.read(CTRL_CMD_LADDR)) | (u64::from(crb.read(CTRL_CMD_HADDR)) << 32);
-        crb.command_size = crb.read(CTRL_CMD_SIZE);
-        crb.response =
-            u64::from(crb.read(CTRL_RSP_ADDR)) | (u64::from(crb.read(CTRL_RSP_ADDR + 4)) << 32);
-        crb.response_size = crb.read(CTRL_RSP_SIZE);
-
-        let valid = |address: u64, size: u32| {
-            address != 0
-                && address != u64::MAX
-                && size as usize >= HEADER_SIZE
-                && address.checked_add(u64::from(size)).is_some()
-        };
-        if !valid(crb.command, crb.command_size) || !valid(crb.response, crb.response_size) {
-            log::info!(
-                "No usable TPM CRB at {:#x}: command {:#x}+{:#x}, response {:#x}+{:#x}",
-                control_area,
-                crb.command,
-                crb.command_size,
-                crb.response,
-                crb.response_size
-            );
-            return Err(TcgError::InternalError);
-        }
-        if start == CrbStart::Acpi
-            && crb.response_size < crb.command_size
-            && crb.holds_response_of(crb.response_size)
-        {
-            // AMD's fTPM reports each response length in CTRL_RSP_SIZE; a
-            // driver that ran before (coreboot's) can leave its last one
-            // there. The command buffer, the same size, keeps its size.
-            log::info!(
-                "TPM CRB: response size {:#x} is the last response's length, using {:#x}",
-                crb.response_size,
-                crb.command_size
-            );
-            crb.response_size = crb.command_size;
-        }
-        log::info!(
-            "TPM CRB at {:#x} ({:?} start): command {:#x}+{:#x}, response {:#x}+{:#x}",
-            control_area,
-            start,
-            crb.command,
-            crb.command_size,
-            crb.response,
-            crb.response_size
-        );
-        Ok(crb)
-    }
-
-    /// Whether the response buffer starts with a TPM response of `size` bytes.
-    fn holds_response_of(&self, size: u32) -> bool {
-        let mut header = [0u8; 6];
-        for (index, byte) in header.iter_mut().enumerate() {
-            // SAFETY: `open` validated the buffer for at least HEADER_SIZE bytes.
-            *byte =
-                unsafe { core::ptr::read_volatile((self.response + index as u64) as *const u8) };
-        }
-        let tag = u16::from_be_bytes([header[0], header[1]]);
-        (tag == 0x8001 || tag == 0x8002)
-            && u32::from_be_bytes([header[2], header[3], header[4], header[5]]) == size
-    }
-
+impl CrbRegisters {
     fn read(&self, offset: u64) -> u32 {
-        // SAFETY: `open`'s contract maps the register page.
-        unsafe { core::ptr::read_volatile((self.base + offset) as *const u32) }
+        self.0.read32(offset)
     }
 
     fn write(&self, offset: u64, value: u32) {
-        // SAFETY: `open`'s contract maps the register page.
-        unsafe { core::ptr::write_volatile((self.base + offset) as *mut u32, value) }
+        self.0.write32(offset, value);
     }
 
     /// Wait until `done` holds for the register at `offset`.
@@ -196,27 +99,134 @@ impl CrbMmio {
                 TcgError::InternalError
             })
     }
+}
+
+/// The CRB registers of locality 0 and the buffers they describe.
+pub struct CrbMmio {
+    regs: CrbRegisters,
+    start: CrbStart,
+    command: MmioRegion,
+    command_size: u32,
+    response: MmioRegion,
+    response_size: u32,
+    /// Whether the TPM has completed a command through this transport.
+    answered: bool,
+}
+
+impl CrbMmio {
+    /// Open the CRB interface whose control area is at `control_area`.
+    ///
+    /// # Safety
+    ///
+    /// `control_area` must be the control area of a CRB TPM, its register
+    /// page and the buffers it names must be mapped, and nothing else may
+    /// use the TPM while this transport exists.
+    pub unsafe fn open(control_area: u64, start: CrbStart) -> Result<Self, TcgError> {
+        let base = control_area
+            .checked_sub(CONTROL_AREA)
+            .ok_or(TcgError::InternalError)?;
+        // Every CRB register is a 32-bit access.
+        if !base.is_multiple_of(4) {
+            log::info!(
+                "No usable TPM CRB: control area {:#x} is misaligned",
+                control_area
+            );
+            return Err(TcgError::InternalError);
+        }
+        // SAFETY: the caller guarantees the register page is mapped.
+        let regs = unsafe { MmioRegion::try_new(base, REGISTERS_SIZE) }.map_err(|e| {
+            log::info!("No usable TPM CRB at {:#x}: {}", control_area, e);
+            TcgError::InternalError
+        })?;
+        let regs = CrbRegisters(regs);
+        if start == CrbStart::Crb {
+            regs.request_locality()?;
+            // An idle TPM (Intel PTT) may not retain the buffer registers.
+            regs.command_ready()?;
+        }
+
+        let command_addr =
+            u64::from(regs.read(CTRL_CMD_LADDR)) | (u64::from(regs.read(CTRL_CMD_HADDR)) << 32);
+        let command_size = regs.read(CTRL_CMD_SIZE);
+        let response_addr =
+            u64::from(regs.read(CTRL_RSP_ADDR)) | (u64::from(regs.read(CTRL_RSP_ADDR + 4)) << 32);
+        let mut response_size = regs.read(CTRL_RSP_SIZE);
+
+        let buffer = |address: u64, size: u32| {
+            if (size as usize) < HEADER_SIZE {
+                return None;
+            }
+            // SAFETY: the caller guarantees the buffers the control area
+            // names are mapped.
+            unsafe { MmioRegion::try_new(address, size as usize) }.ok()
+        };
+        let (Some(command), Some(mut response)) = (
+            buffer(command_addr, command_size),
+            buffer(response_addr, response_size),
+        ) else {
+            log::info!(
+                "No usable TPM CRB at {:#x}: command {:#x}+{:#x}, response {:#x}+{:#x}",
+                control_area,
+                command_addr,
+                command_size,
+                response_addr,
+                response_size
+            );
+            return Err(TcgError::InternalError);
+        };
+        if start == CrbStart::Acpi
+            && response_size < command_size
+            && holds_response_of(&response, response_size)
+        {
+            // AMD's fTPM reports each response length in CTRL_RSP_SIZE; a
+            // driver that ran before (coreboot's) can leave its last one
+            // there. The command buffer, the same size, keeps its size.
+            log::info!(
+                "TPM CRB: response size {:#x} is the last response's length, using {:#x}",
+                response_size,
+                command_size
+            );
+            response_size = command_size;
+            response = buffer(response_addr, response_size).ok_or(TcgError::InternalError)?;
+        }
+        log::info!(
+            "TPM CRB at {:#x} ({:?} start): command {:#x}+{:#x}, response {:#x}+{:#x}",
+            control_area,
+            start,
+            command_addr,
+            command_size,
+            response_addr,
+            response_size
+        );
+        Ok(Self {
+            regs,
+            start,
+            command,
+            command_size,
+            response,
+            response_size,
+            answered: false,
+        })
+    }
 
     /// Run one command; its response is left in the response buffer.
     fn execute(&mut self, cmd: &[u8]) -> Result<(), TcgError> {
         if self.start == CrbStart::Crb {
-            self.command_ready()?;
+            self.regs.command_ready()?;
         }
-        if self.read(CTRL_START) & CTRL_START_INVOKE != 0 {
+        if self.regs.read(CTRL_START) & CTRL_START_INVOKE != 0 {
             log::error!("TPM CRB: previous command still running");
             return Err(TcgError::InternalError);
         }
-        for (index, byte) in cmd.iter().enumerate() {
-            // SAFETY: `cmd` fits the command buffer `open` validated.
-            unsafe { core::ptr::write_volatile((self.command + index as u64) as *mut u8, *byte) };
-        }
+        // `send_command` checked that `cmd` fits the command buffer.
+        self.command.write_bytes(0, cmd);
         if self.start == CrbStart::Acpi {
             // AMD's fTPM reports the response length here; its own driver
             // restores the buffer size around every command.
-            self.write(CTRL_RSP_SIZE, self.response_size);
+            self.regs.write(CTRL_RSP_SIZE, self.response_size);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        self.write(CTRL_START, CTRL_START_INVOKE);
+        self.regs.write(CTRL_START, CTRL_START_INVOKE);
 
         // ACPI start may need the TPM's ACPI _DSM besides the doorbell (it is
         // enough for AMD's fTPM): one that never answers costs TIMEOUT_B, not
@@ -227,16 +237,16 @@ impl CrbMmio {
             TIMEOUT_MAX_US
         };
         let done = |start: u32| start & CTRL_START_INVOKE == 0;
-        if self.wait(CTRL_START, timeout_us, done).is_err() {
+        if self.regs.wait(CTRL_START, timeout_us, done).is_err() {
             log::error!("TPM CRB: command {:02x?} timed out", &cmd[6..10]);
             if self.start == CrbStart::Crb {
-                self.write(CTRL_CANCEL, CTRL_CANCEL_INVOKE);
-                let _ = self.wait(CTRL_START, TIMEOUT_B_US, done);
-                self.write(CTRL_CANCEL, 0);
+                self.regs.write(CTRL_CANCEL, CTRL_CANCEL_INVOKE);
+                let _ = self.regs.wait(CTRL_START, TIMEOUT_B_US, done);
+                self.regs.write(CTRL_CANCEL, 0);
             }
             return Err(TcgError::InternalError);
         }
-        let status = self.read(CTRL_STS);
+        let status = self.regs.read(CTRL_STS);
         if status & CTRL_STS_ERROR != 0 {
             log::error!("TPM CRB: TPM in error state (CTRL_STS={:#x})", status);
             return Err(TcgError::InternalError);
@@ -246,12 +256,9 @@ impl CrbMmio {
     }
 
     fn read_response(&self, response: &mut [u8]) -> Result<usize, TcgError> {
-        let read = |index: usize| {
-            // SAFETY: `index` is below the response buffer size `open`
-            // validated.
-            unsafe { core::ptr::read_volatile((self.response + index as u64) as *const u8) }
-        };
-        let size = u32::from_be_bytes([read(2), read(3), read(4), read(5)]) as usize;
+        let mut size = [0u8; 4];
+        self.response.read_bytes(2, &mut size);
+        let size = u32::from_be_bytes(size) as usize;
         if size < HEADER_SIZE || size > self.response_size as usize {
             log::error!("TPM CRB: malformed response size {}", size);
             return Err(TcgError::InternalError);
@@ -259,11 +266,18 @@ impl CrbMmio {
         if size > response.len() {
             return Err(TcgError::EventTooLarge);
         }
-        for (index, byte) in response[..size].iter_mut().enumerate() {
-            *byte = read(index);
-        }
+        self.response.read_bytes(0, &mut response[..size]);
         Ok(size)
     }
+}
+
+/// Whether `response` starts with a TPM response of `size` bytes.
+fn holds_response_of(response: &MmioRegion, size: u32) -> bool {
+    let mut header = [0u8; 6];
+    response.read_bytes(0, &mut header);
+    let tag = u16::from_be_bytes([header[0], header[1]]);
+    (tag == 0x8001 || tag == 0x8002)
+        && u32::from_be_bytes([header[2], header[3], header[4], header[5]]) == size
 }
 
 impl TpmTransport for CrbMmio {
@@ -279,9 +293,9 @@ impl TpmTransport for CrbMmio {
             .execute(cmd)
             .and_then(|()| self.read_response(response));
         match self.start {
-            CrbStart::Crb => self.write(CTRL_REQ, CTRL_REQ_GO_IDLE),
+            CrbStart::Crb => self.regs.write(CTRL_REQ, CTRL_REQ_GO_IDLE),
             // The OS reads the response buffer size from here.
-            CrbStart::Acpi => self.write(CTRL_RSP_SIZE, self.response_size),
+            CrbStart::Acpi => self.regs.write(CTRL_RSP_SIZE, self.response_size),
         }
         log::debug!(
             "TPM CRB: command {:02x?} took {} us",
