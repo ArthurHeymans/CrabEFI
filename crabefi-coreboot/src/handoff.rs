@@ -4,6 +4,19 @@
 use crate::platform::{CorebootReset, CorebootTimer, boot_policy};
 use crate::{discovery, tables};
 
+/// Table-derived settings every profile hands to CrabEFI.
+fn apply_tables<'a>(
+    config: &mut crabefi::PlatformConfig<'a>,
+    cb_info: &tables::CorebootInfo,
+    framebuffer: Option<crabefi::FramebufferConfig>,
+    timestamp_recorder: Option<&'a dyn crabefi::TimestampRecorder>,
+) {
+    config.acpi_rsdp = cb_info.acpi_rsdp;
+    config.smbios = cb_info.smbios;
+    config.framebuffer = framebuffer;
+    config.timestamp_recorder = timestamp_recorder;
+}
+
 #[cfg(feature = "native-only")]
 pub(crate) fn boot(
     cb_info: &tables::CorebootInfo,
@@ -21,9 +34,7 @@ pub(crate) fn boot(
         crabefi::PlatformConfigBuilder::new_native(memory_map, &timer, &reset, &mut [])
             .boot_policy(boot_policy())
             .build();
-    config.timestamp_recorder = timestamp_recorder;
-    config.framebuffer = framebuffer;
-    config.acpi_rsdp = cb_info.acpi_rsdp;
+    apply_tables(&mut config, cb_info, framebuffer, timestamp_recorder);
     config.fdt = discovery::fdt(cb_info);
 
     crabefi::prepare_native_memory(&mut config);
@@ -76,46 +87,39 @@ pub(crate) fn boot(
 
     let mut capsule_backend = CorebootCapsuleBackend::new(firmware_info, cb_info.boot_media);
 
-    let mut config = crabefi::PlatformConfig {
+    // Serial output is already set up; ACPI/FDT discovery below supplies
+    // the ECAM regions.
+    let mut config = crabefi::PlatformConfigBuilder::new(
         memory_map,
-        timer: &timer,
-        timestamp_recorder,
-        reset: &reset,
-        block_devices: &mut [],
-        variable_storage: crabefi::VariableStorage::Spi(&variable_store_locator),
-        debug_output: None, // Already set up via serial::init_from_config()
-        console_input: None,
-        peripherals: alloc::vec::Vec::new(),
-        framebuffer,
-        acpi_rsdp: cb_info.acpi_rsdp,
-        smbios: cb_info.smbios,
-        fdt: fdt_slice,
-        acpi_info: None,
-        discover_mmio: cfg!(any(target_arch = "aarch64", target_arch = "riscv64")),
-        firmware_info,
-        capsule_regions: &capsule_regions[..capsule_count],
-        capsule_backend: Some(&mut capsule_backend),
-        capsule_on_disk_only: cfg!(feature = "capsule-on-disk-only"),
-        // SAFETY: the record lies in coreboot-reserved memory, which persists
-        // for the entire boot (checked against the memory map).
-        boot_events: cb_info
-            .boot_events
-            .filter(|_| cfg!(feature = "boot-event-log"))
-            .filter(|&(address, size)| {
-                address != 0 && in_table_memory(&cb_info.memory_map, address, u64::from(size))
-            })
-            .map(|(address, size)| unsafe {
-                core::slice::from_raw_parts(address as *const u8, size as usize)
-            }),
-        hooks: Some(&hooks),
-        rng: None,
-        ecam_regions: &[], // ACPI/FDT discovery is selected by the library below.
-        runtime_image: runtime_image_source(),
-        runtime: runtime_platform_config(),
-        tpm_event_log: Some(crate::measured_boot::event_log(cb_info)),
-        boot_policy: boot_policy(),
-        heap_init: crabefi::platform::HeapInit::Managed,
-    };
+        &timer,
+        &reset,
+        &mut [],
+        runtime_image_source(),
+        runtime_platform_config(),
+    )
+    .variable_store_locator(&variable_store_locator)
+    .discover_mmio(cfg!(any(target_arch = "aarch64", target_arch = "riscv64")))
+    .capsule_regions(&capsule_regions[..capsule_count])
+    .capsule_backend(&mut capsule_backend)
+    .capsule_on_disk_only(cfg!(feature = "capsule-on-disk-only"))
+    .hooks(&hooks)
+    .tpm_event_log(crate::measured_boot::event_log(cb_info))
+    .boot_policy(boot_policy())
+    .build();
+    apply_tables(&mut config, cb_info, framebuffer, timestamp_recorder);
+    config.fdt = fdt_slice;
+    config.firmware_info = firmware_info;
+    // SAFETY: the record lies in coreboot-reserved memory, which persists
+    // for the entire boot (checked against the memory map).
+    config.boot_events = cb_info
+        .boot_events
+        .filter(|_| cfg!(feature = "boot-event-log"))
+        .filter(|&(address, size)| {
+            address != 0 && in_table_memory(&cb_info.memory_map, address, u64::from(size))
+        })
+        .map(|(address, size)| unsafe {
+            core::slice::from_raw_parts(address as *const u8, size as usize)
+        });
 
     // Bootstrap the heap for AML and CFR; init_platform reuses it.
     crabefi::efi::allocator::init_from_platform(config.memory_map);
