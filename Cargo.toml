@@ -31,6 +31,7 @@ exclude = [
   "test-apps/fwui-test",
   "test-apps/hello",
   "test-apps/image-exit-test",
+  "test-apps/memory-boot-test",
   "test-apps/mm-gate-test",
   "test-apps/net-test",
   "test-apps/protocol-notify-test",

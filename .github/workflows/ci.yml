@@ -189,6 +189,10 @@ jobs:
           cargo -Z build-std=core,compiler_builtins,alloc \
             -Z build-std-features=compiler-builtins-mem \
             clippy -p crabefi-core --release --target x86_64-unknown-none --features net-boot -- -D warnings
+          cargo -Z build-std=core,compiler_builtins,alloc \
+            -Z build-std-features=compiler-builtins-mem \
+            clippy -p crabefi-coreboot --release --target x86_64-unknown-none \
+            --no-default-features --features memory-boot -- -D warnings
           cd "$HOME"
           cargo clippy --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-abi/Cargo.toml" -- -D warnings
           cd "$GITHUB_WORKSPACE/crabefi-runtime-image"
@@ -312,6 +316,34 @@ jobs:
         run: >-
           cargo test --locked --release --manifest-path xtask/Cargo.toml
           --features femu grub_recordfail -- --ignored --nocapture
+
+  test-femu-memory-boot:
+    name: Test x86_64 (femu LinuxBoot memory-only boot)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+      - name: Build memory-boot payload and staged app
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/memory-boot-build.log"
+          cargo build --locked -p crabefi-coreboot --release --target x86_64-unknown-none \
+            --no-default-features --features memory-boot --color never 2>&1 | tee "$log"
+          # Every module this profile compiles must be reachable from it.
+          if grep -q '^warning' "$log"; then
+            echo '::error::The memory-boot payload build reported warnings.'
+            exit 1
+          fi
+          cargo build --locked --release --target x86_64-unknown-uefi \
+            --manifest-path test-apps/memory-boot-test/Cargo.toml
+      - name: Boot the staged app in femu
+        run: >-
+          cargo run --locked --release --manifest-path xtask/Cargo.toml
+          --features femu -- verify femu --suite memory-boot
 
   # ── x86_64 QEMU integration tests (sharded to avoid runner queueing) ──
   test-x86-storage:
