@@ -402,7 +402,15 @@ fn empty_screen_paint(
         None,
     );
     let mut ty = y + (kit::strip_height(fb) + m.gap) as i32;
-    ty = kit::prose(fb, x, ty, w.min(900), message, m.body, theme::INK2, 4) + m.gap as i32;
+    ty = kit::prose(
+        fb,
+        x,
+        ty,
+        w.min(900),
+        message,
+        render::TextStyle::new(m.body, theme::INK2),
+        4,
+    ) + m.gap as i32;
     let restart = (
         x,
         ty,
@@ -795,15 +803,14 @@ fn paint_boot_row<E: MenuEntry>(
     let tag_w = tag.map_or(0, |t| render::text_width(t, m.small) + 22);
     let name_w = (l.kind_x - rect.0 - 28).max(0) as u32;
     let name = render::ellipsize(&entry.name, name_w.saturating_sub(tag_w), m.body);
-    let w = render::draw_text_weight(
+    let w = render::draw_text_styled(
         fb,
         rect.0 + 14,
         ty,
         &name,
-        m.body,
-        c.selected,
-        theme::INK,
-        Some(bg),
+        render::TextStyle::new(m.body, theme::INK)
+            .bold(c.selected)
+            .bg(Some(bg)),
     );
     if let Some(t) = tag {
         let tx = rect.0 + 14 + w as i32 + 10;
@@ -1247,15 +1254,17 @@ async fn run_boot<E: MenuEntry>(
                                 let backdrop = || {
                                     paint_boot(fb, menu, &state);
                                 };
-                                dialog::input_with(
+                                dialog::input(
                                     fb,
                                     &backdrop,
                                     None,
-                                    "Command line (this boot only)",
-                                    "Not saved. Enter boots with this command line.",
-                                    cmdline,
-                                    crate::MAX_CMDLINE_LEN,
-                                    false,
+                                    dialog::Prompt {
+                                        title: "Command line (this boot only)",
+                                        hint: "Not saved. Enter boots with this command line.",
+                                        initial: cmdline,
+                                        limit: crate::MAX_CMDLINE_LEN,
+                                        space_commits: false,
+                                    },
                                     |_| Ok(()),
                                 )
                                 .await

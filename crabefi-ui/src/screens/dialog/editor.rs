@@ -136,38 +136,34 @@ impl Editor {
     }
 }
 
+/// What a single-line field editor asks for.
+#[derive(Clone, Copy)]
+pub struct Prompt<'a> {
+    pub title: &'a str,
+    pub hint: &'a str,
+    pub initial: &'a str,
+    /// Maximum length in bytes.
+    pub limit: usize,
+    /// Whether Space on the Apply button commits.
+    pub space_commits: bool,
+}
+
 /// Single-line field editor. With an anchor it is a popover on the row;
 /// without one it is a modal over the dimmed screen.
-#[allow(clippy::too_many_arguments)]
 pub async fn input(
     fb: &crate::Surface,
     backdrop: Backdrop<'_>,
     anchor: Option<Rect>,
-    title: &str,
-    hint: &str,
-    initial: &str,
-    limit: usize,
+    prompt: Prompt<'_>,
     validate: impl Fn(&str) -> Result<(), &'static str>,
 ) -> Option<String> {
-    input_with(
-        fb, backdrop, anchor, title, hint, initial, limit, true, validate,
-    )
-    .await
-}
-
-/// `input`, choosing whether Space on the Apply button commits.
-#[allow(clippy::too_many_arguments)]
-pub async fn input_with(
-    fb: &crate::Surface,
-    backdrop: Backdrop<'_>,
-    anchor: Option<Rect>,
-    title: &str,
-    hint: &str,
-    initial: &str,
-    limit: usize,
-    space_commits: bool,
-    validate: impl Fn(&str) -> Result<(), &'static str>,
-) -> Option<String> {
+    let Prompt {
+        title,
+        hint,
+        initial,
+        limit,
+        space_commits,
+    } = prompt;
     let _scope = fb.dialog_scope(title);
     let mut editor = Editor::with_limit(initial, limit);
     editor.space_commits = space_commits;
@@ -245,12 +241,19 @@ pub async fn input_with(
                 y,
                 inner_w,
                 &alloc::format!("Error: {error}"),
-                m.small,
-                theme::BAD,
+                render::TextStyle::new(m.small, theme::BAD),
                 2,
             );
         } else {
-            kit::prose(fb, inner_x, y, inner_w, hint, m.small, theme::INK2, 2);
+            kit::prose(
+                fb,
+                inner_x,
+                y,
+                inner_w,
+                hint,
+                render::TextStyle::new(m.small, theme::INK2),
+                2,
+            );
         }
         let by = rect.1 + rect.3 as i32 - m.button as i32 - 12;
         let bw = (inner_w - 12) / 2;

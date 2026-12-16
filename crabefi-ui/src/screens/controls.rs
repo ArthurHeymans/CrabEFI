@@ -330,7 +330,13 @@ fn paint_button(
     let ty = y + (h.saturating_sub(text_h) / 2) as i32;
     let bold = kind != ButtonKind::Neutral || control.focused;
     let label = render::ellipsize(control.label, w.saturating_sub(28 + key_w), m.body);
-    render::draw_text_weight(fb, x + 14, ty, &label, m.body, bold, fg, Some(bg));
+    render::draw_text_styled(
+        fb,
+        x + 14,
+        ty,
+        &label,
+        render::TextStyle::new(m.body, fg).bold(bold).bg(Some(bg)),
+    );
     if let Some(k) = key {
         let kh = render::font_height(m.small) + 4;
         keycap_on(

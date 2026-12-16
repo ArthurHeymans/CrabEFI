@@ -56,7 +56,7 @@ pub(super) fn paint_section_row(
         Some(bg),
     );
     let nx = rect.0 + 10 + render::font_width(m.body) as i32 + 6;
-    render::draw_text_weight(
+    render::draw_text_styled(
         fb,
         nx,
         ty,
@@ -65,24 +65,48 @@ pub(super) fn paint_section_row(
             (rect.0 + rect.2 as i32 - nx - cw as i32 - 18).max(0) as u32,
             m.body,
         ),
-        m.body,
-        c.selected,
-        theme::INK,
-        Some(bg),
+        render::TextStyle::new(m.body, theme::INK)
+            .bold(c.selected)
+            .bg(Some(bg)),
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Where a settings row stands relative to selection and the pointer.
+/// A selected row ignores hover.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowState {
+    Plain,
+    Hovered,
+    Selected,
+    /// Selected while keyboard focus is in the content pane.
+    Focused,
+}
+
+impl RowState {
+    fn of(state: &GraphicalState, index: usize) -> Self {
+        if index != state.selected {
+            if state.hovered == Some(index) {
+                Self::Hovered
+            } else {
+                Self::Plain
+            }
+        } else if state.focus.group == Group::Content {
+            Self::Focused
+        } else {
+            Self::Selected
+        }
+    }
+}
+
 pub(super) fn draw_setting_row(
     fb: &FramebufferInfo,
     l: &FwLayout,
     cfr: &CfrInfo<'_>,
     item: &MenuItem,
     rect: Rect,
-    selected: bool,
-    focused: bool,
-    hovered: bool,
+    row: RowState,
 ) {
+    let selected = matches!(row, RowState::Selected | RowState::Focused);
     let m = Metrics::for_fb(fb);
     let ty = rect.1 + ((rect.3 - render::font_height(m.body)) / 2) as i32;
     match item {
@@ -129,25 +153,24 @@ pub(super) fn draw_setting_row(
     let changed = is_changed(item);
     let mut c = Control::new(0, Role::Option, &label);
     c.selected = selected;
-    c.focused = focused;
+    c.focused = row == RowState::Focused;
     c.changed = changed;
     c.read_only = !editable;
-    let bg = controls::row(fb, rect, &c, hovered);
+    let bg = controls::row(fb, rect, &c, row == RowState::Hovered);
     if changed {
         render::draw_text_bold(fb, rect.0 + 10, ty, "*", m.body, theme::WARN, Some(bg));
     }
     let lx = rect.0 + l.marker_w as i32;
     let value_x = lx + l.label_w as i32 + 10;
     let label_text = truncate_for_width(&label, l.label_w.saturating_sub(4), m.body);
-    let lw = render::draw_text_weight(
+    let lw = render::draw_text_styled(
         fb,
         lx,
         ty,
         &label_text,
-        m.body,
-        selected,
-        if editable { theme::INK } else { theme::INK3 },
-        Some(bg),
+        render::TextStyle::new(m.body, if editable { theme::INK } else { theme::INK3 })
+            .bold(selected)
+            .bg(Some(bg)),
     );
     // Dot leaders guide the eye from label to value; at least three or none.
     let fw = render::font_width(m.body) as i32;
@@ -172,21 +195,23 @@ pub(super) fn draw_setting_row(
     }
     let room = (right - x - if arrows { fw * 2 } else { 0 }).max(0) as u32;
     let shown = truncate_for_width(&value, room, m.body);
-    x += render::draw_text_weight(
+    x += render::draw_text_styled(
         fb,
         x,
         ty,
         &shown,
-        m.body,
-        changed,
-        if changed {
-            theme::WARN
-        } else if editable {
-            theme::INK
-        } else {
-            theme::INK3
-        },
-        Some(bg),
+        render::TextStyle::new(
+            m.body,
+            if changed {
+                theme::WARN
+            } else if editable {
+                theme::INK
+            } else {
+                theme::INK3
+            },
+        )
+        .bold(changed)
+        .bg(Some(bg)),
     ) as i32;
     if arrows {
         x += render::draw_text(fb, x, ty, " >", m.body, theme::INK3, Some(bg)) as i32;
@@ -231,16 +256,7 @@ pub(super) fn paint_option_row(
         return;
     };
     let index = rows[pos];
-    draw_setting_row(
-        fb,
-        l,
-        cfr,
-        &items[index],
-        rect,
-        index == state.selected,
-        index == state.selected && state.focus.group == Group::Content,
-        state.hovered == Some(index),
-    );
+    draw_setting_row(fb, l, cfr, &items[index], rect, RowState::of(state, index));
     let m = Metrics::for_fb(fb);
     if let Some(sel) = rows.iter().position(|i| *i == state.selected) {
         controls::viewport_focus(
@@ -517,7 +533,15 @@ fn paint_help(
         _ => return Vec::new(),
     };
     let mut y = kit::caption_title(fb, x, hy + m.pad as i32, w, "Option", &title);
-    y = kit::prose(fb, x, y, w, &help, m.body, theme::INK, 5) + m.gap as i32 / 2;
+    y = kit::prose(
+        fb,
+        x,
+        y,
+        w,
+        &help,
+        render::TextStyle::new(m.body, theme::INK),
+        5,
+    ) + m.gap as i32 / 2;
     let mut facts: Vec<Fact<'_>> = facts_owned
         .iter()
         .map(|(k, v)| {
@@ -532,7 +556,15 @@ fn paint_help(
     y = kit::facts(fb, x, y, w, &facts, max_y) + m.gap as i32 / 2;
     if let Some(status) = status {
         return {
-            kit::prose(fb, x, y, w, &status, m.body, theme::WARN, 3);
+            kit::prose(
+                fb,
+                x,
+                y,
+                w,
+                &status,
+                render::TextStyle::new(m.body, theme::WARN),
+                3,
+            );
             Vec::new()
         };
     }

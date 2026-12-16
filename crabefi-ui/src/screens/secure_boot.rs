@@ -300,8 +300,7 @@ fn status_card(fb: &FramebufferInfo, rect: Rect, compact: bool) {
         py + bh as i32 + 8,
         left_w - m.pad,
         text,
-        m.body,
-        theme::INK2,
+        render::TextStyle::new(m.body, theme::INK2),
         3,
     ) + 6;
     let mode = if state.setup_mode { "Setup" } else { "User" };
@@ -333,9 +332,7 @@ fn status_card(fb: &FramebufferInfo, rect: Rect, compact: bool) {
             ty,
             (col2 - col1) as u32 - 8,
             &count,
-            m.body,
-            theme::INK,
-            Some(theme::SIDE),
+            render::TextStyle::new(m.body, theme::INK).bg(Some(theme::SIDE)),
         );
         render::draw_text(
             fb,
@@ -379,15 +376,14 @@ fn paint_action_row(
         320
     }
     .min(rect.2 * 55 / 100);
-    render::draw_text_weight(
+    render::draw_text_styled(
         fb,
         rect.0 + 14,
         ty,
         &render::ellipsize(text.title, name_w - 20, m.body),
-        m.body,
-        c.selected,
-        action_color(fb, idx),
-        Some(bg),
+        render::TextStyle::new(m.body, action_color(fb, idx))
+            .bold(c.selected)
+            .bg(Some(bg)),
     );
     let desc = unavailable_reason(fb, idx).unwrap_or(if l.short_text {
         text.row_short
@@ -444,7 +440,15 @@ fn paint_details(
     let w = sw - m.pad * 2;
     let max_y = sy + sh as i32 - m.pad as i32;
     let mut y = kit::caption_title(fb, x, sy + m.pad as i32, w, "Action", text.title);
-    y = kit::prose(fb, x, y, w, text.detail, m.body, theme::INK, 6) + m.gap as i32 / 2;
+    y = kit::prose(
+        fb,
+        x,
+        y,
+        w,
+        text.detail,
+        render::TextStyle::new(m.body, theme::INK),
+        6,
+    ) + m.gap as i32 / 2;
     let mut facts = alloc::vec![Fact::new("Changes", text.changes)];
     if matches!(idx, CUSTOM_KEYS | DBX | DEFAULT_KEYS | CLEAR | TOGGLE) {
         facts.push(Fact::new("Requires", "Your confirmation"));
@@ -521,7 +525,15 @@ fn draw_screen(
                 Tone::Neutral => theme::INK2,
             };
             let text = alloc::format!("{headline} {message}");
-            kit::prose(fb, x, bar.1, w, text.trim_start(), m.small, color, 2);
+            kit::prose(
+                fb,
+                x,
+                bar.1,
+                w,
+                text.trim_start(),
+                render::TextStyle::new(m.small, color),
+                2,
+            );
         }
     }
     let (lx, ly, lw, _) = l.list;

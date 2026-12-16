@@ -118,15 +118,12 @@ pub(super) fn blocks(fb: &Surface, x: i32, y: i32, w: u32, blocks: &[Block], pai
                 }
                 for line in wrap_lines(value, value_cols) {
                     if paint {
-                        render::draw_text_weight(
+                        render::draw_text_styled(
                             fb,
                             x + key_w as i32,
                             cy,
                             &line,
-                            m.body,
-                            *bold,
-                            *color,
-                            None,
+                            render::TextStyle::new(m.body, *color).bold(*bold),
                         );
                     }
                     cy += m.line as i32;
