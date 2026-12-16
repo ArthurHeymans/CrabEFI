@@ -9,15 +9,21 @@ description = "CrabEFI as a coreboot payload binary"
 
 [features]
 default = ["bundled-runtime-image"]
-bundled-runtime-image = ["crabefi/full", "crabefi/bundled-runtime-image", "acpi-discovery"]
-external-runtime-image = ["crabefi/full", "acpi-discovery"]
+bundled-runtime-image = ["crabefi/full", "crabefi/bundled-runtime-image", "firmware"]
+external-runtime-image = ["crabefi/full", "firmware"]
 # Start a single EFI application from a LinuxBoot handoff, without disk drivers.
-memory-boot = ["entry64", "crabefi/bundled-runtime-image"]
+memory-boot = ["entry64", "efi", "crabefi/bundled-runtime-image"]
 # Boot Linux directly from disk on x86-64, without a UEFI environment.
-native-only = ["crabefi/native-boot", "crabefi/xhci", "acpi-discovery"]
-# Platform devices from ACPI tables and the AML namespace. Every profile that
-# drives hardware enables it; memory-boot does not.
-acpi-discovery = ["dep:acpi", "dep:crabefi-hw", "dep:embedded-hal-bus"]
+native-only = ["crabefi/native-boot", "crabefi/xhci", "discovery"]
+# Capabilities the profiles above select; enable a profile, not these.
+# Publish UEFI services: every profile but native-only.
+efi = []
+# The full UEFI firmware: variables, capsules, measured boot and the boot
+# manager, on discovered hardware.
+firmware = ["efi", "discovery"]
+# Platform devices from ACPI tables, the AML namespace or a device tree:
+# every profile that drives hardware.
+discovery = ["dep:acpi", "dep:crabefi-hw", "dep:embedded-hal-bus"]
 # Experimental native Linux boot from ext2/3/4 on x86-64.
 ext4 = ["crabefi/ext4"]
 # Use the long-mode RDI entry for u-root/LinuxBoot instead of coreboot's

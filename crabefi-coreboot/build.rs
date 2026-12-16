@@ -38,6 +38,7 @@ fn main() {
             const ALLOWED: &[&str] = &[
                 "MEMORY_BOOT",
                 "ENTRY64",
+                "EFI",
                 "MAX_LOG_LEVEL_ERROR",
                 "DEFAULT_LOG_LEVEL_ERROR",
             ];
@@ -80,7 +81,21 @@ fn main() {
             "select exactly one of bundled-runtime-image, external-runtime-image, native-only, or memory-boot (use --no-default-features to replace bundled-runtime-image)"
         ),
     }
-    if !native_only && !memory_boot {
+    // The capability features follow from the profile; enabling one
+    // directly must not give a profile another profile's modules.
+    let firmware = bundled_runtime || external_runtime;
+    for (feature, expected) in [
+        ("EFI", firmware || memory_boot),
+        ("FIRMWARE", firmware),
+        ("DISCOVERY", firmware || native_only),
+    ] {
+        assert_eq!(
+            std::env::var_os(format!("CARGO_FEATURE_{feature}")).is_some(),
+            expected,
+            "the {feature} capability does not match the selected profile"
+        );
+    }
+    if firmware {
         embed_capsule_trust_store();
         #[cfg(feature = "payload-mm")]
         {

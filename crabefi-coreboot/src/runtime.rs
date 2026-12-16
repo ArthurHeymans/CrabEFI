@@ -1,7 +1,7 @@
 //! Runtime image and platform mechanisms handed to the EFI core.
 
 pub(crate) fn runtime_image_source() -> crabefi::RuntimeImageSource<'static> {
-    #[cfg(any(feature = "bundled-runtime-image", feature = "memory-boot"))]
+    #[cfg(not(feature = "external-runtime-image"))]
     {
         crabefi::BUNDLED_RUNTIME_IMAGE
     }

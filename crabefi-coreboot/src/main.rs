@@ -33,17 +33,17 @@ mod arch_entry;
 #[path = "arch/x86_64/entry.rs"]
 mod arch_entry;
 mod boot_memory;
-#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
+#[cfg(feature = "firmware")]
 mod capsule;
 mod cbmem_console;
-#[cfg(not(feature = "memory-boot"))]
+#[cfg(feature = "discovery")]
 mod discovery;
-#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
+#[cfg(feature = "firmware")]
 mod fmap;
 mod framebuffer;
 mod handoff;
 mod logging;
-#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
+#[cfg(feature = "firmware")]
 mod measured_boot;
 mod memory;
 #[cfg(feature = "memory-boot")]
@@ -55,14 +55,14 @@ mod platform;
 #[cfg(target_arch = "riscv64")]
 #[path = "arch/riscv64/boot.rs"]
 mod riscv_boot;
-#[cfg(not(feature = "native-only"))]
+#[cfg(feature = "efi")]
 mod runtime;
 #[cfg(feature = "external-runtime-image")]
 mod runtime_blob;
 mod tables;
 #[cfg(target_arch = "x86_64")]
 mod timestamps;
-#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
+#[cfg(feature = "firmware")]
 mod varstore;
 
 use core::panic::PanicInfo;
@@ -105,11 +105,11 @@ pub extern "C" fn rust_main(coreboot_table_ptr: u64) -> ! {
         .framebuffer
         .map(crabefi::FramebufferConfig::from)
         .filter(|fb| fb.size() != 0 && fb.physical_address != 0);
-    #[cfg(not(feature = "native-only"))]
+    #[cfg(feature = "efi")]
     if let Some(record) = cb_info.framebuffer_record {
         framebuffer::store_framebuffer_record(record);
     }
-    #[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
+    #[cfg(feature = "firmware")]
     varstore::configure_spi(&cb_info);
 
     logging::init_serial(&cb_info);

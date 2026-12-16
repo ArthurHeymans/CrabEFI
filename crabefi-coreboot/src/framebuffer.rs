@@ -2,18 +2,18 @@
 //!
 //! This module handles framebuffer information extracted from coreboot tables.
 
-#[cfg(not(feature = "native-only"))]
+#[cfg(feature = "efi")]
 use core::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(not(feature = "native-only"))]
+#[cfg(feature = "efi")]
 static FRAMEBUFFER_HEADER_ADDR: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(not(feature = "native-only"))]
+#[cfg(feature = "efi")]
 static FRAMEBUFFER_RECORD_ADDR: AtomicU64 = AtomicU64::new(0);
 
 /// Store the coreboot framebuffer record and its owning table header for later
 /// invalidation.
-#[cfg(not(feature = "native-only"))]
+#[cfg(feature = "efi")]
 pub fn store_framebuffer_record(record: crate::tables::FramebufferRecord) {
     FRAMEBUFFER_HEADER_ADDR.store(record.header_addr, Ordering::Relaxed);
     FRAMEBUFFER_RECORD_ADDR.store(record.record_addr, Ordering::Release);
@@ -32,7 +32,7 @@ pub fn store_framebuffer_record(record: crate::tables::FramebufferRecord) {
 ///
 /// This function modifies memory in the coreboot tables area. It must only
 /// be called when it's safe to modify that memory (at ExitBootServices).
-#[cfg(not(feature = "native-only"))]
+#[cfg(feature = "efi")]
 pub unsafe fn invalidate_framebuffer_record() {
     let record_addr = FRAMEBUFFER_RECORD_ADDR.load(Ordering::Acquire);
     let header_addr = FRAMEBUFFER_HEADER_ADDR.load(Ordering::Relaxed);
