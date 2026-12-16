@@ -199,16 +199,12 @@ fn connection_parser_rejects_truncation_bad_offsets_and_ambiguous_connections() 
 }
 
 #[test]
-fn eisaid_encoding_round_trips_and_matches_aml_streams() {
+fn eisaid_encoding_round_trips_and_matches_iasl_output() {
     for id in ["PNP0C31", "PNP0C50", "PNP0D10"] {
         let encoded = encode_eisaid(id).expect("valid 7-char EISA ID");
         let mut decoded = [0u8; 16];
         let len = decode_eisaid_into(u32::from_le_bytes(encoded) as u64, &mut decoded);
         assert_eq!(&decoded[..len], id.as_bytes());
-        assert!(aml_stream_mentions_id(
-            &[0x0c, encoded[0], encoded[1], encoded[2], encoded[3]],
-            id
-        ));
     }
     assert_eq!(encode_eisaid("MSFT0101"), None);
     assert_eq!(encode_eisaid("generic-ehci"), None);

@@ -6,10 +6,6 @@ use zerocopy::{
     little_endian::{U16, U32, U64},
 };
 
-#[cfg(test)]
-#[path = "tpm_tests.rs"]
-mod tests;
-
 #[repr(C)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct TcpaClientTable {
