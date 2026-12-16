@@ -48,24 +48,11 @@ struct RawLoadOptionHeader {
 /// EFI_LOAD_OPTION attribute: option is active and should be tried
 pub const LOAD_OPTION_ACTIVE: u32 = 0x00000001;
 
-/// EFI_LOAD_OPTION attribute: force reconnect of all drivers before boot
-pub const LOAD_OPTION_FORCE_RECONNECT: u32 = 0x00000002;
-
-/// EFI_LOAD_OPTION attribute: option is hidden from the user
-pub const LOAD_OPTION_HIDDEN: u32 = 0x00000008;
-
 /// EFI_LOAD_OPTION attribute mask for option category
 pub const LOAD_OPTION_CATEGORY: u32 = 0x00001F00;
 
 /// Category: this is a normal boot option
 pub const LOAD_OPTION_CATEGORY_BOOT: u32 = 0x00000000;
-
-/// Category: this is an application (not a boot option)
-pub const LOAD_OPTION_CATEGORY_APP: u32 = 0x00000100;
-
-/// NV+BS+RT attributes for persistent boot variables
-const NV_BS_RT: u32 =
-    attributes::NON_VOLATILE | attributes::BOOTSERVICE_ACCESS | attributes::RUNTIME_ACCESS;
 
 /// BS+RT attributes for volatile boot variables (BootCurrent)
 const BS_RT: u32 = attributes::BOOTSERVICE_ACCESS | attributes::RUNTIME_ACCESS;
@@ -412,32 +399,6 @@ pub fn read_boot_option(option_number: u16) -> Option<LoadOption> {
     parse_load_option(option_number, &data)
 }
 
-/// Read all Boot#### entries referenced by BootOrder.
-///
-/// Skips entries that don't exist or can't be parsed (matching edk2 behavior
-/// which also silently drops invalid entries).
-pub fn read_boot_options() -> alloc::vec::Vec<LoadOption> {
-    let order = read_boot_order();
-    let mut options = alloc::vec::Vec::new();
-
-    for &num in order.iter() {
-        match read_boot_option(num) {
-            Some(opt) => {
-                if options.try_reserve(1).is_err() {
-                    log::error!("Boot options: out of heap at {} entries", options.len());
-                    break;
-                }
-                options.push(opt);
-            }
-            None => {
-                log::debug!("Boot{:04X}: not found or invalid, skipping", num);
-            }
-        }
-    }
-
-    options
-}
-
 // ============================================================================
 // BootCurrent
 // ============================================================================
@@ -484,16 +445,6 @@ pub fn read_timeout() -> Option<u16> {
     let value = value.get();
     log::info!("Timeout: {} seconds", value);
     Some(value)
-}
-
-/// Write the Timeout variable (NV+BS+RT).
-///
-/// Sets the boot menu timeout in seconds.
-pub fn set_timeout(seconds: u16) {
-    let data = seconds.to_le_bytes();
-    if write_variable(&TIMEOUT_NAME, NV_BS_RT, &data) {
-        log::debug!("Timeout: set to {} seconds", seconds);
-    }
 }
 
 // ============================================================================

@@ -19,10 +19,6 @@ pub(crate) mod boot;
 pub mod boot_event_log;
 mod boot_manager;
 pub mod boot_policy;
-#[allow(
-    dead_code,
-    reason = "not all load-option attributes and variable helpers are used"
-)]
 pub(crate) mod boot_vars;
 #[cfg(feature = "bundled-runtime-image")]
 mod bundled_runtime;
