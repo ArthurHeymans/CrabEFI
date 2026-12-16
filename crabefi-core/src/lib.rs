@@ -62,11 +62,6 @@ pub mod net_boot;
 mod os_indications;
 #[allow(
     dead_code,
-    reason = "payload discovery and chainloading are not enabled"
-)]
-pub(crate) mod payload;
-#[allow(
-    dead_code,
     reason = "the loader uses a subset of the PE header metadata"
 )]
 pub(crate) mod pe;

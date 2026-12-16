@@ -5,8 +5,8 @@
 
 use crabefi_ui::{
     Backend, BootCategory, BootEntry, BootEntryKind, BootMenu, DamageRect, DamageTracker,
-    DiskEntry, FirmwarePage, FramebufferConfig, KeyCounts, KeyPress, Outcome, PayloadFormat,
-    Screen, SecurityAction, SecurityState, Surface, UiState,
+    DiskEntry, FirmwarePage, FramebufferConfig, KeyCounts, KeyPress, Outcome, Screen,
+    SecurityAction, SecurityState, Surface, UiState,
 };
 mod cfr_fixture;
 
@@ -219,7 +219,6 @@ fn boot_menu(scenario: &str) -> BootMenu<DiskEntry> {
     if scenario == "empty" {
         return menu;
     }
-    let count = if scenario == "many" { 16 } else { 4 };
     let fixtures = [
         (
             "Fedora Linux",
@@ -232,15 +231,15 @@ fn boot_menu(scenario: &str) -> BootMenu<DiskEntry> {
             "/boot/grub/grub.cfg",
             BootCategory::Grub,
         ),
-        (
-            "Coreboot payload",
-            "/payloads/memtest.elf",
-            BootCategory::Payload,
-        ),
     ];
+    let count = if scenario == "many" {
+        16
+    } else {
+        fixtures.len()
+    };
     for index in 0..count {
         let (name, path, category) = fixtures[index % fixtures.len()];
-        let name = if index >= 4 {
+        let name = if index >= fixtures.len() {
             format!("{name} {}", index + 1)
         } else {
             name.into()
@@ -256,10 +255,6 @@ fn boot_menu(scenario: &str) -> BootMenu<DiskEntry> {
                 linux_path: "/vmlinuz-recovery".into(),
                 initrd_paths: Default::default(),
                 cmdline: "root=LABEL=recovery".into(),
-            },
-            BootCategory::Payload => BootEntryKind::Payload {
-                path: path.into(),
-                format: PayloadFormat::Elf,
             },
         };
         menu.add_entry(DiskEntry {

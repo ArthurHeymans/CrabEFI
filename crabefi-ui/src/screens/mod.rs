@@ -561,7 +561,6 @@ fn kind_label(entry: &BootEntry) -> &'static str {
         BootEntryKind::BlsLinux { .. } => "Linux",
         BootEntryKind::BlsUki => "Linux UKI",
         BootEntryKind::GrubLinux { .. } => "GRUB",
-        BootEntryKind::Payload { .. } => "Payload",
     }
 }
 fn kind_detail(entry: &BootEntry) -> &'static str {
@@ -570,25 +569,18 @@ fn kind_detail(entry: &BootEntry) -> &'static str {
         BootEntryKind::BlsLinux { .. } => "Linux (Boot Loader Spec)",
         BootEntryKind::BlsUki => "Unified kernel image",
         BootEntryKind::GrubLinux { .. } => "Linux (GRUB entry)",
-        BootEntryKind::Payload { .. } => "coreboot payload",
     }
 }
 fn disk_short(entry: &impl MenuEntry) -> String {
-    if entry.is_payload() {
-        return String::from("CBFS");
-    }
     alloc::format!("{} p{}", entry.disk_name(), entry.partition_num)
 }
 fn disk_long(entry: &impl MenuEntry) -> String {
-    if entry.is_payload() {
-        return String::from("Firmware flash (CBFS)");
-    }
     alloc::format!("{}, partition {}", entry.disk_detail(), entry.partition_num)
 }
 fn disk_count<E: MenuEntry>(menu: &BootMenu<E>) -> usize {
-    let disks: Vec<&E> = menu.entries.iter().filter(|e| !e.is_payload()).collect();
+    let disks = &menu.entries;
     (0..disks.len())
-        .filter(|&i| !disks[..i].iter().any(|seen| seen.same_disk(disks[i])))
+        .filter(|&i| !disks[..i].iter().any(|seen| seen.same_disk(&disks[i])))
         .count()
 }
 
@@ -921,7 +913,6 @@ fn paint_boot_details<E: MenuEntry>(
             };
             facts.push(Fact::new("Initrd", &initrd));
         }
-        BootEntryKind::Payload { path, .. } => facts.push(Fact::new("File", path.as_str())),
         _ => facts.push(Fact::new("Path", entry.path.as_str())),
     }
     // Reserve a visible field, its labels and the entire action stack before

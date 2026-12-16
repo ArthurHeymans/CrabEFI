@@ -8,8 +8,8 @@
 //! 4. **BootOrder** — iterate Boot#### entries in order
 //! 5. **Fallback** — discover boot entries from ESPs, show interactive menu
 //!
-//! The individual boot paths (UEFI, direct Linux, payload chainload) are
-//! dispatched from [`boot_selected_entry`].
+//! The individual boot paths (UEFI and direct Linux) are dispatched from
+//! [`boot_selected_entry`].
 
 use crate::boot_policy;
 use crate::boot_vars;
@@ -784,7 +784,6 @@ fn try_boot_file_on_device(
 /// Dispatches to the appropriate boot method based on the entry kind:
 /// - UEFI/UKI entries: Load and execute EFI application
 /// - BLS/GRUB Linux entries: Direct Linux boot via linux_boot module
-/// - Payload entries: Chainload coreboot payload
 fn boot_selected_entry<const NATIVE: bool>(entry: &menu::BootEntry) {
     log::info!("boot_selected_entry called");
 
@@ -819,12 +818,6 @@ fn boot_selected_entry<const NATIVE: bool>(entry: &menu::BootEntry) {
                 let _ = (linux_path, initrd_paths, cmdline);
                 log::warn!("Direct Linux boot not supported on this architecture");
             }
-        }
-
-        // Coreboot payload chainloading
-        menu::BootEntryKind::Payload { path, format } => {
-            log::info!("Dispatching to payload chainload");
-            boot_payload_entry(entry, path, *format);
         }
     }
 }
@@ -957,22 +950,4 @@ fn boot_linux_entry<const NATIVE: bool>(
     // If the user selected a direct Linux boot entry, they want Linux,
     // not a UEFI bootloader. If it fails, show an error and return to menu.
     log::error!("Direct Linux boot failed - returning to menu");
-}
-
-/// Boot a coreboot payload entry
-///
-/// This uses the payload module to load and chainload another coreboot payload.
-fn boot_payload_entry(entry: &menu::BootEntry, path: &str, format: crate::payload::PayloadFormat) {
-    log::info!("Chainloading payload: {}", entry.name);
-    log::info!("  Path: {}", path);
-    log::info!("  Format: {:?}", format);
-
-    // TODO: Implement full payload chainloading
-    // This requires:
-    // 1. Mount FAT filesystem on the partition
-    // 2. Create PayloadEntry from the menu entry
-    // 3. Call payload::chainload_payload()
-    //
-    // For now, log the attempt and return
-    log::warn!("Payload chainloading not yet fully implemented");
 }

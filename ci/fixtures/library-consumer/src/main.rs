@@ -12,7 +12,7 @@ use crabefi::{
 
 // A platform can construct menu entries without depending on crabefi-ui.
 const _: fn() = || {
-    use crabefi::menu::{BootEntryKind, Initrds, MAX_INITRDS, PayloadFormat};
+    use crabefi::menu::{BootEntryKind, Initrds, MAX_INITRDS};
 
     let initrd_paths = Initrds::new();
     assert_eq!(initrd_paths.capacity(), MAX_INITRDS);
@@ -20,10 +20,6 @@ const _: fn() = || {
         linux_path: Default::default(),
         initrd_paths,
         cmdline: Default::default(),
-    };
-    let _ = BootEntryKind::Payload {
-        path: Default::default(),
-        format: PayloadFormat::Elf,
     };
 };
 
