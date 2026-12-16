@@ -71,6 +71,35 @@ fn allocate_device_path<T: Copy>(value: T) -> *mut Protocol {
 /// Re-export the GUID for external use
 pub const DEVICE_PATH_PROTOCOL_GUID: Guid = device_path::PROTOCOL_GUID;
 
+/// UEFI hardware memory-mapped device path (UEFI 10.3.2), plus its end node.
+pub(crate) fn create_memory_device_path(start: u64, size: u64) -> *mut Protocol {
+    let Some(end) = size.checked_sub(1).and_then(|last| start.checked_add(last)) else {
+        return ptr::null_mut();
+    };
+    const SUBTYPE_MEMORY_MAPPED: u8 = 0x03;
+    #[repr(C, packed)]
+    #[derive(Clone, Copy)]
+    struct MemoryMappedPath {
+        header: Protocol,
+        memory_type: u32,
+        first: u64,
+        last: u64,
+        end: End,
+    }
+    let len = (core::mem::size_of::<MemoryMappedPath>() - core::mem::size_of::<End>()) as u16;
+    allocate_device_path(MemoryMappedPath {
+        header: Protocol {
+            r#type: device_path::TYPE_HARDWARE,
+            sub_type: SUBTYPE_MEMORY_MAPPED,
+            length: len.to_le_bytes(),
+        },
+        memory_type: MemoryType::ReservedMemoryType as u32,
+        first: start,
+        last: end,
+        end: create_end_node(),
+    })
+}
+
 /// No partition signature (e.g., El Torito / synthetic partitions)
 const SIGNATURE_TYPE_NONE: u8 = 0x00;
 
