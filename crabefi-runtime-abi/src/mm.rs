@@ -307,6 +307,10 @@ pub struct CommBuffer {
 
 #[cfg(target_has_atomic = "64")]
 #[allow(unsafe_code)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the MM communication buffer accessor: byte-wise volatile copies"
+)]
 impl CommBuffer {
     /// # Safety
     /// `base..base + size` must be the communication buffer, mapped,
