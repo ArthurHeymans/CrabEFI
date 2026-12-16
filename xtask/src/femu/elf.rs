@@ -27,12 +27,15 @@ pub(crate) enum EntryAbi {
 /// CrabEFI note types and the versions this harness implements
 /// (`docs/X86_ENTRY_ABI.md`).
 const ENTRY_ABI_NOTE: NoteType = NoteType(1);
+const MEMORY_BOOT_NOTE: NoteType = NoteType(2);
 const VERSION_1: [u8; 4] = 1u32.to_le_bytes();
 
 /// Validated ELF64 image loaded once and shared across all `femu` workers.
 pub(crate) struct LoadedElf {
     entry: u64,
     abi: EntryAbi,
+    /// Carries the memory-boot handoff note u-root requires.
+    memory_boot: bool,
     segments: Vec<OwnedSegment>,
 }
 
@@ -49,6 +52,7 @@ impl LoadedElf {
         let phdrs = header.program_headers(endian, raw.as_slice())?;
         let mut segments = Vec::new();
         let mut abi = EntryAbi::Coreboot;
+        let mut memory_boot = false;
         for ph in phdrs {
             if ph.p_type(endian) == PT_NOTE
                 && let Some(mut notes) = ph.notes(endian, raw.as_slice())?
@@ -66,6 +70,7 @@ impl LoadedElf {
                     );
                     match kind {
                         ENTRY_ABI_NOTE => abi = EntryAbi::Entry64,
+                        MEMORY_BOOT_NOTE => memory_boot = true,
                         _ => bail!("unknown CrabEFI note type {}", kind.0),
                     }
                 }
@@ -93,9 +98,14 @@ impl LoadedElf {
                 path.display()
             );
         }
+        ensure!(
+            !memory_boot || abi == EntryAbi::Entry64,
+            "memory-boot note without the entry64 ABI note"
+        );
         Ok(Self {
             entry,
             abi,
+            memory_boot,
             segments,
         })
     }
@@ -106,6 +116,10 @@ impl LoadedElf {
 
     pub(crate) fn abi(&self) -> EntryAbi {
         self.abi
+    }
+
+    pub(crate) fn memory_boot(&self) -> bool {
+        self.memory_boot
     }
 
     /// Whether any loaded byte lies in `range`.

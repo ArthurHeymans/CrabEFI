@@ -55,6 +55,8 @@ pub(crate) enum Build {
     Default,
     /// Built with `--features net-boot`.
     NetBoot,
+    /// Built with `--features memory-boot`; carries the memory-boot note.
+    MemoryBoot,
 }
 
 /// Stop condition governing when a profile has reached its target state.
@@ -286,6 +288,7 @@ pub(crate) const SUITES: &[Suite] = &[
     suites::tpm::SUITE,
     suites::spi::SUITE,
     suites::net::SUITE,
+    suites::memory_boot::SUITE,
 ];
 
 /// Entry point for `./crabefi verify femu`.
@@ -300,6 +303,23 @@ pub(crate) fn run_femu_suites(opts: RunOptions<'_>) -> Result<()> {
     let default_elf = opts.root.join("target/x86_64-unknown-none/release/crabefi");
     let elf_path = opts.elf.unwrap_or(&default_elf);
     let elf = LoadedElf::load(elf_path)?;
+    for item in &selected {
+        let build = SUITES
+            .iter()
+            .find(|s| s.name == item.suite)
+            .map_or(Build::Default, |s| s.build);
+        ensure!(
+            elf.memory_boot() == (build == Build::MemoryBoot),
+            "{}: suite {} needs {} ELF",
+            elf_path.display(),
+            item.suite,
+            if build == Build::MemoryBoot {
+                "a memory-boot"
+            } else {
+                "a non-memory-boot"
+            }
+        );
+    }
     ensure!(
         elf.abi() != elf::EntryAbi::Entry64 || !elf.overlaps(entry64::SCRATCH),
         "{} overlaps the entry64 caller's page tables",
