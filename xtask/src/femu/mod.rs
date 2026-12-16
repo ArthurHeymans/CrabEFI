@@ -55,6 +55,8 @@ pub(crate) enum Build {
     Default,
     /// Built with `--features net-boot`.
     NetBoot,
+    /// Built with `--features ui`: pointer drivers and the graphical menu.
+    Ui,
     /// Built with `--features memory-boot`; carries the memory-boot note.
     MemoryBoot,
 }

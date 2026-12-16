@@ -20,7 +20,7 @@ const FB_ADDR: u64 = 0x0700_0000;
 pub(crate) const SUITE: Suite = Suite {
     name: "i8042",
     description: "PS/2 KBC timing/resend quirks, ChromeEC AUX inhibit, IntelliMouse, and Synaptics",
-    build: Build::Default,
+    build: Build::Ui,
     efi_app: None,
     profiles: PROFILES,
 };

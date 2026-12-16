@@ -45,7 +45,8 @@ pub(crate) enum VerifyCommand {
     Fast,
     /// Run strict hardware/driver validation suites against the real CrabEFI ELF in femu
     Femu {
-        /// Validation suite(s) to run (repeatable; defaults to all registered suites)
+        /// Validation suite(s) to run (repeatable; defaults to the suites for the
+        /// default build; net-boot, memory-boot and ui suites need --suite)
         #[arg(long)]
         suite: Vec<String>,
         /// Run only a single named profile (bare name or `suite/profile`)

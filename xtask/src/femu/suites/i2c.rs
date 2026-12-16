@@ -31,7 +31,7 @@ const I2C2_BASE: u32 = 0xfedc_4000;
 pub(crate) const SUITE: Suite = Suite {
     name: "i2c",
     description: "DesignWare I2C, HID-over-I2C, ELAN 34/39-byte touchpads, AMD GPIO, and faults",
-    build: Build::Default,
+    build: Build::Ui,
     efi_app: None,
     profiles: PROFILES,
 };
