@@ -201,19 +201,6 @@ pub enum InitializedController {
     Uhci(Box<uhci::UhciController>),
 }
 
-/// Initialize a single USB controller from a PCI device
-///
-/// Called by the PCI driver model when a USB host controller is discovered.
-/// Dispatches to the appropriate controller type based on prog_if.
-///
-/// # Arguments
-/// * `dev` - The PCI device to initialize as a USB controller
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub fn init_device(dev: &pci::PciDevice) -> Result<(), ()> {
-    crate::exec::block_on(init_controller(dev)).and_then(|c| register_controller(dev.address, c))
-}
-
 /// USB 1.1 companion controllers (UHCI/OHCI) currently initializing, by PCI
 /// segment/bus/device.
 ///
@@ -352,36 +339,6 @@ pub fn register_controller(
 /// each controller type for OS handoff.
 pub fn shutdown() {
     cleanup();
-}
-
-/// Initialize all USB host controllers by scanning PCI bus (legacy entry point)
-///
-/// Prefer using `init_device()` via the PCI driver model instead.
-pub fn init() {
-    log::info!("Initializing USB controllers...");
-
-    pci::with_devices(|devices| {
-        for dev in devices {
-            if dev.class_code != 0x0C || dev.subclass != 0x03 {
-                continue;
-            }
-            let _ = init_device(dev);
-        }
-    });
-
-    let controllers = ALL_CONTROLLERS.lock();
-    log::info!(
-        "USB initialization complete: {} controllers",
-        controllers.len()
-    );
-}
-
-/// Initialize all USB subsystems (controllers + keyboards)
-pub fn init_all() {
-    // Initialize all controllers
-    init();
-
-    settle_buses();
 }
 
 /// Run the normal bus tasks after all companion controllers have been bound.

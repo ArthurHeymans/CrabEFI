@@ -2202,18 +2202,6 @@ impl AhciController {
 static AHCI_CONTROLLERS: super::ControllerRegistry<AhciController> =
     super::ControllerRegistry::new("AHCI");
 
-/// Initialize a single AHCI controller from a PCI device
-///
-/// Called by the PCI driver model when an AHCI device is discovered.
-///
-/// # Arguments
-/// * `dev` - The PCI device to initialize as an AHCI controller
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub fn init_device(dev: &pci::PciDevice) -> Result<(), ()> {
-    exec::block_on(init_controller(dev)).and_then(|c| register_controller(dev.address, c))
-}
-
 /// Bring up an AHCI controller and its ports without publishing it.
 // Failures are logged at the error site; callers only branch on success.
 #[allow(clippy::result_unit_err)]
@@ -2251,30 +2239,6 @@ pub fn register_controller(address: pci::PciAddress, controller: AhciController)
 pub fn shutdown() {
     AHCI_CONTROLLERS.for_each_mut(AhciController::shutdown_controller);
     AHCI_CONTROLLERS.shutdown_log();
-}
-
-/// Initialize AHCI controllers (legacy entry point)
-///
-/// Scans PCI bus for AHCI controllers and initializes each one.
-/// Prefer using `init_device()` via the PCI driver model instead.
-pub fn init() {
-    log::info!("Initializing AHCI controllers...");
-
-    let ahci_devices = pci::find_ahci_controllers();
-
-    if ahci_devices.is_empty() {
-        log::info!("No AHCI controllers found");
-        return;
-    }
-
-    for dev in ahci_devices.iter() {
-        let _ = init_device(dev);
-    }
-
-    log::info!(
-        "AHCI initialization complete: {} controllers",
-        AHCI_CONTROLLERS.count()
-    );
 }
 
 /// Access one AHCI controller while retaining exclusive registry ownership.

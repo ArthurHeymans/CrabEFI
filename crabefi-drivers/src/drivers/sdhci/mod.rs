@@ -1632,18 +1632,6 @@ impl SdhciController {
 static SDHCI_CONTROLLERS: super::ControllerRegistry<SdhciController> =
     super::ControllerRegistry::new("SDHCI");
 
-/// Initialize a single SDHCI controller from a PCI device
-///
-/// Called by the PCI driver model when an SDHCI device is discovered.
-///
-/// # Arguments
-/// * `dev` - The PCI device to initialize as an SDHCI controller
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub fn init_device(dev: &pci::PciDevice) -> Result<(), ()> {
-    exec::block_on(init_controller(dev)).and_then(|c| register_controller(dev.address, c))
-}
-
 /// Bring up an SDHCI controller and its card without publishing it.
 // Failures are logged at the error site; callers only branch on success.
 #[allow(clippy::result_unit_err)]
@@ -1763,30 +1751,6 @@ pub(crate) fn shutdown_mmio() -> Result<(), SdhciError> {
 /// and DMA before OS handoff.
 pub fn shutdown() {
     let _ = shutdown_matching(|_| true);
-}
-
-/// Initialize SDHCI controllers (legacy entry point)
-///
-/// Scans PCI bus for SDHCI controllers and initializes each one.
-/// Prefer using `init_device()` via the PCI driver model instead.
-pub fn init() {
-    log::info!("Initializing SDHCI controllers...");
-
-    let sdhci_devices = pci::find_sdhci_controllers();
-
-    if sdhci_devices.is_empty() {
-        log::info!("No SDHCI controllers found");
-        return;
-    }
-
-    for dev in sdhci_devices.iter() {
-        let _ = init_device(dev);
-    }
-
-    log::info!(
-        "SDHCI initialization complete: {} controllers",
-        SDHCI_CONTROLLERS.count()
-    );
 }
 
 /// Access one SDHCI controller while retaining exclusive registry ownership.
