@@ -324,8 +324,11 @@ impl UsbMassStorage {
         // A drive without media answers TUR with CHECK CONDITION. Retry while
         // the device reports UNIT ATTENTION or 04h/01h ("in process of becoming
         // ready"), or on transient BOT transport errors. Do not retry Timeout
-        // here so an unresponsive stick fails fast.
-        for attempt in 0..5 {
+        // here so an unresponsive stick fails fast. Immediate UNIT ATTENTION
+        // retries have their own bound and do not spend the NOT READY budget.
+        let mut attempt = 0;
+        let mut unit_attentions = 0;
+        while attempt < 5 {
             match self.test_unit_ready(transport).await {
                 Ok(()) => break,
                 Err(MassStorageError::CommandFailed) => {
@@ -338,6 +341,12 @@ impl UsbMassStorage {
                             if matches!(transport, Transport::Discovery { .. }) =>
                         {
                             return Err(MassStorageError::NotReady);
+                        }
+                        // REQUEST SENSE cleared the UNIT ATTENTION, so the next TUR
+                        // reports the real state. Devices raise one after power-on or reset.
+                        Ok(Some((0x06, _, _))) if unit_attentions < 4 => {
+                            unit_attentions += 1;
+                            continue;
                         }
                         Ok(Some((0x02 | 0x06, _, _))) if attempt < 4 => transport.pause(100).await,
                         Ok(Some((0x02, _, _))) => return Err(MassStorageError::NotReady),
@@ -353,6 +362,7 @@ impl UsbMassStorage {
                 }
                 Err(error) => return Err(error),
             }
+            attempt += 1;
         }
 
         // Inquiry (retry transient BOT transport errors after reset recovery)
