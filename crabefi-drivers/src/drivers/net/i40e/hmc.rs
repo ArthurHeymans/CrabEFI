@@ -9,8 +9,9 @@ use core::ptr;
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDomain, DmaMask};
+use crate::drivers::mmio::MmioRegion;
 use crate::drivers::net::NetError;
-use crate::drivers::net::i40e::regs::{self, Mmio};
+use crate::drivers::net::i40e::regs;
 
 const HMC_PAGE_SIZE: usize = 4096;
 const HMC_L2OBJ_ALIGN: usize = 512;
@@ -104,7 +105,7 @@ pub struct LanHmc {
 
 impl LanHmc {
     /// Allocate and program SD 0 / PD 0 and FPM base/count registers for 1 TX + 1 RX queue.
-    pub fn init(mmio: Mmio, dma: DmaDomain, pf_id: u8) -> Result<Self, NetError> {
+    pub fn init(mmio: MmioRegion, dma: DmaDomain, pf_id: u8) -> Result<Self, NetError> {
         let tx_exp = mmio.read32(regs::GLHMC_LANTXOBJSZ) & 0xF;
         let rx_exp = mmio.read32(regs::GLHMC_LANRXOBJSZ) & 0xF;
         let tx_obj_sz = 1usize.checked_shl(tx_exp).ok_or(NetError::DeviceError)?;
@@ -157,7 +158,7 @@ impl LanHmc {
         mmio.write32(regs::glhmc_fcoeddpcnt(pf_id), 0);
         mmio.write32(regs::glhmc_fcoefbase(pf_id), 0);
         mmio.write32(regs::glhmc_fcoefcnt(pf_id), 0);
-        mmio.flush();
+        regs::flush(mmio);
 
         Ok(Self {
             pd_table,
@@ -170,7 +171,11 @@ impl LanHmc {
     }
 
     /// Write TX queue 0 context into the HMC backing page and invalidate PD 0.
-    pub fn write_tx_context(&mut self, mmio: Mmio, ctx: &TxQueueContext) -> Result<(), NetError> {
+    pub fn write_tx_context(
+        &mut self,
+        mmio: MmioRegion,
+        ctx: &TxQueueContext,
+    ) -> Result<(), NetError> {
         if !ctx.ring_phys.is_multiple_of(128) {
             return Err(NetError::DeviceError);
         }
@@ -185,12 +190,16 @@ impl LanHmc {
         }
         barrier::mmio_write();
         mmio.write32(regs::PFHMC_PDINV, 0);
-        mmio.flush();
+        regs::flush(mmio);
         Ok(())
     }
 
     /// Write RX queue 0 context into the HMC backing page and invalidate PD 0.
-    pub fn write_rx_context(&mut self, mmio: Mmio, ctx: &RxQueueContext) -> Result<(), NetError> {
+    pub fn write_rx_context(
+        &mut self,
+        mmio: MmioRegion,
+        ctx: &RxQueueContext,
+    ) -> Result<(), NetError> {
         if !ctx.ring_phys.is_multiple_of(128) || !ctx.buf_size.is_multiple_of(128) {
             return Err(NetError::DeviceError);
         }
@@ -205,12 +214,12 @@ impl LanHmc {
         }
         barrier::mmio_write();
         mmio.write32(regs::PFHMC_PDINV, 0);
-        mmio.flush();
+        regs::flush(mmio);
         Ok(())
     }
 
     /// Clear SD 0 and FPM counts in hardware before freeing HMC pages.
-    pub fn clear_hardware(&mut self, mmio: Mmio) {
+    pub fn clear_hardware(&mut self, mmio: MmioRegion) {
         self.pd_table.cells::<u64>()[0].set(0);
         barrier::mmio_write();
         mmio.write32(regs::PFHMC_PDINV, 0);
@@ -222,7 +231,7 @@ impl LanHmc {
         mmio.write32(regs::PFHMC_SDCMD, regs::PFHMC_SDCMD_PMSDWR);
         mmio.write32(regs::glhmc_lantxcnt(self.pf_id), 0);
         mmio.write32(regs::glhmc_lanrxcnt(self.pf_id), 0);
-        mmio.flush();
+        regs::flush(mmio);
     }
 }
 
