@@ -226,6 +226,9 @@ default. `external-runtime-image` is mutually exclusive and is selected by the
 wrapper with `--no-default-features` when embedding a freshly audited artifact.
 The `entry64` feature is off by default, applies only to x86-64, and changes
 only the payload entry contract for u-root/LinuxBoot.
+The `usb` feature (on by default; `./crabefi build` adds it too) brings in
+xHCI with USB storage, keyboards and mice. `./crabefi build --no-usb` leaves it
+out for headless boards that boot from internal storage only.
 
 `CRABEFI_CAPSULE_TRUST_CERTS` names the DER certificates (`:`-separated paths)
 that firmware capsule signatures must chain to; the coreboot payload embeds them
