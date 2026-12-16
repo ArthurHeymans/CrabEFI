@@ -30,6 +30,36 @@ Direct Cargo builds retain this default:
 cargo build -p crabefi-coreboot --release --target x86_64-unknown-none
 ```
 
+## Memory-only EFI boot
+
+Build `crabefi-coreboot` with `--no-default-features --features memory-boot`
+for a LinuxBoot caller that already has the target EFI application. This also
+selects `entry64`. CrabEFI provides UEFI services, ACPI, SMBIOS and the
+inherited console (and GOP if present), but does not probe disks or network
+hardware or start the boot manager. It starts just the staged application and
+halts if it returns or cannot be loaded. Variables are volatile; no flash
+`BootNext` is read or written and Secure Boot is not enabled in this profile.
+
+The `entry64` registers and type-1 ELF note are unchanged. This profile also
+advertises a `CrabEFI` note of type 2 with a little-endian 32-bit version `1`.
+The caller supplies exactly one `LB_TAG_CBMEM_ENTRY` with ID `0x43454649`
+(`CEFI`), naming a page-aligned, reserved allocation below 64 GiB. Its
+allocation length is the exact record length, excluding page padding. The
+memory-boot entry maps the low 512 GiB and refuses a handoff with usable RAM
+above it: EFI applications may request an exact address anywhere in the RAM
+published to them. The standard entry still maps 64 GiB.
+
+The allocation contains a 24-byte little-endian header followed by load options
+and then the raw PE/COFF application. The header fields are `u32 version = 1`,
+`u32 header_size = 24`, `u64 image_size`, `u32 load_options_size`, and
+`u32 reserved = 0`. The options are empty or UTF-16LE including the terminating
+NUL (at most 64 KiB); the image is nonempty and at most 512 MiB on the wire.
+The PE loader's mapped-image limit still applies. CrabEFI uses the normal
+buffer `LoadImage` and `StartImage` services and gives the loaded image a UEFI
+memory-mapped device path, not a disk handle. Applications that need a filesystem
+or UEFI networking are not supported by this profile; a kernel with an embedded
+initramfs needs neither.
+
 ## Opt-in entry64 for u-root
 
 Select the feature explicitly:

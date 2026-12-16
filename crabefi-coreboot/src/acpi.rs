@@ -1,13 +1,17 @@
 //! ACPI tables coreboot hands to the payload.
 //!
 //! - [`devices`]: platform discovery (MADT, MCFG, SPCR and the AML
-//!   namespace).
+//!   namespace) for profiles that drive hardware.
 //! - [`tpm`]: TPM tables and event logs for measured boot.
 //! - Here: table lookup and the FBPT that every x86 profile records
 //!   timestamps into.
 
+#[cfg(feature = "acpi-discovery")]
 pub(crate) mod devices;
-#[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
+#[cfg(all(
+    target_arch = "x86_64",
+    not(any(feature = "native-only", feature = "memory-boot"))
+))]
 pub(crate) mod tpm;
 
 #[cfg(target_arch = "x86_64")]

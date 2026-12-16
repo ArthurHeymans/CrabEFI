@@ -5,6 +5,7 @@ use crate::tables;
 use crate::{cbmem_console, framebuffer};
 
 /// Boot device policy selected by Cargo features.
+#[cfg(not(feature = "memory-boot"))]
 pub(crate) fn boot_policy() -> crabefi::BootPolicy {
     crabefi::BootPolicy {
         usb_init: if cfg!(feature = "usb-on-demand") {
@@ -45,14 +46,41 @@ impl crabefi::Timer for CorebootTimer {
 /// Reset handler using architecture-specific reset mechanisms.
 pub(crate) struct CorebootReset;
 
-/// Coreboot-specific lifecycle callbacks injected into the generic core.
+/// Release coreboot handoff state the OS must not inherit, at
+/// `ExitBootServices()` in every EFI profile.
 #[cfg(not(feature = "native-only"))]
+fn release_coreboot_handoff() {
+    // Invalidate the coreboot framebuffer record to prevent a race between
+    // Linux simplefb (coreboot) and efifb (EFI GOP).
+    // SAFETY: only this ExitBootServices hook modifies the saved record.
+    unsafe {
+        framebuffer::invalidate_framebuffer_record();
+    }
+
+    // CBMEM console is not runtime mapped; disable it before runtime use.
+    cbmem_console::disable();
+}
+
+/// Lifecycle callbacks of the memory-only profile, which has no TPM and no
+/// firmware settings.
+#[cfg(feature = "memory-boot")]
+pub(crate) struct MemoryBootHooks;
+
+#[cfg(feature = "memory-boot")]
+impl crabefi::PlatformHooks for MemoryBootHooks {
+    fn on_exit_boot_services(&self) {
+        release_coreboot_handoff();
+    }
+}
+
+/// Coreboot-specific lifecycle callbacks injected into the generic core.
+#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
 pub(crate) struct CorebootHooks {
     #[cfg(target_arch = "x86_64")]
     acpi_rsdp: Option<u64>,
 }
 
-#[cfg(not(feature = "native-only"))]
+#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
 impl CorebootHooks {
     pub(crate) const fn new(acpi_rsdp: Option<u64>) -> Self {
         #[cfg(not(target_arch = "x86_64"))]
@@ -64,7 +92,7 @@ impl CorebootHooks {
     }
 }
 
-#[cfg(not(feature = "native-only"))]
+#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
 impl crabefi::PlatformHooks for CorebootHooks {
     // OpenSBI may restrict access to the high PCI window on this platform.
     #[cfg(target_arch = "riscv64")]
@@ -73,15 +101,7 @@ impl crabefi::PlatformHooks for CorebootHooks {
     }
 
     fn on_exit_boot_services(&self) {
-        // Invalidate the coreboot framebuffer record to prevent a race between
-        // Linux simplefb (coreboot) and efifb (EFI GOP).
-        // SAFETY: only this ExitBootServices hook modifies the saved record.
-        unsafe {
-            framebuffer::invalidate_framebuffer_record();
-        }
-
-        // CBMEM console is not runtime mapped; disable it before runtime use.
-        cbmem_console::disable();
+        release_coreboot_handoff();
     }
 
     #[cfg(target_arch = "x86_64")]

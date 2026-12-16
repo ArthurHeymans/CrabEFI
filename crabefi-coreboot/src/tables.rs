@@ -58,6 +58,8 @@ pub mod tags {
 pub(crate) mod cbmem_ids {
     /// SMBIOS tables CBMEM ID (ASCII "SMBT")
     pub const CBMEM_ID_SMBIOS: u32 = 0x534d4254;
+    #[cfg(feature = "memory-boot")]
+    pub const CBMEM_ID_EFI_IMAGE: u32 = 0x43454649; // "CEFI"
     /// TPM log in coreboot-specific format (ASCII "TCPA")
     pub const CBMEM_ID_TPM_CB_LOG: u32 = 0x54435041;
     /// TPM log per TPM 1.2 specification (ASCII "TDPA")
@@ -431,7 +433,10 @@ pub const MAX_CAPSULES: usize = 32;
 /// Contains the firmware identity and version information used for
 /// ESRT (EFI System Resource Table) and capsule update validation.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
-#[cfg_attr(feature = "native-only", allow(dead_code))]
+#[cfg_attr(
+    any(feature = "native-only", feature = "memory-boot"),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, Copy)]
 pub struct EfiFwInfo {
     /// Firmware class GUID (identifies the firmware component for updates)
@@ -449,7 +454,10 @@ pub struct EfiFwInfo {
 /// Points to a coalesced capsule in memory that coreboot prepared from
 /// CapsuleUpdateData* EFI variables after a warm reboot.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
-#[cfg_attr(feature = "native-only", allow(dead_code))]
+#[cfg_attr(
+    any(feature = "native-only", feature = "memory-boot"),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, Copy)]
 pub struct CapsuleRegion {
     /// Physical base address of the capsule data
@@ -495,6 +503,9 @@ pub struct CorebootInfo {
     pub payload_mm: PayloadMmInfo,
     /// SMBIOS tables address (from CBMEM entry)
     pub smbios: Option<u64>,
+    /// The CEFI handoff allocation from LinuxBoot.
+    #[cfg(feature = "memory-boot")]
+    pub efi_image: EfiImageRecord,
     /// SMMSTORE v2 information for UEFI variable storage
     pub smmstorev2: Option<Smmstorev2Info>,
     /// coreboot published an SMMSTORE v2 record, whether or not it parsed:
@@ -525,6 +536,16 @@ pub struct CorebootInfo {
     pub boot_events: Option<(u64, u32)>,
 }
 
+/// CEFI CBMEM records seen in the tables. Two records make the handoff
+/// ambiguous, so a second one invalidates the first.
+#[cfg(feature = "memory-boot")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EfiImageRecord {
+    Missing,
+    Found { address: u64, size: u32 },
+    Duplicate,
+}
+
 /// Location of the coreboot framebuffer record and the `CbHeader` that owns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FramebufferRecord {
@@ -535,7 +556,10 @@ pub struct FramebufferRecord {
 }
 
 /// Information about a TPM event log found in CBMEM.
-#[cfg_attr(feature = "native-only", allow(dead_code))]
+#[cfg_attr(
+    any(feature = "native-only", feature = "memory-boot"),
+    allow(dead_code)
+)]
 #[derive(Debug, Clone, Copy)]
 pub struct TpmLogInfo {
     /// Physical address of the log data.
@@ -560,6 +584,8 @@ impl CorebootInfo {
             tsc_freq_khz: None,
             payload_mm: PayloadMmInfo::default(),
             smbios: None,
+            #[cfg(feature = "memory-boot")]
+            efi_image: EfiImageRecord::Missing,
             smmstorev2: None,
             smmstorev2_offered: false,
             spi_flash: None,
@@ -1540,6 +1566,16 @@ fn parse_cbmem_entry(record_bytes: &[u8], info: &mut CorebootInfo) {
                 address,
                 entry_size
             );
+        }
+        #[cfg(feature = "memory-boot")]
+        cbmem_ids::CBMEM_ID_EFI_IMAGE => {
+            info.efi_image = match info.efi_image {
+                EfiImageRecord::Missing => EfiImageRecord::Found {
+                    address,
+                    size: entry_size,
+                },
+                _ => EfiImageRecord::Duplicate,
+            };
         }
         cbmem_ids::CBMEM_ID_ELOG_BOOT => {
             info.boot_events = Some((address, entry_size));

@@ -1,8 +1,10 @@
 //! Assemble the native or EFI configuration and enter the core library.
 //! Configuration borrows boot-lifetime storage kept in this non-returning frame.
 
-use crate::platform::{CorebootReset, CorebootTimer, boot_policy};
-use crate::{discovery, tables};
+use crate::platform::{CorebootReset, CorebootTimer};
+use crate::tables;
+#[cfg(not(feature = "memory-boot"))]
+use crate::{discovery, platform::boot_policy};
 
 /// Table-derived settings every profile hands to CrabEFI.
 fn apply_tables<'a>(
@@ -42,7 +44,7 @@ pub(crate) fn boot(
     crabefi::init_native_platform(config)
 }
 
-#[cfg(not(feature = "native-only"))]
+#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
 pub(crate) fn boot(
     cb_info: &tables::CorebootInfo,
     memory_map: &[crabefi::MemoryRegion],
@@ -148,4 +150,48 @@ pub(crate) fn boot(
     }
 
     crabefi::init_platform(config)
+}
+
+#[cfg(feature = "memory-boot")]
+pub(crate) fn boot(
+    cb_info: &tables::CorebootInfo,
+    memory_map: &[crabefi::MemoryRegion],
+    framebuffer: Option<crabefi::FramebufferConfig>,
+    timestamp_recorder: Option<&dyn crabefi::TimestampRecorder>,
+) -> ! {
+    // SAFETY: the entry64 caller reserved the CEFI record for this boot and
+    // keeps it unchanged (docs/X86_ENTRY_ABI.md).
+    let image = unsafe { crate::memory_boot::image(cb_info) }
+        .unwrap_or_else(|error| panic!("Invalid LinuxBoot EFI handoff: {error}"));
+    // EFI applications can allocate from any conventional range, including
+    // explicit AllocateAddress requests. Never advertise unmapped RAM to them.
+    assert!(
+        memory_map.iter().all(|region| {
+            region.region_type != crabefi::MemoryType::Ram
+                || region
+                    .base
+                    .checked_add(region.size)
+                    .is_some_and(|end| end <= crate::arch_entry::IDENTITY_LIMIT)
+        }),
+        "Memory boot RAM exceeds the x86 identity map"
+    );
+    let timer = CorebootTimer {
+        freq_hz: crabefi::time::counter_frequency(),
+    };
+    let reset = CorebootReset;
+    let mut devices = [];
+    let mut runtime = crate::runtime::runtime_platform_config();
+    runtime.deferred_buffer = crabefi::DeferredBufferConfig::disabled();
+    let mut config = crabefi::PlatformConfigBuilder::new(
+        memory_map,
+        &timer,
+        &reset,
+        &mut devices,
+        crate::runtime::runtime_image_source(),
+        runtime,
+    )
+    .hooks(&crate::platform::MemoryBootHooks)
+    .build();
+    apply_tables(&mut config, cb_info, framebuffer, timestamp_recorder);
+    crabefi::init_memory_boot(config, image)
 }
