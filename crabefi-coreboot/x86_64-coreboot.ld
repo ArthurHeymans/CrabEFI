@@ -38,7 +38,7 @@ SECTIONS {
         *(.data .data.*)
         _data_end = .;
     } :data
-    .page_tables : ALIGN(4096) {
+    .page_tables (NOLOAD) : ALIGN(4096) {
         _page_tables_start = .;
         *(.page_tables)
         _page_tables_end = .;
@@ -49,7 +49,7 @@ SECTIONS {
         *(COMMON)
         _bss_end = .;
     } :data
-    .stack : ALIGN(4096) {
+    .stack (NOLOAD) : ALIGN(4096) {
         _stack_bottom = .;
         . += 0x100000;
         _stack_top = .;
