@@ -214,9 +214,8 @@ impl AdminQueue {
         }
 
         let idx = self.asq_tail;
-        let desc_ptr = self.asq_ring.cpu_address() as *mut AqDesc;
-        // SAFETY: `idx < AQ_RING_LEN` and `asq_ring` is 4 KiB aligned for `AqDesc`.
-        unsafe { ptr::write_volatile(desc_ptr.add(idx), desc) };
+        let slot = &self.asq_ring.cells::<AqDesc>()[idx];
+        slot.set(desc);
         barrier::mmio_write();
 
         self.asq_tail = (idx + 1) % AQ_RING_LEN;
@@ -231,14 +230,12 @@ impl AdminQueue {
                 self.faulted = true;
                 return Err(NetError::DeviceError);
             }
-            // SAFETY: volatile read of `flags` written back by firmware; full
-            // descriptor fields are read only after the acquire DMA barrier.
-            let flags = unsafe { ptr::read_volatile(ptr::addr_of!((*desc_ptr.add(idx)).flags)) };
+            let flags = slot.get().flags;
             if (flags & (AQ_FLAG_DD | AQ_FLAG_CMP)) != 0 {
                 barrier::dma_read();
-                // SAFETY: firmware has completed the descriptor writeback and
-                // `dma_read()` orders subsequent reads of `retval`/`params`.
-                completed = Some(unsafe { ptr::read_volatile(desc_ptr.add(idx)) });
+                // Re-read: only this load is ordered after the barrier, so
+                // only it may be trusted for `retval` and `params`.
+                completed = Some(slot.get());
                 break;
             }
             time::delay_us(50);

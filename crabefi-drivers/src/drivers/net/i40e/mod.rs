@@ -583,13 +583,11 @@ impl I40eNic {
 
     fn repost_rx_slot(mmio: Mmio, st: &mut ActiveState, idx: usize) {
         let buf_pa = st.rx_bufs.dma_address() + (idx * RX_BUF_SIZE) as u64;
-        let desc_ptr = st.rx_ring.cpu_address() as *mut RxDesc16;
         let fresh = RxDesc16 {
             qw0: buf_pa,
             qw1: 0,
         };
-        // SAFETY: `idx < NUM_RX_DESC` and `rx_ring` is 16-byte aligned.
-        unsafe { ptr::write_volatile(desc_ptr.add(idx), fresh) };
+        st.rx_ring.cells()[idx].set(fresh);
         barrier::mmio_write();
         mmio.write32(regs::qrx_tail(0), idx as u32);
     }
@@ -611,9 +609,7 @@ impl I40eNic {
     fn peek_deliverable_rx(mmio: Mmio, st: &mut ActiveState) -> Option<(usize, usize)> {
         for _ in 0..NUM_RX_DESC {
             let idx = st.rx_cur;
-            let ring_ptr = st.rx_ring.cpu_address() as *const RxDesc16;
-            // SAFETY: `idx < NUM_RX_DESC` and `rx_ring` is 16-byte aligned.
-            let desc = unsafe { ptr::read_volatile(ring_ptr.add(idx)) };
+            let desc = st.rx_ring.cells::<RxDesc16>()[idx].get();
             if (desc.qw1 & RXD_STATUS_DD) == 0 {
                 Self::arm_rx_writeback(mmio);
                 return None;
@@ -750,14 +746,12 @@ impl NetDevice for I40eNic {
             )?);
 
             let rx_base_pa = rx_bufs.as_ref().unwrap().dma_address();
-            let rx_ring_ptr = rx_ring.as_ref().unwrap().cpu_address() as *mut RxDesc16;
-            for i in 0..NUM_RX_DESC {
-                let desc = RxDesc16 {
+            let rx_ring_cells = rx_ring.as_ref().unwrap().cells::<RxDesc16>();
+            for (i, cell) in rx_ring_cells.iter().enumerate() {
+                cell.set(RxDesc16 {
                     qw0: rx_base_pa + (i * RX_BUF_SIZE) as u64,
                     qw1: 0,
-                };
-                // SAFETY: `i < NUM_RX_DESC` and `rx_ring` is 4 KiB aligned.
-                unsafe { ptr::write_volatile(rx_ring_ptr.add(i), desc) };
+                });
             }
             barrier::mmio_write();
 
@@ -945,10 +939,8 @@ impl NetDevice for I40eNic {
         };
 
         // Reap any completed TX descriptors before checking ring capacity.
-        let ring_ptr = st.tx_ring.cpu_address() as *const TxDesc;
         while st.tx_in_flight > 0 {
-            // SAFETY: `tx_head < NUM_TX_DESC` and `tx_ring` is 16-byte aligned.
-            let desc = unsafe { ptr::read_volatile(ring_ptr.add(st.tx_head)) };
+            let desc = st.tx_ring.cells::<TxDesc>()[st.tx_head].get();
             if (desc.cmd_type_offset_bsz & TXD_DTYPE_MASK) != TXD_DTYPE_DESC_DONE {
                 break;
             }
@@ -982,9 +974,7 @@ impl NetDevice for I40eNic {
                 | TXD_CMD_ICRC
                 | ((wire_len as u64) << TXD_TX_BUF_SZ_SHIFT),
         };
-        let ring_ptr = st.tx_ring.cpu_address() as *mut TxDesc;
-        // SAFETY: `idx < NUM_TX_DESC` and `tx_ring` is 16-byte aligned.
-        unsafe { ptr::write_volatile(ring_ptr.add(idx), desc) };
+        st.tx_ring.cells()[idx].set(desc);
         barrier::mmio_write();
 
         st.tx_tail = (idx + 1) % NUM_TX_DESC;

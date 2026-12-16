@@ -132,8 +132,7 @@ impl LanHmc {
 
         // PD entry 0: 4 KiB-aligned backing page physical address | valid bit 0.
         let pd0 = backing_phys | 1;
-        // SAFETY: `pd_table` is 4 KiB aligned and owns `HMC_PAGE_SIZE` bytes.
-        unsafe { ptr::write_volatile(pd_table.cpu_address() as *mut u64, pd0.to_le()) };
+        pd_table.cells::<u64>()[0].set(pd0.to_le());
         barrier::mmio_write();
 
         // Program SD 0 in paged mode (PMSDTYPE = 0, PMSDVALID = 1, PMSDBPCOUNT = 512).
@@ -212,8 +211,7 @@ impl LanHmc {
 
     /// Clear SD 0 and FPM counts in hardware before freeing HMC pages.
     pub fn clear_hardware(&mut self, mmio: Mmio) {
-        // SAFETY: `pd_table` is 4 KiB aligned and owns `HMC_PAGE_SIZE` bytes.
-        unsafe { ptr::write_volatile(self.pd_table.cpu_address() as *mut u64, 0) };
+        self.pd_table.cells::<u64>()[0].set(0);
         barrier::mmio_write();
         mmio.write32(regs::PFHMC_PDINV, 0);
         mmio.write32(regs::PFHMC_SDDATAHIGH, 0);
