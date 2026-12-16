@@ -96,9 +96,31 @@ fn set(rt: *mut RuntimeServices, guid: &Guid, key: &str, attrs: u32, data: &[u8]
     );
 }
 
+/// OptionalData of Boot0001, which the image must get as its LoadOptions:
+/// a UTF-16 command line longer than 256 bytes, as `efibootmgr --unicode`
+/// writes for a Linux EFI stub.
+const OPTIONAL_DATA: [u8; 2 * CMDLINE.len()] = {
+    let mut out = [0; 2 * CMDLINE.len()];
+    let mut i = 0;
+    while i < CMDLINE.len() {
+        out[2 * i] = CMDLINE[i];
+        i += 1;
+    }
+    out
+};
+const CMDLINE: &[u8] = b"root=UUID=0b9d1c3e-5a2f-4e61-9c4d-010203040506 \
+rd.luks.uuid=luks-7f2b9a41-3c6d-4e8f-a1b2-c3d4e5f60718 rw quiet splash \
+initrd=\\EFI\\Linux\\initramfs.img\0";
+
 /// Write an active Boot#### option with a file-only device path.
 fn set_boot_option(rt: *mut RuntimeServices, key: &str, path: &str) {
-    let mut option = [0u8; 256];
+    set_boot_option_with(rt, key, path, &[]);
+}
+
+/// Write an active Boot#### option with a file-only device path and
+/// `optional` as its OptionalData.
+fn set_boot_option_with(rt: *mut RuntimeServices, key: &str, path: &str, optional: &[u8]) {
+    let mut option = [0u8; 1024];
     option[..4].copy_from_slice(&1u32.to_le_bytes()); // LOAD_OPTION_ACTIVE
     let mut pos = 6;
     for ch in "Boot policy test\0".encode_utf16() {
@@ -116,6 +138,8 @@ fn set_boot_option(rt: *mut RuntimeServices, key: &str, path: &str) {
     option[pos..pos + 4].copy_from_slice(&[0x7f, 0xff, 4, 0]);
     pos += 4;
     option[4..6].copy_from_slice(&((pos - start) as u16).to_le_bytes());
+    option[pos..pos + optional.len()].copy_from_slice(optional);
+    pos += optional.len();
     set(rt, &GLOBAL, key, NV_BS_RT, &option[..pos]);
 }
 
@@ -174,6 +198,25 @@ fn boot_media(bs: &BootServices, image: Handle) -> Media {
         node = unsafe { node.add(usize::from(len)) };
     }
     Media::Other
+}
+
+/// This image's LoadedImage.LoadOptions.
+fn load_options(bs: &BootServices, image: Handle) -> &'static [u8] {
+    let mut interface = ptr::null_mut();
+    let mut guid = loaded_image::PROTOCOL_GUID;
+    if unsafe { (bs.handle_protocol)(image, &mut guid, &mut interface) } != Status::SUCCESS {
+        return &[];
+    }
+    let image = unsafe { &*interface.cast::<loaded_image::Protocol>() };
+    if image.load_options.is_null() {
+        return &[];
+    }
+    unsafe {
+        core::slice::from_raw_parts(
+            image.load_options.cast::<u8>(),
+            image.load_options_size as usize,
+        )
+    }
 }
 
 /// Whether any USB mass-storage pass-through handle exists.
@@ -250,9 +293,13 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                 "fallback did not start the NVMe default",
             );
             check(usb, "USB mass storage missing after the fallback menu");
+            check(
+                load_options(bs, image).is_empty(),
+                "the fallback path passed load options",
+            );
             // Info level shows the firmware's USB and policy decisions.
             set(rt, &SETTINGS, "CrabEFILogLevel", NV_BS_RT, &[3]);
-            set_boot_option(rt, "Boot0001", "\\EFI\\BOOT\\BOOTX64.EFI");
+            set_boot_option_with(rt, "Boot0001", "\\EFI\\BOOT\\BOOTX64.EFI", &OPTIONAL_DATA);
             set_boot_order(rt, &[1]);
             set(rt, &GLOBAL, "Timeout", NV_BS_RT, &1u16.to_le_bytes());
             set(rt, &TEST, "BootPolicyTestPhase", NV_BS_RT, &[1]);
@@ -262,6 +309,10 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
         1 => {
             check(media == Media::Nvme, "BootOrder did not start from NVMe");
             check(!usb, "USB mass storage was initialized for an NVMe boot");
+            check(
+                load_options(bs, image) == OPTIONAL_DATA.as_slice(),
+                "Boot0001 OptionalData is not the image's LoadOptions",
+            );
             // BROKEN.EFI is on NVMe but does not load; USB.EFI is on USB only.
             set_boot_option(rt, "Boot0002", "\\EFI\\POLICY\\BROKEN.EFI");
             set_boot_option(rt, "Boot0003", "\\EFI\\POLICY\\USB.EFI");

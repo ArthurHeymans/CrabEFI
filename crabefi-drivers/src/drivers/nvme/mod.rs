@@ -7,6 +7,7 @@ pub mod logic;
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDirection, DmaDomain, DmaMask};
+use crate::drivers::RegisterError;
 use crate::drivers::block::Transfer;
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::{self, BarType, PciAddress, PciBar, PciDevice};
@@ -1972,22 +1973,8 @@ impl NvmeController {
 static NVME_CONTROLLERS: super::ControllerRegistry<NvmeController> =
     super::ControllerRegistry::new("NVMe");
 
-/// Initialize a single NVMe controller from a PCI device
-///
-/// Called by the PCI driver model when an NVMe device is discovered.
-///
-/// # Arguments
-/// * `dev` - The PCI device to initialize as an NVMe controller
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub fn init_device(dev: &pci::PciDevice) -> Result<(), ()> {
-    exec::block_on(init_controller(dev)).and_then(|c| register_controller(dev.address, c))
-}
-
 /// Bring up an NVMe controller and its namespaces without publishing it.
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub async fn init_controller(dev: &pci::PciDevice) -> Result<NvmeController, ()> {
+pub async fn init_controller(dev: &pci::PciDevice) -> Result<NvmeController, NvmeError> {
     log::info!(
         "Initializing NVMe controller at {}: {:04x}:{:04x}",
         dev.address,
@@ -1995,22 +1982,15 @@ pub async fn init_controller(dev: &pci::PciDevice) -> Result<NvmeController, ()>
         dev.device_id
     );
 
-    NvmeController::new(dev).await.map_err(|e| {
-        log::error!(
-            "Failed to initialize NVMe controller at {}: {:?}",
-            dev.address,
-            e
-        );
-    })
+    NvmeController::new(dev).await
 }
 
 /// Publish a controller from [`init_controller`] for block I/O.
-// Failures are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub fn register_controller(address: pci::PciAddress, controller: NvmeController) -> Result<(), ()> {
-    NVME_CONTROLLERS
-        .register(controller, NvmeController::discard_unregistered)
-        .map_err(|e| log::error!("NVMe: not registering controller at {}: {}", address, e))?;
+pub fn register_controller(
+    address: pci::PciAddress,
+    controller: NvmeController,
+) -> Result<(), RegisterError> {
+    NVME_CONTROLLERS.register(controller, NvmeController::discard_unregistered)?;
     log::info!("NVMe controller at {} initialized", address);
     Ok(())
 }
@@ -2022,30 +2002,6 @@ pub fn register_controller(address: pci::PciAddress, controller: NvmeController)
 pub fn shutdown() {
     NVME_CONTROLLERS.for_each_mut(NvmeController::shutdown_controller);
     NVME_CONTROLLERS.shutdown_log();
-}
-
-/// Initialize NVMe controllers (legacy entry point)
-///
-/// Scans PCI bus for NVMe controllers and initializes each one.
-/// Prefer using `init_device()` via the PCI driver model instead.
-pub fn init() {
-    log::info!("Initializing NVMe controllers...");
-
-    let nvme_devices = pci::find_nvme_controllers();
-
-    if nvme_devices.is_empty() {
-        log::info!("No NVMe controllers found");
-        return;
-    }
-
-    for dev in nvme_devices.iter() {
-        let _ = init_device(dev);
-    }
-
-    log::info!(
-        "NVMe initialization complete: {} controllers",
-        NVME_CONTROLLERS.count()
-    );
 }
 
 /// Access one NVMe controller while retaining exclusive registry ownership.

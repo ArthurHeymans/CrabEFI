@@ -1008,6 +1008,42 @@ pub(super) extern "efiapi" fn unload_image(image_handle: Handle) -> Status {
     release_image(image_handle)
 }
 
+/// Give a loaded, not yet started image a pool copy of `options` as its
+/// LoadedImage.LoadOptions. The image record owns the copy and frees it when
+/// the image is unloaded, also if the image stays resident.
+pub(crate) fn set_image_load_options(image_handle: Handle, options: &[u8]) -> Result<(), Status> {
+    let size = u32::try_from(options.len()).map_err(|_| Status::INVALID_PARAMETER)?;
+    let protocol = super::get_protocol_on_handle(image_handle, &LOADED_IMAGE_PROTOCOL_GUID)
+        .cast::<r_efi::protocols::loaded_image::Protocol>();
+    if protocol.is_null() {
+        return Err(Status::INVALID_PARAMETER);
+    }
+    let buffer = allocator::allocate_pool(MemoryType::LoaderData, options.len())?;
+    // SAFETY: the pool buffer holds `options.len()` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(options.as_ptr(), buffer, options.len()) };
+    let previous = with_tables_mut(|state| {
+        state
+            .loaded_images
+            .iter_mut()
+            .find(|entry| entry.handle == image_handle)
+            .map(|entry| core::mem::replace(&mut entry.load_options, buffer))
+    });
+    let Some(previous) = previous else {
+        let _ = allocator::free_pool(buffer);
+        return Err(Status::INVALID_PARAMETER);
+    };
+    if !previous.is_null() {
+        let _ = allocator::free_pool(previous);
+    }
+    // SAFETY: the protocol is installed on this live image; the record keeps
+    // the buffer until the image is released.
+    unsafe {
+        (*protocol).load_options = buffer.cast();
+        (*protocol).load_options_size = size;
+    }
+    Ok(())
+}
+
 fn release_image(image_handle: Handle) -> Status {
     if image_handle.is_null() {
         return Status::INVALID_PARAMETER;
@@ -1030,6 +1066,9 @@ fn release_image(image_handle: Handle) -> Status {
         && !measurement.event_data.is_null()
     {
         let _ = allocator::free_pool(measurement.event_data);
+    }
+    if !image.load_options.is_null() {
+        let _ = allocator::free_pool(image.load_options);
     }
     allocator::free_pe_image(image.alloc_base, image.num_pages)
 }

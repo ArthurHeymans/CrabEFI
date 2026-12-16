@@ -4,7 +4,9 @@ use super::operations::{
     apply_graphical_edit, change_blocks, choice_tags, discard_graphical_changes,
     parse_graphical_number, restore_graphical_default,
 };
-use super::paint::{draw_graphical_menu, draw_setting_row, paint_option_row, strip_notice};
+use super::paint::{
+    RowState, draw_graphical_menu, draw_setting_row, paint_option_row, strip_notice,
+};
 use super::state::{graphical_page_selection, section_of, section_rows, visible_sections};
 use super::values::truncate_for_width;
 use super::{FramebufferInfo, GraphicalState};
@@ -85,7 +87,7 @@ fn changed_log_level_has_a_visible_dirty_marker_even_when_value_is_identical() {
     for (item, pixels) in [(&clean, &mut clean_pixels), (&dirty, &mut dirty_pixels)] {
         let fb = framebuffer(pixels, 1024, 768);
         let l = fw_layout(&fb);
-        draw_setting_row(&fb, &l, &cfr, item, (240, 200, 460, 34), true, true, false);
+        draw_setting_row(&fb, &l, &cfr, item, (240, 200, 460, 34), RowState::Focused);
     }
     assert_ne!(
         clean_pixels, dirty_pixels,

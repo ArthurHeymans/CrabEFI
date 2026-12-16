@@ -293,6 +293,9 @@ pub struct LoadedImageEntry {
     /// Pending deferred TPM measurement for application images.
     #[cfg(feature = "tpm")]
     pub deferred_measurement: Option<DeferredImageMeasurement>,
+    /// Pool copy of the load options the firmware gave this image, freed
+    /// with the image; null when it gave none.
+    pub load_options: *mut u8,
 }
 
 impl LoadedImageEntry {
@@ -309,6 +312,7 @@ impl LoadedImageEntry {
             trust: ImageTrust::Allowed,
             #[cfg(feature = "tpm")]
             deferred_measurement: None,
+            load_options: core::ptr::null_mut(),
         }
     }
 }

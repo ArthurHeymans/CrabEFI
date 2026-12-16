@@ -11,7 +11,7 @@ mod picker;
 mod review;
 
 pub use content::{Block, Choice};
-pub use editor::{EditEvent, Editor, input, input_with};
+pub use editor::{EditEvent, Editor, Prompt, input};
 pub use modal::{choose, modal};
 pub use pagination::{LineKind, ReviewLine, ReviewSection};
 pub use picker::select;
@@ -60,7 +60,15 @@ pub fn wrap_lines(text: &str, columns: usize) -> Vec<String> {
 pub fn wrapped(fb: &Surface, rect: Rect, text: &str, color: Rgb) {
     let m = Metrics::for_fb(fb);
     let lines = (rect.3 / m.small_line).max(1) as usize;
-    kit::prose(fb, rect.0, rect.1, rect.2, text, m.small, color, lines);
+    kit::prose(
+        fb,
+        rect.0,
+        rect.1,
+        rect.2,
+        text,
+        render::TextStyle::new(m.small, color),
+        lines,
+    );
 }
 
 fn modal_width(fb: &Surface, preferred: u32) -> u32 {

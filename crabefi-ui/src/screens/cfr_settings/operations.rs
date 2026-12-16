@@ -516,10 +516,13 @@ pub(super) async fn edit_graphical_item(
                             fb,
                             &backdrop,
                             anchor,
-                            &option.ui_name,
-                            &hint,
-                            &alloc::format!("{value}"),
-                            32,
+                            dialog::Prompt {
+                                title: &option.ui_name,
+                                hint: &hint,
+                                initial: &alloc::format!("{value}"),
+                                limit: 32,
+                                space_commits: true,
+                            },
                             |s| parse_graphical_number(s, *min, *max, *step).map(|_| ()),
                         )
                         .await
@@ -530,10 +533,13 @@ pub(super) async fn edit_graphical_item(
                         fb,
                         &backdrop,
                         anchor,
-                        &option.ui_name,
-                        "Text, up to 255 characters. Ctrl+U clears the field.",
-                        value,
-                        255,
+                        dialog::Prompt {
+                            title: &option.ui_name,
+                            hint: "Text, up to 255 characters. Ctrl+U clears the field.",
+                            initial: value,
+                            limit: 255,
+                            space_commits: true,
+                        },
                         |_| Ok(()),
                     )
                     .await

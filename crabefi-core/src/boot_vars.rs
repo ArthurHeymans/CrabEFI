@@ -48,24 +48,11 @@ struct RawLoadOptionHeader {
 /// EFI_LOAD_OPTION attribute: option is active and should be tried
 pub const LOAD_OPTION_ACTIVE: u32 = 0x00000001;
 
-/// EFI_LOAD_OPTION attribute: force reconnect of all drivers before boot
-pub const LOAD_OPTION_FORCE_RECONNECT: u32 = 0x00000002;
-
-/// EFI_LOAD_OPTION attribute: option is hidden from the user
-pub const LOAD_OPTION_HIDDEN: u32 = 0x00000008;
-
 /// EFI_LOAD_OPTION attribute mask for option category
 pub const LOAD_OPTION_CATEGORY: u32 = 0x00001F00;
 
 /// Category: this is a normal boot option
 pub const LOAD_OPTION_CATEGORY_BOOT: u32 = 0x00000000;
-
-/// Category: this is an application (not a boot option)
-pub const LOAD_OPTION_CATEGORY_APP: u32 = 0x00000100;
-
-/// NV+BS+RT attributes for persistent boot variables
-const NV_BS_RT: u32 =
-    attributes::NON_VOLATILE | attributes::BOOTSERVICE_ACCESS | attributes::RUNTIME_ACCESS;
 
 /// BS+RT attributes for volatile boot variables (BootCurrent)
 const BS_RT: u32 = attributes::BOOTSERVICE_ACCESS | attributes::RUNTIME_ACCESS;
@@ -75,9 +62,6 @@ const MAX_DESCRIPTION_CHARS: usize = 64;
 
 /// Maximum file path list length we can handle
 const MAX_FILE_PATH_SIZE: usize = 512;
-
-/// Maximum optional data size
-const MAX_OPTIONAL_DATA_SIZE: usize = 256;
 
 // ============================================================================
 // UCS-2 variable name constants
@@ -153,8 +137,9 @@ pub struct LoadOption {
     pub description: heapless::String<MAX_DESCRIPTION_CHARS>,
     /// Raw file path list (EFI_DEVICE_PATH_PROTOCOL nodes)
     pub file_path: HeaplessVec<u8, MAX_FILE_PATH_SIZE>,
-    /// Optional data passed to the image as LoadOptions
-    pub optional_data: HeaplessVec<u8, MAX_OPTIONAL_DATA_SIZE>,
+    /// Optional data passed to the image as LoadOptions, whole: an EFI stub
+    /// command line easily exceeds a few hundred bytes.
+    pub optional_data: alloc::vec::Vec<u8>,
 }
 
 impl LoadOption {
@@ -246,13 +231,17 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
     }
 
     // OptionalData: everything remaining
-    let mut optional_data = HeaplessVec::<u8, MAX_OPTIONAL_DATA_SIZE>::new();
-    if !opt_bytes.is_empty() {
-        let opt_len = opt_bytes.len();
-        if opt_len <= MAX_OPTIONAL_DATA_SIZE {
-            optional_data.extend_from_slice(opt_bytes).ok();
-        }
+    let mut optional_data = alloc::vec::Vec::new();
+    if optional_data.try_reserve_exact(opt_bytes.len()).is_err() {
+        // Starting the image without its options would run it differently.
+        log::error!(
+            "Boot{:04X}: out of heap for {} bytes of OptionalData; skipping it",
+            option_number,
+            opt_bytes.len()
+        );
+        return None;
     }
+    optional_data.extend_from_slice(opt_bytes);
 
     log::debug!(
         "Boot{:04X}: attrs={:#x}, desc='{}', fp_len={}, opt_len={}",
@@ -410,32 +399,6 @@ pub fn read_boot_option(option_number: u16) -> Option<LoadOption> {
     parse_load_option(option_number, &data)
 }
 
-/// Read all Boot#### entries referenced by BootOrder.
-///
-/// Skips entries that don't exist or can't be parsed (matching edk2 behavior
-/// which also silently drops invalid entries).
-pub fn read_boot_options() -> alloc::vec::Vec<LoadOption> {
-    let order = read_boot_order();
-    let mut options = alloc::vec::Vec::new();
-
-    for &num in order.iter() {
-        match read_boot_option(num) {
-            Some(opt) => {
-                if options.try_reserve(1).is_err() {
-                    log::error!("Boot options: out of heap at {} entries", options.len());
-                    break;
-                }
-                options.push(opt);
-            }
-            None => {
-                log::debug!("Boot{:04X}: not found or invalid, skipping", num);
-            }
-        }
-    }
-
-    options
-}
-
 // ============================================================================
 // BootCurrent
 // ============================================================================
@@ -482,16 +445,6 @@ pub fn read_timeout() -> Option<u16> {
     let value = value.get();
     log::info!("Timeout: {} seconds", value);
     Some(value)
-}
-
-/// Write the Timeout variable (NV+BS+RT).
-///
-/// Sets the boot menu timeout in seconds.
-pub fn set_timeout(seconds: u16) {
-    let data = seconds.to_le_bytes();
-    if write_variable(&TIMEOUT_NAME, NV_BS_RT, &data) {
-        log::debug!("Timeout: set to {} seconds", seconds);
-    }
 }
 
 // ============================================================================
@@ -735,7 +688,7 @@ mod tests {
             attributes: 1,
             description: heapless::String::new(),
             file_path: HeaplessVec::new(),
-            optional_data: HeaplessVec::new(),
+            optional_data: alloc::vec::Vec::new(),
         };
         option.file_path.extend_from_slice(&path).unwrap();
         // The ACPI node names hardware, the hard-drive node the partition.

@@ -4,8 +4,6 @@
 //!
 //! - `install_block_io_protocols()` — install BlockIO, DiskIO and DevicePath
 //!   protocols for a disk and all its partitions
-//! - `try_boot_from_esp()` — install SimpleFileSystem on the ESP and load and
-//!   execute the EFI bootloader
 
 #[cfg(feature = "tpm")]
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -210,36 +208,10 @@ fn scan_partitions(
     }
 }
 
-/// Try to boot from an ESP partition
-///
-/// Mounts the ESP as SimpleFileSystem, installs it together with DevicePath,
-/// BlockIO and DiskIO protocols on a new handle, then loads and executes the
-/// EFI bootloader.
-///
-/// # Arguments
-/// * `esp` - ESP partition info
-/// * `partition_num` - 1-based partition number of the ESP
-/// * `path_info` - Device path info for protocol installation
-/// * `storage` - Disk holding the ESP
-/// * `block_size` - Block size of the disk in bytes
-pub fn try_boot_from_esp(
-    esp: &fs::gpt::Partition,
-    partition_num: u32,
-    path_info: &DevicePathInfo,
-    storage: StorageId,
-    block_size: u32,
-) -> bool {
-    try_boot_path_from_esp(
-        esp,
-        partition_num,
-        path_info,
-        storage,
-        block_size,
-        crate::menu::EFI_BOOT_PATH,
-    )
-}
-
 /// Honor the selected entry's path rather than silently loading the fallback.
+///
+/// `load_options` become the image's `LoadedImage.LoadOptions`, for example a
+/// Boot#### option's OptionalData; empty means none.
 pub(crate) fn try_boot_path_from_esp(
     esp: &fs::gpt::Partition,
     partition_num: u32,
@@ -247,6 +219,7 @@ pub(crate) fn try_boot_path_from_esp(
     storage: StorageId,
     block_size: u32,
     boot_path: &str,
+    load_options: &[u8],
 ) -> bool {
     // Mounting the SimpleFileSystem also validates the FAT filesystem.
     let sfs_protocol =
@@ -350,7 +323,7 @@ pub(crate) fn try_boot_path_from_esp(
         }
     };
 
-    match execute_bootloader(image, boot_path, device_handle) {
+    match execute_bootloader(image, boot_path, device_handle, load_options) {
         Ok(()) => true,
         Err(e) => {
             log::error!("Failed to execute bootloader: {:?}", e);
@@ -375,7 +348,7 @@ pub(crate) fn boot_efi_image_buffer(
         return false;
     }
     let image = BootloaderImage { buffer, len };
-    match execute_bootloader(image, boot_path, device_handle) {
+    match execute_bootloader(image, boot_path, device_handle, &[]) {
         Ok(()) => true,
         Err(e) => {
             log::error!("net-boot: failed to execute {}: {:?}", boot_path, e);
@@ -426,6 +399,7 @@ fn execute_bootloader(
     image: BootloaderImage,
     path: &str,
     device_handle: r_efi::efi::Handle,
+    load_options: &[u8],
 ) -> Result<(), Status> {
     // StartImage ends payload MM's firmware phase right before the image runs.
     use core::ptr;
@@ -481,6 +455,14 @@ fn execute_bootloader(
         // and remains live until UnloadImage/StartImage teardown.
         unsafe { (*loaded_image).device_handle = device_handle };
         log::info!("LoadedImage.DeviceHandle restored to {device_handle:?}");
+    }
+
+    if !load_options.is_empty()
+        && let Err(status) = boot_services::set_image_load_options(image_handle, load_options)
+    {
+        // SAFETY: image_handle came from a successful LoadImage.
+        let _ = unsafe { (bs.unload_image)(image_handle) };
+        return Err(status);
     }
 
     log::info!("Executing bootloader...");

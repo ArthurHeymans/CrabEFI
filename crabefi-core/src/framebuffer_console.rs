@@ -41,16 +41,6 @@ impl Color {
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Color { r, g, b }
     }
-
-    /// White color
-    pub const fn white() -> Self {
-        Color::new(255, 255, 255)
-    }
-
-    /// Black color
-    pub const fn black() -> Self {
-        Color::new(0, 0, 0)
-    }
 }
 
 /// Framebuffer text console
@@ -122,11 +112,6 @@ impl<'a> FramebufferConsole<'a> {
     /// Set just the foreground color
     pub fn set_fg_color(&mut self, fg: Color) {
         self.fg_color = fg;
-    }
-
-    /// Set just the background color
-    pub fn set_bg_color(&mut self, bg: Color) {
-        self.bg_color = bg;
     }
 
     /// Reset colors to default
@@ -225,14 +210,6 @@ impl<'a> FramebufferConsole<'a> {
         );
     }
 
-    /// Draw a character at a specific position (without affecting cursor)
-    pub fn draw_char_at(&self, c: char, col: u32, row: u32, fg: Color, bg: Color) {
-        if col >= self.cols || row >= self.rows {
-            return;
-        }
-        render_glyph(self.fb, c, col * CHAR_WIDTH, row * CHAR_HEIGHT, fg, bg);
-    }
-
     /// Scroll the screen up by one line
     pub fn scroll_up(&mut self) {
         // This is a simple but slow implementation - copy pixel by pixel
@@ -257,26 +234,6 @@ impl<'a> FramebufferConsole<'a> {
 
         // Clear the last line
         self.clear_line(self.rows - 1);
-    }
-
-    /// Write a horizontal line of box-drawing characters
-    pub fn draw_horizontal_line(
-        &mut self,
-        row: u32,
-        left_char: char,
-        fill_char: char,
-        right_char: char,
-    ) {
-        if row >= self.rows {
-            return;
-        }
-
-        self.set_position(0, row);
-        self.put_char(left_char);
-        for _ in 1..(self.cols - 1) {
-            self.put_char(fill_char);
-        }
-        self.put_char(right_char);
     }
 
     /// Write a string centered on a line

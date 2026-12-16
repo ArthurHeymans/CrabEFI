@@ -20,7 +20,9 @@ mod tests;
 pub use events::KEYBOARD_EVENT_ID;
 #[cfg(feature = "ui")]
 pub use events::POINTER_EVENT_ID;
+#[cfg(target_arch = "x86_64")]
 pub(crate) use events::measure_efi_application_start;
+pub(crate) use images::set_image_load_options;
 
 use super::allocator::{self, MemoryType};
 use super::guid_fmt::GuidFmt;

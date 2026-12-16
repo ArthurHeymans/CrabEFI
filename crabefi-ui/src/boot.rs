@@ -13,18 +13,6 @@ pub const MAX_CMDLINE_LEN: usize = 4096;
 /// The initrds of a direct Linux entry, in order.
 pub type Initrds = Vec<String>;
 
-/// Payload format type
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PayloadFormat {
-    /// Standard ELF executable
-    Elf,
-    /// Flat binary loaded to a fixed address
-    FlatBinary {
-        /// Address to load the binary
-        load_addr: u64,
-    },
-}
-
 /// Boot entry kind - how this entry should be booted
 #[derive(Debug, Clone, Default)]
 pub enum BootEntryKind {
@@ -51,13 +39,6 @@ pub enum BootEntryKind {
         /// Kernel command line
         cmdline: String,
     },
-    /// Coreboot payload (ELF or flat binary)
-    Payload {
-        /// Path to payload file
-        path: String,
-        /// Payload format
-        format: PayloadFormat,
-    },
 }
 
 /// Category for menu grouping
@@ -70,8 +51,6 @@ pub enum BootCategory {
     Bls,
     /// GRUB configuration entries
     Grub,
-    /// Coreboot payload entries
-    Payload,
 }
 
 impl BootCategory {
@@ -81,7 +60,6 @@ impl BootCategory {
             BootCategory::Uefi => "UEFI Boot",
             BootCategory::Bls => "Boot Loader Spec",
             BootCategory::Grub => "GRUB Entries",
-            BootCategory::Payload => "Coreboot Payloads",
         }
     }
 }
@@ -130,11 +108,6 @@ impl BootEntry {
     /// Check if this is a UEFI entry
     pub fn is_uefi(&self) -> bool {
         matches!(self.kind, BootEntryKind::Uefi | BootEntryKind::BlsUki)
-    }
-
-    /// Check if this is a payload entry
-    pub fn is_payload(&self) -> bool {
-        matches!(self.kind, BootEntryKind::Payload { .. })
     }
 
     /// Check if this entry has an editable command line

@@ -10,7 +10,6 @@
 //!   - UEFI bootloaders (EFI\\BOOT\\BOOTX64.EFI or BOOTAA64.EFI)
 //!   - BLS (Boot Loader Specification) entries in /loader/entries/
 //!   - GRUB configuration entries from grub.cfg
-//!   - Coreboot payload chainloading
 //! - Displays menu on serial (with ANSI escape codes) and framebuffer
 //! - Arrow key navigation and Enter to select
 //! - Configurable auto-boot timeout with countdown
@@ -42,7 +41,7 @@ pub const EFI_BOOT_PATH: &str = "EFI\\BOOT\\BOOTAA64.EFI";
 #[cfg(target_arch = "riscv64")]
 pub const EFI_BOOT_PATH: &str = "EFI\\BOOT\\BOOTRISCV64.EFI";
 
-pub use crabefi_ui::{BootCategory, BootEntryKind, Initrds, MAX_INITRDS, PayloadFormat};
+pub use crabefi_ui::{BootCategory, BootEntryKind, Initrds, MAX_INITRDS};
 
 /// A boot entry discovered on storage media
 #[derive(Debug, Clone)]

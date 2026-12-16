@@ -74,15 +74,14 @@ fn paint_choice_row(fb: &Surface, r: &ChoiceRow<'_>) {
     let bg = controls::row(fb, row, &c, r.hovered);
     let ty = row.1 + ((m.row - render::font_height(m.body)) / 2) as i32;
     radio(fb, row.0 + 18, row.1 + m.row as i32 / 2, r.current, bg);
-    render::draw_text_weight(
+    render::draw_text_styled(
         fb,
         row.0 + 34,
         ty,
         &render::ellipsize(r.label, r.text_w, m.body),
-        m.body,
-        r.selected,
-        theme::INK,
-        Some(bg),
+        render::TextStyle::new(m.body, theme::INK)
+            .bold(r.selected)
+            .bg(Some(bg)),
     );
     if let Some(tag) = r.tag {
         render::draw_text_right(
@@ -91,13 +90,15 @@ fn paint_choice_row(fb: &Surface, r: &ChoiceRow<'_>) {
             ty + 2,
             row.2 - 10,
             tag,
-            m.small,
-            if tag == "unsaved" {
-                theme::WARN
-            } else {
-                theme::INK3
-            },
-            Some(bg),
+            render::TextStyle::new(
+                m.small,
+                if tag == "unsaved" {
+                    theme::WARN
+                } else {
+                    theme::INK3
+                },
+            )
+            .bg(Some(bg)),
         );
     }
 }
@@ -105,7 +106,6 @@ fn paint_choice_row(fb: &Surface, r: &ChoiceRow<'_>) {
 /// Enum picker anchored to the setting row. Keyboard focus (outline) and the
 /// current value (filled radio) are distinct. A row click only moves focus;
 /// "Use value" or Enter applies, Escape or Cancel leaves the value alone.
-#[allow(clippy::too_many_arguments)]
 pub async fn select(
     fb: &crate::Surface,
     backdrop: Backdrop<'_>,
@@ -200,8 +200,7 @@ pub async fn select(
                 y,
                 rect.2 - 24,
                 labels[selected],
-                m.body,
-                theme::INK2,
+                render::TextStyle::new(m.body, theme::INK2),
                 3,
             );
             y += detail_h as i32;

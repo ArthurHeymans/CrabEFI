@@ -191,16 +191,6 @@ impl PciDevice {
         (self.class_code, self.subclass).into()
     }
 
-    /// Check if this is an NVMe controller
-    pub fn is_nvme(&self) -> bool {
-        self.device_type() == DeviceType::NvmeController
-    }
-
-    /// Check if this is an AHCI controller
-    pub fn is_ahci(&self) -> bool {
-        self.device_type() == DeviceType::SataController
-    }
-
     /// Get the MMIO base address for the device (typically BAR0)
     pub fn mmio_base(&self) -> Option<u64> {
         for bar in &self.bars {
@@ -226,11 +216,6 @@ impl PciDevice {
     /// Check if this is a USB host controller
     pub fn is_usb_controller(&self) -> bool {
         self.device_type() == DeviceType::UsbController
-    }
-
-    /// Check if this is an SDHCI (SD Host Controller Interface) device
-    pub fn is_sdhci(&self) -> bool {
-        self.device_type() == DeviceType::SdHostController
     }
 }
 
@@ -823,50 +808,6 @@ fn disable_region_bus_mastering(
     changed
 }
 
-// ============================================================================
-// Legacy find_*_controllers functions (kept for SPI detection which
-// happens before driver binding)
-// ============================================================================
-
-/// Find all NVMe controllers
-pub fn find_nvme_controllers() -> alloc::vec::Vec<PciDevice> {
-    find_controllers("NVMe", PciDevice::is_nvme)
-}
-
-/// Find all AHCI controllers
-pub fn find_ahci_controllers() -> alloc::vec::Vec<PciDevice> {
-    find_controllers("AHCI", PciDevice::is_ahci)
-}
-
-/// Find all SDHCI controllers
-pub fn find_sdhci_controllers() -> alloc::vec::Vec<PciDevice> {
-    find_controllers("SDHCI", PciDevice::is_sdhci)
-}
-
-/// Snapshot every enumerated device of one controller class.
-///
-/// Stops early, with an error, only if the heap cannot hold the list.
-fn find_controllers(kind: &str, matches: fn(&PciDevice) -> bool) -> alloc::vec::Vec<PciDevice> {
-    with_devices(|devices| {
-        let mut result = alloc::vec::Vec::new();
-        for dev in devices.iter().filter(|dev| matches(dev)) {
-            log::info!(
-                "Found {} controller at {}: {:04x}:{:04x}",
-                kind,
-                dev.address,
-                dev.vendor_id,
-                dev.device_id
-            );
-            if result.try_reserve(1).is_err() {
-                log::error!("PCI: out of heap listing {} controllers", kind);
-                break;
-            }
-            result.push(dev.clone());
-        }
-        result
-    })
-}
-
 /// Borrow all enumerated PCI devices without allocating a snapshot.
 ///
 /// PCI configuration access may be nested inside `f`, but the callback must
@@ -914,10 +855,22 @@ pub fn print_devices() {
     }
 }
 
+/// Why [`set_ecam_regions`] rejected an explicit ECAM configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcamConfigError {
+    /// The region fails [`crate::platform::PciEcamRegion::is_valid`].
+    Invalid(crate::platform::PciEcamRegion),
+    /// The region overlaps an earlier region of the same segment.
+    Overlaps(crate::platform::PciEcamRegion),
+    /// The region exceeds [`crate::platform::MAX_ECAM_REGIONS`].
+    TooMany(crate::platform::PciEcamRegion),
+}
+
 /// Store validated, non-overlapping ECAM allocations for PCI initialization.
-// Failure details are logged at the error site; callers only branch on success.
-#[allow(clippy::result_unit_err)]
-pub fn set_ecam_regions(regions: &[crate::platform::PciEcamRegion]) -> Result<(), ()> {
+///
+/// A rejected configuration clears the regions and still counts as
+/// configured, so PCI initialization does not fall back to legacy I/O CAM.
+pub fn set_ecam_regions(regions: &[crate::platform::PciEcamRegion]) -> Result<(), EcamConfigError> {
     let mut validated = heapless::Vec::<
         crate::platform::PciEcamRegion,
         { crate::platform::MAX_ECAM_REGIONS },
@@ -928,13 +881,22 @@ pub fn set_ecam_regions(regions: &[crate::platform::PciEcamRegion]) -> Result<()
                 && current.bus_start <= region.bus_end
                 && region.bus_start <= current.bus_end
         });
-        if !region.is_valid() || overlaps || validated.push(region).is_err() {
-            log::error!("PCI: rejected explicit ECAM configuration at {:?}", region);
+        let rejected = if !region.is_valid() {
+            Some(EcamConfigError::Invalid(region))
+        } else if overlaps {
+            Some(EcamConfigError::Overlaps(region))
+        } else if validated.push(region).is_err() {
+            Some(EcamConfigError::TooMany(region))
+        } else {
+            None
+        };
+        if let Some(error) = rejected {
+            log::error!("PCI: rejected explicit ECAM configuration: {:?}", error);
             PCI.with_mut(|pci| {
                 pci.ecam_regions.clear();
                 pci.ecam_configured = true;
             });
-            return Err(());
+            return Err(error);
         }
     }
     PCI.with_mut(|pci| {
@@ -1262,28 +1224,5 @@ mod tests {
         assert!(!disable_bus_mastering(&access, dev.address));
         assert_eq!(access.word_writes.get(), 0);
         assert_eq!(access.dword_writes.get(), 0);
-    }
-
-    #[test]
-    fn controller_lists_hold_every_matching_function() {
-        // More NVMe drives than the old fixed eight-entry list, mixed with
-        // other classes that must not leak into it.
-        let devices: alloc::vec::Vec<PciDevice> = (0..12u8)
-            .map(|device| PciDevice {
-                class_code: 0x01,
-                subclass: if device % 4 == 3 { 0x06 } else { 0x08 },
-                prog_if: 0x02,
-                ..PciDevice::new(PciAddress::new(0, 0x40, device, 0))
-            })
-            .collect();
-        let previous = PCI.with_mut(|pci| core::mem::replace(&mut pci.devices, devices));
-        let nvme = find_nvme_controllers();
-        let ahci = find_ahci_controllers();
-        PCI.with_mut(|pci| pci.devices = previous);
-
-        assert_eq!(nvme.len(), 9);
-        assert!(nvme.iter().all(PciDevice::is_nvme));
-        assert_eq!(ahci.len(), 3);
-        assert_eq!(nvme[8].address, PciAddress::new(0, 0x40, 10, 0));
     }
 }

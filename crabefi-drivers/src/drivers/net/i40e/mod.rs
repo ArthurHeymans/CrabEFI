@@ -215,50 +215,92 @@ pub fn probe_pci(dev: &PciDevice) -> bool {
     dev.vendor_id == INTEL_VENDOR_ID && lookup_device(dev.device_id).is_some()
 }
 
+/// Why an Intel 700-series NIC was not bound.
+#[derive(Debug)]
+pub enum I40eInitError {
+    UnknownDevice {
+        device_id: u16,
+    },
+    InvalidBar0 {
+        bar_type: BarType,
+        address: u64,
+    },
+    Bar0TooSmall {
+        size: u64,
+        minimum: usize,
+    },
+    NoDmaDomain,
+    /// The NIC sits in a DMA domain without cache coherency.
+    NonCoherentDma,
+    PciConfig(pci::ConfigAccessError),
+    UnusableBar0 {
+        address: u64,
+        size: usize,
+    },
+    InvalidMac(MacAddress),
+}
+
+impl core::fmt::Display for I40eInitError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnknownDevice { device_id } => write!(f, "unknown device {device_id:#06x}"),
+            Self::InvalidBar0 { bar_type, address } => {
+                write!(f, "invalid BAR0 {bar_type:?} addr={address:#x}")
+            }
+            Self::Bar0TooSmall { size, minimum } => {
+                write!(f, "BAR0 size {size:#x} smaller than minimum {minimum:#x}")
+            }
+            Self::NoDmaDomain => write!(f, "no DMA domain"),
+            Self::NonCoherentDma => write!(f, "non-coherent DMA domain unsupported"),
+            Self::PciConfig(e) => write!(f, "PCI config failed: {e:?}"),
+            Self::UnusableBar0 { address, size } => {
+                write!(f, "unusable BAR0 {address:#x}+{size:#x}")
+            }
+            Self::InvalidMac(mac) => write!(f, "invalid permanent MAC {mac}"),
+        }
+    }
+}
+
 /// Initialize an Intel 700-series NIC in a stopped/lazy state.
-pub(crate) async fn init_controller(dev: &PciDevice) -> Result<Box<dyn NetDevice + Send>, ()> {
-    let entry = lookup_device(dev.device_id).ok_or(())?;
+pub(crate) async fn init_controller(
+    dev: &PciDevice,
+) -> Result<Box<dyn NetDevice + Send>, I40eInitError> {
+    let entry = lookup_device(dev.device_id).ok_or(I40eInitError::UnknownDevice {
+        device_id: dev.device_id,
+    })?;
     let bar0 = dev.bars[0];
     if !matches!(bar0.bar_type, BarType::Memory32 | BarType::Memory64) || bar0.address == 0 {
-        log::warn!(
-            "i40e ({}): invalid BAR0 {:?} addr={:#x}",
-            dev.address,
-            bar0.bar_type,
-            bar0.address
-        );
-        return Err(());
+        return Err(I40eInitError::InvalidBar0 {
+            bar_type: bar0.bar_type,
+            address: bar0.address,
+        });
     }
     let mmio_size = if bar0.size == 0 {
         regs::MIN_MMIO_SIZE
     } else if (bar0.size as usize) < regs::MIN_MMIO_SIZE {
-        log::warn!(
-            "i40e ({}): BAR0 size {:#x} smaller than minimum {:#x}",
-            dev.address,
-            bar0.size,
-            regs::MIN_MMIO_SIZE
-        );
-        return Err(());
+        return Err(I40eInitError::Bar0TooSmall {
+            size: bar0.size,
+            minimum: regs::MIN_MMIO_SIZE,
+        });
     } else {
         bar0.size as usize
     };
 
-    let dma = pci::dma_domain(dev.address).ok_or(())?;
+    let dma = pci::dma_domain(dev.address).ok_or(I40eInitError::NoDmaDomain)?;
     if dma.coherency != DmaCoherency::Coherent {
-        log::warn!(
-            "i40e ({}): non-coherent DMA domain unsupported; skipping",
-            dev.address
-        );
-        return Err(());
+        return Err(I40eInitError::NonCoherentDma);
     }
 
     // Enable memory-space decoding ONLY (keep PCI bus mastering disabled until start()).
-    if let Err(e) = pci::enable_memory_without_bus_master(dev.address) {
-        log::warn!("i40e ({}): PCI config failed: {e:?}", dev.address);
-        return Err(());
-    }
+    pci::enable_memory_without_bus_master(dev.address).map_err(I40eInitError::PciConfig)?;
 
     // SAFETY: `bar0` is a verified PCI memory BAR of `mmio_size >= MIN_MMIO_SIZE`.
-    let mmio = unsafe { Mmio::try_new(bar0.address as usize, mmio_size) }.ok_or(())?;
+    let mmio = unsafe { Mmio::try_new(bar0.address as usize, mmio_size) }.ok_or(
+        I40eInitError::UnusableBar0 {
+            address: bar0.address,
+            size: mmio_size,
+        },
+    )?;
 
     // Mask interrupts so the card stays silent during normal disk boot.
     mmio.write32(regs::PFINT_ICR0_ENA, 0);
@@ -277,12 +319,7 @@ pub(crate) async fn init_controller(dev: &PciDevice) -> Result<Box<dyn NetDevice
     // Read firmware-programmed port station address without starting DMA/AQ.
     let mac = read_prtgl_mac(mmio);
     if !mac.is_valid_unicast() {
-        log::warn!(
-            "i40e ({}): invalid permanent MAC {}; skipping",
-            dev.address,
-            mac
-        );
-        return Err(());
+        return Err(I40eInitError::InvalidMac(mac));
     }
 
     let nic = I40eNic {

@@ -523,7 +523,7 @@ fn draw_status(
     // Framebuffer output
     if let Some(console) = fb_console {
         console.set_position(2, start_row as u32);
-        console.set_fg_color(Color::white());
+        console.set_fg_color(Color::new(255, 255, 255));
         let _ = console.write_str("Current Status:");
 
         console.set_position(4, (start_row + 2) as u32);

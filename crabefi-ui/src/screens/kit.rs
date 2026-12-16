@@ -5,7 +5,7 @@ use super::{
     controls::{self, ButtonKind, Control, Role},
     dialog::{Rect, wrap_lines},
     layout::Metrics,
-    render::{self, FontSize, Rgb},
+    render::{self, Rgb},
     theme,
 };
 use crate::Surface;
@@ -138,7 +138,15 @@ pub fn draw_tabs(fb: &Surface, tabs: &[Tab<'_>]) {
         let th = render::font_height(m.title);
         let ty = y + 2 + (h.saturating_sub(th + 2) / 2) as i32;
         let tx = x + pad as i32;
-        let tw = render::draw_text_weight(fb, tx, ty, tab.label, m.title, tab.active, fg, Some(bg));
+        let tw = render::draw_text_styled(
+            fb,
+            tx,
+            ty,
+            tab.label,
+            render::TextStyle::new(m.title, fg)
+                .bold(tab.active)
+                .bg(Some(bg)),
+        );
         // Mnemonic: the first letter is the page shortcut.
         render::fill_rect(
             fb,
@@ -277,7 +285,6 @@ pub fn strip_height(fb: &Surface) -> u32 {
 
 /// Full-width state line: bold headline, quieter detail, right-aligned
 /// buttons and an optional progress rule. Returns the button rectangles.
-#[allow(clippy::too_many_arguments)]
 pub fn strip(
     fb: &Surface,
     rect: Rect,
@@ -368,9 +375,7 @@ pub fn pane_title(
             y + (th - render::font_height(m.small)) as i32,
             w - 2,
             &render::ellipsize(note, w / 2, m.small),
-            m.small,
-            theme::INK3,
-            None,
+            render::TextStyle::new(m.small, theme::INK3),
         );
     }
     let ry = y + th as i32 + 6;
@@ -423,17 +428,16 @@ pub fn caption_title(fb: &Surface, x: i32, y: i32, w: u32, caption: &str, title:
 }
 
 /// Wrapped prose. Returns the next y. A clipped paragraph ends in "...".
-#[allow(clippy::too_many_arguments)]
 pub fn prose(
     fb: &Surface,
     x: i32,
     y: i32,
     w: u32,
     text: &str,
-    size: FontSize,
-    color: Rgb,
+    style: render::TextStyle,
     max_lines: usize,
 ) -> i32 {
+    let size = style.size;
     let m = Metrics::for_fb(fb);
     let advance = if size == m.small {
         m.small_line
@@ -448,15 +452,7 @@ pub fn prose(
         } else {
             line.clone()
         };
-        render::draw_text(
-            fb,
-            x,
-            y,
-            &render::ellipsize(&shown, w, size),
-            size,
-            color,
-            None,
-        );
+        render::draw_text_styled(fb, x, y, &render::ellipsize(&shown, w, size), style);
         y += advance as i32;
     }
     y
@@ -509,15 +505,12 @@ pub fn facts(fb: &Surface, x: i32, y: i32, w: u32, rows: &[Fact<'_>], max_y: i32
             if y + m.line as i32 > max_y {
                 break;
             }
-            render::draw_text_weight(
+            render::draw_text_styled(
                 fb,
                 x + key_w as i32,
                 y,
                 line,
-                m.body,
-                row.bold,
-                row.color,
-                None,
+                render::TextStyle::new(m.body, row.color).bold(row.bold),
             );
             y += m.line as i32;
         }

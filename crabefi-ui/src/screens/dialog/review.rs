@@ -143,7 +143,14 @@ pub async fn review(
             } else {
                 String::from("PgUp shows earlier pages")
             };
-            render::draw_text_right(fb, body.0, y + 2, inner, &hint, m.small, theme::INK3, None);
+            render::draw_text_right(
+                fb,
+                body.0,
+                y + 2,
+                inner,
+                &hint,
+                render::TextStyle::new(m.small, theme::INK3),
+            );
         }
         y += counter_h as i32 + m.gap as i32 / 2;
         if !compact {
@@ -174,9 +181,7 @@ pub async fn review(
                     .saturating_sub(rects.iter().map(|r| r.2 + 12).sum::<u32>())
                     .saturating_sub(8),
                 &note,
-                m.small,
-                theme::WARN,
-                None,
+                render::TextStyle::new(m.small, theme::WARN),
             );
         }
         modal_keys(
