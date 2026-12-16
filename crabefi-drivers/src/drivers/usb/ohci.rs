@@ -9,7 +9,7 @@
 
 use crate::arch::{flush_cache_range, invalidate_cache_range};
 use crate::barrier;
-use crate::dma;
+use crate::dma::{self, DmaCell};
 use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
@@ -233,7 +233,9 @@ impl TransferDescriptor {
 
     /// Get the DMA-updated condition code.
     pub fn condition_code(&self) -> u32 {
-        (unsafe { ptr::read_volatile(&raw const self.control) } >> Self::CTRL_CC_SHIFT) & 0xF
+        // SAFETY: `self.control` is valid and aligned for reads.
+        let control = unsafe { DmaCell::load(&raw const self.control) };
+        (control >> Self::CTRL_CC_SHIFT) & 0xF
     }
 
     /// OHCI reserves both 0xe and 0xf for unprocessed TDs.
@@ -597,7 +599,8 @@ impl OhciController {
             // A failed SETUP/DATA TD halts the ED before STATUS runs.
             // For success, wait for HeadP to reach TailP: the controller
             // may still be about to write HeadP after updating STATUS.
-            let head = unsafe { ptr::read_volatile(&raw const ed.head_td) };
+            // SAFETY: the ED stays allocated, and the cell is used only here.
+            let head = unsafe { DmaCell::from_ptr(&raw mut ed.head_td) }.get();
             if head & EndpointDescriptor::HEAD_HALTED != 0 || head & !0xf == ed.tail_td {
                 break true;
             }
@@ -800,7 +803,8 @@ impl UsbController for OhciController {
             let completed = loop {
                 invalidate_cache_range(ed_addr, 32);
                 barrier::dma_read();
-                let head = unsafe { ptr::read_volatile(&raw const ed.head_td) };
+                // SAFETY: the ED stays allocated, and the cell is used only here.
+                let head = unsafe { DmaCell::from_ptr(&raw mut ed.head_td) }.get();
                 if head & EndpointDescriptor::HEAD_HALTED != 0 || head & !0xf == ed.tail_td {
                     break true;
                 }

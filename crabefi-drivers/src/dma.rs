@@ -467,7 +467,7 @@ impl<T: FromBytes + IntoBytes> DmaCell<T> {
     ///
     /// `ptr` must be non-null, aligned for `T` and valid for reads.
     #[inline]
-    pub unsafe fn load(ptr: *const T) -> T {
+    pub(crate) unsafe fn load(ptr: *const T) -> T {
         // SAFETY: the caller guarantees `ptr` is valid for an aligned read,
         // and every bit pattern is a valid `T`.
         unsafe { ptr.read_volatile() }
@@ -482,7 +482,7 @@ impl<T: FromBytes + IntoBytes> DmaCell<T> {
     /// not access that memory through any other reference except a
     /// `DmaCell`.
     #[inline]
-    pub unsafe fn from_ptr<'a>(ptr: *mut T) -> &'a Self {
+    pub(crate) unsafe fn from_ptr<'a>(ptr: *mut T) -> &'a Self {
         // SAFETY: `DmaCell<T>` is `repr(transparent)` over `T`; the caller
         // guarantees validity for `'a`.
         unsafe { &*ptr.cast::<Self>() }

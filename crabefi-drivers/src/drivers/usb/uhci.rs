@@ -12,7 +12,7 @@ use super::port::{Control, PortController, RootCommand, RootKind, RootStatus};
 use super::uhci_regs::{PORTSC, USBCMD, USBSTS, UhciRegs};
 use crate::arch::{flush_cache_range, invalidate_cache_range};
 use crate::barrier;
-use crate::dma;
+use crate::dma::{self, DmaCell};
 use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
@@ -431,9 +431,9 @@ impl UhciController {
         // Initialize frame list - all point to our QH
         let frame_list = self.frame_list as *mut u32;
         for i in 0..Self::FRAME_LIST_SIZE {
-            unsafe {
-                ptr::write_volatile(frame_list.add(i), (self.qh as u32) | FrameListPointer::QH);
-            }
+            // SAFETY: the frame list page holds `FRAME_LIST_SIZE` entries.
+            unsafe { DmaCell::from_ptr(frame_list.add(i)) }
+                .set((self.qh as u32) | FrameListPointer::QH);
         }
 
         flush_cache_range(self.qh, core::mem::size_of::<QueueHead>());
@@ -620,17 +620,19 @@ impl UhciController {
             invalidate_cache_range(td_base, 32 * (num_data_tds + 2));
             invalidate_cache_range(self.qh, core::mem::size_of::<QueueHead>());
             barrier::dma_read();
-            let retired = unsafe { ptr::read_volatile(&raw const qh.element_link) }
+            // SAFETY: the QH and TDs stay allocated for this transfer, and
+            // each cell is used only for the read on its line.
+            let retired = unsafe { DmaCell::from_ptr(&raw mut qh.element_link) }.get()
                 & QueueHead::TERMINATE
                 != 0;
-            let status = unsafe { ptr::read_volatile(&raw const status_td.ctrl_sts) };
+            let status = unsafe { DmaCell::from_ptr(&raw mut status_td.ctrl_sts) }.get();
             let setup = unsafe {
-                let td = setup_td_addr as *const TransferDescriptor;
-                ptr::read_volatile(&raw const (*td).ctrl_sts)
+                let td = setup_td_addr as *mut TransferDescriptor;
+                DmaCell::from_ptr(&raw mut (*td).ctrl_sts).get()
             };
             let data_statuses = (0..num_data_tds).map(|index| unsafe {
-                let td = (first_data_td_addr + index as u64 * 32) as *const TransferDescriptor;
-                ptr::read_volatile(&raw const (*td).ctrl_sts)
+                let td = (first_data_td_addr + index as u64 * 32) as *mut TransferDescriptor;
+                DmaCell::from_ptr(&raw mut (*td).ctrl_sts).get()
             });
             if let Some(result) = control_completion(setup, data_statuses, status, retired) {
                 break (result, retired);
@@ -889,8 +891,9 @@ impl UsbController for UhciController {
                 invalidate_cache_range(td_addr, 32);
                 invalidate_cache_range(self.qh, core::mem::size_of::<QueueHead>());
                 barrier::dma_read();
-                let status = unsafe { ptr::read_volatile(&raw const td.ctrl_sts) };
-                let retired = unsafe { ptr::read_volatile(&raw const qh.element_link) }
+                // SAFETY: the TD and QH stay allocated for this transfer.
+                let status = unsafe { DmaCell::from_ptr(&raw mut td.ctrl_sts) }.get();
+                let retired = unsafe { DmaCell::from_ptr(&raw mut qh.element_link) }.get()
                     & QueueHead::TERMINATE
                     != 0;
                 if status & TransferDescriptor::CS_ACTIVE == 0
