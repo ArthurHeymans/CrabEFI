@@ -76,9 +76,6 @@ const MAX_DESCRIPTION_CHARS: usize = 64;
 /// Maximum file path list length we can handle
 const MAX_FILE_PATH_SIZE: usize = 512;
 
-/// Maximum optional data size
-const MAX_OPTIONAL_DATA_SIZE: usize = 256;
-
 // ============================================================================
 // UCS-2 variable name constants
 // ============================================================================
@@ -153,8 +150,9 @@ pub struct LoadOption {
     pub description: heapless::String<MAX_DESCRIPTION_CHARS>,
     /// Raw file path list (EFI_DEVICE_PATH_PROTOCOL nodes)
     pub file_path: HeaplessVec<u8, MAX_FILE_PATH_SIZE>,
-    /// Optional data passed to the image as LoadOptions
-    pub optional_data: HeaplessVec<u8, MAX_OPTIONAL_DATA_SIZE>,
+    /// Optional data passed to the image as LoadOptions, whole: an EFI stub
+    /// command line easily exceeds a few hundred bytes.
+    pub optional_data: alloc::vec::Vec<u8>,
 }
 
 impl LoadOption {
@@ -246,13 +244,17 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
     }
 
     // OptionalData: everything remaining
-    let mut optional_data = HeaplessVec::<u8, MAX_OPTIONAL_DATA_SIZE>::new();
-    if !opt_bytes.is_empty() {
-        let opt_len = opt_bytes.len();
-        if opt_len <= MAX_OPTIONAL_DATA_SIZE {
-            optional_data.extend_from_slice(opt_bytes).ok();
-        }
+    let mut optional_data = alloc::vec::Vec::new();
+    if optional_data.try_reserve_exact(opt_bytes.len()).is_err() {
+        // Starting the image without its options would run it differently.
+        log::error!(
+            "Boot{:04X}: out of heap for {} bytes of OptionalData; skipping it",
+            option_number,
+            opt_bytes.len()
+        );
+        return None;
     }
+    optional_data.extend_from_slice(opt_bytes);
 
     log::debug!(
         "Boot{:04X}: attrs={:#x}, desc='{}', fp_len={}, opt_len={}",
@@ -735,7 +737,7 @@ mod tests {
             attributes: 1,
             description: heapless::String::new(),
             file_path: HeaplessVec::new(),
-            optional_data: HeaplessVec::new(),
+            optional_data: alloc::vec::Vec::new(),
         };
         option.file_path.extend_from_slice(&path).unwrap();
         // The ACPI node names hardware, the hard-drive node the partition.

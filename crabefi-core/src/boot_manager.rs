@@ -612,7 +612,7 @@ fn try_boot_load_option(
         );
         boot_vars::BootAttemptResult::Skipped
     } else {
-        try_boot_file_from_esps(file_path, target, scope)
+        try_boot_file_from_esps(file_path, target, &load_option.optional_data, scope)
     };
 
     // Clear BootCurrent after boot returns
@@ -629,6 +629,7 @@ fn try_boot_load_option(
 fn try_boot_file_from_esps(
     file_path: &str,
     target: boot_vars::PartitionTarget,
+    load_options: &[u8],
     scope: Scope,
 ) -> boot_vars::BootAttemptResult {
     // Convert forward slashes to backslashes for FAT
@@ -663,7 +664,7 @@ fn try_boot_file_from_esps(
     });
     let mut result = boot_vars::BootAttemptResult::NotFound;
     for device in &devices {
-        match try_boot_file_on_device(device, &fat_path, target) {
+        match try_boot_file_on_device(device, &fat_path, target, load_options) {
             boot_vars::BootAttemptResult::NotFound => {}
             boot_vars::BootAttemptResult::Success => {
                 return boot_vars::BootAttemptResult::Success;
@@ -687,6 +688,7 @@ fn try_boot_file_on_device(
     device: &crate::drivers::storage::StorageDevice,
     file_path: &str,
     target: boot_vars::PartitionTarget,
+    load_options: &[u8],
 ) -> boot_vars::BootAttemptResult {
     use crate::drivers::storage;
     use crate::fs::{fat::FatFilesystem, gpt};
@@ -769,7 +771,7 @@ fn try_boot_file_on_device(
             partition.clone(),
         );
 
-        return if boot_uefi_entry(&entry) {
+        return if boot_uefi_path(&entry, &entry.path, load_options) {
             BootAttemptResult::Success
         } else {
             BootAttemptResult::Failed
@@ -828,10 +830,10 @@ fn boot_selected_entry<const NATIVE: bool>(entry: &menu::BootEntry) {
 /// through the storage-agnostic boot module.
 /// Boot a UEFI entry; `true` when the image ran and returned EFI_SUCCESS.
 fn boot_uefi_entry(entry: &menu::BootEntry) -> bool {
-    boot_uefi_path(entry, &entry.path)
+    boot_uefi_path(entry, &entry.path, &[])
 }
 
-fn boot_uefi_path(entry: &menu::BootEntry, path: &str) -> bool {
+fn boot_uefi_path(entry: &menu::BootEntry, path: &str, load_options: &[u8]) -> bool {
     use crate::boot;
     use crate::drivers::storage;
 
@@ -853,6 +855,7 @@ fn boot_uefi_path(entry: &menu::BootEntry, path: &str) -> bool {
         entry.storage,
         info.block_size,
         path,
+        load_options,
     ) {
         return true;
     }
@@ -882,7 +885,7 @@ fn boot_linux_entry<const NATIVE: bool>(
         // Only FAT volumes can provide a fallback loader through EFI SFS.
         if matches!(entry.filesystem, crate::fs::boot::Kind::Fat) {
             log::info!("Falling back to UEFI boot path for secure verification");
-            boot_uefi_path(entry, menu::EFI_BOOT_PATH);
+            boot_uefi_path(entry, menu::EFI_BOOT_PATH, &[]);
         }
         return;
     }
