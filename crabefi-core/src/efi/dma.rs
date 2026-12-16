@@ -173,7 +173,7 @@ mod tests {
             assert!(!dma::set_page_allocator(&EFI_PAGE_ALLOCATOR));
             // SAFETY: this test owns the allocation; its last slice use was above.
             assert!(unsafe { dma::free_pages_raw(address, 1) });
-            let buffer =
+            let mut buffer =
                 DmaBuffer::allocate(16, DmaMask::bits64(), DmaCoherency::Coherent).unwrap();
             assert_eq!(buffer.cpu_address(), address);
             assert_eq!(buffer.as_slice(), &[0; 16]);

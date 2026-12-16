@@ -1,12 +1,15 @@
 //! Mask-aware DMA buffers with explicit translation, ownership synchronization,
 //! and a pluggable firmware [`PageAllocator`] backend.
 
+use core::cell::UnsafeCell;
+use core::marker::PhantomData;
 use core::ops::{Range, RangeInclusive};
 
 use crabefi_bounds::dma::{
     allocation_fits_mask, checked_subrange, pages_for_len, translate_dma_range,
 };
 use spin::Mutex;
+use zerocopy::{FromBytes, IntoBytes};
 
 use crate::arch::{DmaCacheOperation, DmaSyncError};
 
@@ -215,12 +218,17 @@ impl From<DmaSyncError> for DmaError {
 }
 
 /// Exclusively owned, page-backed identity-DMA allocation.
+///
+/// The buffer is `Send` but not `Sync`: [`cells`](Self::cells) hands out
+/// interior-mutable views from `&self`, so two threads sharing a buffer could
+/// race. Byte slices need `&mut self` so they cannot overlap a live cell.
 pub struct DmaBuffer {
     address: u64,
     device_address: u64,
     byte_len: usize,
     pages: u64,
     coherency: DmaCoherency,
+    _not_sync: PhantomData<core::cell::Cell<()>>,
 }
 
 impl DmaBuffer {
@@ -241,6 +249,7 @@ impl DmaBuffer {
             byte_len,
             pages,
             coherency,
+            _not_sync: PhantomData,
         };
         if !allocation_fits_mask(address, pages, PAGE_SIZE, mask.max_address()) {
             return Err(DmaError::OutOfResources);
@@ -278,6 +287,7 @@ impl DmaBuffer {
             byte_len,
             pages,
             coherency: domain.coherency,
+            _not_sync: PhantomData,
         };
         let device_address = domain
             .device_address(address, allocation_len as u64)
@@ -313,8 +323,12 @@ impl DmaBuffer {
     }
 
     /// Borrow the requested DMA bytes.
-    pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: DmaBuffer uniquely owns at least `byte_len` bytes at address.
+    ///
+    /// Takes `&mut self` so no [`DmaCell`] from [`cells`](Self::cells) can
+    /// change the bytes while the slice lives.
+    pub fn as_slice(&mut self) -> &[u8] {
+        // SAFETY: DmaBuffer uniquely owns at least `byte_len` bytes at address,
+        // and `&mut self` excludes live cells.
         unsafe { core::slice::from_raw_parts(self.address as *const u8, self.byte_len) }
     }
 
@@ -322,6 +336,24 @@ impl DmaBuffer {
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: `&mut self` guarantees exclusive CPU access to the allocation.
         unsafe { core::slice::from_raw_parts_mut(self.address as *mut u8, self.byte_len) }
+    }
+
+    /// View the requested DMA bytes as cells the device may access
+    /// concurrently. A trailing partial `T` is not included.
+    pub fn cells<T: FromBytes + IntoBytes>(&self) -> &[DmaCell<T>] {
+        const {
+            assert!(size_of::<T>() != 0);
+            assert!(align_of::<T>() <= PAGE_SIZE_USIZE);
+        }
+        // SAFETY: the allocation is page aligned, so aligned for `T`, and
+        // DmaBuffer owns at least `byte_len` bytes. `DmaCell<T>` has the
+        // layout of `T`, and every bit pattern is a valid `T`.
+        unsafe {
+            core::slice::from_raw_parts(
+                self.address as *const DmaCell<T>,
+                self.byte_len / size_of::<T>(),
+            )
+        }
     }
 
     /// Mutably borrow a checked half-open subrange.
@@ -396,6 +428,64 @@ impl Drop for DmaBuffer {
                 self.pages,
             );
         }
+    }
+}
+
+/// A `T` in memory that a DMA-capable device reads or writes while the CPU
+/// polls it, such as a ring descriptor or a completion entry.
+///
+/// [`get`](Self::get) and [`set`](Self::set) are each one volatile read or
+/// write of the whole `T`, so the compiler neither elides nor merges them.
+/// A primitive integer `T` is one access of its width. An array or struct
+/// may be split into narrower accesses with no atomicity, so a `T` whose
+/// width the device observes must be a primitive. They carry no barrier: order them against the device with
+/// [`crate::barrier`] or [`DmaBuffer::sync_for_device`] at ownership
+/// transfer.
+#[repr(transparent)]
+pub struct DmaCell<T>(UnsafeCell<T>);
+
+impl<T: FromBytes + IntoBytes> DmaCell<T> {
+    /// Load the value with one volatile read.
+    #[inline]
+    pub fn get(&self) -> T {
+        // SAFETY: `self` is valid and aligned for `T`, and every bit pattern
+        // is a valid `T`.
+        unsafe { self.0.get().read_volatile() }
+    }
+
+    /// Store `value` with one volatile write.
+    #[inline]
+    pub fn set(&self, value: T) {
+        // SAFETY: `self` is valid and aligned for `T`; `T` has no padding.
+        unsafe { self.0.get().write_volatile(value) }
+    }
+
+    /// Load a value the device writes back, through a pointer the CPU may
+    /// only read, with one volatile read.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be non-null, aligned for `T` and valid for reads.
+    #[inline]
+    pub unsafe fn load(ptr: *const T) -> T {
+        // SAFETY: the caller guarantees `ptr` is valid for an aligned read,
+        // and every bit pattern is a valid `T`.
+        unsafe { ptr.read_volatile() }
+    }
+
+    /// View DMA memory the caller does not own through a [`DmaBuffer`].
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be non-null, aligned for `T`, and valid for reads and
+    /// writes for `'a`. While the returned reference is in use, the CPU must
+    /// not access that memory through any other reference except a
+    /// `DmaCell`.
+    #[inline]
+    pub unsafe fn from_ptr<'a>(ptr: *mut T) -> &'a Self {
+        // SAFETY: `DmaCell<T>` is `repr(transparent)` over `T`; the caller
+        // guarantees validity for `'a`.
+        unsafe { &*ptr.cast::<Self>() }
     }
 }
 

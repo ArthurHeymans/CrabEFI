@@ -1255,7 +1255,7 @@ impl AhciController {
         table.prdt[0].set_byte_count(SENSE_LEN, true)?;
 
         let result = self.issue_command_with_timeout(port, slot, 5000);
-        let buffer = Self::finish_dma_command(buffer, result)?;
+        let mut buffer = Self::finish_dma_command(buffer, result)?;
 
         buffer
             .sync_for_cpu(0..buffer.len(), DmaDirection::FromDevice)
@@ -1301,7 +1301,7 @@ impl AhciController {
         table.prdt[0].set_byte_count(8, true)?;
 
         let result = self.issue_command_with_timeout(port, slot, 5000);
-        let buffer = Self::finish_dma_command(buffer, result)?;
+        let mut buffer = Self::finish_dma_command(buffer, result)?;
 
         buffer
             .sync_for_cpu(0..buffer.len(), DmaDirection::FromDevice)
@@ -1570,8 +1570,10 @@ impl AhciController {
         fis.count_l = encoded.count_low;
         fis.count_h = encoded.count_high;
         let result = self.issue_sata(port, fis, Some((&bounce, &buffer)));
-        let bounce = Self::finish_dma_command(bounce, result)?;
-        buffer.complete(&bounce).map_err(|_| AhciError::DmaError)
+        let mut bounce = Self::finish_dma_command(bounce, result)?;
+        buffer
+            .complete(&mut bounce)
+            .map_err(|_| AhciError::DmaError)
     }
 
     /// Read sectors from a SATAPI device using ATAPI PACKET
@@ -1633,7 +1635,7 @@ impl AhciController {
         table.prdt[0].set_address(bounce.dma_address());
         table.prdt[0].set_byte_count(byte_count, true)?;
         let result = self.issue_command(port, slot);
-        let bounce = Self::finish_dma_command(bounce, result)?;
+        let mut bounce = Self::finish_dma_command(bounce, result)?;
         bounce
             .sync_for_cpu(0..bounce.len(), DmaDirection::FromDevice)
             .map_err(|_| AhciError::DmaError)?;

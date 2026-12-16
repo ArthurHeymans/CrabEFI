@@ -70,7 +70,7 @@ impl Transfer<'_> {
         dma.sync_for_device(0..dma.len(), self.direction())
     }
 
-    pub fn complete(self, dma: &DmaBuffer) -> Result<(), DmaError> {
+    pub fn complete(self, dma: &mut DmaBuffer) -> Result<(), DmaError> {
         dma.sync_for_cpu(0..dma.len(), self.direction())?;
         if let Self::Read(data) = self {
             data.copy_from_slice(
