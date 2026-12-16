@@ -44,10 +44,7 @@ The `entry64` registers and type-1 ELF note are unchanged. This profile also
 advertises a `CrabEFI` note of type 2 with a little-endian 32-bit version `1`.
 The caller supplies exactly one `LB_TAG_CBMEM_ENTRY` with ID `0x43454649`
 (`CEFI`), naming a page-aligned, reserved allocation below 64 GiB. Its
-allocation length is the exact record length, excluding page padding. The
-memory-boot entry maps the low 512 GiB and refuses a handoff with usable RAM
-above it: EFI applications may request an exact address anywhere in the RAM
-published to them. The standard entry still maps 64 GiB.
+allocation length is the exact record length, excluding page padding.
 
 The allocation contains a 24-byte little-endian header followed by load options
 and then the raw PE/COFF application. The header fields are `u32 version = 1`,
@@ -84,13 +81,26 @@ The entry64 caller jumps to `_start` with:
   segments, including writable page tables, BSS and stack, below 64 GiB.
 - RDI containing the full 64-bit physical coreboot table pointer. The table and
   its references must remain valid, and its storage must be reserved rather
-  than advertised as reusable firmware RAM.
+  than advertised as reusable firmware RAM. The table, the records it
+  references, the ACPI tables and the framebuffer lie below 64 GiB: the entry
+  reads them before it maps memory above that.
 
 This entry preserves RDI in R12, establishes its own stack, initializes its own
 64-GiB identity map, installs its GDT, clears BSS, enables SSE/NX and enters
 `rust_main`. It never leaves long mode or returns to the caller. Its paging
 structures are outside BSS; an extra PML5 is compiled only for this variant.
 No caller stack, GDT or other general-purpose register contents are retained.
+
+## Identity map
+
+Both entries map the low 64 GiB with 2 MiB pages before entering Rust. Once
+the coreboot tables are parsed, the payload maps memory up to the end of the
+coreboot memory map and the framebuffer, within the CPU's physical address
+width and 4 TiB: with 1 GiB pages, or with 2 MiB pages in page directories
+taken from the top of RAM below 64 GiB, which the EFI memory map reports as
+boot services data. EFI applications may request an exact address anywhere
+in the RAM published to them, so EFI profiles leave any RAM the map cannot
+cover out of the EFI memory map.
 
 ## Identifying the correct ELF
 

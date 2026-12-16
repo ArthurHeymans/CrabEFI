@@ -124,8 +124,33 @@ pub extern "C" fn rust_main(coreboot_table_ptr: u64) -> ! {
     #[cfg(feature = "payload-mm")]
     payload_mm::load_or_halt(&cb_info);
 
+    // Map all memory and the framebuffer aperture. EFI applications may
+    // AllocateAddress anywhere in published RAM, so EFI profiles publish only
+    // RAM the identity map covers; a natively booted kernel maps its own.
+    #[cfg(target_arch = "x86_64")]
+    let mapped = arch_entry::extend_identity_map(
+        &cb_info.memory_map,
+        cb_info
+            .memory_map
+            .iter()
+            .map(|region| region.start.saturating_add(region.size))
+            .chain(framebuffer.map(|fb| fb.physical_address.saturating_add(fb.size())))
+            .max()
+            .unwrap_or(0),
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let mapped = boot_memory::MappedMemory::ALL;
+    let published = if cfg!(feature = "native-only") {
+        boot_memory::MappedMemory {
+            end: u64::MAX,
+            ..mapped
+        }
+    } else {
+        mapped
+    };
     let mut regions = boot_memory::EMPTY_MAP;
-    let memory_map = boot_memory::platform_map(&cb_info.memory_map, framebuffer, &mut regions);
+    let memory_map =
+        boot_memory::platform_map(&cb_info.memory_map, &published, framebuffer, &mut regions);
     handoff::boot(&cb_info, memory_map, framebuffer, timestamp_recorder)
 }
 

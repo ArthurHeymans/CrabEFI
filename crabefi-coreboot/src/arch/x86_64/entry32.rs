@@ -44,11 +44,11 @@ _start:
     mov [edi], eax
     mov dword ptr [edi + 4], 0
 
-    // Set up PDPT[0-63] -> PD[0-63] for 64GB identity mapping
+    // Set up PDPT[0-63] -> PD[0-63] for the 64 GiB boot map
     lea eax, [PD]
     or eax, 0x03              // Present + Writable
     lea edi, [PDPT]
-    mov ecx, 64               // 64 PDPT entries for 64GB
+    mov ecx, {identity_gib}
 
 .Lfill_pdpt:
     mov [edi], eax
@@ -58,11 +58,11 @@ _start:
     dec ecx
     jnz .Lfill_pdpt
 
-    // Set up PD entries - identity map first 64GB with 2MB pages
+    // Set up PD entries - identity map the boot map with 2 MiB pages
     lea edi, [PD]
     mov eax, 0x83             // Present + Writable + PageSize (2MB)
     xor edx, edx              // High 32 bits
-    mov ecx, 32768            // 512 entries * 64 PDs = 32768 entries
+    mov ecx, {page_count}
 
 .Lfill_pd:
     mov [edi], eax
@@ -176,5 +176,7 @@ long_mode_start:
 .Lhalt:
     hlt
     jmp .Lhalt
-"#
+"#,
+    identity_gib = const super::BOOT_MAP_GIB,
+    page_count = const super::BOOT_MAP_GIB * 512,
 );

@@ -140,6 +140,6 @@ gdt64:
     .quad 0x00cf92000000ffff
 gdt64_end:
 "#,
-    identity_gib = const super::IDENTITY_GIB,
-    page_count = const super::IDENTITY_GIB * 512,
+    identity_gib = const super::BOOT_MAP_GIB,
+    page_count = const super::BOOT_MAP_GIB * 512,
 );

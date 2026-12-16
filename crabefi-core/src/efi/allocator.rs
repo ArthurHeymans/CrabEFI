@@ -60,9 +60,10 @@ use pool_free_list::{
 /// Page size as usize for convenience
 pub const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
 
-/// Maximum address that is identity-mapped in page tables.
-/// On x86_64: Our assembly code sets up identity mapping for the first 64GB
-/// (64 PDPTs * 512 PDs * 2MB each). Allocations above this will cause page faults.
+/// Highest address searching allocations (AnyPages, MaxAddress) may return.
+/// On x86_64: every platform maps at least the low 64 GiB before entering
+/// CrabEFI. It must publish only RAM it maps, since AllocateAddress is not
+/// capped; the coreboot payload maps all memory it publishes.
 /// On aarch64: coreboot/TF-A sets up the MMU covering the full address space,
 /// including DRAM at 1TB+ on QEMU SBSA. No artificial cap needed.
 #[cfg(all(target_arch = "x86_64", not(test)))]
