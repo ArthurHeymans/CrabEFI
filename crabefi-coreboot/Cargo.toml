@@ -9,10 +9,15 @@ description = "CrabEFI as a coreboot payload binary"
 
 [features]
 default = ["bundled-runtime-image"]
-bundled-runtime-image = ["crabefi/full", "crabefi/bundled-runtime-image"]
-external-runtime-image = ["crabefi/full"]
+bundled-runtime-image = ["crabefi/full", "crabefi/bundled-runtime-image", "acpi-discovery"]
+external-runtime-image = ["crabefi/full", "acpi-discovery"]
+# Start a single EFI application from a LinuxBoot handoff, without disk drivers.
+memory-boot = ["entry64", "crabefi/bundled-runtime-image"]
 # Boot Linux directly from disk on x86-64, without a UEFI environment.
-native-only = ["crabefi/native-boot", "crabefi/xhci"]
+native-only = ["crabefi/native-boot", "crabefi/xhci", "acpi-discovery"]
+# Platform devices from ACPI tables and the AML namespace. Every profile that
+# drives hardware enables it; memory-boot does not.
+acpi-discovery = ["dep:acpi", "dep:crabefi-hw", "dep:embedded-hal-bus"]
 # Experimental native Linux boot from ext2/3/4 on x86-64.
 ext4 = ["crabefi/ext4"]
 # Use the long-mode RDI entry for u-root/LinuxBoot instead of coreboot's
@@ -85,13 +90,13 @@ linked_list_allocator = { version = "0.10.6", default-features = false, features
 # package-element names eagerly (fails on forward references like
 # \_SB.PCI0.LPCB in the coreboot DSDT/SSDT). Upstream main has both the
 # BankField/IndexField support and lazy package name resolution (PR #320).
-acpi = { git = "https://github.com/rust-osdev/acpi.git", rev = "cb34d9d42c8d2795bfac4955ff83b04a060a797d", default-features = false, features = [
+acpi = { git = "https://github.com/rust-osdev/acpi.git", rev = "cb34d9d42c8d2795bfac4955ff83b04a060a797d", optional = true, default-features = false, features = [
   "alloc",
   "aml",
 ] }
 # Controllers of ACPI-described peripherals.
-crabefi-hw = { path = "../crabefi-hw" }
-embedded-hal-bus = { version = "0.3", default-features = false, features = ["alloc"] }
+crabefi-hw = { path = "../crabefi-hw", optional = true }
+embedded-hal-bus = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_64 = "0.15"
