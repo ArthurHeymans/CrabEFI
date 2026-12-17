@@ -15,13 +15,17 @@ use femu_spi::{
     ProtectedRange, SpiMmapWindow, write_amd_psp_ab, write_fmap, write_intel_ifd,
 };
 
-use crate::femu::{BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, SharedMmio, Suite};
+use crate::femu::{
+    Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, SharedMmio, Suite,
+};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
 
 pub(crate) const SUITE: Suite = Suite {
     name: "spi",
     description: "Intel ICH9/PCH100/PCH300 & AMD FCH SPI100 flash controllers and 16 MiB mmap aliasing",
+    build: Build::Default,
+    efi_app: None,
     profiles: PROFILES,
 };
 

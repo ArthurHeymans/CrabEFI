@@ -16,7 +16,7 @@ use femu_pc::tpm::{
     parse_tpm2_log_area, replay_tcg2_event_log, sha256,
 };
 
-use crate::femu::{BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
+use crate::femu::{Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
 const ACPI_BASE: u64 = 0x0700_0000;
@@ -30,6 +30,8 @@ const I2C_BASE: u64 = 0xfedc_4000;
 pub(crate) const SUITE: Suite = Suite {
     name: "tpm",
     description: "TPM 2.0 TIS, CRB (PTT & AMD fTPM DRAM), I2C GSC (Cr50/Ti50), and TCG2 event log",
+    build: Build::Default,
+    efi_app: None,
     profiles: PROFILES,
 };
 

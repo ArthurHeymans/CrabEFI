@@ -13,7 +13,7 @@ use femu_usb::{
 };
 
 use crate::femu::{
-    BuiltProfile, Expect, Milestone, MilestoneSettle, Profile, ProfileOutcome, StepAction,
+    Build, BuiltProfile, Expect, Milestone, MilestoneSettle, Profile, ProfileOutcome, StepAction,
     StepContext, Suite,
 };
 
@@ -23,6 +23,8 @@ const BOOT_MENU_SETTLE_INSNS: u64 = 200_000;
 pub(crate) const SUITE: Suite = Suite {
     name: "usb",
     description: "xHCI, EHCI, OHCI, UHCI, hubs, HID input, MSC quirks, and ExitBootServices quiesce",
+    build: Build::Default,
+    efi_app: None,
     profiles: PROFILES,
 };
 
