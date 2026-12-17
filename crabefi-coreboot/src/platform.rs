@@ -90,7 +90,7 @@ impl crabefi::PlatformHooks for CorebootHooks {
             // SAFETY: coreboot's ACPI tables are identity mapped RAM and
             // exclusively accessible during boot services.
             unsafe {
-                crate::acpi::publish_tpm2_log_area(rsdp, address, size);
+                crate::acpi::tpm::publish_tpm2_log_area(rsdp, address, size);
             }
         }
     }
