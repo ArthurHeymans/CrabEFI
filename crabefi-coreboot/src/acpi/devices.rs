@@ -87,6 +87,10 @@ impl CrabEfiHandler {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the acpi crate's Handler is the accessor: AML picks address and width"
+)]
 impl Handler for CrabEfiHandler {
     // --- Physical memory mapping (identity-mapped) ---
 

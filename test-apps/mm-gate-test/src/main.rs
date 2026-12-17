@@ -6,6 +6,9 @@
 
 #![no_std]
 #![no_main]
+// It plays a hostile ring-0 OS and links only r-efi on purpose, so it pokes
+// the MM buffer and flash directly instead of using firmware accessors.
+#![expect(clippy::disallowed_methods)]
 
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};

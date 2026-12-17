@@ -1,0 +1,13 @@
+# Device memory goes through typed accessors: MmioRegion for registers,
+# DmaCell for memory a device reads or writes, mm::CommBuffer for the MM
+# communication buffer. Framebuffers and firmware tables are ordinary
+# memory: use slices.
+disallowed-methods = [
+  { path = "core::ptr::read_volatile", reason = "use MmioRegion, DmaCell or CommBuffer" },
+  { path = "core::ptr::write_volatile", reason = "use MmioRegion, DmaCell or CommBuffer" },
+  { path = "const_ptr::read_volatile", reason = "use MmioRegion, DmaCell or CommBuffer" },
+  { path = "mut_ptr::read_volatile", reason = "use MmioRegion, DmaCell or CommBuffer" },
+  { path = "mut_ptr::write_volatile", reason = "use MmioRegion, DmaCell or CommBuffer" },
+  { path = "core::ptr::NonNull::read_volatile", reason = "use MmioRegion, DmaCell or CommBuffer" },
+  { path = "core::ptr::NonNull::write_volatile", reason = "use MmioRegion, DmaCell or CommBuffer" },
+]

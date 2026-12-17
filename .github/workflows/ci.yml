@@ -201,6 +201,41 @@ jobs:
             clippy --release --target x86_64-unknown-none -- -D warnings
       - name: Run clippy on xtask
         run: cargo clippy --manifest-path xtask/Cargo.toml -- -D warnings
+      # clippy.toml bans raw volatile access. The firmware legs above lint
+      # library code only; this extends the ban to every host test target
+      # (the selection in `crabefi verify host`) and to the test apps.
+      - name: Ban raw volatile in tests and test apps
+        run: |
+          ban=(-A clippy::all -A warnings -D clippy::disallowed_methods)
+          cargo clippy --locked --workspace --exclude crabefi-coreboot --all-targets -- "${ban[@]}"
+          cargo clippy --locked -p crabefi-core \
+            --features full,net-boot,ui,elan-i2c,hid-i2c,fb-log --all-targets -- "${ban[@]}"
+          cargo clippy --locked -p crabefi-drivers --features xhci,net,ui --all-targets -- "${ban[@]}"
+          cargo clippy --locked -p crabefi-coreboot --lib --tests --features ui -- "${ban[@]}"
+          cargo clippy --locked -p crabefi-coreboot --lib --tests \
+            --features fallback-memory-map -- "${ban[@]}"
+          # `verify host` builds these files with `rustc --test`, outside Cargo.
+          clippy_driver=$(rustup which clippy-driver)
+          sed -n 's/^ *rel_path: "\(.*\)",$/\1/p' xtask/src/verify.rs |
+            while read -r file; do
+              CLIPPY_CONF_DIR="$GITHUB_WORKSPACE" "$clippy_driver" --edition 2024 --test \
+                --emit=metadata --out-dir "$RUNNER_TEMP" "$file" "${ban[@]}"
+            done
+          toolchain=$(rustup show active-toolchain | cut -d' ' -f1)
+          cd "$HOME"
+          for crate in crabefi-runtime-abi crabefi-runtime-image crabefi-runtime-bundle xtask; do
+            cargo +"$toolchain" clippy --locked \
+              --manifest-path "$GITHUB_WORKSPACE/$crate/Cargo.toml" \
+              --all-targets --all-features -- "${ban[@]}"
+          done
+          # secure-boot hides the default-feature variable tests.
+          cargo +"$toolchain" clippy --locked \
+            --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-image/Cargo.toml" \
+            --all-targets -- "${ban[@]}"
+          for manifest in "$GITHUB_WORKSPACE"/test-apps/*/Cargo.toml; do
+            cargo +"$toolchain" clippy --locked --manifest-path "$manifest" \
+              --target x86_64-unknown-uefi --all-features -- "${ban[@]}"
+          done
 
   # ── i686 (shared crates used by 32-bit consumers such as crabios) ─────
   clippy-i686:
@@ -555,6 +590,16 @@ jobs:
             -Z build-std-features=compiler-builtins-mem \
             clippy --release --target x86_64-unknown-none --no-default-features --features mm \
             -- -D warnings
+      # The payload-mm loader lives only in the firmware binary and needs an
+      # MM ELF to build, so the clippy job's raw volatile ban cannot reach it.
+      - name: Ban raw volatile in the payload MM loader
+        run: |
+          CRABEFI_MM_ELF="$(crabefi-runtime-image/mm-build.sh | tail -n 1)" \
+            cargo -Z build-std=core,compiler_builtins,alloc \
+            -Z build-std-features=compiler-builtins-mem \
+            clippy --locked -p crabefi-coreboot --bin crabefi --release \
+            --target x86_64-unknown-none --features payload-mm \
+            -- -A clippy::all -A warnings -D clippy::disallowed_methods
       - name: Build default payload MM ELF once
         run: ./crabefi build --arch x86-64
       - name: Runtime services and deferred replay through payload MM

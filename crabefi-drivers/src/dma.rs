@@ -447,6 +447,10 @@ pub struct DmaCell<T>(UnsafeCell<T>);
 impl<T: FromBytes + IntoBytes> DmaCell<T> {
     /// Load the value with one volatile read.
     #[inline]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the DMA accessor wraps the raw volatile call"
+    )]
     pub fn get(&self) -> T {
         // SAFETY: `self` is valid and aligned for `T`, and every bit pattern
         // is a valid `T`.
@@ -455,6 +459,10 @@ impl<T: FromBytes + IntoBytes> DmaCell<T> {
 
     /// Store `value` with one volatile write.
     #[inline]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the DMA accessor wraps the raw volatile call"
+    )]
     pub fn set(&self, value: T) {
         // SAFETY: `self` is valid and aligned for `T`; `T` has no padding.
         unsafe { self.0.get().write_volatile(value) }
@@ -467,6 +475,10 @@ impl<T: FromBytes + IntoBytes> DmaCell<T> {
     ///
     /// `ptr` must be non-null, aligned for `T` and valid for reads.
     #[inline]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the DMA accessor wraps the raw volatile call"
+    )]
     pub(crate) unsafe fn load(ptr: *const T) -> T {
         // SAFETY: the caller guarantees `ptr` is valid for an aligned read,
         // and every bit pattern is a valid `T`.
