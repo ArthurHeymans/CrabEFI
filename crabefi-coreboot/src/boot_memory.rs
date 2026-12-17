@@ -33,6 +33,24 @@ impl memory_map::Region for crabefi::MemoryRegion {
     }
 }
 
+/// Memory the payload's identity map covers, as `rust_main` extended it.
+#[derive(Clone)]
+pub(crate) struct MappedMemory {
+    /// RAM at or above this address is not mapped.
+    pub(crate) end: u64,
+    /// RAM holding page tables built for the extension, if any.
+    pub(crate) page_tables: Option<core::ops::Range<u64>>,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+impl MappedMemory {
+    /// Every address is mapped and no RAM holds page tables built after entry.
+    pub(crate) const ALL: Self = Self {
+        end: u64::MAX,
+        page_tables: None,
+    };
+}
+
 /// Whether `start..start + length` lies in one region coreboot reserved
 /// (CBMEM tables or reserved memory).
 pub(crate) fn in_table_memory(map: &[memory::MemoryRegion], start: u64, length: u64) -> bool {
@@ -65,33 +83,76 @@ fn convert_memory_region(region: &memory::MemoryRegion) -> crabefi::MemoryRegion
     }
 }
 
-/// Convert coreboot memory regions to platform format.
+/// Convert coreboot memory regions to platform format. RAM above the
+/// identity map is left out: CrabEFI could not touch it, and an EFI
+/// application allocating it there would fault. RAM holding the map's own
+/// page tables becomes boot services data.
 fn convert_memory_map(
     cb_map: &[memory::MemoryRegion],
+    mapped: &MappedMemory,
     out: &mut [crabefi::MemoryRegion; MAX_MEMORY_REGIONS],
 ) -> usize {
     let mut count = 0;
-    for region in cb_map {
+    let mut push = |region: crabefi::MemoryRegion| {
+        if region.size == 0 {
+            return;
+        }
         if count >= MAX_MEMORY_REGIONS {
             log::warn!(
-                "Coreboot memory map has {} regions but only {} fit; truncating the remainder",
-                cb_map.len(),
-                MAX_MEMORY_REGIONS
+                "Memory map has more than {} regions; dropping {:#x}+{:#x}",
+                MAX_MEMORY_REGIONS,
+                region.base,
+                region.size
             );
-            break;
+            return;
         }
-        out[count] = convert_memory_region(region);
+        out[count] = region;
         count += 1;
+    };
+    for region in cb_map {
+        let mut converted = convert_memory_region(region);
+        if converted.region_type != crabefi::MemoryType::Ram {
+            push(converted);
+            continue;
+        }
+        let end = converted.base.saturating_add(converted.size);
+        if end > mapped.end {
+            log::warn!(
+                "RAM {:#x}..{:#x} is above the identity map; not publishing it",
+                converted.base.max(mapped.end),
+                end
+            );
+            converted.size = mapped.end.saturating_sub(converted.base);
+        }
+        let end = converted.base + converted.size;
+        match &mapped.page_tables {
+            Some(tables) if converted.base <= tables.start && tables.end <= end => {
+                let part = |base: u64, end: u64, region_type| crabefi::MemoryRegion {
+                    base,
+                    size: end - base,
+                    region_type,
+                };
+                push(part(converted.base, tables.start, crabefi::MemoryType::Ram));
+                push(part(
+                    tables.start,
+                    tables.end,
+                    crabefi::MemoryType::BootServicesData,
+                ));
+                push(part(tables.end, end, crabefi::MemoryType::Ram));
+            }
+            _ => push(converted),
+        }
     }
     count
 }
 
 pub(crate) fn platform_map<'a>(
     cb_map: &[memory::MemoryRegion],
+    mapped: &MappedMemory,
     framebuffer: Option<crabefi::FramebufferConfig>,
     out: &'a mut [crabefi::MemoryRegion; MAX_MEMORY_REGIONS],
 ) -> &'a [crabefi::MemoryRegion] {
-    let region_count = convert_memory_map(cb_map, out);
+    let region_count = convert_memory_map(cb_map, mapped, out);
     let region_count = match framebuffer {
         Some(framebuffer) => {
             match memory_map::overlay_framebuffer_region(

@@ -163,18 +163,6 @@ pub(crate) fn boot(
     // keeps it unchanged (docs/X86_ENTRY_ABI.md).
     let image = unsafe { crate::memory_boot::image(cb_info) }
         .unwrap_or_else(|error| panic!("Invalid LinuxBoot EFI handoff: {error}"));
-    // EFI applications can allocate from any conventional range, including
-    // explicit AllocateAddress requests. Never advertise unmapped RAM to them.
-    assert!(
-        memory_map.iter().all(|region| {
-            region.region_type != crabefi::MemoryType::Ram
-                || region
-                    .base
-                    .checked_add(region.size)
-                    .is_some_and(|end| end <= crate::arch_entry::IDENTITY_LIMIT)
-        }),
-        "Memory boot RAM exceeds the x86 identity map"
-    );
     let timer = CorebootTimer {
         freq_hz: crabefi::time::counter_frequency(),
     };
