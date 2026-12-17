@@ -65,12 +65,6 @@ pub fn create_loaded_image_protocol(
         device_handle
     );
 
-    if device_handle.is_null() {
-        log::warn!(
-            "LoadedImageProtocol: DeviceHandle is NULL - bootloader won't be able to access boot device!"
-        );
-    }
-
     ptr
 }
 
