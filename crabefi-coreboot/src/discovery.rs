@@ -25,10 +25,7 @@ pub(crate) fn discover_acpi(config: &mut crabefi::PlatformConfig<'_>) {
             peripherals,
         } = unsafe { devices::discover_platform(rsdp) };
         config.peripherals = peripherals;
-        #[cfg(all(
-            target_arch = "x86_64",
-            not(any(feature = "native-only", feature = "memory-boot"))
-        ))]
+        #[cfg(all(target_arch = "x86_64", feature = "firmware"))]
         crate::measured_boot::discover_tpm(rsdp, &acpi_info, config);
         config.acpi_info = Some(acpi_info);
     }

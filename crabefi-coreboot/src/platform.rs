@@ -1,11 +1,11 @@
 //! Coreboot policy, clock, reset and EFI lifecycle callbacks.
 
 use crate::tables;
-#[cfg(not(feature = "native-only"))]
+#[cfg(feature = "efi")]
 use crate::{cbmem_console, framebuffer};
 
 /// Boot device policy selected by Cargo features.
-#[cfg(not(feature = "memory-boot"))]
+#[cfg(any(feature = "native-only", feature = "firmware"))]
 pub(crate) fn boot_policy() -> crabefi::BootPolicy {
     crabefi::BootPolicy {
         usb_init: if cfg!(feature = "usb-on-demand") {
@@ -48,7 +48,7 @@ pub(crate) struct CorebootReset;
 
 /// Release coreboot handoff state the OS must not inherit, at
 /// `ExitBootServices()` in every EFI profile.
-#[cfg(not(feature = "native-only"))]
+#[cfg(feature = "efi")]
 fn release_coreboot_handoff() {
     // Invalidate the coreboot framebuffer record to prevent a race between
     // Linux simplefb (coreboot) and efifb (EFI GOP).
@@ -74,13 +74,13 @@ impl crabefi::PlatformHooks for MemoryBootHooks {
 }
 
 /// Coreboot-specific lifecycle callbacks injected into the generic core.
-#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
+#[cfg(feature = "firmware")]
 pub(crate) struct CorebootHooks {
     #[cfg(target_arch = "x86_64")]
     acpi_rsdp: Option<u64>,
 }
 
-#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
+#[cfg(feature = "firmware")]
 impl CorebootHooks {
     pub(crate) const fn new(acpi_rsdp: Option<u64>) -> Self {
         #[cfg(not(target_arch = "x86_64"))]
@@ -92,7 +92,7 @@ impl CorebootHooks {
     }
 }
 
-#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
+#[cfg(feature = "firmware")]
 impl crabefi::PlatformHooks for CorebootHooks {
     // OpenSBI may restrict access to the high PCI window on this platform.
     #[cfg(target_arch = "riscv64")]

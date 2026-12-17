@@ -504,15 +504,9 @@ fn parse_spcr(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
 
 /// TIS TPM `_HID`s that discovery records for measured boot. Profiles
 /// without measured boot record none.
-#[cfg(all(
-    target_arch = "x86_64",
-    not(any(feature = "native-only", feature = "memory-boot"))
-))]
+#[cfg(all(target_arch = "x86_64", feature = "firmware"))]
 use super::tpm::TIS_TPM_IDS;
-#[cfg(not(all(
-    target_arch = "x86_64",
-    not(any(feature = "native-only", feature = "memory-boot"))
-)))]
+#[cfg(not(all(target_arch = "x86_64", feature = "firmware")))]
 const TIS_TPM_IDS: &[&str] = &[];
 
 /// Whether a TIS TPM alone justifies building the AML interpreter: only when
@@ -521,16 +515,10 @@ const TIS_TPM_IDS: &[&str] = &[];
 /// # Safety
 /// `rsdp_addr` and the tables it references must be identity mapped.
 unsafe fn need_tis_tpm(rsdp_addr: u64) -> bool {
-    #[cfg(all(
-        target_arch = "x86_64",
-        not(any(feature = "native-only", feature = "memory-boot"))
-    ))]
+    #[cfg(all(target_arch = "x86_64", feature = "firmware"))]
     // SAFETY: the caller's contract.
     return !unsafe { super::tpm::tpm2_table_has_crb(rsdp_addr) };
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        not(any(feature = "native-only", feature = "memory-boot"))
-    )))]
+    #[cfg(not(all(target_arch = "x86_64", feature = "firmware")))]
     {
         let _ = rsdp_addr;
         false

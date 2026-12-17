@@ -6,12 +6,9 @@
 //! - Here: table lookup and the FBPT that every x86 profile records
 //!   timestamps into.
 
-#[cfg(feature = "acpi-discovery")]
+#[cfg(feature = "discovery")]
 pub(crate) mod devices;
-#[cfg(all(
-    target_arch = "x86_64",
-    not(any(feature = "native-only", feature = "memory-boot"))
-))]
+#[cfg(all(target_arch = "x86_64", feature = "firmware"))]
 pub(crate) mod tpm;
 
 #[cfg(target_arch = "x86_64")]

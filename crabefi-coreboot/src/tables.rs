@@ -429,10 +429,7 @@ pub const MAX_CAPSULES: usize = 32;
 /// Contains the firmware identity and version information used for
 /// ESRT (EFI System Resource Table) and capsule update validation.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
-#[cfg_attr(
-    any(feature = "native-only", feature = "memory-boot"),
-    allow(dead_code)
-)]
+#[cfg_attr(not(feature = "firmware"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub struct EfiFwInfo {
     /// Firmware class GUID (identifies the firmware component for updates)
@@ -450,10 +447,7 @@ pub struct EfiFwInfo {
 /// Points to a coalesced capsule in memory that coreboot prepared from
 /// CapsuleUpdateData* EFI variables after a warm reboot.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
-#[cfg_attr(
-    any(feature = "native-only", feature = "memory-boot"),
-    allow(dead_code)
-)]
+#[cfg_attr(not(feature = "firmware"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub struct CapsuleRegion {
     /// Physical base address of the capsule data
@@ -552,10 +546,7 @@ pub struct FramebufferRecord {
 }
 
 /// Information about a TPM event log found in CBMEM.
-#[cfg_attr(
-    any(feature = "native-only", feature = "memory-boot"),
-    allow(dead_code)
-)]
+#[cfg_attr(not(feature = "firmware"), allow(dead_code))]
 #[derive(Debug, Clone, Copy)]
 pub struct TpmLogInfo {
     /// Physical address of the log data.
@@ -1168,7 +1159,7 @@ unsafe fn iterate_table_records(header: *const CbHeader, info: &mut CorebootInfo
 ///
 /// `record` must point to a writable, identity-mapped `CbHeader` and record
 /// within coreboot table memory, with exclusive access while this runs.
-#[cfg(not(feature = "native-only"))]
+#[cfg(feature = "efi")]
 pub(crate) unsafe fn invalidate_record_tag(record: FramebufferRecord, expected_tag: u32) -> bool {
     if record.header_addr == 0 || record.record_addr == 0 || !record.record_addr.is_multiple_of(4) {
         return false;

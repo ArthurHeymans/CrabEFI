@@ -3,7 +3,7 @@
 
 use crate::platform::{CorebootReset, CorebootTimer};
 use crate::tables;
-#[cfg(not(feature = "memory-boot"))]
+#[cfg(any(feature = "native-only", feature = "firmware"))]
 use crate::{discovery, platform::boot_policy};
 
 /// Table-derived settings every profile hands to CrabEFI.
@@ -44,7 +44,7 @@ pub(crate) fn boot(
     crabefi::init_native_platform(config)
 }
 
-#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
+#[cfg(feature = "firmware")]
 pub(crate) fn boot(
     cb_info: &tables::CorebootInfo,
     memory_map: &[crabefi::MemoryRegion],

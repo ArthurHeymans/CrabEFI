@@ -22,7 +22,7 @@ pub(crate) fn start(
 ) {
     // Initialize logging (idempotent — init_platform() will call it again).
     crabefi::logger::init();
-    #[cfg(not(feature = "native-only"))]
+    #[cfg(feature = "efi")]
     apply_early_log_level(cb_info);
 
     if let Some(fb) = framebuffer {
@@ -48,7 +48,7 @@ pub(crate) fn start(
 /// full EFI variable services are not initialized yet. Coreboot-specific code is
 /// limited to discovering the memory-mapped SMMSTORE region; parsing the EDK2
 /// variable-store format is handled by the generic CrabEFI logger helper.
-#[cfg(not(feature = "native-only"))]
+#[cfg(feature = "efi")]
 fn apply_early_log_level(cb_info: &tables::CorebootInfo) {
     let Some(smmstore) = cb_info.smmstorev2 else {
         return;
