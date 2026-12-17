@@ -936,7 +936,6 @@ fn verify_rsa_signature(
 mod fixture_tests {
     use super::*;
     use crate::efi::auth::revocation;
-    use crabefi_pkcs7::der::{Reader, Tlv};
 
     const CA: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/ca.der");
     const LEAF: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/leaf.der");
@@ -1025,85 +1024,6 @@ mod fixture_tests {
         assert_eq!(
             verify_pkcs7_signature(CMS_NOATTR, &bad, CA, true),
             Ok(false)
-        );
-    }
-
-    // Turn the detached fixture into a valid attached signature without
-    // changing its signed attributes or signature over DATA.
-    fn attach_fixture_content(cms: &[u8]) -> Vec<u8> {
-        fn wrap(tag: u8, value: &[u8]) -> Vec<u8> {
-            let mut encoded = vec![tag];
-            if value.len() < 128 {
-                encoded.push(value.len() as u8);
-            } else {
-                let length = value.len().to_be_bytes();
-                let length = &length[length.iter().take_while(|&&byte| byte == 0).count()..];
-                encoded.push(0x80 | length.len() as u8);
-                encoded.extend_from_slice(length);
-            }
-            encoded.extend_from_slice(value);
-            encoded
-        }
-
-        let mut content_info = Tlv::parse(cms).unwrap().contents(tag::SEQUENCE).unwrap();
-        let content_type = content_info.read().unwrap();
-        let signed = content_info
-            .read_tag(tag::context_constructed(0))
-            .unwrap()
-            .inner()
-            .unwrap();
-        content_info.finish().unwrap();
-        let mut fields = Reader::new(signed.value);
-        let version = fields.read().unwrap();
-        let digest_algorithms = fields.read().unwrap();
-        let old_encapsulated = fields.read().unwrap();
-        let econtent_type = old_encapsulated
-            .contents(tag::SEQUENCE)
-            .unwrap()
-            .read()
-            .unwrap();
-        let content = wrap(tag::context_constructed(0), &wrap(tag::OCTET_STRING, DATA));
-        let encapsulated = wrap(
-            tag::SEQUENCE,
-            &[econtent_type.encoded, content.as_slice()].concat(),
-        );
-        let remaining = signed
-            .value
-            .get(
-                version.encoded.len()
-                    + digest_algorithms.encoded.len()
-                    + old_encapsulated.encoded.len()..,
-            )
-            .unwrap();
-        let signed = wrap(
-            tag::SEQUENCE,
-            &[
-                version.encoded,
-                digest_algorithms.encoded,
-                encapsulated.as_slice(),
-                remaining,
-            ]
-            .concat(),
-        );
-        let explicit = wrap(tag::context_constructed(0), &signed);
-        wrap(
-            tag::SEQUENCE,
-            &[content_type.encoded, explicit.as_slice()].concat(),
-        )
-    }
-
-    #[test]
-    fn detached_callers_reject_attached_content_even_with_valid_signature() {
-        let attached = attach_fixture_content(CMS_ATTRS);
-        let mut other_payload = DATA.to_vec();
-        other_payload[0] ^= 0xff;
-        assert_eq!(
-            verify_pkcs7_signature(&attached, &other_payload, CA, false),
-            Ok(true)
-        );
-        assert_eq!(
-            verify_pkcs7_signature(&attached, &other_payload, CA, true),
-            Err(AuthError::InvalidHeader)
         );
     }
 

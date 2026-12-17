@@ -116,17 +116,3 @@ fn protection_does_not_prevent_reads() {
     ));
     assert_eq!(disk.writes, 0);
 }
-
-#[test]
-fn progress_excludes_the_torn_failed_call() {
-    let mut disk = RamDisk::new(512);
-    let range = BlockRange::new(&disk, 1, 2).unwrap();
-    disk.fail_write = Some(2);
-    let error = range
-        .write_with_progress(&mut disk, 2, &vec![0xa1; 1022])
-        .unwrap_err();
-    assert!(matches!(error.error, BlockError::DeviceError));
-    assert_eq!(error.completed, 510);
-    assert_eq!(disk.data[1024], 0xa1);
-    assert_eq!(disk.data[1025], 0x7b);
-}

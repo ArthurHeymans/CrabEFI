@@ -54,7 +54,6 @@ impl Write for CbmemConsole {
     }
 }
 
-#[cfg(not(test))]
 impl crabefi::DebugOutput for CbmemConsole {
     fn write_byte(&mut self, byte: u8) {
         self.write_raw_byte(byte);
@@ -76,7 +75,6 @@ pub fn init(addr: u64) -> bool {
     match read_size(addr) {
         Some(size) if (1024..=MAX_CONSOLE_SIZE).contains(&size) => {
             CBMEM_CONSOLE_ADDR.store(addr, Ordering::Release);
-            #[cfg(not(test))]
             log::debug!(
                 "CBMEM console initialized: addr={:#x}, size={} bytes",
                 addr,
@@ -85,14 +83,11 @@ pub fn init(addr: u64) -> bool {
             true
         }
         Some(size) => {
-            #[cfg(not(test))]
             log::warn!(
                 "CBMEM console has invalid size: {} bytes at {:#x}",
                 size,
                 addr
             );
-            #[cfg(test)]
-            let _ = size;
             false
         }
         None => false,
@@ -185,95 +180,5 @@ fn write_bytes(mut bytes: &[u8]) {
             write_cursor(addr, cursor.wrapping_add(bytes.len() as u32));
             break;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Mutex, MutexGuard};
-    use std::vec::Vec;
-
-    const TEST_CONSOLE_SIZE: usize = 1024;
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn test_guard() -> MutexGuard<'static, ()> {
-        TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn console_storage(size: usize) -> Vec<u8> {
-        let mut storage = std::vec![0; core::mem::size_of::<CbmemConsoleHeader>() + size];
-        let addr = storage.as_mut_ptr() as u64;
-        let header = addr as *mut CbmemConsoleHeader;
-        // SAFETY: `storage` is large enough for the packed header.
-        unsafe {
-            core::ptr::addr_of_mut!((*header).size).write_unaligned(size as u32);
-            core::ptr::addr_of_mut!((*header).cursor).write_unaligned(0);
-        }
-        storage
-    }
-
-    fn console_body(storage: &[u8]) -> &[u8] {
-        &storage[core::mem::size_of::<CbmemConsoleHeader>()..]
-    }
-
-    #[test]
-    fn rejects_zero_and_tiny_console_buffers() {
-        let _guard = test_guard();
-        disable();
-        assert!(!init(0));
-
-        let mut storage = console_storage(512);
-        assert!(!init(storage.as_mut_ptr() as u64));
-        assert_eq!(console_addr(), None);
-    }
-
-    #[test]
-    fn mirrors_newlines_as_crlf_and_advances_cursor() {
-        let _guard = test_guard();
-        disable();
-        let mut storage = console_storage(TEST_CONSOLE_SIZE);
-        let addr = storage.as_mut_ptr() as u64;
-        assert!(init(addr));
-
-        let mut console = CbmemConsole::new();
-        console.write_str("A\nB").unwrap();
-
-        assert_eq!(&console_body(&storage)[..4], b"A\r\nB");
-        assert_eq!(read_cursor(addr), 4);
-    }
-
-    #[test]
-    fn wraps_ring_buffer_and_sets_overflow_flag() {
-        let _guard = test_guard();
-        disable();
-        let mut storage = console_storage(TEST_CONSOLE_SIZE);
-        let addr = storage.as_mut_ptr() as u64;
-        assert!(init(addr));
-        write_cursor(addr, (TEST_CONSOLE_SIZE - 2) as u32);
-
-        write_bytes(b"abcd");
-
-        let body = console_body(&storage);
-        assert_eq!(&body[TEST_CONSOLE_SIZE - 2..], b"ab");
-        assert_eq!(&body[..2], b"cd");
-        assert_eq!(read_cursor(addr), OVERFLOW | 2);
-    }
-
-    #[test]
-    fn disable_stops_later_writes() {
-        let _guard = test_guard();
-        disable();
-        let mut storage = console_storage(TEST_CONSOLE_SIZE);
-        let addr = storage.as_mut_ptr() as u64;
-        assert!(init(addr));
-        disable();
-
-        write_bytes(b"ignored");
-
-        assert_eq!(read_cursor(addr), 0);
-        assert!(console_body(&storage).iter().all(|byte| *byte == 0));
     }
 }

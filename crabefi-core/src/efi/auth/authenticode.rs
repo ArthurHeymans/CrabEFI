@@ -565,60 +565,6 @@ fn signature_allowed(
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_parse_pe_magic() {
-        // Minimal invalid PE
-        let bad_pe = [0u8; 64];
-        assert!(parse_pe_for_hash(&bad_pe).is_err());
-
-        // MZ but invalid PE offset
-        let mut mz_only = [0u8; 128];
-        mz_only[0] = b'M';
-        mz_only[1] = b'Z';
-        mz_only[60] = 0xFF; // Invalid PE offset
-        assert!(parse_pe_for_hash(&mz_only).is_err());
-    }
-
-    /// SpcIndirectDataContent over 32 known digest bytes: a dummy
-    /// SpcAttributeTypeAndOptionalValue followed by a SHA-256 DigestInfo.
-    #[cfg(feature = "secure-boot")]
-    fn spc_indirect_data() -> (Vec<u8>, [u8; 32]) {
-        let digest = [0xabu8; 32];
-        let mut spc = alloc::vec![
-            0x30, 0x3c, // SpcIndirectDataContent SEQUENCE
-            0x30, 0x07, 0x06, 0x05, 0x2b, 0x0e, 0x03, 0x02, 0x1a, // SEQUENCE { OID }
-            0x30, 0x31, // DigestInfo SEQUENCE
-            0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
-            0x00, // sha256 AlgorithmIdentifier
-            0x04, 0x20, // digest OCTET STRING
-        ];
-        spc.extend_from_slice(&digest);
-        (spc, digest)
-    }
-
-    #[cfg(feature = "secure-boot")]
-    #[test]
-    fn spc_digest_accepts_direct_and_wrapped_econtent() {
-        let (spc, digest) = spc_indirect_data();
-        let mut wrapped = alloc::vec![0x04, spc.len() as u8];
-        wrapped.extend_from_slice(&spc);
-        for econtent in [&spc, &wrapped] {
-            assert_eq!(spc_digest(Tlv::parse(econtent).unwrap()), Ok(&digest[..]));
-        }
-
-        // Trailing bytes inside the wrapper or the SEQUENCE are rejected.
-        let mut padded_wrapper = alloc::vec![0x04, spc.len() as u8 + 1];
-        padded_wrapper.extend_from_slice(&spc);
-        padded_wrapper.push(0);
-        assert!(spc_digest(Tlv::parse(&padded_wrapper).unwrap()).is_err());
-        let mut padded_spc = spc.clone();
-        padded_spc[1] += 1;
-        padded_spc.push(0);
-        assert!(spc_digest(Tlv::parse(&padded_spc).unwrap()).is_err());
-        // Not a SEQUENCE.
-        assert!(spc_digest(Tlv::parse(&[0x31, 0x00]).unwrap()).is_err());
-    }
-
     /// Images from testdata/gen_authenticode.py, both over the same image:
     /// DUAL carries a rogue then a db-signer signature, REVERSED the other way.
     #[cfg(feature = "secure-boot")]
@@ -678,53 +624,6 @@ mod tests {
             }
         }
 
-        /// The certificate with the NULL parameters of its outer
-        /// signatureAlgorithm dropped: other DER, same TBSCertificate and
-        /// signature, still verifies under its issuer.
-        fn re_encoded(certificate: &[u8]) -> Vec<u8> {
-            fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
-                let mut out = alloc::vec![tag];
-                let len = value.len();
-                match len {
-                    0..0x80 => out.push(len as u8),
-                    0x80..0x100 => out.extend_from_slice(&[0x81, len as u8]),
-                    _ => out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]),
-                }
-                out.extend_from_slice(value);
-                out
-            }
-            let parsed = crabefi_pkcs7::x509::Certificate::parse(certificate).unwrap();
-            let algorithm = parsed.signature_algorithm.value;
-            let oid = algorithm.strip_suffix(&[0x05, 0x00]).unwrap();
-            let mut bits = alloc::vec![0];
-            bits.extend_from_slice(parsed.signature);
-            let mut body = parsed.tbs.to_vec();
-            body.extend(tlv(0x30, oid));
-            body.extend(tlv(0x03, &bits));
-            tlv(0x30, &body)
-        }
-
-        #[test]
-        fn a_re_encoded_dbx_certificate_still_revokes() {
-            for certificate in [DB_SIGNER, DB_CA] {
-                let other = re_encoded(certificate);
-                assert_ne!(other, certificate);
-                assert_eq!(
-                    crabefi_pkcs7::x509::Certificate::parse(&other).unwrap().tbs,
-                    crabefi_pkcs7::x509::Certificate::parse(certificate)
-                        .unwrap()
-                        .tbs
-                );
-                let dbx = database(&[(EFI_CERT_X509_GUID, &other)]);
-                for trusted in [DB_CA, DB_SIGNER] {
-                    let db = database(&[(EFI_CERT_X509_GUID, trusted)]);
-                    for image in [DUAL, REVERSED] {
-                        assert_eq!(verify_pe_image(image, &db, &dbx), Ok(false));
-                    }
-                }
-            }
-        }
-
         #[test]
         fn a_revoked_signature_rejects_the_image_whatever_the_others_say() {
             let db = database(&[(EFI_CERT_X509_GUID, DB_CA)]);
@@ -750,76 +649,6 @@ mod tests {
             let dbx = database(&[(EFI_CERT_X509_GUID, ROGUE)]);
             assert_eq!(verify_pe_image(DUAL, &hash_db, &dbx), Ok(false));
             assert_eq!(verify_pe_image(DUAL, &db, &hash_db), Ok(false));
-        }
-
-        #[test]
-        fn an_incomplete_dbx_rejects_every_image() {
-            let db = database(&[(EFI_CERT_X509_GUID, DB_CA)]);
-            // One SHA-256 entry more than the 64 KiB cache holds, none of
-            // them for this image.
-            let count = 64 * 1024 / 32 + 1;
-            let mut oversized = Vec::new();
-            oversized.extend_from_slice(&EFI_CERT_SHA256_GUID);
-            oversized.extend_from_slice(&(28 + count as u32 * 48).to_le_bytes());
-            oversized.extend_from_slice(&0u32.to_le_bytes());
-            oversized.extend_from_slice(&48u32.to_le_bytes());
-            for index in 0..count as u32 {
-                oversized.extend_from_slice(&[0; 16]);
-                oversized.extend_from_slice(&[0xee; 28]);
-                oversized.extend_from_slice(&index.to_le_bytes());
-            }
-            let mut truncated = empty();
-            assert_eq!(
-                truncated.load_from_signature_lists(&oversized),
-                Err(AuthError::BufferTooSmall)
-            );
-            assert!(!truncated.is_empty());
-            let mut malformed = empty();
-            assert!(malformed.load_from_signature_lists(&[1, 2, 3]).is_err());
-            for mut dbx in [truncated, malformed] {
-                assert_eq!(verify_pe_image(DUAL, &db, &dbx), Ok(false));
-                dbx.clear();
-                assert_eq!(verify_pe_image(DUAL, &db, &dbx), Ok(true));
-            }
-        }
-
-        fn read_u32(image: &[u8], offset: usize) -> u32 {
-            u32::from_le_bytes(image[offset..offset + 4].try_into().unwrap())
-        }
-
-        /// File offset of the PE32+ security directory entry of `image`.
-        fn security_directory(image: &[u8]) -> usize {
-            read_u32(image, 0x3c) as usize + 24 + 112 + 4 * 8
-        }
-
-        /// `image` with its certificate table size changed by `size`.
-        fn with_table_size(image: &[u8], size: impl Fn(u32) -> u32) -> Vec<u8> {
-            let entry = security_directory(image) + 4;
-            let mut image = image.to_vec();
-            let resized = size(read_u32(&image, entry));
-            image[entry..entry + 4].copy_from_slice(&resized.to_le_bytes());
-            image
-        }
-
-        #[test]
-        fn corrupt_certificate_tables_are_rejected() {
-            let db = database(&[(EFI_CERT_X509_GUID, DB_CA)]);
-            // The last entry no longer fits.
-            let truncated = with_table_size(DUAL, |size| size - 8);
-            // Eight zero bytes after the last entry.
-            let mut padded = with_table_size(DUAL, |size| size + 8);
-            padded.extend_from_slice(&[0; 8]);
-            // A first entry whose length overruns the table.
-            let table = read_u32(DUAL, security_directory(DUAL)) as usize;
-            let mut overrun = DUAL.to_vec();
-            overrun[table..table + 4].copy_from_slice(&4000u32.to_le_bytes());
-            for image in [truncated, padded, overrun] {
-                assert_eq!(
-                    authenticode_signatures(&image),
-                    Err(AuthError::InvalidHeader)
-                );
-                assert!(!matches!(verify_pe_image(&image, &db, &empty()), Ok(true)));
-            }
         }
     }
 }

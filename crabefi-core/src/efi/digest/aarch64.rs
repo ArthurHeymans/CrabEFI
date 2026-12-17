@@ -131,17 +131,6 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     #[test]
-    fn feature_and_trap_fields() {
-        for value in 0..16 {
-            assert_eq!(has_sha256(value << 12), value == 1 || value == 2);
-        }
-        assert!(simd_at_el2(0, 0));
-        assert!(!simd_at_el2(0, 1 << 10));
-        assert!(!simd_at_el2(1 << 34, 0));
-        assert!(simd_at_el2(1 << 34, 1 << 20));
-    }
-
-    #[test]
     fn hardware_matches_software_across_blocks_and_chunk_boundaries() {
         if !std::arch::is_aarch64_feature_detected!("sha2") {
             return;

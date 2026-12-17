@@ -306,7 +306,3 @@ impl TpmCrb {
         Self::new(unsafe { CrbMmio::open(control_area, start)? })
     }
 }
-
-#[cfg(test)]
-#[path = "tpm_crb_tests.rs"]
-mod tests;

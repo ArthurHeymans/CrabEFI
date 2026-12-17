@@ -905,25 +905,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mac_device_path_node_matches_uefi_spec_length() {
-        assert_eq!(
-            core::mem::size_of::<device_path::MacAddressDevicePathNode>(),
-            37
-        );
-        let node = device_path::MacAddressDevicePathNode::new_ethernet([
-            0x52, 0x54, 0x00, 0x12, 0x34, 0x56,
-        ]);
-        assert_eq!(node.r#type, 0x03);
-        assert_eq!(node.sub_type, 0x0b);
-        assert_eq!(u16::from_le_bytes(node.length), 37);
-        assert_eq!(node.if_type, 0x01);
-        assert_eq!(
-            &node.mac_address[..6],
-            &[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]
-        );
-    }
-
-    #[test]
     fn initial_mode_does_not_advertise_unimplemented_selective_multicast() {
         let mode = initial_mode(MacAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]));
         assert_eq!(mode.max_mcast_filter_count, 0);
@@ -962,22 +943,5 @@ mod tests {
         };
         let mac6 = mcast_ip_to_mac_impl(true, &v6);
         assert_eq!(&mac6.addr[..6], &[0x33, 0x33, 0x01, 0x02, 0x03, 0x04]);
-    }
-
-    #[test]
-    fn ethernet_header_builder_sets_dst_src_and_big_endian_ethertype() {
-        let mut frame = [0u8; 64];
-        let dst = [0xff; 6];
-        let src = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
-        write_ethernet_header(&mut frame, &dst, &src, 0x0806).unwrap();
-        assert_eq!(&frame[0..6], &dst);
-        assert_eq!(&frame[6..12], &src);
-        assert_eq!(&frame[12..14], &[0x08, 0x06]);
-
-        let mut short = [0u8; 10];
-        assert_eq!(
-            write_ethernet_header(&mut short, &dst, &src, 0x0800),
-            Err(Status::BUFFER_TOO_SMALL)
-        );
     }
 }

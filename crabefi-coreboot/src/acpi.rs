@@ -428,7 +428,7 @@ struct TcpaClientTable {
     log_area_start_address: U64,
 }
 
-#[cfg(all(target_arch = "x86_64", any(test, not(feature = "native-only"))))]
+#[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct Tpm2Prefix {
@@ -439,7 +439,7 @@ struct Tpm2Prefix {
     start_method: U32,
 }
 
-#[cfg(all(target_arch = "x86_64", any(test, not(feature = "native-only"))))]
+#[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct Tpm2WithLogArea {
@@ -619,7 +619,7 @@ pub unsafe fn find_tcpa_event_log(rsdp_addr: u64) -> Option<&'static [u8]> {
 }
 
 /// The TPM interface the ACPI TPM2 table describes.
-#[cfg(all(target_arch = "x86_64", any(test, not(feature = "native-only"))))]
+#[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
 pub struct Tpm2Table {
     pub start_method: u32,
     pub control_area: u64,
@@ -631,7 +631,7 @@ pub struct Tpm2Table {
 /// The RSDP, root table, and referenced SDT headers must be readable and
 /// identity mapped. The root table and TPM2 table must be readable for their
 /// advertised lengths.
-#[cfg(all(target_arch = "x86_64", any(test, not(feature = "native-only"))))]
+#[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
 pub unsafe fn find_tpm2_table(rsdp_addr: u64) -> Option<Tpm2Table> {
     let (address, length) = unsafe { find_table(rsdp_addr, b"TPM2") }?;
     if length < size_of::<Tpm2Prefix>() {
@@ -647,7 +647,7 @@ pub unsafe fn find_tpm2_table(rsdp_addr: u64) -> Option<Tpm2Table> {
     })
 }
 
-#[cfg(all(target_arch = "x86_64", any(test, not(feature = "native-only"))))]
+#[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
 impl Tpm2Table {
     /// Return the CRB start method if this `TPM2` table describes a usable CRB
     /// TPM (such as an AMD fTPM or Intel PTT).
@@ -783,7 +783,7 @@ pub unsafe fn publish_tpm2_log_area(rsdp_addr: u64, address: u64, size: usize) -
     Some(())
 }
 
-#[cfg(all(target_arch = "x86_64", any(test, not(feature = "native-only"))))]
+#[cfg(all(target_arch = "x86_64", not(feature = "native-only")))]
 fn set_tpm2_log_area(table: &mut [u8], length: u32, address: u64) -> Option<()> {
     let (fields, tail) = Tpm2WithLogArea::mut_from_prefix(table).ok()?;
     fields.log_area_minimum_length.set(length);

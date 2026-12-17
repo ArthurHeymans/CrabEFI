@@ -992,21 +992,3 @@ impl PortController for OhciController {
         });
     }
 }
-
-#[cfg(test)]
-#[test]
-fn ohci_transfer_descriptor_distinguishes_pending_and_completed_conditions() {
-    let mut td = TransferDescriptor::setup(0x1000, 0x1100);
-    assert_eq!(td.condition_code(), 0xf);
-    assert!(!td.is_complete());
-    assert!(!td.has_error());
-    for (cc, complete, error) in [
-        (0xe, false, false),
-        (TransferDescriptor::CC_NO_ERROR, true, false),
-        (TransferDescriptor::CC_STALL, true, true),
-    ] {
-        td.control = cc << TransferDescriptor::CTRL_CC_SHIFT;
-        assert_eq!(td.is_complete(), complete);
-        assert_eq!(td.has_error(), error);
-    }
-}

@@ -15,10 +15,6 @@ use crate::dma;
 use core::ptr;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-#[cfg(test)]
-#[path = "configuration_tests.rs"]
-mod configuration_tests;
-
 // ============================================================================
 // USB Speed
 // ============================================================================

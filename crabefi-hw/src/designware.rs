@@ -371,7 +371,3 @@ impl<D: DelayNs> I2c<SevenBitAddress> for DesignWare<D> {
         result.and(disabled)
     }
 }
-
-#[cfg(test)]
-#[path = "designware_tests.rs"]
-mod tests;

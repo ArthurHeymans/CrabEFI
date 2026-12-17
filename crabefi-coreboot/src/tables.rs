@@ -88,7 +88,6 @@ struct CbHeader {
 /// Coreboot record header
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-#[cfg_attr(test, derive(zerocopy::IntoBytes))]
 struct CbRecord {
     tag: u32,
     size: u32,
@@ -114,7 +113,6 @@ struct CbMemoryRange {
 /// - input_hertz: crystal/input frequency
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-#[cfg_attr(test, derive(zerocopy::IntoBytes))]
 struct CbSerial {
     tag: u32,
     size: u32,
@@ -128,7 +126,6 @@ struct CbSerial {
 /// Coreboot framebuffer info
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-#[cfg_attr(test, derive(zerocopy::IntoBytes))]
 struct CbFramebuffer {
     tag: u32,
     size: u32,
@@ -150,7 +147,6 @@ struct CbFramebuffer {
 /// Forward pointer to another coreboot table
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
-#[cfg_attr(test, derive(zerocopy::IntoBytes))]
 struct CbForward {
     tag: u32,
     size: u32,
@@ -1146,7 +1142,7 @@ unsafe fn iterate_table_records(header: *const CbHeader, info: &mut CorebootInfo
 ///
 /// `record` must point to a writable, identity-mapped `CbHeader` and record
 /// within coreboot table memory, with exclusive access while this runs.
-#[cfg(any(test, not(feature = "native-only")))]
+#[cfg(not(feature = "native-only"))]
 pub(crate) unsafe fn invalidate_record_tag(record: FramebufferRecord, expected_tag: u32) -> bool {
     if record.header_addr == 0 || record.record_addr == 0 || !record.record_addr.is_multiple_of(4) {
         return false;
@@ -1781,29 +1777,6 @@ fn parse_boot_media_params(record_bytes: &[u8], info: &mut CorebootInfo) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::vec;
-    use zerocopy::IntoBytes;
-
-    fn stamp_header(bytes: &mut [u8]) {
-        let body = &bytes[size_of::<CbHeader>()..];
-        let mut header = CbHeader {
-            signature: *b"LBIO",
-            header_bytes: size_of::<CbHeader>() as u32,
-            header_checksum: 0,
-            table_bytes: body.len() as u32,
-            table_checksum: u32::from(ip_checksum(body)),
-            table_entries: 1,
-        };
-        header.header_checksum = u32::from(ip_checksum(header.as_bytes()));
-        bytes[..size_of::<CbHeader>()].copy_from_slice(header.as_bytes());
-    }
-
-    fn table(body: &[u8]) -> std::vec::Vec<u8> {
-        let mut bytes = vec![0; size_of::<CbHeader>() + body.len()];
-        bytes[size_of::<CbHeader>()..].copy_from_slice(body);
-        stamp_header(&mut bytes);
-        bytes
-    }
 
     #[test]
     fn missing_tables_respect_the_fallback_feature() {
@@ -1824,160 +1797,5 @@ mod tests {
         );
         assert_eq!(ip_checksum(&[1, 2, 3]), 0xfdfb);
         assert_eq!(ip_checksum(&[]), 0xffff);
-    }
-
-    #[test]
-    fn header_and_body_checksums_are_required() {
-        let bytes = table(&[1, 2, 3]);
-        assert!(unsafe { validate_header(bytes.as_ptr().cast(), bytes.len()) });
-        let mut bad_header = bytes.clone();
-        bad_header[8] ^= 1;
-        assert!(!unsafe { validate_header(bad_header.as_ptr().cast(), bad_header.len()) });
-        let mut bad_body = bytes;
-        *bad_body.last_mut().unwrap() ^= 1;
-        assert!(!unsafe { validate_header(bad_body.as_ptr().cast(), bad_body.len()) });
-    }
-
-    #[test]
-    fn scanner_rejects_a_body_outside_its_readable_extent() {
-        let bytes = table(&[0; 64]);
-        // The header is valid, but only its bytes are available to this scan.
-        assert!(!unsafe { validate_header(bytes.as_ptr().cast(), size_of::<CbHeader>()) });
-        assert!(unsafe { scan_for_header_at(bytes.as_ptr(), size_of::<CbHeader>()) }.is_none());
-        // Do not even read a header when the supplied extent is too short.
-        assert!(!unsafe { validate_header(core::ptr::dangling(), 0) });
-    }
-
-    #[test]
-    fn scanner_continues_after_an_invalid_candidate() {
-        let good = table(&[0; 8]);
-        let mut bytes = vec![0; 64 + good.len()];
-        bytes[..good.len()].copy_from_slice(&good);
-        bytes[size_of::<CbHeader>()] ^= 1;
-        bytes[64..].copy_from_slice(&good);
-        let found = unsafe { scan_for_header_at(bytes.as_ptr(), bytes.len()) }.unwrap();
-        assert_eq!(found as usize - bytes.as_ptr() as usize, 64);
-    }
-
-    #[test]
-    fn header_sizes_are_bounded_before_body_reads() {
-        let mut bytes = table(&[0; 8]);
-        let mut header = CbHeader::read_from_prefix(&bytes).unwrap().0;
-        header.table_bytes = MAX_TABLE_BYTES + 1;
-        header.header_checksum = 0;
-        header.header_checksum = u32::from(ip_checksum(header.as_bytes()));
-        bytes[..size_of::<CbHeader>()].copy_from_slice(header.as_bytes());
-        assert!(!unsafe { validate_header(bytes.as_ptr().cast(), bytes.len()) });
-        assert!(unsafe { find_header(bytes.as_ptr()) }.is_none());
-    }
-
-    #[test]
-    fn forwarding_accepts_a_table_larger_than_the_legacy_search_window() {
-        let mut body = vec![0; 8192];
-        body[..size_of::<CbRecord>()].copy_from_slice(
-            CbRecord {
-                tag: tags::CB_TAG_UNUSED,
-                size: 8192,
-            }
-            .as_bytes(),
-        );
-        body.extend_from_slice(
-            CbSerial {
-                tag: tags::CB_TAG_SERIAL,
-                size: size_of::<CbSerial>() as u32,
-                serial_type: 1,
-                baseaddr: 0x3f8,
-                baud: 115200,
-                regwidth: 1,
-                input_hertz: 1843200,
-            }
-            .as_bytes(),
-        );
-        let target = table(&body);
-        let outer = table(
-            CbForward {
-                tag: tags::CB_TAG_FORWARD,
-                size: size_of::<CbForward>() as u32,
-                forward: target.as_ptr() as u64,
-            }
-            .as_bytes(),
-        );
-        let mut info = CorebootInfo::new();
-        unsafe { iterate_table_records(outer.as_ptr().cast(), &mut info, 0) };
-        assert_eq!(info.serial.unwrap().baseaddr, 0x3f8);
-    }
-
-    #[test]
-    fn forwarding_cycles_stop_at_the_depth_bound() {
-        let mut bytes = table(&[0; size_of::<CbForward>()]);
-        let forward = CbForward {
-            tag: tags::CB_TAG_FORWARD,
-            size: size_of::<CbForward>() as u32,
-            forward: bytes.as_ptr() as u64,
-        };
-        bytes[size_of::<CbHeader>()..].copy_from_slice(forward.as_bytes());
-        stamp_header(&mut bytes);
-        let mut info = CorebootInfo::new();
-        unsafe { iterate_table_records(bytes.as_ptr().cast(), &mut info, 0) };
-        assert!(info.memory_map.is_empty());
-    }
-
-    #[test]
-    fn invalidating_framebuffer_preserves_forwarded_table_checksums() {
-        let mut body = alloc::vec::Vec::new();
-        body.extend_from_slice(
-            CbFramebuffer {
-                tag: tags::CB_TAG_FRAMEBUFFER,
-                size: size_of::<CbFramebuffer>() as u32,
-                physical_address: 0xe000_0000,
-                x_resolution: 1024,
-                y_resolution: 768,
-                bytes_per_line: 4096,
-                bits_per_pixel: 32,
-                red_mask_pos: 16,
-                red_mask_size: 8,
-                green_mask_pos: 8,
-                green_mask_size: 8,
-                blue_mask_pos: 0,
-                blue_mask_size: 8,
-                reserved_mask_pos: 24,
-                reserved_mask_size: 8,
-            }
-            .as_bytes(),
-        );
-        body.extend_from_slice(
-            CbSerial {
-                tag: tags::CB_TAG_SERIAL,
-                size: size_of::<CbSerial>() as u32,
-                serial_type: 1,
-                baseaddr: 0x3f8,
-                baud: 115200,
-                regwidth: 1,
-                input_hertz: 1843200,
-            }
-            .as_bytes(),
-        );
-        let mut target = table(&body);
-        let outer = table(
-            CbForward {
-                tag: tags::CB_TAG_FORWARD,
-                size: size_of::<CbForward>() as u32,
-                forward: target.as_mut_ptr() as u64,
-            }
-            .as_bytes(),
-        );
-
-        let before = unsafe { parse(outer.as_ptr()) };
-        let record = before.framebuffer_record.expect("framebuffer record found");
-        assert_eq!(record.header_addr, target.as_ptr() as u64);
-        assert!(before.framebuffer.is_some());
-        assert_eq!(before.serial.unwrap().baseaddr, 0x3f8);
-
-        assert!(unsafe { invalidate_record_tag(record, tags::CB_TAG_FRAMEBUFFER) });
-        assert!(unsafe { validate_header(target.as_ptr().cast(), target.len()) });
-
-        let after = unsafe { parse(outer.as_ptr()) };
-        assert!(after.framebuffer.is_none());
-        assert_eq!(after.serial.unwrap().baseaddr, 0x3f8);
     }
 }

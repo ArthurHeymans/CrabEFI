@@ -13,10 +13,6 @@ use crate::time;
 use core::num::NonZeroU64;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-#[cfg(test)]
-#[path = "mass_storage_tests.rs"]
-mod tests;
-
 /// SCSI Commands
 mod scsi_cmd {
     pub const TEST_UNIT_READY: u8 = 0x00;

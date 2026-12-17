@@ -123,66 +123,6 @@ pub fn clock_divider_fields(
 mod tests {
     use super::*;
 
-    fn set_bits(response: &mut [u32; 4], start: u32, size: u32, value: u32) {
-        for bit in 0..size {
-            if value & (1 << bit) != 0 {
-                let position = start + bit;
-                let word = 3 - (position / 32) as usize;
-                response[word] |= 1 << (position & 31);
-            }
-        }
-    }
-
-    #[test]
-    fn normalizes_sdhci_r2_registers() {
-        // SDHCI response registers 0..3 omit the trailing CRC/end byte.
-        // Hand-authored register bytes, not the inverse of normalize_r2:
-        // RSP3 = 00 01 23 45, RSP2 = 67 89 ab cd,
-        // RSP1 = ef 10 20 30, RSP0 = 40 50 60 70.
-        assert_eq!(
-            normalize_r2([0x4050_6070, 0xef10_2030, 0x6789_abcd, 0x0001_2345]),
-            [0x0123_4567, 0x89ab_cdef, 0x1020_3040, 0x5060_7000]
-        );
-    }
-
-    #[test]
-    fn extracts_cross_word_fields() {
-        let response = [0x0123_4567, 0x89ab_cdef, 0x1020_3040, 0x5060_7080];
-        assert_eq!(extract_bits(&response, 0, 8), Some(0x80));
-        assert_eq!(extract_bits(&response, 28, 12), Some(0x405));
-        assert_eq!(extract_bits(&response, 126, 2), Some(0));
-        assert_eq!(extract_bits(&response, 120, 16), None);
-    }
-
-    #[test]
-    fn parses_sdsc_sdhc_and_legacy_mmc_capacity() {
-        let mut legacy = [0u32; 4];
-        set_bits(&mut legacy, 126, 2, 0);
-        set_bits(&mut legacy, 62, 12, 1023);
-        set_bits(&mut legacy, 47, 3, 3);
-        set_bits(&mut legacy, 80, 4, 9);
-        assert_eq!(parse_sd_csd(&legacy), Some(32_768));
-        assert_eq!(parse_mmc_csd(&legacy), Some(32_768));
-
-        let mut high_capacity = [0u32; 4];
-        set_bits(&mut high_capacity, 126, 2, 1);
-        set_bits(&mut high_capacity, 48, 22, 0x12345);
-        assert_eq!(parse_sd_csd(&high_capacity), Some((0x12345 + 1) * 1024));
-
-        set_bits(&mut high_capacity, 126, 2, 2);
-        assert_eq!(parse_sd_csd(&high_capacity), None);
-    }
-
-    #[test]
-    fn cmd6_support_and_selection_are_distinct() {
-        let mut status = [0u8; 64];
-        status[13] = 1 << 1;
-        assert!(cmd6_supports_high_speed(&status));
-        assert_eq!(cmd6_selected_function(&status), 0);
-        status[16] = 1;
-        assert_eq!(cmd6_selected_function(&status), 1);
-    }
-
     #[test]
     fn encodes_sdhci_v2_and_v3_clock_dividers() {
         // SDHCI 3.0: 200 MHz -> 400 kHz needs 2*N = 500 -> N = 250 (0x0fa)

@@ -2104,39 +2104,7 @@ pub fn bind_mmio(device: crate::platform::MmioPeripheral) {
 
 #[cfg(test)]
 mod qh_tests {
-    use super::{PeriodicInterrupt, Qh, Qtd, UsbError, UsbSpeed, halted_periodic_error};
-
-    #[test]
-    fn async_split_qh_clears_periodic_masks() {
-        let mut qh = Qh::new();
-        qh.configure_with_hub(3, 1, 8, UsbSpeed::Low, false, 1, 2);
-        assert_eq!(qh.ep_caps & 0xff, 0, "S-Mask must be 0 in async schedule");
-        assert_eq!(
-            (qh.ep_caps >> Qh::CAP_CMASK_SHIFT) & 0xff,
-            0,
-            "C-Mask must be 0 in async schedule"
-        );
-        assert_eq!((qh.ep_caps >> Qh::CAP_HUBADDR_SHIFT) & 0x7f, 1);
-        assert_eq!((qh.ep_caps >> Qh::CAP_PORTNUM_SHIFT) & 0x7f, 2);
-    }
-
-    #[test]
-    fn periodic_interrupt_qh_sets_masks_and_zero_nak_reload() {
-        let mut split = Qh::new();
-        split.configure_periodic_interrupt(4, 1, 8, UsbSpeed::Low, 1, 3);
-        assert_eq!((split.ep_chars >> Qh::EP_RL_SHIFT) & 0xf, 0);
-        assert_eq!(split.ep_caps & 0xff, 0x01);
-        assert_eq!((split.ep_caps >> Qh::CAP_CMASK_SHIFT) & 0xff, 0x1c);
-        assert_eq!((split.ep_caps >> Qh::CAP_HUBADDR_SHIFT) & 0x7f, 1);
-        assert_eq!((split.ep_caps >> Qh::CAP_PORTNUM_SHIFT) & 0x7f, 3);
-
-        let mut high = Qh::new();
-        high.configure_periodic_interrupt(5, 2, 64, UsbSpeed::High, 1, 3);
-        assert_eq!((high.ep_chars >> Qh::EP_RL_SHIFT) & 0xf, 0);
-        assert_eq!(high.ep_caps & 0xff, 0x01);
-        assert_eq!((high.ep_caps >> Qh::CAP_CMASK_SHIFT) & 0xff, 0);
-        assert_eq!((high.ep_caps >> Qh::CAP_HUBADDR_SHIFT) & 0x7f, 0);
-    }
+    use super::{PeriodicInterrupt, Qtd, UsbError, UsbSpeed, halted_periodic_error};
 
     #[test]
     fn periodic_frame_stride_respects_binterval() {

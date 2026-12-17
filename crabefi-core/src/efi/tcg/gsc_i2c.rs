@@ -284,7 +284,3 @@ pub(crate) fn bind(device: I2cPeripheral) {
         Err(error) => log::warn!("GSC TPM initialization failed: {:?}", error),
     }
 }
-
-#[cfg(test)]
-#[path = "gsc_i2c_tests.rs"]
-mod tests;

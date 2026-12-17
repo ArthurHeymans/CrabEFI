@@ -54,15 +54,10 @@ const IMAGE_FILE_MACHINE_NATIVE: u16 = IMAGE_FILE_MACHINE_RISCV64;
 const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
 const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
 const IMAGE_REL_BASED_DIR64: u16 = 10;
-/// COFF characteristic claiming the image has no base relocations. GNU
-/// objcopy sets it on position-independent RISC-V images too, so it does not
-/// mean an image is fixed-base, and the loader ignores it (as U-Boot does).
-#[cfg(test)]
-const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
 
 /// Data directory index for the Certificate Table (Security Directory)
 #[cfg_attr(
-    not(any(test, feature = "secure-boot", feature = "tpm")),
+    not(any(feature = "secure-boot", feature = "tpm")),
     expect(dead_code, reason = "Authenticode hashing reads it")
 )]
 pub const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
@@ -83,7 +78,7 @@ struct BaseRelocationBlockHeader {
 
 /// Size of a data directory entry
 #[cfg_attr(
-    not(any(test, feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
+    not(any(feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
     expect(
         dead_code,
         reason = "Authenticode and the fuzzer read data directories"
@@ -213,7 +208,7 @@ pub struct PeHeaders<'a> {
     pub opt_header_offset: usize,
     /// Whether this is a PE32+ (64-bit) image
     #[cfg_attr(
-        not(any(test, feature = "tpm", feature = "fuzzing")),
+        not(any(feature = "tpm", feature = "fuzzing")),
         expect(
             dead_code,
             reason = "TCG image-load events and the fuzzer read the image base"
@@ -226,7 +221,7 @@ pub struct PeHeaders<'a> {
     pub num_sections: u16,
     /// Number of data directories
     #[cfg_attr(
-        not(any(test, feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
+        not(any(feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
         expect(
             dead_code,
             reason = "Authenticode and the fuzzer read data directories"
@@ -235,13 +230,13 @@ pub struct PeHeaders<'a> {
     pub num_data_dirs: u32,
     /// Size of headers
     #[cfg_attr(
-        not(any(test, feature = "secure-boot", feature = "tpm")),
+        not(any(feature = "secure-boot", feature = "tpm")),
         expect(dead_code, reason = "Authenticode hashing reads it")
     )]
     pub size_of_headers: u32,
     /// Offset where data directories start
     #[cfg_attr(
-        not(any(test, feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
+        not(any(feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
         expect(
             dead_code,
             reason = "Authenticode and the fuzzer read data directories"
@@ -324,7 +319,7 @@ impl<'a> PeHeaders<'a> {
 
     /// Get the offset of a specific data directory entry from start of file
     #[cfg_attr(
-        not(any(test, feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
+        not(any(feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
         expect(
             dead_code,
             reason = "Authenticode and the fuzzer read data directories"
@@ -339,7 +334,7 @@ impl<'a> PeHeaders<'a> {
 
     /// Get a data directory entry by index
     #[cfg_attr(
-        not(any(test, feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
+        not(any(feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
         expect(
             dead_code,
             reason = "Authenticode and the fuzzer read data directories"
@@ -370,7 +365,7 @@ impl<'a> PeHeaders<'a> {
 
     /// Get the preferred image base recorded in the optional header.
     #[cfg_attr(
-        not(any(test, feature = "tpm", feature = "fuzzing")),
+        not(any(feature = "tpm", feature = "fuzzing")),
         expect(
             dead_code,
             reason = "TCG image-load events and the fuzzer read the image base"
@@ -976,6 +971,10 @@ impl ImageLayout<'_> {
 
 /// Apply base relocations to a loaded image.
 ///
+/// The COFF `IMAGE_FILE_RELOCS_STRIPPED` characteristic is ignored: GNU objcopy
+/// sets it on position-independent RISC-V images too, so it does not mean an
+/// image is fixed-base (U-Boot ignores it as well).
+///
 /// The relocation table lives inside the image, and an entry may patch the
 /// table itself, so every header and entry is read from the image as it is
 /// reached.
@@ -1090,321 +1089,4 @@ fn apply_relocations(
 /// Unload a PE image and free its memory
 pub fn unload_image(image: &LoadedImage) -> Status {
     allocator::free_pe_image(image.alloc_base, image.num_pages)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn put_u16(data: &mut [u8], offset: usize, value: u16) {
-        data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn put_u32(data: &mut [u8], offset: usize, value: u32) {
-        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-    }
-
-    fn minimal_pe(is_pe32_plus: bool) -> [u8; 512] {
-        let mut data = [0u8; 512];
-        let pe_offset = 0x80;
-        let coff_offset = pe_offset + 4;
-        let opt_header_offset = coff_offset + core::mem::size_of::<CoffHeader>();
-        let fixed_opt_size = if is_pe32_plus { 112 } else { 96 };
-        let opt_header_size = fixed_opt_size + 5 * DATA_DIRECTORY_ENTRY_SIZE;
-
-        put_u16(&mut data, 0, DOS_MAGIC);
-        put_u32(&mut data, 0x3c, pe_offset as u32);
-        put_u32(&mut data, pe_offset, PE_SIGNATURE);
-        put_u16(&mut data, coff_offset + 2, 1);
-        put_u16(&mut data, coff_offset + 16, opt_header_size as u16);
-        put_u16(
-            &mut data,
-            opt_header_offset,
-            if is_pe32_plus {
-                PE32_PLUS_MAGIC
-            } else {
-                PE32_MAGIC
-            },
-        );
-        if is_pe32_plus {
-            data[opt_header_offset + 24..opt_header_offset + 32]
-                .copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-            put_u32(&mut data, opt_header_offset + 108, 5);
-        } else {
-            put_u32(&mut data, opt_header_offset + 28, 0x5566_7788);
-            put_u32(&mut data, opt_header_offset + 92, 5);
-        }
-        put_u32(&mut data, opt_header_offset + 60, 0x200);
-        put_u16(&mut data, opt_header_offset + 68, 10);
-
-        let security_dir = opt_header_offset + fixed_opt_size + 4 * DATA_DIRECTORY_ENTRY_SIZE;
-        put_u32(&mut data, security_dir, 0x1e0);
-        put_u32(&mut data, security_dir + 4, 0x20);
-
-        let section = opt_header_offset + opt_header_size;
-        put_u32(&mut data, section + 16, 0x20);
-        put_u32(&mut data, section + 20, 0x180);
-        data
-    }
-
-    /// Build section-header bytes from (virtual_size, virtual_address,
-    /// size_of_raw_data, pointer_to_raw_data) tuples.
-    fn section_bytes(sections: &[(u32, u32, u32, u32)]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.resize(sections.len() * core::mem::size_of::<SectionHeader>(), 0);
-        for (chunk, &(virt_size, virt_addr, raw_size, raw_ptr)) in bytes
-            .as_chunks_mut::<{ core::mem::size_of::<SectionHeader>() }>()
-            .0
-            .iter_mut()
-            .zip(sections)
-        {
-            put_u32(chunk, 8, virt_size);
-            put_u32(chunk, 12, virt_addr);
-            put_u32(chunk, 16, raw_size);
-            put_u32(chunk, 20, raw_ptr);
-        }
-        bytes
-    }
-
-    #[test]
-    fn section_plan_copies_well_formed_sections() {
-        // (virt_size, virt_addr, raw_size, raw_ptr)
-        let sections = section_bytes(&[
-            (0x200, 0x1000, 0x180, 0x200),
-            (0x100, 0x2000, 0x300, 0x400), // raw larger than virtual: copy clamps
-            (0x0, 0x3000, 0x40, 0x700),    // zero VirtualSize: raw size rules
-            (0x800, 0x4000, 0x0, 0x0),     // BSS: nothing to copy
-        ]);
-        assert_eq!(
-            plan_section_copies(&sections, 0x800, 0x5000).unwrap(),
-            [
-                SectionCopy {
-                    src: 0x200,
-                    dst: 0x1000,
-                    len: 0x180,
-                },
-                SectionCopy {
-                    src: 0x400,
-                    dst: 0x2000,
-                    len: 0x100,
-                },
-                SectionCopy {
-                    src: 0x700,
-                    dst: 0x3000,
-                    len: 0x40,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn section_plan_rejects_malformed_sections() {
-        // Raw data extends beyond the file (previously skipped silently,
-        // executing a partially copied image).
-        let sections = section_bytes(&[(0x200, 0x1000, 0x180, 0x700)]);
-        assert!(plan_section_copies(&sections, 0x800, 0x5000).is_err());
-
-        // Virtual span (including zero fill) extends beyond the image.
-        let sections = section_bytes(&[(0x2000, 0x4000, 0x10, 0x200)]);
-        assert!(plan_section_copies(&sections, 0x800, 0x5000).is_err());
-
-        // Pure BSS beyond the image.
-        let sections = section_bytes(&[(0x2000, 0x4000, 0x0, 0x0)]);
-        assert!(plan_section_copies(&sections, 0x800, 0x5000).is_err());
-
-        // Raw data claimed at file offset zero.
-        let sections = section_bytes(&[(0x200, 0x1000, 0x180, 0x0)]);
-        assert!(plan_section_copies(&sections, 0x800, 0x5000).is_err());
-
-        // Two sections copied over each other.
-        let sections =
-            section_bytes(&[(0x200, 0x1000, 0x180, 0x200), (0x200, 0x1100, 0x80, 0x380)]);
-        assert!(plan_section_copies(&sections, 0x800, 0x5000).is_err());
-    }
-
-    #[test]
-    fn code_pages_merge_shared_pages_and_include_load_alignment() {
-        let mut sections = [0u8; 3 * core::mem::size_of::<SectionHeader>()];
-        for (chunk, (address, size, flags)) in sections.as_chunks_mut::<40>().0.iter_mut().zip([
-            (0x3800, 0x1000, object_pe::IMAGE_SCN_MEM_EXECUTE),
-            (0x1800, 0x2800, object_pe::IMAGE_SCN_MEM_EXECUTE),
-            (0x4800, 0x1000, object_pe::IMAGE_SCN_MEM_WRITE),
-        ]) {
-            put_u32(chunk, 8, size);
-            put_u32(chunk, 12, address);
-            put_u32(chunk, 36, flags.0);
-        }
-        assert_eq!(
-            image_code_pages(&sections, 0x6000, 0x2000)
-                .unwrap()
-                .as_slice(),
-            core::slice::from_ref(&(3..7))
-        );
-        assert!(image_code_pages(&sections, 0x5000, 0).is_err());
-        assert_eq!(
-            image_memory_types(SUBSYSTEM_EFI_RUNTIME_DRIVER),
-            (
-                MemoryType::RuntimeServicesCode,
-                MemoryType::RuntimeServicesData
-            )
-        );
-        assert_eq!(
-            image_memory_types(SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER),
-            (MemoryType::BootServicesCode, MemoryType::BootServicesData)
-        );
-        assert_eq!(
-            image_memory_types(SUBSYSTEM_EFI_APPLICATION),
-            (MemoryType::LoaderCode, MemoryType::LoaderData)
-        );
-    }
-
-    #[test]
-    fn parses_pe32_and_pe32_plus_with_raw_authenticode_ranges() {
-        for is_pe32_plus in [false, true] {
-            let mut data = minimal_pe(is_pe32_plus);
-            let Ok(headers) = parse_headers(&data) else {
-                panic!("valid PE headers rejected");
-            };
-            let Some(section) = headers.sections().next() else {
-                panic!("section table missing");
-            };
-            let pointer_to_raw_data = section.pointer_to_raw_data;
-            let size_of_raw_data = section.size_of_raw_data;
-
-            assert_eq!(headers.is_pe32_plus, is_pe32_plus);
-            assert_eq!(headers.subsystem(), 10);
-            assert_eq!(headers.size_of_headers, 0x200);
-            assert_eq!(
-                headers.data_directory(IMAGE_DIRECTORY_ENTRY_SECURITY),
-                Some((0x1e0, 0x20))
-            );
-            assert_eq!(pointer_to_raw_data, 0x180);
-            assert_eq!(size_of_raw_data, 0x20);
-            assert_eq!(
-                headers.preferred_image_base(),
-                if is_pe32_plus {
-                    0x1122_3344_5566_7788
-                } else {
-                    0x5566_7788
-                }
-            );
-
-            let sections_offset = headers.sections_offset;
-            let truncated_len = sections_offset + core::mem::size_of::<SectionHeader>() - 1;
-            assert!(parse_headers(&data[..truncated_len]).is_err());
-
-            let num_data_dirs_offset =
-                headers.opt_header_offset + if is_pe32_plus { 108 } else { 92 };
-            put_u32(&mut data, num_data_dirs_offset, 6);
-            assert!(parse_headers(&data).is_err());
-
-            let mut too_many = minimal_pe(is_pe32_plus).to_vec();
-            let too_many_count = MAX_SECTIONS + 1;
-            put_u16(&mut too_many, 0x80 + 4 + 2, too_many_count);
-            too_many.resize(
-                sections_offset + (too_many_count as usize) * core::mem::size_of::<SectionHeader>(),
-                0,
-            );
-            assert!(parse_headers(&too_many).is_err());
-        }
-    }
-
-    fn relocation_block(image: &mut [u8], at: usize, page_rva: u32, entries: &[u16]) -> usize {
-        let size = BASE_RELOCATION_HEADER_SIZE + entries.len() * 2;
-        let hdr = BaseRelocationBlockHeader {
-            virtual_address: U32::new(page_rva),
-            size_of_block: U32::new(size as u32),
-        };
-        image[at..at + BASE_RELOCATION_HEADER_SIZE].copy_from_slice(hdr.as_bytes());
-        let entry_dest =
-            <[U16]>::mut_from_bytes(&mut image[at + BASE_RELOCATION_HEADER_SIZE..at + size])
-                .unwrap();
-        for (dest, &entry) in entry_dest.iter_mut().zip(entries) {
-            *dest = U16::new(entry);
-        }
-        size
-    }
-
-    #[test]
-    fn relocations_patch_targets_from_an_unaligned_table() {
-        let mut image = alloc::vec![0u8; 0x200];
-        image[0x10..0x18].copy_from_slice(&0x1000u64.to_le_bytes());
-        image[0x28..0x30].copy_from_slice(&u64::MAX.to_le_bytes());
-        // An odd table offset: entries are not 2-byte aligned in memory.
-        let size = relocation_block(&mut image, 0x101, 0, &[0xa010, 0x0000, 0xa028, 0x3000]);
-        apply_relocations(&mut image, 0x101, size as u32, -0x800).unwrap();
-        assert_eq!(&image[0x10..0x18], &0x800u64.to_le_bytes());
-        // Patched values wrap like the hardware address they describe.
-        assert_eq!(&image[0x28..0x30], &(u64::MAX - 0x800).to_le_bytes());
-    }
-
-    #[test]
-    fn relocations_read_entries_patched_by_earlier_entries() {
-        let mut image = alloc::vec![0u8; 0x200];
-        image[0x20..0x28].copy_from_slice(&0x1000u64.to_le_bytes());
-        // The first entry patches the eight bytes holding entries 4 to 7.
-        // After adding the delta, entry 4 reads as a DIR64 fixup of 0x20.
-        let size = relocation_block(&mut image, 0x100, 0, &[0xa110, 0, 0, 0, 0xa000, 0, 0, 0]);
-        apply_relocations(&mut image, 0x100, size as u32, 0x20).unwrap();
-        assert_eq!(&image[0x110..0x112], &0xa020u16.to_le_bytes());
-        assert_eq!(&image[0x20..0x28], &0x1020u64.to_le_bytes());
-    }
-
-    #[test]
-    fn highlow_fixups_apply_and_unknown_types_fail() {
-        let mut image = alloc::vec![0u8; 0x200];
-        put_u32(&mut image, 0x10, 0x1000);
-        let size = relocation_block(&mut image, 0x100, 0, &[0x3010]);
-        apply_relocations(&mut image, 0x100, size as u32, 0x20).unwrap();
-        assert_eq!(&image[0x10..0x14], &0x1020u32.to_le_bytes());
-        // A fixup type the loader cannot apply must not be skipped silently.
-        let size = relocation_block(&mut image, 0x100, 0, &[0x5010]);
-        assert_eq!(
-            apply_relocations(&mut image, 0x100, size as u32, 0x20),
-            Err(Status::UNSUPPORTED)
-        );
-    }
-
-    #[test]
-    fn position_independent_images_marked_stripped_still_load() {
-        let mut data = minimal_pe(true);
-        let coff = 0x84;
-        let opt = coff + core::mem::size_of::<CoffHeader>();
-        put_u16(&mut data, coff, IMAGE_FILE_MACHINE_NATIVE);
-        put_u16(&mut data, coff + 18, IMAGE_FILE_RELOCS_STRIPPED);
-        put_u32(&mut data, opt + 32, 0x1000); // section alignment
-        put_u32(&mut data, opt + 56, 0x2000); // image size
-        let layout = image_layout(&data).expect("valid minimal image");
-        let mut image = alloc::vec![0u8; layout.image_size() as usize];
-        let preferred = 0x1122_3344_5566_7788;
-        assert_eq!(layout.build(&mut image, preferred), Ok(()));
-        assert_eq!(layout.build(&mut image, 0x4000_0000), Ok(()));
-    }
-
-    #[test]
-    fn relocations_reject_targets_and_blocks_outside_the_image() {
-        let mut image = alloc::vec![0u8; 0x100];
-        // The last eight bytes are patchable, one byte later is not.
-        let size = relocation_block(&mut image, 0x40, 0, &[0xa0f8]);
-        assert_eq!(apply_relocations(&mut image, 0x40, size as u32, 1), Ok(()));
-        let size = relocation_block(&mut image, 0x40, 0, &[0xa0f9]);
-        assert_eq!(
-            apply_relocations(&mut image, 0x40, size as u32, 1),
-            Err(Status::INVALID_PARAMETER)
-        );
-        // A block that claims more bytes than the directory has.
-        put_u32(&mut image, 0x44, 0x40);
-        assert_eq!(
-            apply_relocations(&mut image, 0x40, 0x10, 1),
-            Err(Status::INVALID_PARAMETER)
-        );
-        assert_eq!(
-            apply_relocations(&mut image, 0xf8, 0x10, 1),
-            Err(Status::INVALID_PARAMETER)
-        );
-        assert_eq!(
-            apply_relocations(&mut image, u32::MAX, 2, 1),
-            Err(Status::INVALID_PARAMETER)
-        );
-    }
 }

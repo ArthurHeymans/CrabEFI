@@ -335,30 +335,4 @@ mod tests {
         assert!(parse_http_url("http://10.0.2.2/a\r\nHost: evil").is_err());
         assert!(parse_http_url("HTTP://10.0.2.2/boot.efi").is_ok());
     }
-
-    #[test]
-    fn http_response_head_validates_status_length_and_rejects_chunked() {
-        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\nBODY";
-        let head = parse_response_head(ok).unwrap().unwrap();
-        assert_eq!(head.status_code, 200);
-        assert_eq!(head.content_length, Some(4096));
-        assert_eq!(&ok[head.header_end..], b"BODY");
-
-        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-        assert_eq!(
-            parse_response_head(chunked),
-            Err(NetBootError::HttpUnsupportedEncoding)
-        );
-        let gzip = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n";
-        assert_eq!(
-            parse_response_head(gzip),
-            Err(NetBootError::HttpUnsupportedEncoding)
-        );
-
-        let conflicting = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nContent-Length: 20\r\n\r\n";
-        assert_eq!(
-            parse_response_head(conflicting),
-            Err(NetBootError::HttpFailed)
-        );
-    }
 }

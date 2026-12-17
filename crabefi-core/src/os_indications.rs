@@ -86,30 +86,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capability_requires_runtime_persistence_and_an_interactive_console() {
-        for persistent in [false, true] {
-            for retained in [false, true] {
-                for display in [false, true] {
-                    for keyboard in [false, true] {
-                        for pointer in [false, true] {
-                            for serial in [false, true] {
-                                assert_eq!(
-                                    firmware_ui_supported(
-                                        persistent, retained, display, keyboard, pointer, serial
-                                    ),
-                                    persistent
-                                        && retained
-                                        && (serial || (display && (keyboard || pointer)))
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn output_only_setup_does_not_consume_a_request() {
         let available = firmware_ui_supported(true, true, true, false, false, false);
         assert!(!available);

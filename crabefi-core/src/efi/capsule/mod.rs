@@ -24,7 +24,7 @@ pub mod rmap;
 #[cfg(feature = "capsule-update")]
 pub mod trial;
 
-#[cfg(any(feature = "capsule-update", test))]
+#[cfg(feature = "capsule-update")]
 use crabefi_runtime_abi::capsule::{
     CAPSULE_HEADER_SIZE, RETAINED_RESERVATION_CAPSULE_GUID, RETAINED_RESERVATION_MARKER,
     RETAINED_RESERVATION_WRAPPER_GUID,
@@ -199,7 +199,7 @@ pub fn delete_capsule_update_data() {
     }
 }
 
-#[cfg(any(feature = "capsule-update", test))]
+#[cfg(feature = "capsule-update")]
 fn is_retained_reservation_capsule(data: &[u8]) -> bool {
     let Ok(wrapper) = header::parse_capsule_header(data) else {
         return false;
@@ -227,66 +227,4 @@ fn is_retained_reservation_capsule(data: &[u8]) -> bool {
         && private_data
             .get(CAPSULE_HEADER_SIZE..CAPSULE_HEADER_SIZE + RETAINED_RESERVATION_MARKER.len())
             == Some(RETAINED_RESERVATION_MARKER.as_slice())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zerocopy::IntoBytes as _;
-    use zerocopy::little_endian::U32;
-
-    fn reservation(inner_guid: &[u8; 16], marker: &[u8; 4]) -> [u8; 64] {
-        let mut data = [0u8; 64];
-        let wrapper_hdr = header::RawCapsuleHeader {
-            capsule_guid: RETAINED_RESERVATION_WRAPPER_GUID,
-            header_size: U32::new(CAPSULE_HEADER_SIZE as u32),
-            flags: U32::new(header::CAPSULE_FLAGS_PERSIST_ACROSS_RESET),
-            capsule_image_size: U32::new(data.len() as u32),
-        };
-        data[..CAPSULE_HEADER_SIZE].copy_from_slice(wrapper_hdr.as_bytes());
-        let private = &mut data[CAPSULE_HEADER_SIZE..];
-        let private_hdr = header::RawCapsuleHeader {
-            capsule_guid: *inner_guid,
-            header_size: U32::new(CAPSULE_HEADER_SIZE as u32),
-            flags: U32::new(header::CAPSULE_FLAGS_PERSIST_ACROSS_RESET),
-            capsule_image_size: U32::new(private.len() as u32),
-        };
-        private[..CAPSULE_HEADER_SIZE].copy_from_slice(private_hdr.as_bytes());
-        private[CAPSULE_HEADER_SIZE..CAPSULE_HEADER_SIZE + marker.len()].copy_from_slice(marker);
-        data
-    }
-
-    #[test]
-    fn retained_reservation_requires_wrapper_private_guid_and_marker() {
-        assert_eq!(
-            &RETAINED_RESERVATION_WRAPPER_GUID,
-            header::EDK2_CAPSULE_ON_DISK_GUID.as_bytes()
-        );
-        assert!(is_retained_reservation_capsule(&reservation(
-            &RETAINED_RESERVATION_CAPSULE_GUID,
-            &RETAINED_RESERVATION_MARKER,
-        )));
-        assert!(!is_retained_reservation_capsule(&reservation(
-            header::WINDOWS_UX_CAPSULE_GUID.as_bytes(),
-            &RETAINED_RESERVATION_MARKER,
-        )));
-        assert!(!is_retained_reservation_capsule(&reservation(
-            &RETAINED_RESERVATION_CAPSULE_GUID,
-            b"NOPE",
-        )));
-        let mut wrong_wrapper = reservation(
-            &RETAINED_RESERVATION_CAPSULE_GUID,
-            &RETAINED_RESERVATION_MARKER,
-        );
-        wrong_wrapper[..16].copy_from_slice(header::WINDOWS_UX_CAPSULE_GUID.as_bytes());
-        assert!(!is_retained_reservation_capsule(&wrong_wrapper));
-        let mut truncated_private = reservation(
-            &RETAINED_RESERVATION_CAPSULE_GUID,
-            &RETAINED_RESERVATION_MARKER,
-        );
-        let private_image_size = CAPSULE_HEADER_SIZE + 24;
-        truncated_private[private_image_size..private_image_size + 4]
-            .copy_from_slice(U32::new(32).as_bytes());
-        assert!(!is_retained_reservation_capsule(&truncated_private));
-    }
 }

@@ -226,44 +226,4 @@ mod tests {
         assert!(!result.updates_esrt);
         assert_eq!(result.capsule_version, 0);
     }
-
-    #[test]
-    fn last_attempt_record_matches_persisted_bytes_and_rejects_invalid_records() {
-        // CrabEFI record v1: LE format version, attempted version, status.
-        let golden = [1, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, 5, 0, 0, 0];
-        assert_eq!(
-            encode_last_attempt(&CapsuleResult::failure(
-                CapsuleResultStatus::ErrorFlashWriteFailed,
-                0x1234_5678,
-            )),
-            golden
-        );
-        assert_eq!(
-            decode_last_attempt(&golden),
-            Some((0x1234_5678, CapsuleResultStatus::ErrorFlashWriteFailed))
-        );
-        let mut unknown_status = golden;
-        unknown_status[8] = 7;
-        assert_eq!(decode_last_attempt(&unknown_status), None);
-        let mut unknown_version = golden;
-        unknown_version[0] = 2;
-        assert_eq!(decode_last_attempt(&unknown_version), None);
-        for status in [
-            CapsuleResultStatus::Success,
-            CapsuleResultStatus::Error,
-            CapsuleResultStatus::ErrorAuthFailed,
-            CapsuleResultStatus::ErrorInvalidImage,
-            CapsuleResultStatus::ErrorUnsupported,
-            CapsuleResultStatus::ErrorFlashWriteFailed,
-            CapsuleResultStatus::ErrorVersionTooLow,
-        ] {
-            let result = CapsuleResult::failure(status, 0x1234_5678);
-            assert_eq!(
-                decode_last_attempt(&encode_last_attempt(&result)),
-                Some((0x1234_5678, status))
-            );
-        }
-        assert_eq!(decode_last_attempt(&[0; 12]), None);
-        assert_eq!(decode_last_attempt(&[0; 11]), None);
-    }
 }

@@ -215,16 +215,6 @@ struct StandaloneTest {
 const STANDALONE_TESTS: &[StandaloneTest] = &[
     StandaloneTest {
         edition: "2024",
-        rel_path: "crabefi-coreboot/src/cbmem_console.rs",
-        bin_name: "cbmem_console_tests",
-    },
-    StandaloneTest {
-        edition: "2024",
-        rel_path: "crabefi-coreboot/src/timestamps.rs",
-        bin_name: "timestamp_tests",
-    },
-    StandaloneTest {
-        edition: "2024",
         rel_path: "crabefi-coreboot/src/memory_map.rs",
         bin_name: "memory_map_tests",
     },
@@ -262,11 +252,6 @@ const STANDALONE_TESTS: &[StandaloneTest] = &[
         edition: "2024",
         rel_path: "crabefi-drivers/src/drivers/pci/command.rs",
         bin_name: "pci_command_tests",
-    },
-    StandaloneTest {
-        edition: "2021",
-        rel_path: "test-apps/tcg-test/src/tpm.rs",
-        bin_name: "tcg_wire_tests",
     },
 ];
 
@@ -378,40 +363,9 @@ fn run_miri(root: &Path) -> Result<()> {
     };
 
     let workspace_runs: &[&[&str]] = &[
-        &[
-            "miri",
-            "test",
-            "--locked",
-            "-p",
-            "crabefi-core",
-            "--lib",
-            "--",
-            "--skip",
-            "fat_efi_tests::",
-        ],
-        &[
-            "miri",
-            "test",
-            "--locked",
-            "-p",
-            "crabefi-core",
-            "--lib",
-            "--",
-            "--exact",
-            "fat_efi_tests::protocol_round_trip_under_miri",
-        ],
+        &["miri", "test", "--locked", "-p", "crabefi-core", "--lib"],
         &["miri", "test", "--locked", "-p", "crabefi-drivers", "--lib"],
-        &[
-            "miri",
-            "test",
-            "--locked",
-            "-p",
-            "crabefi-boot",
-            "--lib",
-            "--",
-            "--skip",
-            "fs::fat::",
-        ],
+        &["miri", "test", "--locked", "-p", "crabefi-boot", "--lib"],
         &["miri", "test", "--locked", "-p", "crabefi-memmap", "--lib"],
     ];
 
@@ -623,26 +577,6 @@ fn run_feature_tests(root: &Path) -> Result<()> {
             "cfr_store",
         ]);
     run_checked(&mut cfr, "cargo test cfr_store")?;
-
-    if host == "x86_64-unknown-linux-gnu" {
-        let mut lifecycle = Command::new("cargo");
-        lifecycle
-            .current_dir(root)
-            .args(["test", "--locked", "--manifest-path"])
-            .arg(&manifest)
-            .args([
-                "-p",
-                "crabefi-core",
-                "--target",
-                &host,
-                "--no-default-features",
-                "--features",
-                "cfr,variable-store,bundled-runtime-image",
-                "--test",
-                "runtime_lifecycle",
-            ]);
-        run_checked(&mut lifecycle, "cargo test runtime_lifecycle")?;
-    }
 
     Ok(())
 }

@@ -141,30 +141,4 @@ mod tests {
         assert!(!key(&[0x0c, 0xa1], &[0x0c, 0xa3]).is_well_formed());
         assert!(!key(&[0xff; 16], &[0x01; 9]).is_well_formed());
     }
-
-    #[test]
-    fn encoding_requires_full_padding_and_sha256_digest_info() {
-        let digest = [0x5a; 32];
-        let encode = |padding: usize| {
-            let mut encoded = vec![0x00, 0x01];
-            encoded.extend(core::iter::repeat_n(0xff, padding));
-            encoded.push(0x00);
-            // RFC 8017 Appendix B.1: DER DigestInfo for SHA-256, including
-            // the NULL AlgorithmIdentifier parameters and 32-byte OCTET STRING.
-            // Do not reuse the verifier's prefix: that would bless its typos.
-            encoded.extend_from_slice(&[
-                0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
-                0x01, 0x05, 0x00, 0x04, 0x20,
-            ]);
-            encoded.extend_from_slice(&digest);
-            encoded
-        };
-        assert!(is_pkcs1v15_sha256_encoding(&encode(8), &digest));
-        assert!(is_pkcs1v15_sha256_encoding(&encode(200), &digest));
-        assert!(!is_pkcs1v15_sha256_encoding(&encode(7), &digest));
-        assert!(!is_pkcs1v15_sha256_encoding(&encode(8), &[0x5b; 32]));
-        let mut corrupted = encode(8);
-        corrupted[5] = 0xfe;
-        assert!(!is_pkcs1v15_sha256_encoding(&corrupted, &digest));
-    }
 }

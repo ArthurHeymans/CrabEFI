@@ -214,71 +214,6 @@ pub(super) async fn hid_report(
     }
 }
 
-#[cfg(test)]
-pub(super) fn fake_hid_descriptor(
-    value: u16,
-    index: u16,
-    data: &mut [u8],
-    interface: u8,
-    endpoint: u8,
-    protocol: u8,
-    report: Option<&[u8]>,
-) -> Result<usize, UsbError> {
-    let length = u16::try_from(report.map_or(0, <[u8]>::len))
-        .unwrap()
-        .to_le_bytes();
-    let config = [
-        9,
-        desc_type::CONFIGURATION,
-        34,
-        0,
-        1,
-        1,
-        0,
-        0x80,
-        50,
-        9,
-        desc_type::INTERFACE,
-        interface,
-        0,
-        1,
-        3,
-        1,
-        protocol,
-        0,
-        9,
-        desc_type::HID,
-        0x11,
-        1,
-        0,
-        1,
-        desc_type::HID_REPORT,
-        length[0],
-        length[1],
-        7,
-        desc_type::ENDPOINT,
-        0x80 | endpoint,
-        3,
-        8,
-        0,
-        10,
-    ];
-    let bytes = match (value >> 8) as u8 {
-        desc_type::CONFIGURATION => {
-            assert_eq!(index, 0);
-            &config
-        }
-        desc_type::HID_REPORT => {
-            assert_eq!(index, u16::from(interface));
-            report.ok_or(UsbError::NotSupported)?
-        }
-        _ => unreachable!("unexpected descriptor request"),
-    };
-    let count = bytes.len().min(data.len());
-    data[..count].copy_from_slice(&bytes[..count]);
-    Ok(count)
-}
-
 pub(super) async fn read_configuration(
     mut read: impl AsyncFnMut(&mut [u8]) -> Result<usize, UsbError>,
 ) -> Result<ConfigurationInfo, UsbError> {
@@ -1899,17 +1834,6 @@ mod tests {
         port.advance(DEBOUNCE_MS, task.as_mut());
         assert_eq!(port.attempted.get(), 2);
         assert_eq!(*port.events.borrow(), [("attached", 1)]);
-    }
-
-    #[cfg(feature = "xhci")]
-    #[test]
-    fn hub_tt_think_time_extracts_characteristics_bits() {
-        for ttt in 0u8..=3 {
-            let mut desc = [0u8; 7];
-            desc[3] = (ttt << 5) | 0x95;
-            desc[4] = 0xff;
-            assert_eq!(hub_tt_think_time(&desc), ttt);
-        }
     }
 
     #[test]

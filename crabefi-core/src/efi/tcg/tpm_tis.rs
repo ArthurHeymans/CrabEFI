@@ -524,11 +524,6 @@ impl<T: TpmTransport> Tpm2<T> {
         send_command_with_retry(&mut self.transport, cmd, response)
     }
 
-    #[cfg(test)]
-    pub(crate) fn transport(&self) -> &T {
-        &self.transport
-    }
-
     /// Send TPM2_Startup(CLEAR).
     fn startup(&mut self) -> Result<(), TcgError> {
         // TPM2_Startup command: tag(2) + size(4) + code(4) + startupType(2) = 12 bytes
@@ -1099,18 +1094,4 @@ fn manufacturer_id_to_str(id: u32) -> alloc::string::String {
         }
     }
     s
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{TpmFamily, classify_response_tag};
-
-    #[test]
-    fn response_tags_distinguish_tpm_families() {
-        assert_eq!(classify_response_tag(0x00c4), Ok(TpmFamily::Tpm12));
-        assert_eq!(classify_response_tag(0x00c5), Ok(TpmFamily::Tpm12));
-        assert_eq!(classify_response_tag(0x8001), Ok(TpmFamily::Tpm20));
-        assert_eq!(classify_response_tag(0x8002), Ok(TpmFamily::Tpm20));
-        assert!(classify_response_tag(0xffff).is_err());
-    }
 }

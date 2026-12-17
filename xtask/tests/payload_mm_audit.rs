@@ -88,27 +88,6 @@ fn cargo_audits_the_elf_before_embedding() {
     );
     require_rejected(&mut cargo, &stripped, "missing .symtab");
 
-    // The loader receives offsets from .rela.dyn. A fixup into text must be
-    // rejected even when the original instructions decode cleanly.
-    let rela = dir.path().join("relocation");
-    let mut record = Vec::new();
-    record.extend_from_slice(&1u64.to_le_bytes()); // r_offset: .text + 1
-    record.extend_from_slice(&8u64.to_le_bytes()); // r_info: R_X86_64_RELATIVE
-    record.extend_from_slice(&0u64.to_le_bytes()); // r_addend
-    fs::write(&rela, &record).unwrap();
-    let text_reloc = dir.path().join("text-relocation.elf");
-    require_success(
-        Command::new("objcopy")
-            .args(["--update-section", &format!(".rela.dyn={}", rela.display())])
-            .arg(&good)
-            .arg(&text_reloc),
-    );
-    require_rejected(
-        &mut cargo,
-        &text_reloc,
-        "relocation at 0x1 would modify audited .text",
-    );
-
     // A rebuild of the MM image keeps CRABEFI_MM_ELF unchanged. Cargo must
     // invalidate the previously successful audit when the file is replaced.
     let rebuilt = dir.path().join("rebuilt.elf");

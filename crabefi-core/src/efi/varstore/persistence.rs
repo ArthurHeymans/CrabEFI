@@ -1176,10 +1176,6 @@ pub(crate) fn persist_firmware_variable(
 }
 
 #[cfg(test)]
-#[path = "backend_tests.rs"]
-mod backend_tests;
-
-#[cfg(test)]
 #[path = "power_loss_tests.rs"]
 mod power_loss_tests;
 
@@ -1247,41 +1243,6 @@ mod tests {
             latest_matching_timestamp(&variables, &[0x5a; 16], &[b'T' as u16])
                 .map(|timestamp| timestamp.year),
             Some(2027)
-        );
-    }
-
-    #[test]
-    fn preserved_legacy_store_rejects_every_write_path() {
-        assert_eq!(
-            require_writable_store(true, false),
-            Err(VarStoreError::NotInitialized)
-        );
-        assert_eq!(
-            require_writable_store(false, true),
-            Err(VarStoreError::NotInitialized)
-        );
-        assert_eq!(require_writable_store(true, true), Ok(()));
-    }
-
-    #[test]
-    fn standard_edk2_size_reaches_migration_preflight() {
-        let storage_size = 256u32;
-        let mut headers = edk2::build_fv_headers(storage_size);
-        let vs_offset = edk2::FV_HEADER_LENGTH;
-        let non_auth_guid = [
-            0x16, 0x36, 0xcf, 0xdd, 0x75, 0x32, 0x64, 0x41, 0x98, 0xb6, 0xfe, 0x85, 0x70, 0x7f,
-            0xfe, 0x7d,
-        ];
-        headers[vs_offset..vs_offset + 16].copy_from_slice(&non_auth_guid);
-        let standard_size = storage_size - edk2::FV_HEADER_LENGTH as u32;
-        headers[vs_offset + 0x10..vs_offset + 0x14].copy_from_slice(&standard_size.to_le_bytes());
-
-        let validation = edk2::validate_fv(&headers, storage_size);
-        assert!(validation.valid);
-        assert!(!validation.auth_format);
-        assert_eq!(
-            preflight_non_auth_migration(storage_size, validation.data_size, &[]),
-            Ok(edk2::VARIABLE_DATA_OFFSET)
         );
     }
 

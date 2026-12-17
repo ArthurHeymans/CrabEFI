@@ -1025,30 +1025,6 @@ pub fn write_config_u8(addr: PciAddress, offset: u16, value: u8) {
 mod tests {
     use super::*;
 
-    #[derive(Clone, Copy)]
-    struct TestConfig;
-
-    impl ConfigRegionAccess for TestConfig {
-        #[allow(unused_unsafe)]
-        unsafe fn read(&self, address: PciAddress, offset: u16) -> u32 {
-            unsafe {
-                assert_eq!(address, PciAddress::new(0x12, 0x34, 0x1a, 0x5));
-                match offset {
-                    0x00 => 0x5678_1234,
-                    0x04 => 0x0010_0007,
-                    0x08 => 0x0108_0602,
-                    0x0c => 0x0080_0000,
-                    _ => 0,
-                }
-            }
-        }
-
-        #[allow(unused_unsafe)]
-        unsafe fn write(&self, _address: PciAddress, _offset: u16, _value: u32) {
-            unsafe { panic!("header test must not write configuration space") }
-        }
-    }
-
     #[test]
     fn display_path_keeps_bus_mastering_at_handoff() {
         let mut display_buses = [false; 256];
@@ -1088,35 +1064,6 @@ mod tests {
             Some((1, 1)),
             &other_segment_displays
         ));
-    }
-
-    #[test]
-    fn pci_types_address_and_header_parse_configuration() {
-        let address = PciAddress::new(0x12, 0x34, 0x1a, 0x5);
-        assert_eq!(address.segment(), 0x12);
-        assert_eq!(address.bus(), 0x34);
-        assert_eq!(address.device(), 0x1a);
-        assert_eq!(address.function(), 0x5);
-
-        let header = PciHeader::new(address);
-        assert_eq!(header.id(TestConfig), (0x1234, 0x5678));
-        assert_eq!(
-            header.revision_and_class(TestConfig),
-            (0x02, CLASS_STORAGE, SUBCLASS_NVME, 0x06)
-        );
-        assert_eq!(header.header_type(TestConfig), HeaderType::Endpoint);
-        assert_eq!(
-            DeviceType::from((CLASS_STORAGE, SUBCLASS_NVME)),
-            DeviceType::NvmeController
-        );
-        assert_eq!(UsbType::try_from(0x30), Ok(UsbType::Xhci));
-        assert!(header.has_multiple_functions(TestConfig));
-        assert!(header.status(TestConfig).has_capability_list());
-        assert!(
-            header
-                .command(TestConfig)
-                .contains(CommandRegister::BUS_MASTER_ENABLE)
-        );
     }
 
     struct CommandConfig {

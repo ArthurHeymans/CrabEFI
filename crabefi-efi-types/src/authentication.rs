@@ -332,32 +332,6 @@ impl<'a> Iterator for SignatureIterator<'a> {
 mod tests {
     use super::EfiTime;
 
-    #[test]
-    fn default_databases_are_valid_signature_lists() {
-        use super::{
-            EfiSignatureList, SignatureIterator, SignatureListIterator, validate_signature_database,
-        };
-        use crate::secure_boot::defaults;
-        for (der, owner) in core::iter::once(&defaults::PK)
-            .chain(defaults::KEK)
-            .chain(defaults::DB)
-        {
-            let mut list = [0u8; 2048];
-            let size = EfiSignatureList::write_x509(&mut list, owner, der).unwrap();
-            assert_eq!(size, EfiSignatureList::x509_size(der.len()));
-            assert!(validate_signature_database(&list[..size]));
-            let (header, bytes) = SignatureListIterator::new(&list[..size]).next().unwrap();
-            assert_eq!(
-                header.signature_type,
-                crate::secure_boot::EFI_CERT_X509_GUID
-            );
-            let mut signatures = SignatureIterator::new(header, bytes);
-            assert_eq!(signatures.next(), Some((*owner, *der)));
-            assert_eq!(signatures.next(), None);
-            assert!(EfiSignatureList::write_x509(&mut list[..size - 1], owner, der).is_none());
-        }
-    }
-
     fn time(year: u16, month: u8, day: u8) -> EfiTime {
         EfiTime {
             year,

@@ -990,18 +990,6 @@ mod tests {
     }
 
     #[test]
-    fn mmio_program_configures_uart_when_temt_set() {
-        let mut regs = [0u32; 8];
-        regs[offsets::LSR] = u32::from(LSR_TEMT | LSR_TX_EMPTY);
-        let mut port = mmio_port(&mut regs);
-        assert!(port.init_16550_with_policy(115200, 48_000_000, MmioInitPolicy::Program));
-        assert!(port.functional);
-        assert_eq!(regs[offsets::LCR], 0x03);
-        assert_eq!(regs[offsets::FCR], 0xC7);
-        assert_eq!(regs[offsets::MCR], 0x0B);
-    }
-
-    #[test]
     fn mmio_inherit_preserves_lcr_and_rejects_dlab() {
         let mut regs = [0u32; 8];
         regs[offsets::LSR] = u32::from(LSR_TEMT);

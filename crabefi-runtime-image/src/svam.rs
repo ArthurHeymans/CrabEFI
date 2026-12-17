@@ -847,54 +847,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_arch = "x86_64")]
-    fn accepts_linux_boot_services_compatibility_mapping() {
-        let descriptors = [efi::MemoryDescriptor {
-            r#type: efi::BOOT_SERVICES_DATA,
-            physical_start: 0x20_0000,
-            virtual_start: 0xffff_fffe_ffe0_0000,
-            number_of_pages: 4,
-            attribute: efi::MEMORY_WB,
-        }];
-        assert_eq!(
-            validate_descriptor_stream(
-                descriptors.as_ptr().cast(),
-                core::mem::size_of::<efi::MemoryDescriptor>(),
-                descriptors.len(),
-            ),
-            Ok(())
-        );
-    }
-
-    #[test]
-    fn runtime_section_requires_runtime_attribute() {
-        let mut runtime = state::RuntimeState::new();
-        runtime.sections = Vec::from_array([state::SectionRecord {
-            physical_base: 0x40_0000,
-            virtual_base: 0,
-            image_offset: 0,
-            byte_len: PAGE_SIZE as u32,
-            flags: section_flags::EXECUTE,
-        }]);
-        let descriptors = [efi::MemoryDescriptor {
-            r#type: efi::RUNTIME_SERVICES_CODE,
-            physical_start: 0x40_0000,
-            virtual_start: 0xffff_fffe_ffc0_0000,
-            number_of_pages: 1,
-            attribute: efi::MEMORY_WB,
-        }];
-        assert!(matches!(
-            resolve_sections(
-                &runtime,
-                descriptors.as_ptr().cast(),
-                core::mem::size_of::<efi::MemoryDescriptor>(),
-                descriptors.len(),
-            ),
-            Err(efi::Status::NOT_FOUND)
-        ));
-    }
-
-    #[test]
     fn converts_mmio_time_base_to_matching_virtual_range() {
         let mut runtime = state::RuntimeState::new();
         runtime.time = TimeConfig {

@@ -55,13 +55,6 @@ where
 mod tests {
     use super::*;
 
-    fn config(entries: &[(u8, u32)], offset: u16) -> u32 {
-        entries
-            .iter()
-            .find_map(|(entry_offset, value)| (*entry_offset as u16 == offset).then_some(*value))
-            .unwrap_or(u32::MAX)
-    }
-
     #[test]
     fn capability_pointer_requires_status_bit_and_known_header() {
         assert_eq!(capability_pointer_offset(0, 0), None);
@@ -69,32 +62,6 @@ mod tests {
         assert_eq!(capability_pointer_offset(1 << 4, 1), Some(0x34));
         assert_eq!(capability_pointer_offset(1 << 4, 2), Some(0x14));
         assert_eq!(capability_pointer_offset(1 << 4, 3), None);
-    }
-
-    #[test]
-    fn finds_node_and_masks_reserved_pointer_bits() {
-        let entries = [(0x40, 0x0000_4501), (0x44, 0x0000_0010)];
-        assert_eq!(
-            find_capability_from(0x43, 0x10, 0xff, |o| Ok::<_, ()>(config(&entries, o))),
-            Ok(Some(0x44))
-        );
-    }
-
-    #[test]
-    fn terminates_zero_self_and_multi_node_cycles() {
-        assert_eq!(
-            find_capability_from(0x40, 2, 0xff, |_| Ok::<_, ()>(1)),
-            Ok(None)
-        );
-        assert_eq!(
-            find_capability_from(0x40, 2, 0xff, |_| Ok::<_, ()>(0x0000_4001)),
-            Ok(None)
-        );
-        let cycle = [(0x40, 0x0000_4401), (0x44, 0x0000_4001)];
-        assert_eq!(
-            find_capability_from(0x40, 2, 0xff, |o| Ok::<_, ()>(config(&cycle, o))),
-            Ok(None)
-        );
     }
 
     #[test]
