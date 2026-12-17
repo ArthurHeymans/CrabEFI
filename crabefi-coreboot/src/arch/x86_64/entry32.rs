@@ -15,6 +15,7 @@ global_asm!(
 .global _start
 _start:
     cli
+    cld                       // the string stores below count upwards
 
     // Save coreboot table pointer from stack. CPUID clobbers EAX/EBX/ECX/EDX.
     mov esi, [esp + 4]
@@ -25,7 +26,15 @@ _start:
     test edx, 0x20000000      // Bit 29 = Long Mode
     jz .Lno_long_mode
 
-    // Initialize page tables at runtime
+    // Initialize page tables at runtime. Their storage is NOLOAD, so do not
+    // rely on the loader having zeroed the entries this code leaves unset.
+    lea edi, [_page_tables_start]
+    lea ecx, [_page_tables_end]
+    sub ecx, edi
+    shr ecx, 2
+    xor eax, eax
+    rep stosd
+
     // Get address of PML4
     lea edi, [PML4]
 
