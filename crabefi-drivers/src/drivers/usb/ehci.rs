@@ -22,7 +22,7 @@ use super::controller::{SetupPacket, UsbController, UsbDevice, UsbError, UsbSpee
 use super::port::{Control, PortController, RootCommand, RootKind, RootStatus};
 use crate::arch::{flush_cache_range, invalidate_cache_range};
 use crate::barrier;
-use crate::dma;
+use crate::dma::{self, DmaCell};
 use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
@@ -122,6 +122,17 @@ impl Default for Qtd {
 }
 
 impl Qtd {
+    /// The token of the qTD at `addr`, which the controller writes back.
+    ///
+    /// # Safety
+    ///
+    /// `addr` must be the address of a live qTD, and the cell must be used
+    /// under the rules of [`DmaCell::from_ptr`].
+    unsafe fn token_at<'a>(addr: u64) -> &'a DmaCell<u32> {
+        // SAFETY: the caller guarantees `addr` is a live, aligned qTD.
+        unsafe { DmaCell::from_ptr(&raw mut (*(addr as *mut Qtd)).token) }
+    }
+
     // Re-export constants from ehci_regs for compatibility
     pub const TERMINATE: u32 = QTD_TERMINATE;
 
@@ -1228,11 +1239,9 @@ impl EhciController {
             }
             barrier::dma_read();
 
-            // Read qTD tokens via volatile loads from raw pointers.
-            let setup_token =
-                unsafe { ptr::read_volatile(&raw const (*(qtd_setup_addr as *const Qtd)).token) };
-            let status_token =
-                unsafe { ptr::read_volatile(&raw const (*(qtd_status_addr as *const Qtd)).token) };
+            // SAFETY: the setup and status qTDs stay allocated for this transfer.
+            let setup_token = unsafe { Qtd::token_at(qtd_setup_addr) }.get();
+            let status_token = unsafe { Qtd::token_at(qtd_status_addr) }.get();
 
             // Check if setup qTD completed (ACTIVE bit cleared)
             if (setup_token & Qtd::TOKEN_STATUS_ACTIVE) == 0 {
@@ -1241,9 +1250,8 @@ impl EhciController {
                 }
                 // Setup done, check if we need to wait for data/status
                 if data_len > 0 {
-                    let data_token = unsafe {
-                        ptr::read_volatile(&raw const (*(qtd_data_addr as *const Qtd)).token)
-                    };
+                    // SAFETY: the data qTD stays allocated for this transfer.
+                    let data_token = unsafe { Qtd::token_at(qtd_data_addr) }.get();
                     if (data_token & ERROR_MASK) != 0 {
                         break;
                     }
@@ -1297,13 +1305,11 @@ impl EhciController {
         }
         barrier::dma_read();
 
-        // Check results via volatile loads.
-        let final_setup_token =
-            unsafe { ptr::read_volatile(&raw const (*(qtd_setup_addr as *const Qtd)).token) };
-        let final_status_token =
-            unsafe { ptr::read_volatile(&raw const (*(qtd_status_addr as *const Qtd)).token) };
+        // SAFETY: the qTDs stay allocated for this transfer.
+        let final_setup_token = unsafe { Qtd::token_at(qtd_setup_addr) }.get();
+        let final_status_token = unsafe { Qtd::token_at(qtd_status_addr) }.get();
         let final_data_token = if data_len > 0 {
-            unsafe { ptr::read_volatile(&raw const (*(qtd_data_addr as *const Qtd)).token) }
+            unsafe { Qtd::token_at(qtd_data_addr) }.get()
         } else {
             0
         };
@@ -1492,12 +1498,12 @@ impl EhciController {
             }
         }
 
-        // Wait for completion via volatile token reads.
-        let qtd_token_ptr = unsafe { &raw const (*(qtd_addr as *const Qtd)).token };
+        // SAFETY: the qTD stays allocated for this transfer.
+        let qtd_token = unsafe { Qtd::token_at(qtd_addr) };
         while !timeout.is_expired() {
             invalidate_cache_range(qtd_addr, 64);
             barrier::dma_read();
-            if (unsafe { ptr::read_volatile(qtd_token_ptr) } & Qtd::TOKEN_STATUS_ACTIVE) == 0 {
+            if (qtd_token.get() & Qtd::TOKEN_STATUS_ACTIVE) == 0 {
                 break;
             }
             core::hint::spin_loop();
@@ -1506,7 +1512,7 @@ impl EhciController {
         // Check results
         invalidate_cache_range(qtd_addr, 64);
         barrier::dma_read();
-        let token = unsafe { ptr::read_volatile(qtd_token_ptr) };
+        let token = qtd_token.get();
 
         if (token & Qtd::TOKEN_STATUS_ACTIVE) != 0 {
             self.unlink_bulk_qh();
@@ -1634,8 +1640,9 @@ impl EhciController {
             | if poll.toggle { Qtd::TOKEN_TOGGLE } else { 0 }
             | (3 << Qtd::TOKEN_CERR_SHIFT)
             | ((poll.len as u32) << Qtd::TOKEN_BYTES_SHIFT);
-        // SAFETY: publishing `ACTIVE` last makes the prepared qTD live.
-        unsafe { core::ptr::addr_of_mut!(new_active.token).write_volatile(token) };
+        // Publishing `ACTIVE` last makes the prepared qTD live.
+        // SAFETY: `new_active` is not used after this store.
+        unsafe { DmaCell::from_ptr(&raw mut new_active.token) }.set(token);
         barrier::dma_write();
         flush_cache_range(new_active_addr, 64);
 
@@ -1775,8 +1782,7 @@ impl EhciController {
             invalidate_cache_range(active_addr, 64);
             barrier::dma_read();
             // SAFETY: controller-owned qTD in the periodic poll page.
-            let token =
-                unsafe { ptr::read_volatile(&raw const (*(active_addr as *const Qtd)).token) };
+            let token = unsafe { Qtd::token_at(active_addr) }.get();
 
             if (token & Qtd::TOKEN_STATUS_ACTIVE) != 0 {
                 return Ok(0);

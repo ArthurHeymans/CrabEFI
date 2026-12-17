@@ -1474,7 +1474,7 @@ impl SdhciController {
         }
 
         buffer
-            .complete(&self.dma_buffer)
+            .complete(&mut self.dma_buffer)
             .map_err(|_| SdhciError::DmaError)?;
         if write {
             // Auto CMD12 returns R1 in RESP3. An error reported there can

@@ -16,9 +16,10 @@ use crate::exec;
 use crate::time::{Timeout, wait_for};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::ptr;
+use core::mem::offset_of;
 use tock_registers::LocalRegisterCopy;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
+use zerocopy::{FromBytes, IntoBytes};
 
 use logic::{
     AtaAddressing, AtapiSense, AtapiSenseDisposition, SignatureKind, atapi_tfd_needs_request_sense,
@@ -28,7 +29,7 @@ use regs::*;
 
 /// Command Header (32 bytes)
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, FromBytes, IntoBytes)]
 pub struct CommandHeader {
     /// DW0: Command FIS Length (0-4), flags (5-15), PRDTL (16-31)
     pub dw0: u32,
@@ -1255,7 +1256,7 @@ impl AhciController {
         table.prdt[0].set_byte_count(SENSE_LEN, true)?;
 
         let result = self.issue_command_with_timeout(port, slot, 5000);
-        let buffer = Self::finish_dma_command(buffer, result)?;
+        let mut buffer = Self::finish_dma_command(buffer, result)?;
 
         buffer
             .sync_for_cpu(0..buffer.len(), DmaDirection::FromDevice)
@@ -1301,7 +1302,7 @@ impl AhciController {
         table.prdt[0].set_byte_count(8, true)?;
 
         let result = self.issue_command_with_timeout(port, slot, 5000);
-        let buffer = Self::finish_dma_command(buffer, result)?;
+        let mut buffer = Self::finish_dma_command(buffer, result)?;
 
         buffer
             .sync_for_cpu(0..buffer.len(), DmaDirection::FromDevice)
@@ -1570,8 +1571,10 @@ impl AhciController {
         fis.count_l = encoded.count_low;
         fis.count_h = encoded.count_high;
         let result = self.issue_sata(port, fis, Some((&bounce, &buffer)));
-        let bounce = Self::finish_dma_command(bounce, result)?;
-        buffer.complete(&bounce).map_err(|_| AhciError::DmaError)
+        let mut bounce = Self::finish_dma_command(bounce, result)?;
+        buffer
+            .complete(&mut bounce)
+            .map_err(|_| AhciError::DmaError)
     }
 
     /// Read sectors from a SATAPI device using ATAPI PACKET
@@ -1633,7 +1636,7 @@ impl AhciController {
         table.prdt[0].set_address(bounce.dma_address());
         table.prdt[0].set_byte_count(byte_count, true)?;
         let result = self.issue_command(port, slot);
-        let bounce = Self::finish_dma_command(bounce, result)?;
+        let mut bounce = Self::finish_dma_command(bounce, result)?;
         bounce
             .sync_for_cpu(0..bounce.len(), DmaDirection::FromDevice)
             .map_err(|_| AhciError::DmaError)?;
@@ -1767,11 +1770,13 @@ impl AhciController {
                 .is_ok()
         {
             barrier::dma_read();
-            let prdbc = unsafe { ptr::read_volatile(port.command_header_ptr(slot)) }.prdbc;
-            let rfis_base = port._received_fis_dma.cpu_address() as *const u8;
-            // ReceivedFis.rfis starts at offset 0x40; bytes 2 and 3 are D2H status/error.
-            let d2h_status = unsafe { ptr::read_volatile(rfis_base.add(0x42)) };
-            let d2h_error = unsafe { ptr::read_volatile(rfis_base.add(0x43)) };
+            let prdbc = port.cmd_list_dma.cells::<CommandHeader>()[usize::from(slot)]
+                .get()
+                .prdbc;
+            // Bytes 2 and 3 of the D2H Register FIS are its status and error.
+            let rfis = port._received_fis_dma.cells::<u8>();
+            let d2h_status = rfis[offset_of!(ReceivedFis, rfis) + 2].get();
+            let d2h_error = rfis[offset_of!(ReceivedFis, rfis) + 3].get();
             log::error!(
                 "AHCI {} port {} slot {} failure (budget={}ms): CMD={:#x} CI={:#x} SACT={:#x} IS={:#x} SERR={:#x} TFD={:#x} SSTS={:#x} SIG={:#x} PRDBC={} D2H status/error={:#04x}/{:#04x}",
                 self.pci_address,

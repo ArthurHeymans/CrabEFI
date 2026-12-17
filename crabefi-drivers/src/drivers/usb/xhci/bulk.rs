@@ -174,7 +174,7 @@ impl super::XhciController {
                 self.interrupt_polls.push(poll);
                 return Err(XhciError::TransferFailed(code));
             }
-            let bounce = bounce.ok_or(XhciError::NotReady)?;
+            let mut bounce = bounce.ok_or(XhciError::NotReady)?;
             bounce
                 .sync_for_cpu(0..bounce.len(), DmaDirection::FromDevice)
                 .map_err(|_| XhciError::NotReady)?;

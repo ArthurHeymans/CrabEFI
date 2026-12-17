@@ -6,7 +6,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDomain, DmaMask};
-use crate::drivers::net::i40e::regs::{self, Mmio};
+use crate::drivers::mmio::MmioRegion;
+use crate::drivers::net::i40e::regs;
 use crate::drivers::net::{MacAddress, NetError};
 use crate::time;
 
@@ -94,7 +95,7 @@ pub struct AdminQueue {
 
 impl AdminQueue {
     /// Allocate and enable the PF Admin Transmit Queue (keeping ARQ disabled).
-    pub fn init(mmio: Mmio, dma: DmaDomain) -> Result<Self, NetError> {
+    pub fn init(mmio: MmioRegion, dma: DmaDomain) -> Result<Self, NetError> {
         let asq_ring =
             DmaBuffer::allocate_in_domain(AQ_RING_LEN * AQ_DESC_SIZE, DmaMask::bits64(), dma)?;
         let cmd_buf = DmaBuffer::allocate_in_domain(AQ_BUF_SIZE, DmaMask::bits64(), dma)?;
@@ -122,12 +123,12 @@ impl AdminQueue {
         if mmio.read32(regs::PF_ATQBAL) != (asq_pa as u32) {
             mmio.write32(regs::PF_ATQBAL, 0);
             mmio.write32(regs::PF_ATQBAH, 0);
-            mmio.flush();
+            regs::flush(mmio);
             return Err(NetError::DeviceError);
         }
         barrier::mmio_write();
         mmio.write32(regs::PF_ATQLEN, (AQ_RING_LEN as u32) | regs::ATQLEN_ENABLE);
-        mmio.flush();
+        regs::flush(mmio);
 
         Ok(Self {
             asq_ring,
@@ -174,7 +175,7 @@ impl AdminQueue {
     /// Submit one Admin Queue command and wait up to 250 ms for firmware completion.
     fn send_command(
         &mut self,
-        mmio: Mmio,
+        mmio: MmioRegion,
         opcode: u16,
         extra_flags: u16,
         params: [u8; 16],
@@ -214,9 +215,8 @@ impl AdminQueue {
         }
 
         let idx = self.asq_tail;
-        let desc_ptr = self.asq_ring.cpu_address() as *mut AqDesc;
-        // SAFETY: `idx < AQ_RING_LEN` and `asq_ring` is 4 KiB aligned for `AqDesc`.
-        unsafe { ptr::write_volatile(desc_ptr.add(idx), desc) };
+        let slot = &self.asq_ring.cells::<AqDesc>()[idx];
+        slot.set(desc);
         barrier::mmio_write();
 
         self.asq_tail = (idx + 1) % AQ_RING_LEN;
@@ -231,14 +231,12 @@ impl AdminQueue {
                 self.faulted = true;
                 return Err(NetError::DeviceError);
             }
-            // SAFETY: volatile read of `flags` written back by firmware; full
-            // descriptor fields are read only after the acquire DMA barrier.
-            let flags = unsafe { ptr::read_volatile(ptr::addr_of!((*desc_ptr.add(idx)).flags)) };
+            let flags = slot.get().flags;
             if (flags & (AQ_FLAG_DD | AQ_FLAG_CMP)) != 0 {
                 barrier::dma_read();
-                // SAFETY: firmware has completed the descriptor writeback and
-                // `dma_read()` orders subsequent reads of `retval`/`params`.
-                completed = Some(unsafe { ptr::read_volatile(desc_ptr.add(idx)) });
+                // Re-read: only this load is ordered after the barrier, so
+                // only it may be trusted for `retval` and `params`.
+                completed = Some(slot.get());
                 break;
             }
             time::delay_us(50);
@@ -263,14 +261,14 @@ impl AdminQueue {
     }
 
     /// Clear any lingering PXE mode firmware state (`0x0110`).
-    pub fn clear_pxe_mode(&mut self, mmio: Mmio) {
+    pub fn clear_pxe_mode(&mut self, mmio: MmioRegion) {
         let mut params = [0u8; 16];
         params[0] = 0x2; // rx_cnt = 2 (matches Linux i40e_aq_clear_pxe_mode)
         let _ = self.send_command(mmio, OPC_CLEAR_PXE_MODE, 0, params, None, false);
     }
 
     /// Query the default switch configuration (`0x0200`) and return the PF's main VSI SEID.
-    pub fn get_default_vsi_seid(&mut self, mmio: Mmio) -> Result<u16, NetError> {
+    pub fn get_default_vsi_seid(&mut self, mmio: MmioRegion) -> Result<u16, NetError> {
         if self.faulted {
             return Err(NetError::DeviceError);
         }
@@ -301,7 +299,7 @@ impl AdminQueue {
     }
 
     /// Read VSI parameters (`0x0212`), configure queue 0 mapping (`0x0211`), and return `qs_handle[0]`.
-    pub fn configure_vsi_queue0(&mut self, mmio: Mmio, seid: u16) -> Result<u16, NetError> {
+    pub fn configure_vsi_queue0(&mut self, mmio: MmioRegion, seid: u16) -> Result<u16, NetError> {
         if self.faulted {
             return Err(NetError::DeviceError);
         }
@@ -365,7 +363,12 @@ impl AdminQueue {
 
     /// Add a unicast MAC filter on `seid` (`0x0250`) so the hardware switch
     /// delivers frames addressed to `mac` (ignoring VLAN tag) to queue 0.
-    pub fn add_macvlan(&mut self, mmio: Mmio, seid: u16, mac: MacAddress) -> Result<(), NetError> {
+    pub fn add_macvlan(
+        &mut self,
+        mmio: MmioRegion,
+        seid: u16,
+        mac: MacAddress,
+    ) -> Result<(), NetError> {
         if self.faulted {
             return Err(NetError::DeviceError);
         }
@@ -392,7 +395,7 @@ impl AdminQueue {
     /// Update VSI unicast/multicast/broadcast promiscuous flags (`0x0254`).
     pub fn set_vsi_promiscuous(
         &mut self,
-        mmio: Mmio,
+        mmio: MmioRegion,
         seid: u16,
         unicast: bool,
         multicast: bool,
@@ -418,7 +421,7 @@ impl AdminQueue {
     }
 
     /// Query PHY/link state (`0x0607`).
-    pub fn get_link_status(&mut self, mmio: Mmio) -> Result<LinkStatus, NetError> {
+    pub fn get_link_status(&mut self, mmio: MmioRegion) -> Result<LinkStatus, NetError> {
         let mut params = [0u8; 16];
         // LSE disable (0x2) — we poll rather than using link-status interrupts.
         params[0..2].copy_from_slice(&0x0002u16.to_le_bytes());
@@ -429,7 +432,7 @@ impl AdminQueue {
     }
 
     /// Inform firmware of driver unload (`0x0003`) and disable ATQ/ARQ registers.
-    pub fn shutdown(&mut self, mmio: Mmio) {
+    pub fn shutdown(&mut self, mmio: MmioRegion) {
         let mut params = [0u8; 16];
         params[0..4].copy_from_slice(&1u32.to_le_bytes()); // I40E_AQ_DRIVER_UNLOADING
         let _ = self.send_command(mmio, OPC_QUEUE_SHUTDOWN, 0, params, None, false);
@@ -445,6 +448,6 @@ impl AdminQueue {
         mmio.write32(regs::PF_ARQBAH, 0);
         mmio.write32(regs::PF_ARQH, 0);
         mmio.write32(regs::PF_ARQT, 0);
-        mmio.flush();
+        regs::flush(mmio);
     }
 }

@@ -168,7 +168,7 @@ impl super::XhciController {
                 if is_in && transferred < data_len {
                     log::debug!("xHCI: EP0 short IN: {transferred}/{data_len} bytes");
                 }
-                if let Some(buffer) = &bounce {
+                if let Some(buffer) = &mut bounce {
                     buffer
                         .sync_for_cpu(0..buffer.len(), direction)
                         .map_err(|_| XhciError::NotReady)?;

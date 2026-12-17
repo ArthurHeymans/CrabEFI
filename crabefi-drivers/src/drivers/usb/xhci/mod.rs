@@ -21,13 +21,14 @@ pub use slots::UsbSlot;
 use alloc::boxed::Box;
 
 use crate::barrier;
+use crate::dma::DmaCell;
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::PciAddress;
 use crate::time::wait_for;
-use core::ptr;
 use xhci::accessor::Mapper;
 use xhci::registers::Registers;
 use xhci::ring::trb::event;
+use zerocopy::{FromBytes, IntoBytes};
 
 /// Identity mapper for firmware environments where PCI MMIO is already mapped.
 #[derive(Clone, Copy, Debug)]
@@ -57,32 +58,16 @@ pub(super) fn raw_completion_code(raw: &RawTrb) -> u32 {
 }
 
 #[inline]
-pub(super) fn read_event_trb(addr: u64, expected_cycle: bool) -> Option<RawTrb> {
-    let p = addr as *const u32;
+pub(super) fn read_event_trb(trb: &[DmaCell<u32>; 4], expected_cycle: bool) -> Option<RawTrb> {
     // The controller publishes event ownership through control dword 3. Do not
     // read the payload until that publication has been observed and ordered.
-    // SAFETY: callers pass an address within a page-backed xHCI event ring.
-    let control = unsafe { ptr::read_volatile(p.add(3)) };
+    let control = trb[3].get();
     if (control & 1 != 0) != expected_cycle {
         return None;
     }
 
     barrier::dma_read();
-    // SAFETY: the matching cycle bit makes the complete event TRB available.
-    Some(unsafe {
-        [
-            ptr::read_volatile(p),
-            ptr::read_volatile(p.add(1)),
-            ptr::read_volatile(p.add(2)),
-            control,
-        ]
-    })
-}
-
-#[inline]
-pub(super) fn read_event_control(addr: u64) -> u32 {
-    // SAFETY: callers pass an address within a page-backed xHCI event ring.
-    unsafe { ptr::read_volatile((addr + 12) as *const u32) }
+    Some([trb[0].get(), trb[1].get(), trb[2].get(), control])
 }
 
 /// xHCI MMIO region size (64KB should cover all controllers)
@@ -127,6 +112,12 @@ impl ControlDma {
     #[inline]
     pub(super) fn dma_address(&self) -> u64 {
         self.0.as_ref().map_or(0, |b| b.dma_address())
+    }
+
+    /// The allocation as cells; empty when there is no allocation.
+    #[inline]
+    pub(super) fn cells<T: FromBytes + IntoBytes>(&self) -> &[DmaCell<T>] {
+        self.0.as_ref().map_or(&[], |b| b.cells())
     }
 
     #[inline]

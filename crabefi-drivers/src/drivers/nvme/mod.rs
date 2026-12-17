@@ -6,7 +6,7 @@
 pub mod logic;
 
 use crate::barrier;
-use crate::dma::{DmaBuffer, DmaDirection, DmaDomain, DmaMask};
+use crate::dma::{DmaBuffer, DmaCell, DmaDirection, DmaDomain, DmaMask};
 use crate::drivers::RegisterError;
 use crate::drivers::block::Transfer;
 use crate::drivers::mmio::MmioRegion;
@@ -17,6 +17,7 @@ use core::ptr;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 use tock_registers::register_bitfields;
 use tock_registers::registers::{ReadOnly, ReadWrite};
+use zerocopy::{FromBytes, IntoBytes};
 
 use logic::{
     QueueState, build_prps, cap_timeout_ms, decode_lba_size, effective_queue_depth,
@@ -194,7 +195,7 @@ const NVME_VS_1_1: u32 = 0x0001_0100;
 
 /// NVMe Submission Queue Entry (64 bytes)
 #[repr(C, align(64))]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, FromBytes, IntoBytes)]
 struct SubmissionQueueEntry {
     /// Command Dword 0: Opcode, Fused, reserved, PSDT, CID
     cdw0: u32,
@@ -235,7 +236,7 @@ impl SubmissionQueueEntry {
 
 /// NVMe Completion Queue Entry (16 bytes)
 #[repr(C, align(16))]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, FromBytes, IntoBytes)]
 struct CompletionQueueEntry {
     /// Command specific result
     dw0: u32,
@@ -709,26 +710,6 @@ mod bar_tests {
 }
 
 impl NvmeController {
-    fn admin_sq_ptr(&self) -> *mut SubmissionQueueEntry {
-        self.admin_sq_dma.cpu_address() as *mut SubmissionQueueEntry
-    }
-
-    fn admin_cq_ptr(&self) -> *mut CompletionQueueEntry {
-        self.admin_cq_dma.cpu_address() as *mut CompletionQueueEntry
-    }
-
-    fn io_sq_ptr(&self) -> Option<*mut SubmissionQueueEntry> {
-        self.io_sq_dma
-            .as_ref()
-            .map(|dma| dma.cpu_address() as *mut SubmissionQueueEntry)
-    }
-
-    fn io_cq_ptr(&self) -> Option<*mut CompletionQueueEntry> {
-        self.io_cq_dma
-            .as_ref()
-            .map(|dma| dma.cpu_address() as *mut CompletionQueueEntry)
-    }
-
     /// Create a new NVMe controller from a PCI device
     pub async fn new(pci_dev: &PciDevice) -> Result<Self, NvmeError> {
         // NVMe controller registers are in BAR0 (BAR1 is its upper half for
@@ -1047,7 +1028,7 @@ impl NvmeController {
         self.ensure_dma_available()?;
         let (cid, slot) = self.admin_queue.reserve().ok_or(NvmeError::QueueFull)?;
         cmd.set_cid(cid);
-        unsafe { ptr::write_volatile(self.admin_sq_ptr().add(slot as usize), cmd) };
+        self.admin_sq_dma.cells()[usize::from(slot)].set(cmd);
         self.admin_sq_dma
             .sync_for_device(0..self.admin_sq_dma.len(), DmaDirection::ToDevice)
             .map_err(|_| NvmeError::DmaError)?;
@@ -1059,9 +1040,8 @@ impl NvmeController {
         self.ensure_dma_available()?;
         let (cid, slot) = self.io_queue.reserve().ok_or(NvmeError::QueueFull)?;
         cmd.set_cid(cid);
-        let io_sq = self.io_sq_ptr().ok_or(NvmeError::NotReady)?;
-        unsafe { ptr::write_volatile(io_sq.add(slot as usize), cmd) };
         let dma = self.io_sq_dma.as_ref().ok_or(NvmeError::NotReady)?;
+        dma.cells()[usize::from(slot)].set(cmd);
         dma.sync_for_device(0..dma.len(), DmaDirection::ToDevice)
             .map_err(|_| NvmeError::DmaError)?;
         self.ring_sq_doorbell(1, self.io_queue.sq_tail);
@@ -1069,7 +1049,7 @@ impl NvmeController {
     }
 
     fn drain_cq(
-        cq: *mut CompletionQueueEntry,
+        cq: &[DmaCell<CompletionQueueEntry>],
         state: &mut QueueState,
         queue_id: u16,
         requested_cid: Option<u16>,
@@ -1078,12 +1058,12 @@ impl NvmeController {
         let mut drained = false;
         for _ in 0..state.depth {
             let head = state.cq_head as usize;
-            let observed = unsafe { ptr::read_volatile(cq.add(head)) };
+            let observed = cq[head].get();
             if observed.phase() != state.cq_phase {
                 break;
             }
             barrier::dma_read();
-            let entry = unsafe { ptr::read_volatile(cq.add(head)) };
+            let entry = cq[head].get();
             if entry.phase() != state.cq_phase {
                 break;
             }
@@ -1124,9 +1104,8 @@ impl NvmeController {
             self.dma_quarantined = true;
             return;
         }
-        let admin_cq = self.admin_cq_ptr();
         let (admin_entry, admin_drained, admin_malformed) =
-            Self::drain_cq(admin_cq, &mut self.admin_queue, 0, None);
+            Self::drain_cq(self.admin_cq_dma.cells(), &mut self.admin_queue, 0, None);
         debug_assert!(admin_entry.is_none());
         if admin_drained {
             self.ring_cq_doorbell(0, self.admin_queue.cq_head);
@@ -1135,11 +1114,7 @@ impl NvmeController {
             self.dma_quarantined = true;
             return;
         }
-        if let Some(io_cq) = self.io_cq_ptr() {
-            let Some(io_cq_dma) = self.io_cq_dma.as_ref() else {
-                self.dma_quarantined = true;
-                return;
-            };
+        if let Some(io_cq_dma) = self.io_cq_dma.as_ref() {
             if io_cq_dma
                 .sync_for_cpu(0..io_cq_dma.len(), DmaDirection::FromDevice)
                 .is_err()
@@ -1148,7 +1123,7 @@ impl NvmeController {
                 return;
             }
             let (io_entry, io_drained, io_malformed) =
-                Self::drain_cq(io_cq, &mut self.io_queue, 1, None);
+                Self::drain_cq(io_cq_dma.cells(), &mut self.io_queue, 1, None);
             debug_assert!(io_entry.is_none());
             if io_drained {
                 self.ring_cq_doorbell(1, self.io_queue.cq_head);
@@ -1176,17 +1151,19 @@ impl NvmeController {
                 self.admin_cq_dma
                     .sync_for_cpu(0..self.admin_cq_dma.len(), DmaDirection::FromDevice)
                     .map_err(|_| NvmeError::DmaError)?;
-                let admin_cq = self.admin_cq_ptr();
-                let (entry, drained, malformed) =
-                    Self::drain_cq(admin_cq, &mut self.admin_queue, 0, Some(cid));
+                let (entry, drained, malformed) = Self::drain_cq(
+                    self.admin_cq_dma.cells(),
+                    &mut self.admin_queue,
+                    0,
+                    Some(cid),
+                );
                 (entry, drained, malformed, self.admin_queue.cq_head)
             } else {
                 let dma = self.io_cq_dma.as_ref().ok_or(NvmeError::NotReady)?;
                 dma.sync_for_cpu(0..dma.len(), DmaDirection::FromDevice)
                     .map_err(|_| NvmeError::DmaError)?;
-                let io_cq = self.io_cq_ptr().ok_or(NvmeError::NotReady)?;
                 let (entry, drained, malformed) =
-                    Self::drain_cq(io_cq, &mut self.io_queue, 1, Some(cid));
+                    Self::drain_cq(dma.cells(), &mut self.io_queue, 1, Some(cid));
                 (entry, drained, malformed, self.io_queue.cq_head)
             };
             if drained {
@@ -1202,9 +1179,12 @@ impl NvmeController {
             core::hint::spin_loop();
         }
         let cq = if queue_id == 0 {
-            self.admin_cq_ptr()
+            self.admin_cq_dma.cells::<CompletionQueueEntry>()
         } else {
-            self.io_cq_ptr().ok_or(NvmeError::NotReady)?
+            self.io_cq_dma
+                .as_ref()
+                .ok_or(NvmeError::NotReady)?
+                .cells::<CompletionQueueEntry>()
         };
         let state = if queue_id == 0 {
             &mut self.admin_queue
@@ -1214,7 +1194,7 @@ impl NvmeController {
         state.mark_timed_out(cid);
         self.dma_quarantined = true;
         let regs = unsafe { &*self.regs };
-        let current = unsafe { ptr::read_volatile(cq.add(state.cq_head as usize)) };
+        let current = cq[usize::from(state.cq_head)].get();
         log::error!(
             "NVMe {} CQ timeout: requested CID={}, SQ head/tail={}/{}, CQ head/phase={}/{}, CSTS={:#x}, CQE cid={} phase={}",
             self.pci_address,
@@ -1707,7 +1687,7 @@ impl NvmeController {
                 entry.status_code(),
             ));
         }
-        let staging = self.staging.as_ref().ok_or(NvmeError::NotReady)?;
+        let staging = self.staging.as_mut().ok_or(NvmeError::NotReady)?;
         buffer.complete(staging).map_err(|_| NvmeError::DmaError)?;
         Ok(())
     }

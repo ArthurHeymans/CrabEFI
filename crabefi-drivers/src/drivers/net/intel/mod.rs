@@ -373,17 +373,6 @@ impl ActiveRings {
         }
     }
 
-    fn rx_desc_ptr<T>(&self, slot: usize) -> *mut T {
-        debug_assert!(slot < NUM_RX_DESC);
-        debug_assert_eq!(core::mem::size_of::<T>(), RX_DESC_SIZE);
-        (self.rx_ring.cpu_address() as usize + slot * RX_DESC_SIZE) as *mut T
-    }
-
-    fn tx_desc_ptr(&self, slot: usize) -> *mut LegacyTxDesc {
-        debug_assert!(slot < NUM_TX_DESC);
-        (self.tx_ring.cpu_address() as usize + slot * TX_DESC_SIZE) as *mut LegacyTxDesc
-    }
-
     fn rx_buf_cpu_ptr(&self, slot: usize) -> *const u8 {
         debug_assert!(slot < NUM_RX_DESC);
         (self.rx_bufs.cpu_address() as usize + slot * PACKET_BUF_SIZE) as *const u8
@@ -401,8 +390,7 @@ impl ActiveRings {
                 pkt_addr: buf_dma,
                 hdr_addr: 0,
             };
-            // SAFETY: `rx_ring` owns `NUM_RX_DESC` 16-byte aligned slots.
-            unsafe { ptr::write_volatile(self.rx_desc_ptr::<AdvRxDescRead>(slot), desc) };
+            self.rx_ring.cells()[slot].set(desc);
         } else {
             let desc = LegacyRxDesc {
                 buffer_addr: buf_dma,
@@ -412,48 +400,45 @@ impl ActiveRings {
                 errors: 0,
                 special: 0,
             };
-            // SAFETY: `rx_ring` owns `NUM_RX_DESC` 16-byte aligned slots.
-            unsafe { ptr::write_volatile(self.rx_desc_ptr::<LegacyRxDesc>(slot), desc) };
+            self.rx_ring.cells()[slot].set(desc);
         }
     }
 
     fn poll_rx_desc(&self, slot: usize) -> Option<RxCompletion> {
         if self.modern {
-            let p = self.rx_desc_ptr::<AdvRxDescWb>(slot);
-            // SAFETY: reading `status_error` atomically via volatile load.
-            let status_error = unsafe { ptr::read_volatile(ptr::addr_of!((*p).status_error)) };
+            let desc = &self.rx_ring.cells::<AdvRxDescWb>()[slot];
+            let status_error = desc.get().status_error;
             if (status_error & u32::from(RXD_STAT_DD)) == 0 {
                 return None;
             }
             barrier::dma_read();
-            let length = unsafe { ptr::read_volatile(ptr::addr_of!((*p).length)) };
+            // Re-read: the load above may have seen `length` before the barrier.
+            let length = desc.get().length;
             Some(RxCompletion {
                 eop: (status_error & u32::from(RXD_STAT_EOP)) != 0,
                 has_err: (status_error & ADV_RXD_ERR_RXE) != 0,
                 len: usize::from(length),
             })
         } else {
-            let p = self.rx_desc_ptr::<LegacyRxDesc>(slot);
-            // SAFETY: reading `status` via volatile load before payload fields.
-            let status = unsafe { ptr::read_volatile(ptr::addr_of!((*p).status)) };
+            let desc = &self.rx_ring.cells::<LegacyRxDesc>()[slot];
+            let status = desc.get().status;
             if (status & RXD_STAT_DD) == 0 {
                 return None;
             }
             barrier::dma_read();
-            let length = unsafe { ptr::read_volatile(ptr::addr_of!((*p).length)) };
-            let errors = unsafe { ptr::read_volatile(ptr::addr_of!((*p).errors)) };
+            // Re-read: the load above may have seen the payload fields before
+            // the barrier.
+            let completed = desc.get();
             Some(RxCompletion {
                 eop: (status & RXD_STAT_EOP) != 0,
-                has_err: errors != 0,
-                len: usize::from(length),
+                has_err: completed.errors != 0,
+                len: usize::from(completed.length),
             })
         }
     }
 
     fn is_tx_desc_done(&self, slot: usize) -> bool {
-        let p = self.tx_desc_ptr(slot);
-        // SAFETY: `tx_ring` owns `NUM_TX_DESC` 16-byte aligned descriptors.
-        let status = unsafe { ptr::read_volatile(ptr::addr_of!((*p).status)) };
+        let status = self.tx_ring.cells::<LegacyTxDesc>()[slot].get().status;
         if (status & TXD_STAT_DD) != 0 {
             barrier::dma_read();
             true
@@ -1018,8 +1003,7 @@ impl IntelNic {
                 css: 0,
                 special: 0,
             };
-            // SAFETY: `tx_ring` owns `NUM_TX_DESC` 16-byte aligned slots.
-            unsafe { ptr::write_volatile(rings.tx_desc_ptr(i), desc) };
+            rings.tx_ring.cells()[i].set(desc);
         }
         let (rx_ring_dma, tx_ring_dma) = (rings.rx_ring.dma_address(), rings.tx_ring.dma_address());
         barrier::mmio_write();
@@ -1209,8 +1193,8 @@ impl NetDevice for IntelNic {
             css: 0,
             special: 0,
         };
-        // SAFETY: `slot` is exclusively owned by CPU until `TDT` advances below.
-        unsafe { ptr::write_volatile(rings.tx_desc_ptr(slot), desc) };
+        // `slot` is exclusively owned by the CPU until `TDT` advances below.
+        rings.tx_ring.cells()[slot].set(desc);
 
         rings.tx_tail = (slot + 1) % NUM_TX_DESC;
         rings.tx_in_flight += 1;
