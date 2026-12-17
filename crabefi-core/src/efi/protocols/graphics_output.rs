@@ -167,7 +167,6 @@ extern "efiapi" fn gop_blt(
     let fb = &fb;
     let fb_width = fb.width as usize;
     let fb_height = fb.height as usize;
-    let fb_ptr = fb.physical_address as *mut u8;
 
     // Calculate buffer line length
     let buffer_line_length = if delta != 0 {
@@ -201,7 +200,7 @@ extern "efiapi" fn gop_blt(
                     let fb_x = destination_x + x;
                     let fb_y = destination_y + y;
                     unsafe {
-                        write_pixel_to_fb(fb, fb_ptr, fb_x, fb_y, &pixel);
+                        write_pixel_to_fb(fb, fb_x, fb_y, &pixel);
                     }
                 }
             }
@@ -232,7 +231,7 @@ extern "efiapi" fn gop_blt(
                     let buf_idx = (destination_y + y) * buffer_line_length + (destination_x + x);
 
                     unsafe {
-                        let pixel = read_pixel_from_fb(fb, fb_ptr, fb_x, fb_y);
+                        let pixel = read_pixel_from_fb(fb, fb_x, fb_y);
                         *blt_buffer.add(buf_idx) = pixel;
                     }
                 }
@@ -270,7 +269,7 @@ extern "efiapi" fn gop_blt(
 
                     unsafe {
                         let pixel = *blt_buffer.add(buf_idx);
-                        write_pixel_to_fb(fb, fb_ptr, fb_x, fb_y, &pixel);
+                        write_pixel_to_fb(fb, fb_x, fb_y, &pixel);
                     }
                 }
             }
@@ -300,14 +299,8 @@ extern "efiapi" fn gop_blt(
                 for y in 0..height {
                     for x in 0..width {
                         unsafe {
-                            let pixel = read_pixel_from_fb(fb, fb_ptr, source_x + x, source_y + y);
-                            write_pixel_to_fb(
-                                fb,
-                                fb_ptr,
-                                destination_x + x,
-                                destination_y + y,
-                                &pixel,
-                            );
+                            let pixel = read_pixel_from_fb(fb, source_x + x, source_y + y);
+                            write_pixel_to_fb(fb, destination_x + x, destination_y + y, &pixel);
                         }
                     }
                 }
@@ -315,14 +308,8 @@ extern "efiapi" fn gop_blt(
                 for y in (0..height).rev() {
                     for x in (0..width).rev() {
                         unsafe {
-                            let pixel = read_pixel_from_fb(fb, fb_ptr, source_x + x, source_y + y);
-                            write_pixel_to_fb(
-                                fb,
-                                fb_ptr,
-                                destination_x + x,
-                                destination_y + y,
-                                &pixel,
-                            );
+                            let pixel = read_pixel_from_fb(fb, source_x + x, source_y + y);
+                            write_pixel_to_fb(fb, destination_x + x, destination_y + y, &pixel);
                         }
                     }
                 }
@@ -335,109 +322,85 @@ extern "efiapi" fn gop_blt(
 }
 
 /// Write a BltPixel to framebuffer at (x, y)
-unsafe fn write_pixel_to_fb(
-    fb: &FramebufferConfig,
-    fb_ptr: *mut u8,
-    x: usize,
-    y: usize,
-    pixel: &BltPixel,
-) {
-    unsafe {
-        let bytes_per_pixel = (fb.bits_per_pixel / 8) as usize;
-        let offset = y * fb.bytes_per_line() as usize + x * bytes_per_pixel;
-        let ptr = fb_ptr.add(offset);
-
-        match fb.bits_per_pixel {
-            32 => {
-                // Encode based on mask positions
-                let value = ((pixel.red as u32) << fb.red_mask_pos)
-                    | ((pixel.green as u32) << fb.green_mask_pos)
-                    | ((pixel.blue as u32) << fb.blue_mask_pos);
-                (ptr as *mut u32).write_volatile(value);
-            }
-            24 => {
-                if fb.blue_mask_pos < fb.red_mask_pos {
-                    // BGR
-                    ptr.write_volatile(pixel.blue);
-                    ptr.add(1).write_volatile(pixel.green);
-                    ptr.add(2).write_volatile(pixel.red);
-                } else {
-                    // RGB
-                    ptr.write_volatile(pixel.red);
-                    ptr.add(1).write_volatile(pixel.green);
-                    ptr.add(2).write_volatile(pixel.blue);
-                }
-            }
-            16 => {
-                // RGB565 typically
-                let r = (pixel.red >> 3) as u16;
-                let g = (pixel.green >> 2) as u16;
-                let b = (pixel.blue >> 3) as u16;
-                let value = (r << 11) | (g << 5) | b;
-                (ptr as *mut u16).write_volatile(value);
-            }
-            _ => {}
+///
+/// # Safety
+///
+/// The framebuffer must be mapped and (x, y) must be inside it.
+unsafe fn write_pixel_to_fb(fb: &FramebufferConfig, x: usize, y: usize, pixel: &BltPixel) {
+    let value = match fb.bits_per_pixel {
+        // Encode based on mask positions
+        32 => {
+            ((pixel.red as u32) << fb.red_mask_pos)
+                | ((pixel.green as u32) << fb.green_mask_pos)
+                | ((pixel.blue as u32) << fb.blue_mask_pos)
         }
-    }
+        // Bytes in memory order, BGR or RGB.
+        24 if fb.blue_mask_pos < fb.red_mask_pos => {
+            u32::from_le_bytes([pixel.blue, pixel.green, pixel.red, 0])
+        }
+        24 => u32::from_le_bytes([pixel.red, pixel.green, pixel.blue, 0]),
+        // RGB565 typically
+        16 => {
+            let r = (pixel.red >> 3) as u32;
+            let g = (pixel.green >> 2) as u32;
+            let b = (pixel.blue >> 3) as u32;
+            (r << 11) | (g << 5) | b
+        }
+        _ => return,
+    };
+    // SAFETY: the caller guarantees (x, y) is inside the mapped framebuffer;
+    // Blt checked the rectangle against the u32 resolution.
+    unsafe { fb.write_raw(x as u32, y as u32, value) };
 }
 
 /// Read a BltPixel from framebuffer at (x, y)
-unsafe fn read_pixel_from_fb(
-    fb: &FramebufferConfig,
-    fb_ptr: *mut u8,
-    x: usize,
-    y: usize,
-) -> BltPixel {
-    unsafe {
-        let bytes_per_pixel = (fb.bits_per_pixel / 8) as usize;
-        let offset = y * fb.bytes_per_line() as usize + x * bytes_per_pixel;
-        let ptr = fb_ptr.add(offset);
-
-        match fb.bits_per_pixel {
-            32 => {
-                let value = (ptr as *const u32).read_volatile();
+///
+/// # Safety
+///
+/// The framebuffer must be mapped and (x, y) must be inside it.
+unsafe fn read_pixel_from_fb(fb: &FramebufferConfig, x: usize, y: usize) -> BltPixel {
+    // SAFETY: the caller guarantees (x, y) is inside the mapped framebuffer;
+    // Blt checked the rectangle against the u32 resolution.
+    let value = unsafe { fb.read_raw(x as u32, y as u32) };
+    match fb.bits_per_pixel {
+        32 => BltPixel {
+            red: ((value >> fb.red_mask_pos) & 0xFF) as u8,
+            green: ((value >> fb.green_mask_pos) & 0xFF) as u8,
+            blue: ((value >> fb.blue_mask_pos) & 0xFF) as u8,
+            reserved: 0,
+        },
+        24 => {
+            let [b0, b1, b2, _] = value.to_le_bytes();
+            if fb.blue_mask_pos < fb.red_mask_pos {
+                // BGR
                 BltPixel {
-                    red: ((value >> fb.red_mask_pos) & 0xFF) as u8,
-                    green: ((value >> fb.green_mask_pos) & 0xFF) as u8,
-                    blue: ((value >> fb.blue_mask_pos) & 0xFF) as u8,
+                    blue: b0,
+                    green: b1,
+                    red: b2,
+                    reserved: 0,
+                }
+            } else {
+                // RGB
+                BltPixel {
+                    red: b0,
+                    green: b1,
+                    blue: b2,
                     reserved: 0,
                 }
             }
-            24 => {
-                if fb.blue_mask_pos < fb.red_mask_pos {
-                    // BGR
-                    BltPixel {
-                        blue: ptr.read_volatile(),
-                        green: ptr.add(1).read_volatile(),
-                        red: ptr.add(2).read_volatile(),
-                        reserved: 0,
-                    }
-                } else {
-                    // RGB
-                    BltPixel {
-                        red: ptr.read_volatile(),
-                        green: ptr.add(1).read_volatile(),
-                        blue: ptr.add(2).read_volatile(),
-                        reserved: 0,
-                    }
-                }
-            }
-            16 => {
-                let value = (ptr as *const u16).read_volatile();
-                BltPixel {
-                    red: ((value >> 11) << 3) as u8,
-                    green: (((value >> 5) & 0x3F) << 2) as u8,
-                    blue: ((value & 0x1F) << 3) as u8,
-                    reserved: 0,
-                }
-            }
-            _ => BltPixel {
-                blue: 0,
-                green: 0,
-                red: 0,
-                reserved: 0,
-            },
         }
+        16 => BltPixel {
+            red: ((value >> 11) << 3) as u8,
+            green: (((value >> 5) & 0x3F) << 2) as u8,
+            blue: ((value & 0x1F) << 3) as u8,
+            reserved: 0,
+        },
+        _ => BltPixel {
+            blue: 0,
+            green: 0,
+            red: 0,
+            reserved: 0,
+        },
     }
 }
 

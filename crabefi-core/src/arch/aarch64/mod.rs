@@ -28,21 +28,3 @@ pub fn current_el() -> u8 {
     }
     ((el >> 2) & 0x3) as u8
 }
-
-/// Direct PL011 UART write (bypasses all logging infrastructure)
-///
-/// This writes directly to the PL011 UART MMIO registers. Use this for
-/// debugging situations where the normal logging path might be broken
-/// (e.g., during/after ExitBootServices).
-#[inline]
-pub fn uart_direct_write(s: &[u8]) {
-    const PL011_BASE: *mut u32 = 0x6000_0000 as *mut u32;
-    const PL011_FR: *const u32 = 0x6000_0018 as *const u32;
-    for &byte in s {
-        unsafe {
-            // Wait for TX FIFO not full (bit 5 of FR = TXFF)
-            while core::ptr::read_volatile(PL011_FR) & (1 << 5) != 0 {}
-            core::ptr::write_volatile(PL011_BASE, byte as u32);
-        }
-    }
-}

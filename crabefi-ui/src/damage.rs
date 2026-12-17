@@ -176,9 +176,8 @@ impl DamageTracker {
                         front_bpl,
                         x0 as usize * bpp_bytes,
                         y0 as usize,
-                        tw as usize,
                         th as usize,
-                        front.bits_per_pixel,
+                        row_bytes,
                     );
                 }
                 self.hashes[idx] = Some(hash);
@@ -234,11 +233,13 @@ unsafe fn hash_tile(
     h
 }
 
-/// Copy one tile's rows from `shadow_base` to `front_base` using volatile writes.
+/// Copy one tile's rows of `row_bytes` bytes from `shadow_base` to
+/// `front_base`.
 ///
 /// # Safety
 ///
-/// Source and destination slices for every row in `y0..y0 + th` must be valid.
+/// Source and destination rows in `y0..y0 + th` must be valid. They may
+/// overlap.
 #[allow(clippy::too_many_arguments)]
 unsafe fn blit_tile(
     shadow_base: *const u8,
@@ -247,34 +248,18 @@ unsafe fn blit_tile(
     front_bpl: usize,
     x_byte: usize,
     y0: usize,
-    tw: usize,
     th: usize,
-    bpp: u8,
+    row_bytes: usize,
 ) {
-    let row_bytes = tw * (bpp as usize / 8);
     for dy in 0..th {
-        let src = unsafe { shadow_base.add((y0 + dy) * shadow_bpl + x_byte) };
-        let dst = front_base.wrapping_add((y0 + dy) * front_bpl + x_byte);
-        match bpp {
-            32 if (dst as usize).is_multiple_of(4) => {
-                let dst32 = dst as *mut u32;
-                for i in 0..tw {
-                    let pixel = unsafe { (src as *const u32).add(i).read_unaligned() };
-                    unsafe { dst32.wrapping_add(i).write_volatile(pixel) };
-                }
-            }
-            16 if (dst as usize).is_multiple_of(2) => {
-                let dst16 = dst as *mut u16;
-                for i in 0..tw {
-                    let pixel = unsafe { (src as *const u16).add(i).read_unaligned() };
-                    unsafe { dst16.wrapping_add(i).write_volatile(pixel) };
-                }
-            }
-            _ => {
-                for i in 0..row_bytes {
-                    unsafe { dst.wrapping_add(i).write_volatile(*src.add(i)) };
-                }
-            }
+        // SAFETY: the caller guarantees both rows are valid; `copy` allows
+        // overlap.
+        unsafe {
+            core::ptr::copy(
+                shadow_base.add((y0 + dy) * shadow_bpl + x_byte),
+                front_base.add((y0 + dy) * front_bpl + x_byte),
+                row_bytes,
+            );
         }
     }
 }

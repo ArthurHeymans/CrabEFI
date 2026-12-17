@@ -138,12 +138,13 @@ fn body_ptr(addr: u64) -> *mut u8 {
 }
 
 fn write_chunk(addr: u64, offset: usize, bytes: &[u8]) {
-    let body = body_ptr(addr);
-    for (i, byte) in bytes.iter().copied().enumerate() {
-        // SAFETY: Callers ensure `offset + bytes.len()` is within the console
-        // body. Volatile writes keep the firmware-visible log side effect.
-        unsafe { body.add(offset + i).write_volatile(byte) };
-    }
+    // SAFETY: Callers ensure `offset + bytes.len()` is within the console
+    // body, which is ordinary RAM in CBMEM. coreboot's SMM handler may append
+    // to the same ring, so copy through a raw pointer rather than hold a
+    // `&mut` borrow over it.
+    unsafe {
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), body_ptr(addr).add(offset), bytes.len())
+    };
 }
 
 fn write_bytes(mut bytes: &[u8]) {

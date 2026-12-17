@@ -456,18 +456,17 @@ fn test_query_capsule_capabilities(ctx: &mut TestCtx) {
         ctx.fail("query_caps_null_outputs_rejected");
     }
 
-    unsafe { core::ptr::write_volatile(&raw mut capsule_header.flags, 0) };
+    // SAFETY: `header_ptr` points at the live local header.
+    unsafe { (*header_ptr).flags = 0 };
     if unsafe { query(array, 1, &mut max_capsule_size, &mut reset_type) } == Status::UNSUPPORTED {
         ctx.pass("query_caps_persist_flag_required");
     } else {
         ctx.fail("query_caps_persist_flag_required");
     }
+    // SAFETY: as above.
     unsafe {
-        core::ptr::write_volatile(&raw mut capsule_header.flags, 0x0001_0000);
-        core::ptr::write_volatile(
-            &raw mut capsule_header.capsule_image_size,
-            16 * 1024 * 1024 + 1,
-        );
+        (*header_ptr).flags = 0x0001_0000;
+        (*header_ptr).capsule_image_size = 16 * 1024 * 1024 + 1;
     }
     if unsafe { query(array, 1, &mut max_capsule_size, &mut reset_type) } == Status::UNSUPPORTED {
         ctx.pass("query_caps_oversize_rejected");
@@ -475,7 +474,8 @@ fn test_query_capsule_capabilities(ctx: &mut TestCtx) {
         ctx.fail("query_caps_oversize_rejected");
     }
 
-    unsafe { core::ptr::write_volatile(&raw mut capsule_header.capsule_image_size, 1024) };
+    // SAFETY: as above.
+    unsafe { (*header_ptr).capsule_image_size = 1024 };
     max_capsule_size = 0;
     reset_type = efi::RESET_COLD;
     let status = unsafe { query(array, 1, &mut max_capsule_size, &mut reset_type) };

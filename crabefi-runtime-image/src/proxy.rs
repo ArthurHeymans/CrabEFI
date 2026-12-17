@@ -3,7 +3,6 @@
 //! is the only variable authority (verification and flash writes).
 
 use core::ffi::c_void;
-use core::ptr::read_volatile;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::efi;
@@ -81,11 +80,15 @@ fn call(request: &mut Request, name: &[u16], data: &[u8]) -> efi::Status {
 }
 
 fn read_reply(offset: u64, out: &mut [u8]) {
-    let base = COMM.load(Ordering::Acquire);
-    for (i, byte) in out.iter_mut().enumerate() {
-        // SAFETY: bounded by the reply sizes checked by the callers.
-        *byte = unsafe { read_volatile((base + offset + i as u64) as *const u8) };
-    }
+    // SAFETY: the buffer is page-aligned runtime memory shared only with MM.
+    let comm = unsafe {
+        mm::CommBuffer::new(
+            COMM.load(Ordering::Acquire),
+            COMM_SIZE.load(Ordering::Relaxed),
+        )
+    };
+    // The callers bound `out` by the reply sizes.
+    comm.read(offset, out);
 }
 
 /// Caller name up to and including its terminator, bounded by the buffer.

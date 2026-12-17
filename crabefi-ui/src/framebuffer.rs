@@ -67,23 +67,46 @@ impl FramebufferConfig {
         }
     }
 
+    /// Load the pixel of type `T` at byte `offset` of the framebuffer.
+    ///
+    /// `T` is `u32` or `u16` for 32 and 16 bpp, so a pixel stays one access
+    /// of its width on strict-alignment targets, and `[u8; 3]` for 24 bpp.
+    ///
+    /// # Safety
+    ///
+    /// `offset..offset + size_of::<T>()` must lie inside the mapped
+    /// framebuffer and be aligned for `T`.
+    unsafe fn load<T: Copy>(&self, offset: usize) -> T {
+        // SAFETY: the caller guarantees the range and its alignment.
+        unsafe { self.as_ptr().add(offset).cast::<T>().read() }
+    }
+
+    /// Store the pixel `value` at byte `offset` of the framebuffer.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::load`].
+    unsafe fn store<T: Copy>(&self, offset: usize, value: T) {
+        // SAFETY: the caller guarantees the range and its alignment.
+        unsafe { self.as_ptr().add(offset).cast::<T>().write(value) }
+    }
+
     /// Read the native pixel value at (x, y), zero-extended to `u32`.
     ///
     /// # Safety
     ///
     /// The framebuffer must be accessible and (x, y) must be in bounds.
     pub unsafe fn read_raw(&self, x: u32, y: u32) -> u32 {
+        let offset = self.pixel_offset(x, y);
         // SAFETY: the caller guarantees the pixel is inside the mapped framebuffer.
         unsafe {
-            let ptr = self.as_ptr().add(self.pixel_offset(x, y));
             match self.bits_per_pixel {
-                32 => (ptr as *const u32).read_volatile(),
+                32 => self.load::<u32>(offset),
                 24 => {
-                    u32::from(ptr.read_volatile())
-                        | u32::from(ptr.add(1).read_volatile()) << 8
-                        | u32::from(ptr.add(2).read_volatile()) << 16
+                    let [b0, b1, b2] = self.load::<[u8; 3]>(offset);
+                    u32::from_le_bytes([b0, b1, b2, 0])
                 }
-                16 => u32::from((ptr as *const u16).read_volatile()),
+                16 => u32::from(self.load::<u16>(offset)),
                 _ => 0,
             }
         }
@@ -95,17 +118,14 @@ impl FramebufferConfig {
     ///
     /// The framebuffer must be accessible and (x, y) must be in bounds.
     pub unsafe fn write_raw(&self, x: u32, y: u32, value: u32) {
+        let offset = self.pixel_offset(x, y);
+        let [b0, b1, b2, _] = value.to_le_bytes();
         // SAFETY: the caller guarantees the pixel is inside the mapped framebuffer.
         unsafe {
-            let ptr = self.as_ptr().add(self.pixel_offset(x, y));
             match self.bits_per_pixel {
-                32 => (ptr as *mut u32).write_volatile(value),
-                24 => {
-                    ptr.write_volatile(value as u8);
-                    ptr.add(1).write_volatile((value >> 8) as u8);
-                    ptr.add(2).write_volatile((value >> 16) as u8);
-                }
-                16 => (ptr as *mut u16).write_volatile(value as u16),
+                32 => self.store(offset, value),
+                24 => self.store(offset, [b0, b1, b2]),
+                16 => self.store(offset, value as u16),
                 _ => {}
             }
         }
@@ -137,29 +157,12 @@ impl FramebufferConfig {
             return;
         }
         let offset = self.pixel_offset(x, y);
-        let fb = self.as_ptr();
+        // SAFETY: (x, y) is inside the framebuffer the caller guarantees.
         unsafe {
             match self.bits_per_pixel {
-                32 => {
-                    let pixel = self.encode_pixel_32(r, g, b);
-                    (fb.add(offset) as *mut u32).write_volatile(pixel);
-                }
-                24 => {
-                    let ptr = fb.add(offset);
-                    if self.blue_mask_pos < self.red_mask_pos {
-                        ptr.write_volatile(b);
-                        ptr.add(1).write_volatile(g);
-                        ptr.add(2).write_volatile(r);
-                    } else {
-                        ptr.write_volatile(r);
-                        ptr.add(1).write_volatile(g);
-                        ptr.add(2).write_volatile(b);
-                    }
-                }
-                16 => {
-                    let pixel = self.encode_pixel_16(r, g, b);
-                    (fb.add(offset) as *mut u16).write_volatile(pixel);
-                }
+                32 => self.store(offset, self.encode_pixel_32(r, g, b)),
+                24 => self.store(offset, self.encode_pixel_24(r, g, b)),
+                16 => self.store(offset, self.encode_pixel_16(r, g, b)),
                 _ => {}
             }
         }
@@ -172,42 +175,26 @@ impl FramebufferConfig {
     /// `dst` must point to `pixel_count * (bits_per_pixel/8)` writable bytes
     /// within the framebuffer.
     pub unsafe fn fill_pixels(&self, dst: *mut u8, pixel_count: usize, r: u8, g: u8, b: u8) {
+        /// The `count` pixels of type `T` at `dst`, as in `load`.
+        ///
+        /// # Safety
+        ///
+        /// As for `fill_pixels`, and `dst` must be aligned for `T`.
+        unsafe fn pixels<'a, T>(dst: *mut u8, count: usize) -> &'a mut [T] {
+            // SAFETY: the caller guarantees the range and its alignment.
+            unsafe { core::slice::from_raw_parts_mut(dst.cast::<T>(), count) }
+        }
+        // SAFETY: the caller guarantees `dst` covers `pixel_count` pixels.
         unsafe {
             match self.bits_per_pixel {
-                32 => {
-                    let pixel = self.encode_pixel_32(r, g, b);
-                    let ptr = dst as *mut u32;
-                    for i in 0..pixel_count {
-                        ptr.add(i).write_volatile(pixel);
-                    }
-                }
-                24 => {
-                    let bytes = if self.blue_mask_pos < self.red_mask_pos {
-                        [b, g, r]
-                    } else {
-                        [r, g, b]
-                    };
-                    for i in 0..pixel_count {
-                        let ptr = dst.add(i * 3);
-                        ptr.write_volatile(bytes[0]);
-                        ptr.add(1).write_volatile(bytes[1]);
-                        ptr.add(2).write_volatile(bytes[2]);
-                    }
-                }
-                16 => {
-                    let pixel = self.encode_pixel_16(r, g, b);
-                    let ptr = dst as *mut u16;
-                    for i in 0..pixel_count {
-                        ptr.add(i).write_volatile(pixel);
-                    }
-                }
-                _ => {
-                    core::slice::from_raw_parts_mut(
-                        dst,
-                        pixel_count * (self.bits_per_pixel as usize / 8),
-                    )
-                    .fill(0);
-                }
+                32 => pixels(dst, pixel_count).fill(self.encode_pixel_32(r, g, b)),
+                24 => pixels(dst, pixel_count).fill(self.encode_pixel_24(r, g, b)),
+                16 => pixels(dst, pixel_count).fill(self.encode_pixel_16(r, g, b)),
+                _ => core::slice::from_raw_parts_mut(
+                    dst,
+                    pixel_count * (self.bits_per_pixel as usize / 8),
+                )
+                .fill(0),
             }
         }
     }
@@ -238,31 +225,29 @@ impl FramebufferConfig {
 
     /// Clear the entire framebuffer.
     ///
+    /// Unlike [`Self::fill_solid`], leaves a framebuffer with an unsupported
+    /// pixel size untouched.
+    ///
     /// # Safety
     ///
     /// The framebuffer must be accessible.
     pub unsafe fn clear(&self, r: u8, g: u8, b: u8) {
+        if !matches!(self.bits_per_pixel, 16 | 24 | 32) {
+            return;
+        }
         let fb = self.as_ptr();
         let bpl = self.bytes_per_line() as usize;
-        unsafe {
-            match self.bits_per_pixel {
-                32 => {
-                    let pixel = self.encode_pixel_32(r, g, b);
-                    for y in 0..self.height as usize {
-                        let row = fb.add(y * bpl);
-                        for x in 0..self.width as usize {
-                            (row.add(x * 4) as *mut u32).write_volatile(pixel);
-                        }
-                    }
-                }
-                _ => {
-                    for y in 0..self.height {
-                        for x in 0..self.width {
-                            self.write_pixel(x, y, r, g, b);
-                        }
-                    }
-                }
-            }
+        for y in 0..self.height as usize {
+            // SAFETY: row `y` lies inside the framebuffer the caller guarantees.
+            unsafe { self.fill_pixels(fb.add(y * bpl), self.width as usize, r, g, b) };
+        }
+    }
+
+    fn encode_pixel_24(&self, r: u8, g: u8, b: u8) -> [u8; 3] {
+        if self.blue_mask_pos < self.red_mask_pos {
+            [b, g, r]
+        } else {
+            [r, g, b]
         }
     }
 

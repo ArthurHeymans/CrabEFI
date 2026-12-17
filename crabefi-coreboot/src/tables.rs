@@ -1208,7 +1208,7 @@ pub(crate) unsafe fn invalidate_record_tag(record: FramebufferRecord, expected_t
 
     let tag_ptr = record.record_addr as *mut u32;
     // SAFETY: `record_addr` is 4-byte aligned and inside the table body.
-    let old_tag = unsafe { tag_ptr.read_volatile() };
+    let old_tag = unsafe { tag_ptr.read() };
     if old_tag != expected_tag {
         log::warn!(
             "Coreboot record at {:#x} has unexpected tag {:#x}, not invalidating",
@@ -1219,7 +1219,7 @@ pub(crate) unsafe fn invalidate_record_tag(record: FramebufferRecord, expected_t
     }
 
     // SAFETY: caller grants exclusive write access to the coreboot table.
-    unsafe { tag_ptr.write_volatile(tags::CB_TAG_UNUSED) };
+    unsafe { tag_ptr.write(tags::CB_TAG_UNUSED) };
 
     // SAFETY: `body_start..body_end` is the validated table body.
     let body =
@@ -1232,10 +1232,7 @@ pub(crate) unsafe fn invalidate_record_tag(record: FramebufferRecord, expected_t
     let header_dst = unsafe {
         core::slice::from_raw_parts_mut(record.header_addr as *mut u8, size_of::<CbHeader>())
     };
-    for (slot, &byte) in header_dst.iter_mut().zip(header.as_bytes()) {
-        // SAFETY: `slot` points to a byte within the writable header.
-        unsafe { core::ptr::write_volatile(slot, byte) };
-    }
+    header_dst.copy_from_slice(header.as_bytes());
 
     log::info!(
         "Invalidated coreboot record at {:#x} (tag: {:#x} -> {:#x}, updated table checksums at {:#x})",

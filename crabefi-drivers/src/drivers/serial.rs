@@ -11,6 +11,7 @@
 use core::fmt::{self, Write};
 
 use crate::cell::Local;
+use crate::drivers::mmio::MmioRegion;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
 use tock_registers::interfaces::{Readable, Writeable};
@@ -49,21 +50,115 @@ pub(crate) enum Uart16550Backend {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     PortIo { base: u16 },
     /// Memory-mapped register access (16550-compatible).
+    Mmio(Uart16550Mmio),
+}
+
+/// Access width of one memory-mapped 16550 register.
+///
+/// Derived from the platform register stride: stride 4 or more uses 32-bit
+/// accesses (each 8-bit register occupies a 32-bit slot on many SoC UARTs),
+/// stride 2 uses 16-bit accesses, anything else 8-bit accesses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Uart16550MmioWidth {
+    Byte,
+    Half,
+    Word,
+}
+
+impl Uart16550MmioWidth {
+    fn from_stride(reg_stride: u32) -> Self {
+        match reg_stride {
+            4.. => Self::Word,
+            2 => Self::Half,
+            _ => Self::Byte,
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        match self {
+            Self::Byte => 1,
+            Self::Half => 2,
+            Self::Word => 4,
+        }
+    }
+}
+
+/// Memory-mapped 16550 register block.
+///
+/// Register `n` lives at `n * stride` and is accessed with `width`. The
+/// constructor checks that every register address is aligned for `width`,
+/// so register accesses cannot hit the [`MmioRegion`] alignment panic from
+/// the print path or the panic handler.
+#[derive(Clone, Copy)]
+pub(crate) struct Uart16550Mmio {
+    regs: MmioRegion,
+    stride: u64,
+    width: Uart16550MmioWidth,
+}
+
+impl Uart16550Mmio {
+    /// Map the UART at `base` with `reg_stride` bytes between registers.
     ///
-    /// `reg_stride` is the spacing between consecutive 8-bit registers in
-    /// bytes, supplied by platform configuration. Traditional 8250/16550
-    /// devices use stride 1; many SoC UARTs use stride 4 (each 8-bit register
-    /// occupies a 32-bit slot and must be accessed with 32-bit reads/writes).
-    Mmio { base: u64, reg_stride: u32 },
+    /// Returns `None` when the register block is null, wraps, lies above
+    /// 4 GiB on 32-bit targets, or has registers misaligned for the access
+    /// width.
+    ///
+    /// # Safety
+    ///
+    /// `base` must be the UART's register block, mapped for the firmware's
+    /// lifetime.
+    unsafe fn new(base: u64, reg_stride: u32) -> Option<Self> {
+        let width = Uart16550MmioWidth::from_stride(reg_stride);
+        let stride = u64::from(reg_stride);
+        if !base.is_multiple_of(width.bytes()) || !stride.is_multiple_of(width.bytes()) {
+            return None;
+        }
+        // DesignWare UARTs (32-bit slots) also expose USR at register 31.
+        let registers = match width {
+            Uart16550MmioWidth::Word => offsets::USR as u64 + 1,
+            Uart16550MmioWidth::Byte | Uart16550MmioWidth::Half => 8,
+        };
+        let size = usize::try_from(registers.checked_mul(stride)?).ok()?;
+        // SAFETY: the caller guarantees `base` is the UART's register block.
+        let regs = unsafe { MmioRegion::try_new(base, size) }.ok()?;
+        Some(Self {
+            regs,
+            stride,
+            width,
+        })
+    }
+
+    #[inline]
+    fn read(&self, reg: usize) -> u8 {
+        let offset = reg as u64 * self.stride;
+        match self.width {
+            Uart16550MmioWidth::Word => self.regs.read32(offset) as u8,
+            Uart16550MmioWidth::Half => self.regs.read16(offset) as u8,
+            Uart16550MmioWidth::Byte => self.regs.read8(offset),
+        }
+    }
+
+    #[inline]
+    fn write(&self, reg: usize, value: u8) {
+        let offset = reg as u64 * self.stride;
+        match self.width {
+            Uart16550MmioWidth::Word => self.regs.write32(offset, u32::from(value)),
+            Uart16550MmioWidth::Half => self.regs.write16(offset, u16::from(value)),
+            Uart16550MmioWidth::Byte => self.regs.write8(offset, value),
+        }
+    }
+
+    /// Whether this UART has the DesignWare 8250 `USR` register.
+    fn has_dw_usr(&self) -> bool {
+        self.width == Uart16550MmioWidth::Word
+    }
 }
 
 impl Uart16550Backend {
     /// Read an 8-bit UART register by index (0-7).
     ///
     /// For I/O ports, issues `inb(base + reg)`.
-    /// For MMIO, reads at `base + reg * reg_stride` using the access width
-    /// implied by the stride: 32-bit for stride >= 4, 16-bit for stride 2,
-    /// 8-bit otherwise.
+    /// For MMIO, reads register `reg` with the width chosen at construction.
     #[inline]
     fn read(&self, reg: usize) -> u8 {
         match self {
@@ -71,25 +166,14 @@ impl Uart16550Backend {
             Uart16550Backend::PortIo { base } => unsafe {
                 crate::arch::x86::io::inb(*base + reg as u16)
             },
-            Uart16550Backend::Mmio { base, reg_stride } => unsafe {
-                let addr = base + reg as u64 * *reg_stride as u64;
-                if *reg_stride >= 4 {
-                    (core::ptr::read_volatile(addr as *const u32) & 0xFF) as u8
-                } else if *reg_stride == 2 {
-                    (core::ptr::read_volatile(addr as *const u16) & 0xFF) as u8
-                } else {
-                    core::ptr::read_volatile(addr as *const u8)
-                }
-            },
+            Uart16550Backend::Mmio(mmio) => mmio.read(reg),
         }
     }
 
     /// Write an 8-bit UART register by index (0-7).
     ///
     /// For I/O ports, issues `outb(base + reg, value)`.
-    /// For MMIO, writes at `base + reg * reg_stride` using the appropriate
-    /// access width (32-bit for stride >= 4, 16-bit for stride 2, 8-bit
-    /// otherwise).
+    /// For MMIO, writes register `reg` with the width chosen at construction.
     #[inline]
     fn write(&self, reg: usize, value: u8) {
         match self {
@@ -97,16 +181,7 @@ impl Uart16550Backend {
             Uart16550Backend::PortIo { base } => unsafe {
                 crate::arch::x86::io::outb(*base + reg as u16, value);
             },
-            Uart16550Backend::Mmio { base, reg_stride } => unsafe {
-                let addr = base + reg as u64 * *reg_stride as u64;
-                if *reg_stride >= 4 {
-                    core::ptr::write_volatile(addr as *mut u32, value as u32);
-                } else if *reg_stride == 2 {
-                    core::ptr::write_volatile(addr as *mut u16, value as u16);
-                } else {
-                    core::ptr::write_volatile(addr as *mut u8, value);
-                }
-            },
+            Uart16550Backend::Mmio(mmio) => mmio.write(reg, value),
         }
     }
     /// Read `LSR` (Line Status Register).
@@ -115,7 +190,7 @@ impl Uart16550Backend {
         match self {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => Uart16550Regs::new(*base).lsr().get(),
-            Uart16550Backend::Mmio { .. } => self.read(offsets::LSR),
+            Uart16550Backend::Mmio(_) => self.read(offsets::LSR),
         }
     }
 
@@ -125,7 +200,7 @@ impl Uart16550Backend {
         match self {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => Uart16550Regs::new(*base).data().get(),
-            Uart16550Backend::Mmio { .. } => self.read(offsets::DATA),
+            Uart16550Backend::Mmio(_) => self.read(offsets::DATA),
         }
     }
 
@@ -135,7 +210,7 @@ impl Uart16550Backend {
         match self {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => Uart16550Regs::new(*base).data().set(byte),
-            Uart16550Backend::Mmio { .. } => self.write(offsets::DATA, byte),
+            Uart16550Backend::Mmio(_) => self.write(offsets::DATA, byte),
         }
     }
 }
@@ -292,10 +367,7 @@ impl SerialPort {
 
     fn write_mmio_lcr_verified(&self, value: u8) -> bool {
         let backend = self.backend;
-        let has_dw_usr = matches!(
-            backend,
-            Uart16550Backend::Mmio { reg_stride, .. } if reg_stride >= 4
-        );
+        let has_dw_usr = matches!(backend, Uart16550Backend::Mmio(mmio) if mmio.has_dw_usr());
         write_lcr_verified_with(
             value,
             TX_TIMEOUT_ITERATIONS,
@@ -330,7 +402,7 @@ impl SerialPort {
                 // Check that LSR doesn't return 0xFF (unpopulated port)
                 self.read_lsr() != 0xFF
             }
-            Uart16550Backend::Mmio { .. } => {
+            Uart16550Backend::Mmio(_) => {
                 // An unpopulated/floating MMIO UART bus reads all-ones (0xFF).
                 self.read_lsr() != 0xFF
             }
@@ -405,7 +477,7 @@ impl SerialPort {
                 regs.mcr()
                     .write(MCR::DTR::SET + MCR::RTS::SET + MCR::OUT2::SET);
             }
-            Uart16550Backend::Mmio { .. } => match mmio_policy {
+            Uart16550Backend::Mmio(_) => match mmio_policy {
                 MmioInitPolicy::Inherit => {
                     // Preserve earlier firmware's divisor, LCR, and FIFO setup.
                     // Bail if DLAB is left set or the bus reads 0xFF so writing
@@ -794,20 +866,12 @@ pub fn init_from_config(info: &SerialConfig) {
         // `regwidth` tells us how far apart registers are; default to 1-byte
         // stride when the platform doesn't specify it (regwidth == 0).
         let reg_stride = if info.regwidth > 0 { info.regwidth } else { 1 };
-        #[cfg(target_pointer_width = "32")]
-        if info.baseaddr == 0
-            || info
-                .baseaddr
-                .checked_add(8 * u64::from(reg_stride))
-                .is_none_or(|end| end > 1u64 << 32)
-        {
+        // SAFETY: the platform describes `baseaddr` as this UART's MMIO block.
+        let Some(mmio) = (unsafe { Uart16550Mmio::new(info.baseaddr, reg_stride) }) else {
             return;
-        }
+        };
         let mut serial = SerialPort {
-            backend: Uart16550Backend::Mmio {
-                base: info.baseaddr,
-                reg_stride,
-            },
+            backend: Uart16550Backend::Mmio(mmio),
             functional: false,
             peeked_byte: None,
             saved_lsr_errors: 0,
@@ -951,12 +1015,17 @@ macro_rules! serial_println {
 mod tests {
     use super::*;
 
-    fn mmio_port(regs: &mut [u32; 8]) -> SerialPort {
+    /// Register file of a 32-bit-slot UART, including the DesignWare `USR`.
+    type Regs = [u32; offsets::USR + 1];
+
+    fn mmio_backend(regs: *mut u32) -> Uart16550Backend {
+        // SAFETY: `regs` points at a live `Regs` array that outlives the port.
+        Uart16550Backend::Mmio(unsafe { Uart16550Mmio::new(regs as u64, 4) }.unwrap())
+    }
+
+    fn mmio_port(regs: &mut Regs) -> SerialPort {
         SerialPort {
-            backend: Uart16550Backend::Mmio {
-                base: regs.as_mut_ptr() as u64,
-                reg_stride: 4,
-            },
+            backend: mmio_backend(regs.as_mut_ptr()),
             functional: false,
             peeked_byte: None,
             saved_lsr_errors: 0,
@@ -965,7 +1034,7 @@ mod tests {
 
     #[test]
     fn floating_mmio_bus_rejected_by_detect_and_init() {
-        let mut regs = [0xFFu32; 8];
+        let mut regs = [0xFFu32; offsets::USR + 1];
         let mut port = mmio_port(&mut regs);
         assert!(!port.init_16550(115200, 0));
         assert!(!port.functional);
@@ -976,7 +1045,7 @@ mod tests {
 
     #[test]
     fn mmio_program_fails_when_temt_never_drains() {
-        let mut regs = [0u32; 8];
+        let mut regs = [0u32; offsets::USR + 1];
         regs[offsets::LSR] = 0x00; // TEMT clear (e.g. DesignWare USR.BUSY)
         regs[offsets::LCR] = 0x55;
         let mut port = mmio_port(&mut regs);
@@ -991,7 +1060,7 @@ mod tests {
 
     #[test]
     fn mmio_inherit_preserves_lcr_and_rejects_dlab() {
-        let mut regs = [0u32; 8];
+        let mut regs = [0u32; offsets::USR + 1];
         regs[offsets::LSR] = u32::from(LSR_TEMT);
         regs[offsets::LCR] = 0x03;
         regs[offsets::IER] = 0x0F;
@@ -1004,7 +1073,7 @@ mod tests {
         assert_eq!(regs[offsets::MCR], 0x05);
 
         // DLAB still set: refuse to write offset 1 (which would clobber DLM).
-        let mut regs_dlab = [0u32; 8];
+        let mut regs_dlab = [0u32; offsets::USR + 1];
         regs_dlab[offsets::LSR] = u32::from(LSR_TEMT);
         regs_dlab[offsets::LCR] = u32::from(LCR_DLAB | 0x03);
         regs_dlab[offsets::IER] = 0x0F;
@@ -1052,15 +1121,12 @@ mod tests {
 
     #[test]
     fn can_receive_latches_validated_byte_without_rereading_lsr() {
-        let mut regs = [0u32; 8];
+        let mut regs = [0u32; offsets::USR + 1];
         regs[offsets::LSR] = u32::from(LSR_TEMT | LSR_DATA_READY);
         regs[offsets::DATA] = u32::from(b'A');
         let base = regs.as_mut_ptr();
         let mut port = SerialPort {
-            backend: Uart16550Backend::Mmio {
-                base: base as u64,
-                reg_stride: 4,
-            },
+            backend: mmio_backend(base),
             functional: true,
             peeked_byte: None,
             saved_lsr_errors: 0,
@@ -1070,8 +1136,8 @@ mod tests {
         // Simulate hardware clearing LSR.DR (and any read-to-clear error bits)
         // after the single status-and-read pass in can_receive().
         unsafe {
-            core::ptr::write_volatile(base.add(offsets::LSR), u32::from(LSR_TEMT));
-            core::ptr::write_volatile(base.add(offsets::DATA), 0x00);
+            base.add(offsets::LSR).write(u32::from(LSR_TEMT));
+            base.add(offsets::DATA).write(0x00);
         }
 
         assert_eq!(port.try_read_byte(), Some(b'A'));
@@ -1080,15 +1146,12 @@ mod tests {
 
     #[test]
     fn runtime_lsr_ff_keeps_port_functional_and_drains_errored_rx() {
-        let mut regs = [0u32; 8];
+        let mut regs = [0u32; offsets::USR + 1];
         regs[offsets::LSR] = 0xFF; // DR|OE|PE|FE|BI|THRE|TEMT|FIFO_ERR
         regs[offsets::DATA] = u32::from(b'X');
         let base = regs.as_mut_ptr();
         let mut port = SerialPort {
-            backend: Uart16550Backend::Mmio {
-                base: base as u64,
-                reg_stride: 4,
-            },
+            backend: mmio_backend(base),
             functional: true,
             peeked_byte: None,
             saved_lsr_errors: 0,
@@ -1118,16 +1181,13 @@ mod tests {
 
     #[test]
     fn tx_lsr_poll_preserves_rx_errors_for_subsequent_read() {
-        let mut regs = [0u32; 8];
+        let mut regs = [0u32; offsets::USR + 1];
         // Errored RX byte (FE) present while TX is idle.
         regs[offsets::LSR] = u32::from(LSR_TEMT | LSR_TX_EMPTY | LSR_DATA_READY | 0x08);
         regs[offsets::DATA] = u32::from(b'!');
         let base = regs.as_mut_ptr();
         let mut port = SerialPort {
-            backend: Uart16550Backend::Mmio {
-                base: base as u64,
-                reg_stride: 4,
-            },
+            backend: mmio_backend(base),
             functional: true,
             peeked_byte: None,
             saved_lsr_errors: 0,
@@ -1137,11 +1197,9 @@ mod tests {
         port.write_byte(b'O');
         unsafe {
             // Hardware cleared FE on the LSR read above, leaving only DR set.
-            core::ptr::write_volatile(
-                base.add(offsets::LSR),
-                u32::from(LSR_TEMT | LSR_TX_EMPTY | LSR_DATA_READY),
-            );
-            core::ptr::write_volatile(base.add(offsets::DATA), u32::from(b'!'));
+            base.add(offsets::LSR)
+                .write(u32::from(LSR_TEMT | LSR_TX_EMPTY | LSR_DATA_READY));
+            base.add(offsets::DATA).write(u32::from(b'!'));
         }
 
         // First RX iteration must see the saved FE and discard the errored byte.

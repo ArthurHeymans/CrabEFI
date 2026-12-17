@@ -33,16 +33,17 @@ pub fn read_hart_id() -> u64 {
 /// Use for debugging when the normal logging path may be broken.
 #[inline]
 pub fn uart_direct_write(s: &[u8]) {
-    const UART_BASE: *mut u8 = 0x1000_0000 as *mut u8;
-    const UART_LSR: *const u8 = 0x1000_0005 as *const u8;
+    const UART_BASE: u64 = 0x1000_0000;
+    const UART_THR: u64 = 0;
+    const UART_LSR: u64 = 5;
     const LSR_TX_EMPTY: u8 = 0x20;
 
+    // SAFETY: QEMU virt maps its 16550 register block at UART_BASE.
+    let uart = unsafe { crate::drivers::mmio::MmioRegion::new(UART_BASE, 8) };
     for &byte in s {
-        unsafe {
-            // Wait for TX holding register empty
-            while core::ptr::read_volatile(UART_LSR) & LSR_TX_EMPTY == 0 {}
-            core::ptr::write_volatile(UART_BASE, byte);
-        }
+        // Wait for TX holding register empty
+        while uart.read8(UART_LSR) & LSR_TX_EMPTY == 0 {}
+        uart.write8(UART_THR, byte);
     }
 }
 

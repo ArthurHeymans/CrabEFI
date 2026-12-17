@@ -243,8 +243,12 @@ pub fn exchange(
         version: COMM_VERSION,
         status: STATUS_IDLE,
         ..request
-    };
-    transport.write(0, &header.to_bytes());
+    }
+    .to_bytes();
+    // The status word is written only atomically, above and below.
+    let status = STATUS_OFFSET as usize..STATUS_OFFSET as usize + 8;
+    transport.write(0, &header[..status.start]);
+    transport.write(status.end as u64, &header[status.end..]);
     transport.write_status(STATUS_PENDING);
     for smis in 1..=SMI_ATTEMPTS {
         transport.raise_smi();
@@ -286,33 +290,33 @@ fn answered(transport: &mut dyn Transport, smis: u32, polls: u32) -> Outcome {
     }
 }
 
-/// The communication buffer in RAM, accessed with volatile operations,
-/// minus the SMI and the wait that only the caller knows how to do.
+/// The communication buffer in RAM, shared between ring 0 and MM.
+///
+/// Both sides copy through it byte by byte with volatile accesses, because
+/// the other side changes it behind the compiler's back. A compiler fence
+/// follows every write and precedes every read, and the status word is only
+/// touched as an [`AtomicU64`](core::sync::atomic::AtomicU64): byte copies
+/// refuse to write it and read it with one atomic load. The buffer is not `Sync`, so one side copies through
+/// one handle at a time.
 #[cfg(target_has_atomic = "64")]
-pub struct SharedBuffer<'a> {
+pub struct CommBuffer {
     base: u64,
     size: u64,
-    raise_smi: &'a mut dyn FnMut(),
-    pause: &'a mut dyn FnMut(),
+    _not_sync: core::marker::PhantomData<core::cell::Cell<()>>,
 }
 
 #[cfg(target_has_atomic = "64")]
-impl<'a> SharedBuffer<'a> {
+#[allow(unsafe_code)]
+impl CommBuffer {
     /// # Safety
     /// `base..base + size` must be the communication buffer, mapped,
-    /// 8-byte aligned and shared only with MM while the value lives.
-    #[allow(unsafe_code)]
-    pub unsafe fn new(
-        base: u64,
-        size: u64,
-        raise_smi: &'a mut dyn FnMut(),
-        pause: &'a mut dyn FnMut(),
-    ) -> Self {
+    /// 8-byte aligned, at least [`REQUEST_SIZE`] bytes and shared only
+    /// between ring 0 and MM while the value lives.
+    pub unsafe fn new(base: u64, size: u64) -> Self {
         Self {
             base,
             size,
-            raise_smi,
-            pause,
+            _not_sync: core::marker::PhantomData,
         }
     }
 
@@ -321,43 +325,102 @@ impl<'a> SharedBuffer<'a> {
         (end <= self.size).then(|| self.base + offset)
     }
 
-    fn status(&self) -> *mut u64 {
-        (self.base + STATUS_OFFSET) as *mut u64
-    }
-}
-
-#[cfg(target_has_atomic = "64")]
-#[allow(unsafe_code)]
-impl Transport for SharedBuffer<'_> {
-    fn write(&mut self, offset: u64, bytes: &[u8]) {
+    /// Copy `bytes` to `offset`, one byte at a time in ascending order.
+    /// Returns `false`, writing nothing, when the range leaves the buffer or
+    /// overlaps the status word.
+    pub fn write(&self, offset: u64, bytes: &[u8]) -> bool {
         let Some(address) = self.address(offset, bytes.len()) else {
-            return;
+            return false;
         };
+        let end = offset + bytes.len() as u64;
+        if offset < STATUS_OFFSET + 8 && STATUS_OFFSET < end {
+            return false;
+        }
         for (i, &byte) in bytes.iter().enumerate() {
             // SAFETY: inside the buffer `new` was given.
             unsafe { core::ptr::write_volatile((address + i as u64) as *mut u8, byte) };
         }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    /// Copy from `offset` into `out`, one byte at a time in ascending order.
+    /// Bytes of the status word come from one atomic load of it.
+    /// Returns `false`, zeroing `out`, when the range leaves the buffer.
+    pub fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+        let Some(address) = self.address(offset, out.len()) else {
+            out.fill(0);
+            return false;
+        };
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let status = STATUS_OFFSET..STATUS_OFFSET + 8;
+        let end = offset + out.len() as u64;
+        let status_bytes = (offset < status.end && status.start < end).then(|| {
+            self.status()
+                .load(core::sync::atomic::Ordering::Acquire)
+                .to_ne_bytes()
+        });
+        for (i, byte) in out.iter_mut().enumerate() {
+            let at = offset + i as u64;
+            *byte = match status_bytes {
+                Some(word) if status.contains(&at) => word[(at - status.start) as usize],
+                // SAFETY: inside the buffer `new` was given.
+                _ => unsafe { core::ptr::read_volatile((address + i as u64) as *const u8) },
+            };
+        }
+        true
+    }
+
+    /// The [`Request::status`] word.
+    pub fn status(&self) -> &core::sync::atomic::AtomicU64 {
+        // SAFETY: the status word is 8-byte aligned inside the buffer `new`
+        // was given. A locked access is atomic against the other side on
+        // another CPU, and no SMI splits it on this one.
+        unsafe { core::sync::atomic::AtomicU64::from_ptr((self.base + STATUS_OFFSET) as *mut u64) }
+    }
+}
+
+/// The communication buffer seen from ring 0, plus the SMI and the wait that
+/// only the caller knows how to do.
+#[cfg(target_has_atomic = "64")]
+pub struct SharedBuffer<'a> {
+    comm: CommBuffer,
+    raise_smi: &'a mut dyn FnMut(),
+    pause: &'a mut dyn FnMut(),
+}
+
+#[cfg(target_has_atomic = "64")]
+impl<'a> SharedBuffer<'a> {
+    /// # Safety
+    /// As for [`CommBuffer::new`].
+    #[allow(unsafe_code)]
+    pub unsafe fn new(
+        base: u64,
+        size: u64,
+        raise_smi: &'a mut dyn FnMut(),
+        pause: &'a mut dyn FnMut(),
+    ) -> Self {
+        Self {
+            // SAFETY: the caller upholds `CommBuffer::new`'s contract.
+            comm: unsafe { CommBuffer::new(base, size) },
+            raise_smi,
+            pause,
+        }
+    }
+}
+
+#[cfg(target_has_atomic = "64")]
+impl Transport for SharedBuffer<'_> {
+    fn write(&mut self, offset: u64, bytes: &[u8]) {
+        self.comm.write(offset, bytes);
     }
 
     fn read(&mut self, offset: u64, bytes: &mut [u8]) {
-        let Some(address) = self.address(offset, bytes.len()) else {
-            bytes.fill(0);
-            return;
-        };
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        for (i, byte) in bytes.iter_mut().enumerate() {
-            // SAFETY: inside the buffer `new` was given.
-            *byte = unsafe { core::ptr::read_volatile((address + i as u64) as *const u8) };
-        }
+        self.comm.read(offset, bytes);
     }
 
     fn compare_exchange_status(&mut self, current: u64, new: u64) -> u64 {
-        // SAFETY: the status word is 8-byte aligned inside the buffer. A
-        // locked compare-exchange is atomic against MM on another CPU, and no
-        // SMI splits it on this one.
-        let status = unsafe { core::sync::atomic::AtomicU64::from_ptr(self.status()) };
-        match status.compare_exchange(
+        match self.comm.status().compare_exchange(
             current,
             new,
             core::sync::atomic::Ordering::SeqCst,
@@ -368,14 +431,14 @@ impl Transport for SharedBuffer<'_> {
     }
 
     fn read_status(&mut self) -> u64 {
-        // SAFETY: the 8-byte aligned status word inside the buffer.
-        unsafe { core::sync::atomic::AtomicU64::from_ptr(self.status()) }
+        self.comm
+            .status()
             .load(core::sync::atomic::Ordering::Acquire)
     }
 
     fn write_status(&mut self, status: u64) {
-        // SAFETY: the 8-byte aligned status word inside the buffer.
-        unsafe { core::sync::atomic::AtomicU64::from_ptr(self.status()) }
+        self.comm
+            .status()
             .store(status, core::sync::atomic::Ordering::Release);
     }
 

@@ -319,24 +319,37 @@ impl MmioRegion {
         reg.set(f(old));
     }
 
-    /// Get a raw pointer to a register at the given offset.
+    /// Read `out.len()` bytes starting at `offset`.
     ///
-    /// This is useful for cases where the caller needs direct access to the
-    /// register address (e.g., for DMA descriptor setup).
+    /// Issues one 8-bit read per byte in ascending address order, so devices
+    /// that expose a buffer as byte registers see the same sequence as a
+    /// hand-written byte loop. This is not a FIFO read: every byte comes from
+    /// a different offset.
+    pub fn read_bytes(&self, offset: u64, out: &mut [u8]) {
+        if out.is_empty() {
+            return;
+        }
+        let start = self.check_access(offset, out.len(), 1);
+        for (index, byte) in out.iter_mut().enumerate() {
+            // SAFETY: `start..start + out.len()` was bounds-checked above.
+            let reg = unsafe { &*(self.base.as_ptr().add(start + index) as *const ReadOnly<u8>) };
+            *byte = reg.get();
+        }
+    }
+
+    /// Write `data` starting at `offset`.
     ///
-    /// # Safety
-    ///
-    /// The caller must ensure proper volatile access semantics.
-    #[inline]
-    pub unsafe fn ptr<T>(&self, offset: u64) -> *mut T {
-        let offset = self.check_access(
-            offset,
-            core::mem::size_of::<T>(),
-            core::mem::align_of::<T>(),
-        );
-        // SAFETY: caller ensures proper volatile access semantics; bounds and
-        // alignment were validated before constructing the pointer.
-        unsafe { self.base.as_ptr().add(offset) as *mut T }
+    /// Issues one 8-bit write per byte in ascending address order.
+    pub fn write_bytes(&self, offset: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let start = self.check_access(offset, data.len(), 1);
+        for (index, byte) in data.iter().enumerate() {
+            // SAFETY: `start..start + data.len()` was bounds-checked above.
+            let reg = unsafe { &*(self.base.as_ptr().add(start + index) as *const WriteOnly<u8>) };
+            reg.set(*byte);
+        }
     }
 }
 

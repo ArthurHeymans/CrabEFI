@@ -1123,7 +1123,8 @@ fn reserve_el2_page_tables() {
     // Read L0 entries
     for i in 0..512u64 {
         let entry_addr = base + i * 8;
-        let entry: u64 = unsafe { core::ptr::read_volatile(entry_addr as *const u64) };
+        // SAFETY: TTBR0_EL2 names an identity-mapped, 8-byte aligned table.
+        let entry: u64 = unsafe { (entry_addr as *const u64).read() };
 
         // Check if it's a table descriptor (bits [1:0] == 0b11)
         if entry & 0x3 == 0x3 {
@@ -1138,8 +1139,8 @@ fn reserve_el2_page_tables() {
             // Walk L1 entries to find L2 tables
             for j in 0..512u64 {
                 let l1_entry_addr = l1_table + j * 8;
-                let l1_entry: u64 =
-                    unsafe { core::ptr::read_volatile(l1_entry_addr as *const u64) };
+                // SAFETY: the L0 table descriptor names an identity-mapped table.
+                let l1_entry: u64 = unsafe { (l1_entry_addr as *const u64).read() };
 
                 // L1 table descriptor -> L2 table
                 if l1_entry & 0x3 == 0x3 {

@@ -11,10 +11,12 @@ pub fn read_time(config: TimeConfig, out: &mut efi::Time) -> Result<(), efi::Sta
     if config.mechanism != TimeMechanism::GoldfishRtc || config.base == 0 {
         return Err(efi::Status::UNSUPPORTED);
     }
-    let base = config.base as *const u32;
     // SAFETY: initialization accepts this mechanism only with its MMIO page in
-    // the retained external-range manifest. Reading low latches high.
-    let (low, high) = unsafe { (base.read_volatile(), base.add(1).read_volatile()) };
+    // the retained external-range manifest. Reading low latches high, so low
+    // is read first.
+    let low = unsafe { crate::mmio::read32(config.base) };
+    // SAFETY: as above.
+    let high = unsafe { crate::mmio::read32(config.base + 4) };
     let nanoseconds = (u64::from(high) << 32) | u64::from(low);
     crate::services::time_from_unix(nanoseconds / 1_000_000_000, out)
 }
