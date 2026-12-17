@@ -429,6 +429,15 @@ fn build_tis_log_capacity_edge(clock: Clock, _esp: &[u8]) -> BuiltProfile {
 }
 
 fn build_crb_standard_ptt(clock: Clock, _esp: &[u8]) -> BuiltProfile {
+    build_crb_standard(clock, true)
+}
+
+/// A 52-byte TPM2 table without the optional log area fields.
+fn build_crb_no_log_area(clock: Clock, _esp: &[u8]) -> BuiltProfile {
+    build_crb_standard(clock, false)
+}
+
+fn build_crb_standard(clock: Clock, include_log_area: bool) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let engine = Rc::new(RefCell::new(Tpm2Engine::new(Tpm2Config {
         manufacturer_id: 0x494E_5443, // "INTC"
@@ -459,7 +468,7 @@ fn build_crb_standard_ptt(clock: Clock, _esp: &[u8]) -> BuiltProfile {
             platform_class: 0,
             control_area,
             start_method: 7,
-            include_log_area: true,
+            include_log_area,
             log_area: None,
         })
         .install(&mut board.ram, ACPI_BASE);
@@ -475,7 +484,7 @@ fn build_crb_standard_ptt(clock: Clock, _esp: &[u8]) -> BuiltProfile {
         TpmExpectations {
             tpm2_addr: installed.tpm2_addr,
             expect_extends: true,
-            verify_acpi_log: true,
+            verify_acpi_log: include_log_area,
             min_log_events: 1,
             expect_retries: 0,
         },
@@ -717,6 +726,17 @@ const PROFILES: &[Profile] = &[
         ]),
         needs_esp: false,
         build: build_crb_standard_ptt,
+    },
+    Profile {
+        name: "crb-no-log-area",
+        milestone: Milestone::BootMenu,
+        expect: Expect::markers(&[
+            "ACPI TPM2 table describes a CRB TPM",
+            "TCG2 state initialized with platform TPM",
+        ])
+        .with_forbidden(&["ACPI TPM2 log area moved to"]),
+        needs_esp: false,
+        build: build_crb_no_log_area,
     },
     Profile {
         name: "crb-amd-ftpm-dram",
