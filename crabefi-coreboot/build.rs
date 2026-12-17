@@ -26,12 +26,32 @@ fn main() {
     let bundled_runtime = std::env::var_os("CARGO_FEATURE_BUNDLED_RUNTIME_IMAGE").is_some();
     let external_runtime = std::env::var_os("CARGO_FEATURE_EXTERNAL_RUNTIME_IMAGE").is_some();
     let native_only = std::env::var_os("CARGO_FEATURE_NATIVE_ONLY").is_some();
-    match (bundled_runtime, external_runtime, native_only) {
-        (true, false, false) => println!(
+    let memory_boot = std::env::var_os("CARGO_FEATURE_MEMORY_BOOT").is_some();
+    match (bundled_runtime, external_runtime, native_only, memory_boot) {
+        (true, false, false, false) => println!(
             "cargo:warning=bundled-runtime-image uses a checked-in image, not local runtime source edits; verify with ./crabefi check-runtime-bundle --rebuild"
         ),
-        (false, true, false) => embed_runtime_image(runtime_architecture),
-        (false, false, true) => {
+        (false, true, false, false) => embed_runtime_image(runtime_architecture),
+        (false, false, false, true) => {
+            // Everything else configures hardware or a boot path this
+            // profile never runs.
+            const ALLOWED: &[&str] = &[
+                "MEMORY_BOOT",
+                "ENTRY64",
+                "MAX_LOG_LEVEL_ERROR",
+                "DEFAULT_LOG_LEVEL_ERROR",
+            ];
+            for (key, _) in std::env::vars_os() {
+                let key = key.to_string_lossy();
+                if let Some(feature) = key.strip_prefix("CARGO_FEATURE_") {
+                    assert!(
+                        ALLOWED.contains(&feature),
+                        "memory-boot is incompatible with {feature}"
+                    );
+                }
+            }
+        }
+        (false, false, true, false) => {
             assert!(target.starts_with("x86_64"), "native-only requires x86-64");
             for (env, feature) in [
                 ("SECURE_BOOT_ENFORCED", "secure-boot-enforced"),
@@ -57,10 +77,10 @@ fn main() {
             }
         }
         _ => panic!(
-            "select exactly one of bundled-runtime-image, external-runtime-image, or native-only (use --no-default-features to replace bundled-runtime-image)"
+            "select exactly one of bundled-runtime-image, external-runtime-image, native-only, or memory-boot (use --no-default-features to replace bundled-runtime-image)"
         ),
     }
-    if !native_only {
+    if !native_only && !memory_boot {
         embed_capsule_trust_store();
         #[cfg(feature = "payload-mm")]
         {

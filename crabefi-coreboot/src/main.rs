@@ -33,18 +33,21 @@ mod arch_entry;
 #[path = "arch/x86_64/entry.rs"]
 mod arch_entry;
 mod boot_memory;
-#[cfg(not(feature = "native-only"))]
+#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
 mod capsule;
 mod cbmem_console;
+#[cfg(not(feature = "memory-boot"))]
 mod discovery;
-#[cfg(not(feature = "native-only"))]
+#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
 mod fmap;
 mod framebuffer;
 mod handoff;
 mod logging;
-#[cfg(not(feature = "native-only"))]
+#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
 mod measured_boot;
 mod memory;
+#[cfg(feature = "memory-boot")]
+mod memory_boot;
 mod memory_map;
 #[cfg(feature = "payload-mm")]
 mod payload_mm;
@@ -59,7 +62,7 @@ mod runtime_blob;
 mod tables;
 #[cfg(target_arch = "x86_64")]
 mod timestamps;
-#[cfg(not(feature = "native-only"))]
+#[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
 mod varstore;
 
 use core::panic::PanicInfo;
@@ -106,7 +109,7 @@ pub extern "C" fn rust_main(coreboot_table_ptr: u64) -> ! {
     if let Some(record) = cb_info.framebuffer_record {
         framebuffer::store_framebuffer_record(record);
     }
-    #[cfg(not(feature = "native-only"))]
+    #[cfg(not(any(feature = "native-only", feature = "memory-boot")))]
     varstore::configure_spi(&cb_info);
 
     logging::init_serial(&cb_info);

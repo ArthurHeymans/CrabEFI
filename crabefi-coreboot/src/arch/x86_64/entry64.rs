@@ -8,6 +8,18 @@
 
 use core::arch::global_asm;
 
+// Advertise the optional handoff capability without changing entry ABI v1.
+#[cfg(feature = "memory-boot")]
+global_asm!(
+    r#"
+.section .note.crabefi, "a", @note
+.balign 4
+.long 8, 4, 2
+.asciz "CrabEFI"
+.long 1                      // Memory boot handoff version
+"#
+);
+
 global_asm!(
     r#"
 // A dedicated PT_NOTE identifies the entry contract to ELF loaders. ELFCLASS64
@@ -48,7 +60,7 @@ _start:
     lea rax, [rip + PD]
     or rax, 3
     lea rdi, [rip + PDPT]
-    mov ecx, 64
+    mov ecx, {identity_gib}
 .Lfill_pdpt:
     mov [rdi], rax
     add rax, 0x1000
@@ -57,7 +69,7 @@ _start:
 
     lea rdi, [rip + PD]
     mov eax, 0x83            // present, writable, 2 MiB page
-    mov ecx, 32768
+    mov ecx, {page_count}
 .Lfill_pd:
     mov [rdi], rax
     add rax, 0x200000
@@ -127,5 +139,7 @@ gdt64:
     .quad 0x00af9a000000ffff
     .quad 0x00cf92000000ffff
 gdt64_end:
-"#
+"#,
+    identity_gib = const super::IDENTITY_GIB,
+    page_count = const super::IDENTITY_GIB * 512,
 );
