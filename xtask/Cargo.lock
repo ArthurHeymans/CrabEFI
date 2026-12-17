@@ -845,10 +845,12 @@ dependencies = [
  "femu-spi",
  "femu-usb",
  "object",
+ "proc-macro2",
  "regex",
  "rustc-demangle",
  "serde_json",
  "sha2 0.11.0",
+ "syn",
  "tempfile",
 ]
 

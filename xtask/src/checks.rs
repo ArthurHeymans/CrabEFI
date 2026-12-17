@@ -1,4 +1,5 @@
 pub(crate) mod capabilities;
+pub(crate) mod test_fixtures;
 
 use std::{
     fs::{self, OpenOptions},
