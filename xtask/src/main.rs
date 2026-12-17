@@ -173,6 +173,9 @@ enum Commands {
     /// Check additive firmware capability dependency, build, and test boundaries
     CheckCapabilities,
 
+    /// Reject tests that assert memory layout or feed hand-built bytes
+    CheckTestFixtures,
+
     /// Run host, Miri, Kani, fuzzing, and composite verification suites
     Verify {
         #[command(subcommand)]
@@ -403,6 +406,7 @@ fn main() -> Result<()> {
             checks::check_x86_entry(mode, &root.join(elf), summary.as_deref())
         }
         Commands::CheckCapabilities => checks::capabilities::check(project_root()),
+        Commands::CheckTestFixtures => checks::test_fixtures::check(project_root()),
         Commands::Verify { command } => verify::run(project_root(), command),
         Commands::Run {
             coreboot_rom,

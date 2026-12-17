@@ -657,6 +657,7 @@ fn run_fast(root: &Path) -> Result<()> {
     let mut fmt = Command::new("cargo");
     fmt.current_dir(root).args(["fmt", "--all", "--check"]);
     run_checked(&mut fmt, "cargo fmt --all --check")?;
+    crate::checks::test_fixtures::check(root)?;
 
     let outside = outside_repo_dir();
     let toolchain = format!("+{}", pinned_toolchain()?);

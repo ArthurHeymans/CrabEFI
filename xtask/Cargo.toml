@@ -18,6 +18,8 @@ femu = ["dep:femu-ahci", "dep:femu-amd", "dep:femu-bus", "dep:femu-i2c", "dep:fe
 [dependencies]
 femu-i40e = { optional = true, git = "https://github.com/ArthurHeymans/femu.git", rev = "cf7ee6eb0650269524ab985093862800146697a2", version = "0.1.0" }
 anyhow = "1"
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
 capstone = { version = "0.14", default-features = false, features = ["std", "full", "arch_x86", "arch_arm64", "arch_riscv"] }
 crabefi-runtime-abi = { path = "../crabefi-runtime-abi" }
 clap = { version = "4", features = ["derive"] }
