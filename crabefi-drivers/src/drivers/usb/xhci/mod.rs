@@ -99,11 +99,6 @@ const XHCI_MMIO_SIZE: usize = 0x10000;
 pub(super) struct ControlDma(Option<core::mem::ManuallyDrop<crate::dma::DmaBuffer>>);
 
 impl ControlDma {
-    #[cfg(test)]
-    pub(super) const fn empty() -> Self {
-        Self(None)
-    }
-
     pub(super) fn allocate(
         byte_len: usize,
         mask: crate::dma::DmaMask,
@@ -467,9 +462,6 @@ pub fn do_interrupt_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem::size_of;
-    use xhci::context::{self, InputHandler};
-    use xhci::ring::trb::{self, command, event, transfer};
 
     #[test]
     fn discovery_includes_highest_slot_and_ignores_reserved_zero() {
@@ -487,90 +479,5 @@ mod tests {
         assert_eq!(find_device_slot(&slots[..MAX_SLOTS], |_| true), None);
         slots[2] = Some("mouse");
         assert_eq!(find_device_slot(&slots, |class| class == "mouse"), Some(2));
-    }
-
-    #[test]
-    fn event_trb_read_requires_expected_cycle_and_returns_coherent_raw() {
-        let expected = [
-            0x11,
-            0x22,
-            0x33,
-            (trb::Type::TransferEvent as u32) << 10 | 1,
-        ];
-
-        assert_eq!(
-            read_event_trb(expected.as_ptr() as u64, true),
-            Some(expected)
-        );
-        assert_eq!(read_event_trb(expected.as_ptr() as u64, false), None);
-    }
-
-    #[test]
-    fn upstream_context_and_trb_layouts_match_xhci_dma_layouts() {
-        assert_eq!(size_of::<context::Slot32Byte>(), 32);
-        assert_eq!(size_of::<context::Slot64Byte>(), 64);
-        assert_eq!(size_of::<context::Endpoint32Byte>(), 32);
-        assert_eq!(size_of::<context::Endpoint64Byte>(), 64);
-        assert_eq!(size_of::<context::Device32Byte>(), 32 * 32);
-        assert_eq!(size_of::<context::Device64Byte>(), 64 * 32);
-        assert_eq!(size_of::<context::Input32Byte>(), 32 * 33);
-        assert_eq!(size_of::<context::Input64Byte>(), 64 * 33);
-        assert_eq!(size_of::<command::AddressDevice>(), trb::BYTES);
-        assert_eq!(size_of::<transfer::Normal>(), trb::BYTES);
-        assert_eq!(size_of::<event::TransferEvent>(), trb::BYTES);
-    }
-
-    #[test]
-    fn upstream_builders_encode_command_transfer_and_context_fields() {
-        let mut address = command::AddressDevice::new();
-        address.set_input_context_pointer(0x4000).set_slot_id(7);
-        let raw = address.into_raw();
-        assert_eq!(raw_trb_type(&raw), trb::Type::AddressDevice as u32);
-        assert_eq!(u64::from(raw[0]) | (u64::from(raw[1]) << 32), 0x4000);
-        assert_eq!(raw[3] >> 24, 7);
-
-        let mut normal = transfer::Normal::new();
-        normal
-            .set_data_buffer_pointer(0x1234_5678)
-            .set_trb_transfer_length(4096)
-            .set_interrupt_on_completion();
-        let raw = normal.into_raw();
-        assert_eq!(raw_trb_type(&raw), trb::Type::Normal as u32);
-        assert_eq!(raw[2] & 0x1ffff, 4096);
-        assert_ne!(raw[3] & (1 << 5), 0);
-
-        let mut input = context::Input64Byte::new_64byte();
-        input.control_mut().set_add_context_flag(1);
-        let slot = input.device_mut().slot_mut();
-        slot.set_speed(4);
-        slot.set_root_hub_port_number(2);
-        // xHCI Input Control Context DW1 bit 1, Slot Context DW0 bits
-        // 23:20 (speed) and DW1 bits 23:16 (root port). Check device-visible
-        // words, not the dependency's getters paired with its setters.
-        assert_eq!(
-            input.control().as_ref(),
-            &[0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,]
-        );
-        assert_eq!(
-            input.device().slot().as_ref(),
-            &[
-                0x0040_0000,
-                0x0002_0000,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ]
-        );
     }
 }

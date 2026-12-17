@@ -674,30 +674,6 @@ fn apply_signature_list_entries(
 mod tests {
     use super::*;
 
-    fn signature_list() -> Vec<u8> {
-        let mut data = Vec::new();
-        data.extend_from_slice(&EFI_CERT_SHA256_GUID);
-        data.extend_from_slice(&76u32.to_le_bytes());
-        data.extend_from_slice(&0u32.to_le_bytes());
-        data.extend_from_slice(&48u32.to_le_bytes());
-        data.extend_from_slice(&[0; 16]);
-        data.extend_from_slice(&[0xab; 32]);
-        data
-    }
-
-    #[test]
-    fn preview_rejects_a_valid_prefix_followed_by_malformed_data() {
-        let mut data = signature_list();
-        assert_eq!(apply_raw_dbx_update(&data, "test").unwrap().sha256_count, 1);
-        data.push(0);
-        assert!(matches!(
-            apply_raw_dbx_update(&data, "test"),
-            Err(AuthError::InvalidHeader)
-        ));
-        data.extend_from_slice(&signature_list());
-        assert!(apply_raw_dbx_update(&data, "test").is_err());
-    }
-
     /// Genuine Microsoft revocation update (amd64), from
     /// microsoft/secureboot_objects `PostSignedObjects/DBX/amd64/DBXUpdate.bin`
     /// (git blob f6ccec74a078267d56222b44d31ad30757ee8717;

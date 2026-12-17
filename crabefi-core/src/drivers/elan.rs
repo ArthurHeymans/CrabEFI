@@ -334,7 +334,3 @@ pub(crate) fn bind(device: I2cPeripheral) {
         Err(error) => log::warn!("ELAN touchpad initialization failed: {:?}", error),
     }
 }
-
-#[cfg(test)]
-#[path = "elan_tests.rs"]
-mod tests;

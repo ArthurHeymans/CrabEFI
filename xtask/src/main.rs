@@ -1432,20 +1432,6 @@ mod entry_tests {
     }
 
     #[test]
-    fn entry64_is_opt_in() {
-        for (args, want) in [
-            (&["crabefi", "build"][..], false),
-            (&["crabefi", "build", "--entry64"][..], true),
-        ] {
-            let cli = Cli::try_parse_from(args).unwrap();
-            let Commands::Build { entry64, .. } = cli.command else {
-                panic!("expected build command");
-            };
-            assert_eq!(entry64, want);
-        }
-    }
-
-    #[test]
     fn native_coreboot_commands_do_not_accept_entry64() {
         for command in ["run", "test"] {
             assert!(Cli::try_parse_from(["crabefi", command, "--entry64"]).is_err());

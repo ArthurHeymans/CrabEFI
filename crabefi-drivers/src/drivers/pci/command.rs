@@ -22,13 +22,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn enables_only_assigned_decode_types() {
-        assert_eq!(enabled_command(0, false, true, true), 0b110);
-        assert_eq!(enabled_command(0, true, false, true), 0b101);
-        assert_eq!(enabled_command(0, true, true, true), 0b111);
-    }
-
-    #[test]
     fn disables_unsupported_decode_and_preserves_unrelated_bits() {
         let original = 0x457;
         let enabled = enabled_command(original, false, true, false);

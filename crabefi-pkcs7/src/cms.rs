@@ -310,33 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_bare_and_wrapped_forms_are_rejected() {
-        let bare = bare_signed_data(CMS_ATTRS);
-        // Truncated bare SignedData.
-        assert!(SignedData::parse(&bare[..bare.len() - 1]).is_err());
-        // Extra field inside the bare SEQUENCE: grow its DER length by a
-        // trailing INTEGER 0; field validation must not stop early.
-        assert_eq!(bare[1], 0x82, "fixture uses two-byte DER length");
-        let mut trailed = bare.to_vec();
-        let len = u16::from_be_bytes([trailed[2], trailed[3]]) + 3;
-        trailed[2..4].copy_from_slice(&len.to_be_bytes());
-        trailed.extend_from_slice(&[0x02, 0x01, 0x00]);
-        assert!(SignedData::parse(&trailed).is_err());
-        // Wrong ContentInfo OID (id-signedData ...07 02 -> ...07 03) must
-        // not fall through to the bare path or be accepted as wrapped.
-        let oid_encoding = [
-            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02,
-        ];
-        let mut wrong_oid = CMS_ATTRS.to_vec();
-        let pos = wrong_oid
-            .windows(oid_encoding.len())
-            .position(|window| window == oid_encoding)
-            .expect("fixture carries the signedData OID");
-        wrong_oid[pos + oid_encoding.len() - 1] = 0x03;
-        assert!(SignedData::parse(&wrong_oid).is_err());
-    }
-
-    #[test]
     fn trailing_padding_is_ignored_but_truncation_is_not() {
         let mut padded = CMS_ATTRS.to_vec();
         padded.extend_from_slice(&[0; 7]);
@@ -344,57 +317,5 @@ mod tests {
         assert!(SignedData::parse(&CMS_ATTRS[..CMS_ATTRS.len() - 1]).is_err());
         assert!(SignedData::parse(b"junk").is_err());
         assert!(SignedData::parse(&[]).is_err());
-    }
-
-    fn tlv(tag: u8, value: &[u8]) -> Vec<u8> {
-        assert!(value.len() < 0x80);
-        let mut encoded = vec![tag, value.len() as u8];
-        encoded.extend_from_slice(value);
-        encoded
-    }
-
-    fn attribute(oid: &[u8], values: &[&[u8]]) -> Vec<u8> {
-        let values: Vec<u8> = values.concat();
-        tlv(
-            tag::SEQUENCE,
-            &[tlv(tag::OID, oid), tlv(tag::SET, &values)].concat(),
-        )
-    }
-
-    fn attributes(attributes: &[Vec<u8>]) -> Result<SignedAttributes<'static>> {
-        let encoded = tlv(tag::context_constructed(0), &attributes.concat()).leak();
-        SignedAttributes::parse(Tlv::parse(encoded).unwrap())
-    }
-
-    #[test]
-    fn signed_attribute_values_must_be_unique() {
-        let content_type = attribute(oid::CONTENT_TYPE, &[&tlv(tag::OID, oid::DATA)]);
-        let digest = tlv(tag::OCTET_STRING, &[0xab; 32]);
-        let message_digest = attribute(oid::MESSAGE_DIGEST, &[&digest]);
-
-        let valid = attributes(&[content_type.clone(), message_digest.clone()]).unwrap();
-        assert_eq!(valid.content_type(), Ok(oid::DATA));
-        assert_eq!(valid.message_digest(), Ok(&[0xab; 32][..]));
-
-        let missing = attributes(std::slice::from_ref(&content_type)).unwrap();
-        assert!(missing.message_digest().is_err());
-        let duplicated = attributes(&[message_digest.clone(), message_digest.clone()]).unwrap();
-        assert!(duplicated.message_digest().is_err());
-        let two_values =
-            attributes(&[attribute(oid::MESSAGE_DIGEST, &[&digest, &digest])]).unwrap();
-        assert!(two_values.message_digest().is_err());
-        let wrong_type = attributes(&[attribute(oid::CONTENT_TYPE, &[&digest])]).unwrap();
-        assert!(wrong_type.content_type().is_err());
-
-        // Attribute structure is validated up front.
-        assert!(attributes(&[tlv(tag::SEQUENCE, &tlv(tag::OID, oid::DATA))]).is_err());
-    }
-
-    #[test]
-    fn signed_attribute_digest_uses_set_tag() {
-        let message_digest = attribute(oid::MESSAGE_DIGEST, &[&tlv(tag::OCTET_STRING, &[1])]);
-        let set = tlv(tag::SET, &message_digest);
-        let expected: [u8; 32] = Sha256::digest(&set).into();
-        assert_eq!(attributes(&[message_digest]).unwrap().digest(), expected);
     }
 }

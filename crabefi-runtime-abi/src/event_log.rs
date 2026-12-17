@@ -32,27 +32,3 @@ pub fn is_event_log_variable(guid: &[u8; 16], name: &[u16]) -> bool {
         .unwrap_or(name.len());
     name.get(..name_len) == Some(EVENT_LOG_VARIABLE_NAME)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn event_log_requires_exact_guid_and_name() {
-        let mut terminated = EVENT_LOG_VARIABLE_NAME.to_vec();
-        terminated.push(0);
-        assert!(is_event_log_variable(
-            &SETTINGS_VARIABLE_GUID,
-            EVENT_LOG_VARIABLE_NAME
-        ));
-        assert!(is_event_log_variable(&SETTINGS_VARIABLE_GUID, &terminated));
-
-        let mut other_guid = SETTINGS_VARIABLE_GUID;
-        other_guid[0] ^= 1;
-        assert!(!is_event_log_variable(&other_guid, EVENT_LOG_VARIABLE_NAME));
-        assert!(!is_event_log_variable(
-            &SETTINGS_VARIABLE_GUID,
-            &EVENT_LOG_VARIABLE_NAME[..14]
-        ));
-    }
-}

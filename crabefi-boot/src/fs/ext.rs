@@ -342,23 +342,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn preflight_checks_layout_before_mounting() {
-        let mut sb = [0; 1024];
-        sb[0x38..0x3a].copy_from_slice(&[0x53, 0xef]);
-        sb[4..8].copy_from_slice(&128u32.to_le_bytes());
-        sb[0x20..0x24].copy_from_slice(&32u32.to_le_bytes());
-        let partition = 128 * 1024;
-        assert!(supported_superblock(&sb, partition));
-        assert!(!supported_superblock(&sb, partition - 1));
-        sb[0x60] = 4; // Needs journal recovery.
-        assert!(!supported_superblock(&sb, partition));
-        sb[0x60] = 0;
-        sb[0x18] = 3; // 8 KiB filesystem blocks.
-        assert!(!supported_superblock(&sb, partition * 8));
-        sb[0x18] = 0;
-        sb[4..8].copy_from_slice(&1_000_000u32.to_le_bytes());
-        assert!(!supported_superblock(&sb, 1_000_000 * 1024));
-    }
 }

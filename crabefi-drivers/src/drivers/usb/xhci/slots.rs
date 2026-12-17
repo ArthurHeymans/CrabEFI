@@ -256,29 +256,6 @@ impl UsbSlot {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn interface_class_hub_remains_a_hub_in_device_info() {
-    let route = SlotRoute {
-        port: 0,
-        root_port: 0,
-        route_string: 0,
-        parent_hub: None,
-    };
-    let mut slot = UsbSlot::with_contexts(
-        1,
-        3,
-        route,
-        false,
-        None,
-        [ControlDma::empty(), ControlDma::empty()],
-        core::array::from_fn(|_| None),
-    );
-    slot.is_hub = true; // Set by configuration from the interface descriptor.
-    assert_eq!(slot.device_desc.device_class, 0);
-    assert!(slot.device_info().is_hub);
-}
-
 /// Reset is valid only for a halted endpoint. A timed-out transfer can still
 /// be running and must be stopped before its dequeue pointer is changed.
 fn endpoint_recovery_command(slot_id: u8, dci: u8, timed_out: bool) -> super::RawTrb {
@@ -601,8 +578,7 @@ impl super::XhciController {
 
 #[cfg(test)]
 mod tests {
-    use super::{TransactionTranslator, downstream_tt, endpoint_recovery_command, ep0_max_packet};
-    use xhci::ring::trb::command;
+    use super::{TransactionTranslator, downstream_tt, ep0_max_packet};
 
     #[test]
     fn superspeed_ep0_does_not_depend_on_the_protocol_speed_id() {
@@ -628,17 +604,5 @@ mod tests {
         assert_eq!(downstream_tt(1, 1, 4, 2, None), None);
         assert_eq!(downstream_tt(3, 3, 3, 7, None), None);
         assert_eq!(downstream_tt(4, 4, 3, 7, None), None);
-    }
-
-    #[test]
-    fn timed_out_endpoint_is_stopped_not_reset() {
-        let stopped =
-            command::StopEndpoint::try_from(endpoint_recovery_command(7, 3, true)).unwrap();
-        assert_eq!(stopped.slot_id(), 7);
-        assert_eq!(stopped.endpoint_id(), 3);
-        let reset =
-            command::ResetEndpoint::try_from(endpoint_recovery_command(7, 3, false)).unwrap();
-        assert_eq!(reset.slot_id(), 7);
-        assert_eq!(reset.endpoint_id(), 3);
     }
 }

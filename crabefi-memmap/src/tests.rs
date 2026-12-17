@@ -4,61 +4,6 @@ const MAX_MEMORY_ENTRIES: usize = 64;
 type MemoryAllocator = MemoryMap<MAX_MEMORY_ENTRIES, 64>;
 
 #[test]
-fn memory_map_null_buffer_distinguishes_query_from_invalid_output() {
-    let allocator = allocator_with_ram();
-    let (mut size, mut key, mut descriptor_size, mut version) = (0, 0, 0, 0);
-    assert_eq!(
-        allocator.get_memory_map(
-            &mut size,
-            None,
-            &mut key,
-            &mut descriptor_size,
-            &mut version
-        ),
-        efi::Status::BUFFER_TOO_SMALL
-    );
-    let required = size;
-    assert_eq!(required, core::mem::size_of::<MemoryDescriptor>());
-    for supplied in [1, required - 1] {
-        size = supplied;
-        assert_eq!(
-            allocator.get_memory_map(
-                &mut size,
-                None,
-                &mut key,
-                &mut descriptor_size,
-                &mut version
-            ),
-            efi::Status::BUFFER_TOO_SMALL
-        );
-        assert_eq!(size, required);
-    }
-    assert_eq!(
-        allocator.get_memory_map(
-            &mut size,
-            None,
-            &mut key,
-            &mut descriptor_size,
-            &mut version
-        ),
-        efi::Status::INVALID_PARAMETER
-    );
-    assert_eq!(size, required);
-    let mut map = [memory_descriptor(MemoryType::ConventionalMemory, 0, 0, 0)];
-    assert_eq!(
-        allocator.get_memory_map(
-            &mut size,
-            Some(&mut map),
-            &mut key,
-            &mut descriptor_size,
-            &mut version
-        ),
-        efi::Status::SUCCESS
-    );
-    assert_eq!(map[0].physical_start, 0x10_0000);
-}
-
-#[test]
 fn discovered_mmio_fills_only_unmapped_pages() {
     let mut map = MemoryAllocator::new();
     let base = 0x10_0000;

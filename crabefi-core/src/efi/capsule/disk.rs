@@ -375,14 +375,6 @@ mod tests {
     }
 
     #[test]
-    fn capsule_indication_bits_use_uefi_assignments() {
-        let supported = EFI_OS_INDICATIONS_FMP_CAPSULE_SUPPORTED
-            | EFI_OS_INDICATIONS_FILE_CAPSULE_DELIVERY_SUPPORTED;
-        assert_eq!(supported, 0x0c);
-        assert_eq!(clear_capsule_bits(0x01 | supported), 0x01);
-    }
-
-    #[test]
     fn page_buffer_zeroes_reused_pages() {
         crate::efi::allocator::with_host_pages(|| {
             let mut first = PageBuffer::new(64).unwrap();

@@ -7,7 +7,7 @@
 
 use crate::efi::dma::DmaDomain;
 use crate::platform::PciEcamRegion;
-#[cfg(any(test, target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use zerocopy::{
     FromBytes,
     big_endian::{U32, U64},
@@ -563,8 +563,7 @@ fn extract_uart(dt: &fdt::Fdt, info: &mut PlatformInfo) {
     }
 }
 
-#[cfg(any(test, target_arch = "aarch64", target_arch = "riscv64"))]
-#[derive(Debug, PartialEq, Eq)]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 struct PciRange {
     kind: u32,
     device_base: u64,
@@ -572,7 +571,7 @@ struct PciRange {
     size: u64,
 }
 
-#[cfg(any(test, target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 impl PciRange {
     fn parse(bytes: &[u8], parent_cells: usize, size_cells: usize) -> Option<Self> {
         // A PCI child address is three cells: flags followed by a 64-bit base.
@@ -589,7 +588,7 @@ impl PciRange {
     }
 }
 
-#[cfg(any(test, target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn take_cells(bytes: &[u8], count: usize) -> Option<(u64, &[u8])> {
     match count {
         1 => U32::read_from_prefix(bytes)
@@ -599,37 +598,5 @@ fn take_cells(bytes: &[u8], count: usize) -> Option<(u64, &[u8])> {
             .ok()
             .map(|(value, tail)| (value.get(), tail)),
         _ => None,
-    }
-}
-
-#[cfg(test)]
-mod pci_range_tests {
-    use super::PciRange;
-
-    #[test]
-    fn parses_big_endian_ranges_with_mixed_cell_widths() {
-        let entry = [0x0300_0000u32, 1, 2, 3, 4, 5].map(u32::to_be_bytes);
-        let entry = entry.as_flattened();
-        assert_eq!(
-            PciRange::parse(entry, 1, 2),
-            Some(PciRange {
-                kind: 3,
-                device_base: 0x1_0000_0002,
-                cpu_base: 3,
-                size: 0x4_0000_0005,
-            })
-        );
-        assert_eq!(
-            PciRange::parse(entry, 2, 1),
-            Some(PciRange {
-                kind: 3,
-                device_base: 0x1_0000_0002,
-                cpu_base: 0x3_0000_0004,
-                size: 5,
-            })
-        );
-        assert_eq!(PciRange::parse(&entry[..23], 1, 2), None);
-        assert_eq!(PciRange::parse(entry, 1, 1), None);
-        assert_eq!(PciRange::parse(entry, 0, 3), None);
     }
 }

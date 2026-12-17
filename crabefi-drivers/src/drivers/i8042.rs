@@ -4,11 +4,11 @@
 pub(super) const OUTPUT_FULL: u8 = 1 << 0;
 const INPUT_FULL: u8 = 1 << 1;
 pub(super) const AUX_DATA: u8 = 1 << 5;
-#[cfg(any(feature = "ui", test))]
+#[cfg(feature = "ui")]
 const KB_DISABLE: u8 = 1 << 4;
-#[cfg(any(feature = "ui", test))]
+#[cfg(feature = "ui")]
 const AUX_DISABLE: u8 = 1 << 5;
-#[cfg(any(feature = "ui", test))]
+#[cfg(feature = "ui")]
 const INTERRUPTS: u8 = 3;
 const POLL_US: u64 = 50;
 const CONTROLLER_TIMEOUT_US: u64 = 500_000;
@@ -24,7 +24,7 @@ pub(super) trait Controller {
 
     /// Retain an AUX byte read while waiting for a keyboard command reply
     /// after AUX reporting has already been enabled.
-    #[cfg(any(feature = "ui", test))]
+    #[cfg(feature = "ui")]
     fn on_aux_byte(&self, _byte: u8) {}
 
     fn now_us(&self) -> u64 {
@@ -138,7 +138,7 @@ pub(super) trait Controller {
 /// Peppy `firmware-falco_peppy-4389.B`) clears its internal `keystroke_enabled`
 /// flag when the keyboard interface is inhibited (`0xAD` / `KB_DISABLE`), and
 /// `0xAE` alone does not re-enable keystroke reporting.
-#[cfg(any(feature = "ui", test))]
+#[cfg(feature = "ui")]
 pub(super) fn init_aux<C: Controller>(
     io: &mut C,
     restore_keyboard_scanning: bool,
@@ -187,7 +187,3 @@ pub(super) fn init_aux<C: Controller>(
     }
     result && restored
 }
-
-#[cfg(test)]
-#[path = "i8042_tests.rs"]
-mod tests;

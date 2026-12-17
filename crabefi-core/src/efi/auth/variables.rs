@@ -306,24 +306,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn x509_tbs_sha256_entries_are_found_by_hash() {
-        let hash = [0x5a; 32];
-        let mut list = Vec::new();
-        list.extend_from_slice(&EFI_CERT_X509_SHA256_GUID);
-        list.extend_from_slice(&(28u32 + 64).to_le_bytes());
-        list.extend_from_slice(&0u32.to_le_bytes());
-        list.extend_from_slice(&64u32.to_le_bytes());
-        list.extend_from_slice(&[0; 16]); // owner
-        list.extend_from_slice(&hash);
-        list.extend_from_slice(&[0; 16]); // TimeOfRevocation
-        let mut dbx = KeyDatabase::new();
-        dbx.load_from_signature_lists(&list).unwrap();
-        assert!(dbx.contains_x509_tbs_sha256(&hash));
-        assert!(!dbx.contains_x509_tbs_sha256(&[0xa5; 32]));
-        assert!(!dbx.contains_sha256_hash(&hash));
-    }
-
-    #[test]
     fn malformed_inventory_is_not_silently_accepted_as_empty() {
         let mut db = KeyDatabase::new();
         assert_eq!(

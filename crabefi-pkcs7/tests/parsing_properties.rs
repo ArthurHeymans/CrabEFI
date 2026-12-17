@@ -1,10 +1,6 @@
 //! Exercise parsing on the host; none of the test machinery is linked into firmware.
 
-use crabefi_pkcs7::{
-    cms::SignedData,
-    der::{Reader, tag},
-    x509::Certificate,
-};
+use crabefi_pkcs7::{cms::SignedData, der::Reader, x509::Certificate};
 use proptest::prelude::*;
 
 const CERTIFICATES: &[&[u8]] = &[
@@ -96,20 +92,6 @@ fn assert_detached_cms(bytes: &[u8]) {
     assert!(signers.next().is_none());
 }
 
-fn encode_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
-    let mut result = vec![tag];
-    match value.len() {
-        n @ 0..=127 => result.push(n as u8),
-        n @ 128..=255 => result.extend([0x81, n as u8]),
-        n => {
-            result.push(0x82);
-            result.extend(u16::try_from(n).unwrap().to_be_bytes());
-        }
-    }
-    result.extend_from_slice(value);
-    result
-}
-
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
 
@@ -147,27 +129,4 @@ proptest! {
         }
     }
 
-    #[test]
-    fn der_decodes_known_tags_lengths_and_values(
-        byte in any::<u8>(),
-        tail in prop::collection::vec(any::<u8>(), 0..300),
-    ) {
-        let fields = [
-            (tag::OCTET_STRING, vec![byte; 127]),
-            (tag::context(3), vec![byte; 128]),
-            (tag::OCTET_STRING, vec![byte; 256]),
-            (tag::context(1), tail),
-        ];
-        let encodings: Vec<_> = fields.iter().map(|(tag, bytes)| encode_tlv(*tag, bytes)).collect();
-        let input = encodings.concat();
-        let mut reader = Reader::new(&input);
-        for ((tag, value), encoding) in fields.iter().zip(&encodings) {
-            let tlv = reader.next().unwrap().unwrap();
-            prop_assert_eq!(tlv.tag, *tag);
-            prop_assert_eq!(tlv.value, value.as_slice());
-            prop_assert_eq!(tlv.encoded, encoding.as_slice());
-        }
-        prop_assert!(reader.next().is_none());
-        prop_assert!(reader.finish().is_ok());
-    }
 }

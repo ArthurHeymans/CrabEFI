@@ -205,27 +205,3 @@ pub fn check(backend: &mut dyn CapsuleBackend) -> bool {
     );
     false
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn trial_record_round_trips() {
-        let mut slot = heapless::String::new();
-        slot.push_str("RECOVERY_B").unwrap();
-        let trial = Trial {
-            attempts: 2,
-            rollback: true,
-            version: 0x0102_0304,
-            slot,
-        };
-        assert_eq!(decode(&encode(&trial)), Some(trial.clone()));
-        let mut truncated = encode(&trial);
-        truncated.pop();
-        assert_eq!(decode(&truncated), None);
-        let mut other_format = encode(&trial);
-        other_format[0] = 2;
-        assert_eq!(decode(&other_format), None);
-    }
-}

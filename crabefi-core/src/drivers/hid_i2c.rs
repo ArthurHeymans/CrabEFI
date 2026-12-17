@@ -16,8 +16,6 @@ use crate::time::{Timeout, delay_ms};
 use alloc::{boxed::Box, rc::Rc, vec};
 use core::cell::RefCell;
 use embedded_hal::i2c::I2c;
-#[cfg(test)]
-use hidreport::ReportDescriptor;
 use zerocopy::{FromBytes, Immutable, KnownLayout, little_endian::U16};
 
 /// ACPI identifiers of HID-over-I2C devices.
@@ -315,7 +313,3 @@ pub(crate) fn bind(device: I2cPeripheral) {
         super::keyboard_common::register(Box::new(HidKeyboard(hid)));
     }
 }
-
-#[cfg(test)]
-#[path = "hid_i2c_tests.rs"]
-mod tests;

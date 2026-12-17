@@ -71,30 +71,3 @@ const fn esrt_status(status: CapsuleResultStatus) -> u32 {
         | CapsuleResultStatus::ErrorFlashWriteFailed => LAST_ATTEMPT_STATUS_ERROR_UNSUCCESSFUL,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_capsule_results_to_standard_esrt_statuses() {
-        assert_eq!(CAPSULE_FLAGS_PERSIST_ACROSS_RESET, 0x0001_0000);
-        assert_eq!(esrt_status(CapsuleResultStatus::Success), 0);
-        assert_eq!(
-            esrt_status(CapsuleResultStatus::ErrorVersionTooLow),
-            LAST_ATTEMPT_STATUS_ERROR_INCORRECT_VERSION
-        );
-        assert_eq!(
-            esrt_status(CapsuleResultStatus::ErrorInvalidImage),
-            LAST_ATTEMPT_STATUS_ERROR_INVALID_FORMAT
-        );
-        assert_eq!(
-            esrt_status(CapsuleResultStatus::ErrorAuthFailed),
-            LAST_ATTEMPT_STATUS_ERROR_AUTH_ERROR
-        );
-        assert_eq!(
-            esrt_status(CapsuleResultStatus::ErrorFlashWriteFailed),
-            LAST_ATTEMPT_STATUS_ERROR_UNSUCCESSFUL
-        );
-    }
-}

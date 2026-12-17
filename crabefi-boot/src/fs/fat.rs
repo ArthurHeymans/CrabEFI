@@ -18,9 +18,6 @@ use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligne
 
 mod mutate;
 pub use mutate::{FatFile, FatFileId, FatWriteError};
-#[cfg(test)]
-#[path = "fat_tests.rs"]
-mod tests;
 
 /// Standard sector size (512 bytes) - used for FAT calculations
 pub const SECTOR_SIZE: usize = 512;

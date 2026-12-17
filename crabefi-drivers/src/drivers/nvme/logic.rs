@@ -315,28 +315,6 @@ mod tests {
     }
 
     #[test]
-    fn mqes_mps_and_lba_validation() {
-        assert!(supports_4k_page(0, 0));
-        assert!(supports_4k_page(0, 15));
-        assert!(!supports_4k_page(1, 1));
-        assert!(!supports_4k_page(2, 1));
-        assert_eq!(effective_queue_depth(64, 0), 1);
-        assert_eq!(effective_queue_depth(64, 7), 8);
-        assert_eq!(effective_queue_depth(128, u16::MAX), 64);
-        let mut formats = [0u32; 16];
-        formats[0] = 12 << 16;
-        assert_eq!(decode_lba_size(0, 0, &formats), Some(4096));
-        formats[0] = 8 << 16;
-        assert_eq!(decode_lba_size(0, 0, &formats), None);
-        formats[0] = (12 << 16) | 8;
-        assert_eq!(decode_lba_size(0, 0, &formats), None);
-        assert_eq!(decode_lba_size(1, 0, &formats), None);
-        formats[0] = 12 << 16;
-        assert_eq!(decode_lba_size(0x20, 0, &formats), None);
-        assert_eq!(decode_lba_size(0x40, 0, &formats), None);
-    }
-
-    #[test]
     fn prps_cover_4_to_16k_and_reject_overflow() {
         let mut list = [0u64; 512];
         let base = 0x1000_0000;

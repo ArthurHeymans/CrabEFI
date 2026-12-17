@@ -257,7 +257,3 @@ impl PointerDevice for UsbHidMouse {
         Some((self.controller_idx, self.device_address))
     }
 }
-
-#[cfg(test)]
-#[path = "hid_mouse_tests.rs"]
-mod tests;

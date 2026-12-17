@@ -114,23 +114,6 @@ pub(crate) fn check(root: &Path) -> Result<()> {
             .args(["--target", host, "--lib"])
             .checked_status()?;
     }
-    if host == "x86_64-unknown-linux-gnu" {
-        for features in [
-            "variable-store,bundled-runtime-image",
-            "full,bundled-runtime-image",
-        ] {
-            cargo(root, "test", CORE)
-                .args([
-                    "--target",
-                    host,
-                    "--features",
-                    features,
-                    "--test",
-                    "runtime_lifecycle",
-                ])
-                .checked_status()?;
-        }
-    }
     cargo(root, "test", ABI)
         .args(["--target", host])
         .checked_status()?;

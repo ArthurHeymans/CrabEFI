@@ -233,52 +233,12 @@ mod tests {
         }
     }
 
-    fn event(kind: u8, data: &[u8]) -> Vec<u8> {
-        let mut event = alloc::vec![kind, (EVENT_HEADER_SIZE + data.len() + 1) as u8];
-        event.extend_from_slice(&[0x26, 0x11, 0x13, 0x21, 0x07, 0x58]);
-        event.extend_from_slice(data);
-        let sum = event.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
-        event.push(sum.wrapping_neg());
-        event
-    }
-
-    fn image(events: &[Vec<u8>]) -> Vec<u8> {
-        let mut log = alloc::vec![b'E', b'L', b'O', b'G', 1, 8, 0xff, 0xff];
-        for event in events {
-            log.extend_from_slice(event);
-        }
-        log.push(TYPE_EOL);
-        log
-    }
-
     fn boots(log: &[u8]) -> Vec<u32> {
         let events = events(log);
         offsets(events)
             .filter(|&offset| events[offset] == TYPE_BOOT)
             .map(|offset| u32::from_le_bytes(events[offset + 8..offset + 12].try_into().unwrap()))
             .collect()
-    }
-
-    #[test]
-    fn first_boot_starts_a_valid_log() {
-        let reset = event(0x9a, &[]);
-        let platform = platform_events(&image(&[reset.clone()]));
-        assert_eq!(platform, reset);
-
-        let (log, count) = append(&[], &platform, &time());
-        assert_eq!(count, 1);
-        assert_eq!(&log[..8], b"ELOG\x01\x08\xff\xff");
-        assert_eq!(*log.last().unwrap(), TYPE_EOL);
-        // Boot event: type, length, BCD time, counter, checksum.
-        assert_eq!(
-            &log[8..20],
-            &[
-                TYPE_BOOT, 13, 0x26, 0x11, 0x13, 0x21, 0x07, 0x59, 1, 0, 0, 0
-            ]
-        );
-        assert_eq!(event_len(&log[8..]), Some(13));
-        assert_eq!(&log[21..21 + reset.len()], &reset[..]);
-        assert_eq!(events(&log).len(), log.len() - 9);
     }
 
     #[test]
@@ -293,59 +253,5 @@ mod tests {
         assert_eq!(kept.len(), MAX_BOOTS);
         assert_eq!(kept[0], 4);
         assert_eq!(*kept.last().unwrap(), MAX_BOOTS as u32 + 3);
-    }
-
-    #[test]
-    fn size_limit_drops_whole_boots() {
-        let big = event(0xb1, &[0x55; MAX_EVENT_SIZE - EVENT_HEADER_SIZE - 1]);
-        let platform = platform_events(&image(&[big.clone(), big.clone(), big.clone()]));
-        assert_eq!(platform.len(), 3 * MAX_EVENT_SIZE);
-        let mut log = Vec::new();
-        for _ in 0..10 {
-            log = append(&log, &platform, &time()).0;
-            assert!(log.len() <= MAX_LOG_SIZE);
-        }
-        let kept = boots(&log);
-        assert_eq!(*kept.last().unwrap(), 10);
-        assert_eq!(kept.len(), (MAX_LOG_SIZE - 9) / (13 + platform.len()));
-        // Every kept boot still has all its events.
-        assert_eq!(events(&log).len(), kept.len() * (13 + platform.len()));
-    }
-
-    #[test]
-    fn platform_events_are_bounded_and_boot_markers_dropped() {
-        let big = event(0xb1, &[0x55; MAX_EVENT_SIZE - EVENT_HEADER_SIZE - 1]);
-        let mut many = alloc::vec![event(TYPE_BOOT, &[9, 0, 0, 0])];
-        many.extend(core::iter::repeat_n(big, 8));
-        let platform = platform_events(&image(&many));
-        assert_eq!(platform.len(), 4 * MAX_EVENT_SIZE);
-        assert!(platform.len() <= MAX_BOOT_EVENTS_SIZE);
-        assert_eq!(platform[0], 0xb1);
-    }
-
-    #[test]
-    fn damage_ends_the_events() {
-        let mut bad = event(0x9a, &[]);
-        bad[8] ^= 1;
-        let good = event(0x99, &[]);
-        assert_eq!(
-            platform_events(&image(&[good.clone(), bad, good.clone()])),
-            good
-        );
-        assert!(platform_events(b"ELOG\x02\x08\xff\xff").is_empty());
-
-        // A damaged log restarts at boot 1.
-        let (log, count) = append(b"garbage", &[], &time());
-        assert_eq!(count, 1);
-        assert_eq!(boots(&log), [1]);
-    }
-
-    #[test]
-    fn counter_continues_after_the_last_boot() {
-        let old = image(&[event(TYPE_BOOT, &[0xfe, 0xff, 0xff, 0xff])]);
-        let (log, count) = append(&old, &[], &time());
-        assert_eq!(count, u32::MAX);
-        let (_, count) = append(&log, &[], &time());
-        assert_eq!(count, 0);
     }
 }

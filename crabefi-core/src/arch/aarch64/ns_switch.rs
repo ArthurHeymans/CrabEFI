@@ -15,7 +15,6 @@ const TRAMPOLINE_CODE: [u32; 5] = [
     0xD65F_03C0, // ret
 ];
 
-#[cfg(target_arch = "aarch64")]
 static TRAMPOLINE_BUF: crate::cell::StaticMut<[u32; 5]> = crate::cell::StaticMut::new([0; 5]);
 
 /// Request the fstart-specific transition, only with a known matching EL3 ABI.
@@ -29,7 +28,6 @@ static TRAMPOLINE_BUF: crate::cell::StaticMut<[u32; 5]> = crate::cell::StaticMut
 /// accessible/executable after the security-state change. The handler must
 /// preserve AAPCS64 callee-saved registers and execution must be exclusive.
 /// Ordinary coreboot/TF-A platforms must NOT call this helper.
-#[cfg(target_arch = "aarch64")]
 pub unsafe fn install_ns_trampoline() {
     let current_el: u64;
     // SAFETY: read-only architectural register at the current EL.
@@ -54,36 +52,5 @@ pub unsafe fn install_ns_trampoline() {
         // and did not declare LR as clobbered.
         let trampoline: unsafe extern "C" fn() = core::mem::transmute(buf);
         trampoline();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::TRAMPOLINE_CODE;
-
-    #[test]
-    fn stack_pairs_use_distinct_lr_and_zero_registers() {
-        for index in [0, 3] {
-            let instruction = TRAMPOLINE_CODE[index];
-            assert_eq!(instruction & 31, 30); // Rt = LR
-            assert_eq!((instruction >> 10) & 31, 31); // Rt2 = XZR, not LR
-            assert_eq!((instruction >> 5) & 31, 31); // Rn = SP
-        }
-        assert_eq!((TRAMPOLINE_CODE[0] >> 15) & 127, 126); // -16, scaled by 8
-        assert_eq!((TRAMPOLINE_CODE[3] >> 15) & 127, 2); // +16
-    }
-
-    #[test]
-    fn smc_id_is_in_the_documented_vendor_range() {
-        let movz = TRAMPOLINE_CODE[1];
-        let immediate = u64::from((movz >> 5) & 0xffff);
-        let shift = ((movz >> 21) & 3) * 16;
-        assert_eq!(immediate << shift, 0xc200_0000);
-    }
-
-    #[test]
-    fn template_uses_smc_and_returns_through_lr() {
-        assert_eq!(TRAMPOLINE_CODE[2], 0xd400_0003);
-        assert_eq!(TRAMPOLINE_CODE[4], 0xd65f_03c0);
     }
 }

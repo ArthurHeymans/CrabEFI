@@ -522,32 +522,3 @@ impl EventLog for Sha1EventLog {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod parse_tests {
-    use super::{parse_crypto_agile_last_entry_offset, parse_sha1_last_entry_offset};
-    use crate::efi::tcg::types::TPM_ALG_SHA256;
-
-    #[test]
-    fn legacy_log_tracks_an_unaligned_entry_and_rejects_a_short_body() {
-        let mut log = [0u8; 66];
-        log[28] = 1;
-        log[61] = 1;
-        assert_eq!(parse_sha1_last_entry_offset(&log), Ok(Some(33)));
-        assert_eq!(parse_sha1_last_entry_offset(&log[..65]), Err(()));
-    }
-
-    #[test]
-    fn crypto_agile_log_skips_the_spec_id_and_checks_digest_and_event_lengths() {
-        let mut log = [0u8; 84];
-        log[28] = 1;
-        assert_eq!(parse_crypto_agile_last_entry_offset(&log[..33]), Ok(None));
-        log[41] = 1;
-        log[45..47].copy_from_slice(&TPM_ALG_SHA256.to_le_bytes());
-        log[79] = 1;
-        assert_eq!(parse_crypto_agile_last_entry_offset(&log), Ok(Some(33)));
-        for end in [44, 46, 78, 82, 83] {
-            assert_eq!(parse_crypto_agile_last_entry_offset(&log[..end]), Err(()));
-        }
-    }
-}

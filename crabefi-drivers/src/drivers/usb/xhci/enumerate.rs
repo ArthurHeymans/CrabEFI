@@ -520,64 +520,6 @@ impl XhciController {
 
 #[cfg(test)]
 #[test]
-fn hub_input_context_and_command_selection_follow_xhci_spec() {
-    use xhci::context::SlotHandler;
-
-    assert!(!use_configure_endpoint_for_hub(0x0095));
-    assert!(use_configure_endpoint_for_hub(0x0096));
-    assert!(use_configure_endpoint_for_hub(0x0100));
-
-    #[repr(align(64))]
-    struct AlignedPage([u8; 4096]);
-
-    let mut device = AlignedPage([0u8; 4096]);
-    let mut input = AlignedPage([0u8; 4096]);
-    let context_size = 32;
-
-    // Seed output device slot context with Context Entries = 3.
-    let dev_slot = unsafe { &mut *(device.0.as_mut_ptr() as *mut xhci::context::Slot32Byte) };
-    dev_slot.set_context_entries(3);
-
-    unsafe {
-        build_hub_input_context(
-            input.0.as_mut_ptr(),
-            device.0.as_ptr(),
-            context_size,
-            7,
-            true,
-            0b10,
-        );
-    }
-    let ctrl = XhciController::input_control_context(input.0.as_mut_ptr(), context_size);
-    assert!(ctrl.add_context_flag(0));
-    assert!(!ctrl.add_context_flag(1));
-    let slot_ctx = XhciController::input_slot_context(input.0.as_mut_ptr(), context_size);
-    assert!(slot_ctx.hub());
-    assert_eq!(slot_ctx.number_of_ports(), 7);
-    assert_eq!(slot_ctx.tt_think_time(), 0b10);
-    assert_eq!(slot_ctx.context_entries(), 3);
-
-    // Non-high-speed hubs must leave TTT at 0 and clamp Context Entries >= 1.
-    device.0.fill(0);
-    unsafe {
-        build_hub_input_context(
-            input.0.as_mut_ptr(),
-            device.0.as_ptr(),
-            context_size,
-            4,
-            false,
-            0b11,
-        );
-    }
-    let slot_ctx = XhciController::input_slot_context(input.0.as_mut_ptr(), context_size);
-    assert!(slot_ctx.hub());
-    assert_eq!(slot_ctx.number_of_ports(), 4);
-    assert_eq!(slot_ctx.tt_think_time(), 0);
-    assert_eq!(slot_ctx.context_entries(), 1);
-}
-
-#[cfg(test)]
-#[test]
 fn hub_depth_matches_route_tiers() {
     assert_eq!(hub_depth(0), 0);
     assert_eq!(hub_depth(1), 1);

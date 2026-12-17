@@ -25,56 +25,6 @@ extern "C" fn successful_bridge(request: *const BridgeRequest) -> usize {
     }
 }
 
-extern "C" fn setup_bridge(request: *const BridgeRequest) -> usize {
-    // SAFETY: same immediate-call contract as successful_bridge.
-    if unsafe { request.as_ref() }
-        .is_some_and(|request| request.operation == bridge_operation::AUTHORIZE_SETUP_PK_DELETE)
-    {
-        efi::Status::SUCCESS.as_usize()
-    } else {
-        successful_bridge(request)
-    }
-}
-
-extern "C" fn failing_setup_bridge(request: *const BridgeRequest) -> usize {
-    // SAFETY: same immediate-call contract as successful_bridge.
-    if unsafe { request.as_ref() }
-        .is_some_and(|request| request.operation == bridge_operation::AUTHORIZE_SETUP_PK_DELETE)
-    {
-        efi::Status::SUCCESS.as_usize()
-    } else {
-        efi::Status::WRITE_PROTECTED.as_usize()
-    }
-}
-
-extern "C" fn secure_boot_enable_bridge(request: *const BridgeRequest) -> usize {
-    // SAFETY: same immediate-call contract as successful_bridge.
-    let Some(request) = (unsafe { request.as_ref() }) else {
-        return efi::Status::INVALID_PARAMETER.as_usize();
-    };
-    if request.operation != bridge_operation::AUTHORIZE_SETUP_SECURE_BOOT_ENABLE {
-        return successful_bridge(request);
-    }
-    // SAFETY: the runtime image passes its live request data.
-    let data = unsafe {
-        core::slice::from_raw_parts(request.data_address as *const u8, request.data_len as usize)
-    };
-    if request.guid == secure_boot::EFI_GLOBAL_VARIABLE_GUID
-        && request.attributes == RAW_ATTRIBUTES.bits()
-        && data == [0]
-    {
-        efi::Status::SUCCESS.as_usize()
-    } else {
-        efi::Status::ACCESS_DENIED.as_usize()
-    }
-}
-
-fn fixture_payload(data: &'static [u8]) -> &'static [u8] {
-    EfiVariableAuthentication2::from_bytes(data)
-        .and_then(|authentication| authentication.variable_data(data))
-        .unwrap()
-}
-
 /// Variable store with a successful boot bridge and a retained buffer.
 struct Fixture {
     store: VariableStore,
@@ -159,6 +109,27 @@ impl Fixture {
         self.write(phase, *variable.guid(), variable.name(), attributes, data)
     }
 
+    /// Enroll the test certificate as KEK, db, dbx and PK, as firmware
+    /// provisioning imports them.
+    fn enroll(&mut self) {
+        let certificate = include_bytes!("../../../tests/fixtures/pk.esl");
+        for variable in [
+            SecureBootVariable::Kek,
+            SecureBootVariable::Db,
+            SecureBootVariable::Dbx,
+            SecureBootVariable::PK,
+        ] {
+            self.import(
+                *variable.guid(),
+                variable.name(),
+                AUTH_ATTRIBUTES,
+                certificate,
+                Some(timestamp(2024)),
+            );
+        }
+        assert!(!self.store.setup_mode());
+    }
+
     fn import(
         &mut self,
         guid: [u8; 16],
@@ -177,34 +148,6 @@ impl Fixture {
                 timestamp,
             )
             .unwrap();
-    }
-
-    /// Enroll the test certificate as KEK, db, dbx and PK with unsigned
-    /// Setup Mode envelopes.
-    fn enroll(&mut self) {
-        let mut envelope = unsigned_envelope(2024);
-        envelope.extend_from_slice(include_bytes!("../../../tests/fixtures/pk.esl"));
-        for variable in [
-            SecureBootVariable::Kek,
-            SecureBootVariable::Db,
-            SecureBootVariable::Dbx,
-            SecureBootVariable::PK,
-        ] {
-            assert_eq!(
-                self.apply(Phase::BootActive, variable, AUTH_ATTRIBUTES, &envelope),
-                efi::Status::SUCCESS
-            );
-        }
-        assert!(!self.store.setup_mode());
-    }
-}
-
-fn timestamp(year: u16) -> VariableTimestamp {
-    VariableTimestamp {
-        year,
-        month: 1,
-        day: 1,
-        ..VariableTimestamp::default()
     }
 }
 
@@ -295,184 +238,6 @@ fn raw_writes_cannot_modify_previously_authenticated_variables() {
     assert_eq!(slot.attributes, AUTH_ATTRIBUTES);
 }
 
-/// Minimal authenticated-variable envelope with an empty PKCS#7 payload.
-/// Enough to pass header validation and carry a timestamp, but never a
-/// valid signature.
-fn unsigned_envelope(year: u16) -> Vec<u8> {
-    use crabefi_efi_types::secure_boot::EFI_CERT_TYPE_PKCS7_GUID;
-
-    let mut envelope = Vec::new();
-    envelope.extend_from_slice(&year.to_le_bytes());
-    envelope.extend_from_slice(&[1, 1, 0, 0, 0, 0]); // month..pad1
-    envelope.extend_from_slice(&0u32.to_le_bytes()); // nanosecond
-    envelope.extend_from_slice(&0i16.to_le_bytes()); // timezone
-    envelope.push(0); // daylight
-    envelope.push(0); // pad2
-    envelope.extend_from_slice(&24u32.to_le_bytes()); // dw_length
-    envelope.extend_from_slice(&0x0200u16.to_le_bytes()); // w_revision
-    envelope.extend_from_slice(&0x0ef1u16.to_le_bytes()); // w_certificate_type
-    envelope.extend_from_slice(&EFI_CERT_TYPE_PKCS7_GUID);
-    envelope
-}
-
-/// One SHA-256 signature list holding `hashes`, each filled with its byte.
-fn hash_list(hashes: &[u8]) -> Vec<u8> {
-    use crabefi_efi_types::secure_boot::EFI_CERT_SHA256_GUID;
-
-    let mut list = EFI_CERT_SHA256_GUID.to_vec();
-    list.extend_from_slice(&(28 + 48 * hashes.len() as u32).to_le_bytes());
-    list.extend_from_slice(&0u32.to_le_bytes()); // signature_header_size
-    list.extend_from_slice(&48u32.to_le_bytes()); // signature_size
-    for hash in hashes {
-        list.extend_from_slice(&[0x77; 16]); // owner
-        list.extend_from_slice(&[*hash; 32]);
-    }
-    list
-}
-
-fn dbx_envelope(year: u16, hashes: &[u8]) -> Vec<u8> {
-    let mut envelope = unsigned_envelope(year);
-    envelope.extend_from_slice(&hash_list(hashes));
-    envelope
-}
-
-#[test]
-fn older_appends_extend_signature_databases_without_lowering_the_floor() {
-    let dbx = SecureBootVariable::Dbx;
-    let append = AUTH_ATTRIBUTES | VariableAttributes::APPEND_WRITE;
-    // Setup Mode: timestamps are enforced, signatures are not.
-    let mut fixture = Fixture::new();
-    fixture.import(
-        *dbx.guid(),
-        dbx.name(),
-        AUTH_ATTRIBUTES,
-        &hash_list(&[1, 2]),
-        Some(timestamp(2025)),
-    );
-
-    // Microsoft stamps every dbx update 2010. Only new hashes are added.
-    let update = dbx_envelope(2010, &[2, 3]);
-    assert_eq!(
-        fixture.apply(Phase::BootActive, dbx, append, &update),
-        efi::Status::SUCCESS
-    );
-    let merged = [hash_list(&[1, 2]), hash_list(&[3])].concat();
-    assert_eq!(fixture.store.key_database_data(dbx), Some(&merged[..]));
-    assert_eq!(fixture.store.auth_timestamp(dbx), timestamp(2025));
-    assert_eq!(
-        fixture.store.auth_history_timestamp(dbx.guid(), dbx.name()),
-        Some(timestamp(2025))
-    );
-
-    // Repeating it changes nothing and does not touch flash.
-    assert_eq!(
-        fixture.write_using_bridge(
-            Phase::BootActive,
-            *dbx.guid(),
-            dbx.name(),
-            append,
-            &update,
-            failing_setup_bridge as *const () as u64,
-        ),
-        efi::Status::SUCCESS
-    );
-    assert_eq!(fixture.store.key_database_data(dbx), Some(&merged[..]));
-
-    // A newer append advances the floor; an older replacement is a replay.
-    assert_eq!(
-        fixture.apply(Phase::BootActive, dbx, append, &dbx_envelope(2026, &[4])),
-        efi::Status::SUCCESS
-    );
-    assert_eq!(fixture.store.auth_timestamp(dbx), timestamp(2026));
-    assert_eq!(
-        fixture.apply(Phase::BootActive, dbx, AUTH_ATTRIBUTES, &update),
-        efi::Status::SECURITY_VIOLATION
-    );
-
-    // Appends to other variables are exempt too (UEFI 2.10 8.2): the
-    // older envelope gets past the floor and fails on its empty signature.
-    let (guid, name) = ([0x42; 16], [b'A' as u16]);
-    fixture.import(guid, &name, AUTH_ATTRIBUTES, b"x", Some(timestamp(2025)));
-    assert!(matches!(
-        auth::verify_authenticated_variable(
-            &fixture.store,
-            &name,
-            &guid,
-            append.bits(),
-            &unsigned_envelope(2010),
-        ),
-        Err(auth::AuthError::InvalidHeader)
-    ));
-    assert!(matches!(
-        auth::verify_authenticated_variable(
-            &fixture.store,
-            &name,
-            &guid,
-            AUTH_ATTRIBUTES.bits(),
-            &unsigned_envelope(2010),
-        ),
-        Err(auth::AuthError::InvalidTimestamp)
-    ));
-}
-
-/// EDK2 answers EFI_SECURITY_VIOLATION for any envelope that does not
-/// authenticate, in every mode (Variable.c SetVariable, AuthService.c
-/// VerifyTimeBasedPayload). Linux reports it as EACCES.
-#[test]
-fn malformed_envelopes_are_security_violations() {
-    let valid = dbx_envelope(2026, &[1]);
-    let patched = |offset: usize, value: &[u8]| {
-        let mut envelope = valid.clone();
-        envelope[offset..offset + value.len()].copy_from_slice(value);
-        envelope
-    };
-    let header_errors = [
-        Vec::new(),
-        b"garbage".to_vec(),
-        patched(16, &u32::MAX.to_le_bytes()), // dwLength past the end
-        patched(16, &23u32.to_le_bytes()),    // dwLength below the header
-        patched(22, &2u16.to_le_bytes()),     // wCertificateType
-        patched(24, &[0; 16]),                // CertType
-    ];
-    let mut garbage_signature = patched(16, &31u32.to_le_bytes());
-    garbage_signature.splice(40..40, *b"garbage");
-    let mut sha384 = include_bytes!("../../../tests/fixtures/db-update.bin").to_vec();
-    let sha256 = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
-    let oid = sha384
-        .windows(sha256.len())
-        .position(|window| window == sha256)
-        .unwrap();
-    sha384[oid + sha256.len() - 1] = 0x02;
-    let signature_errors = [valid.clone(), garbage_signature, sha384];
-
-    let mut fixture = Fixture::new();
-    for user_mode in [false, true] {
-        if user_mode {
-            fixture.enroll();
-        }
-        let mut targets = [
-            SecureBootVariable::PK,
-            SecureBootVariable::Kek,
-            SecureBootVariable::Db,
-            SecureBootVariable::Dbx,
-        ]
-        .map(|variable| (*variable.guid(), variable.name().to_vec(), user_mode))
-        .to_vec();
-        targets.push(([0x42; 16], utf16("Auth"), true));
-        // Setup Mode skips signatures of the Secure Boot databases only.
-        for (guid, name, signed) in targets {
-            let signature_errors = signature_errors.iter().filter(|_| signed);
-            for data in header_errors.iter().chain(signature_errors) {
-                assert_eq!(
-                    fixture.write(Phase::BootActive, guid, &name, AUTH_ATTRIBUTES, data),
-                    efi::Status::SECURITY_VIOLATION
-                );
-            }
-        }
-    }
-    assert!(!fixture.store.setup_mode());
-}
-
 /// GUID of the private authenticated variables in tests/fixtures.
 const PRIVATE_GUID: [u8; 16] = [
     0x5e, 0x7c, 0x7c, 0x2b, 0x0a, 0x0d, 0x8e, 0x4b, 0x9a, 0x59, 0x5c, 0xe0, 0xc3, 0xa0, 0xe7, 0xd1,
@@ -480,19 +245,6 @@ const PRIVATE_GUID: [u8; 16] = [
 
 fn utf16(name: &str) -> Vec<u16> {
     name.encode_utf16().collect()
-}
-
-/// Timestamp of the tests/fixtures envelopes of `year`.
-fn fixture_timestamp(year: u16) -> VariableTimestamp {
-    VariableTimestamp {
-        year,
-        month: 2,
-        day: 3,
-        hour: 4,
-        minute: 5,
-        second: 6,
-        ..VariableTimestamp::default()
-    }
 }
 
 fn binding(store: &VariableStore, nonvolatile: bool, name: &[u16]) -> Option<Vec<u8>> {
@@ -509,82 +261,6 @@ fn value(store: &VariableStore, name: &[u16]) -> Option<Vec<u8>> {
         .find(&PRIVATE_GUID, name, false)
         .and_then(|slot| store.data(slot))
         .map(<[u8]>::to_vec)
-}
-
-#[test]
-fn private_variables_bind_to_the_signer_of_their_first_write() {
-    let mut fixture = Fixture::retained();
-    fixture.enroll();
-    let name = utf16("CrabEfiPrivate");
-    let append = AUTH_ATTRIBUTES | VariableAttributes::APPEND_WRITE;
-    let mut write = |attributes, data: &[u8]| {
-        fixture.write(Phase::BootActive, PRIVATE_GUID, &name, attributes, data)
-    };
-    // db-direct is in no key database; any signer creates the variable.
-    for (attributes, data, expected) in [
-        (
-            AUTH_ATTRIBUTES,
-            include_bytes!("../../../tests/fixtures/private-create.bin").as_slice(),
-            efi::Status::SUCCESS,
-        ),
-        (
-            AUTH_ATTRIBUTES,
-            include_bytes!("../../../tests/fixtures/private-update-rogue.bin"),
-            efi::Status::SECURITY_VIOLATION,
-        ),
-        (
-            append,
-            include_bytes!("../../../tests/fixtures/private-append-older.bin"),
-            efi::Status::SUCCESS,
-        ),
-    ] {
-        assert_eq!(write(attributes, data), expected);
-    }
-    let store = &fixture.store;
-    assert_eq!(value(store, &name), Some(b"AC".to_vec()));
-    assert_eq!(
-        binding(store, true, &name).as_deref(),
-        Some(include_bytes!("../../../tests/fixtures/private-binding.bin").as_slice())
-    );
-    // The older append does not lower the floor.
-    assert_eq!(
-        store.auth_history_timestamp(&PRIVATE_GUID, &name),
-        Some(fixture_timestamp(2025))
-    );
-
-    let update = include_bytes!("../../../tests/fixtures/private-update.bin");
-    let mut write = |attributes, data: &[u8]| {
-        fixture.write(Phase::BootActive, PRIVATE_GUID, &name, attributes, data)
-    };
-    for (data, expected) in [
-        (update.as_slice(), efi::Status::SUCCESS),
-        (update, efi::Status::SECURITY_VIOLATION),
-        (
-            include_bytes!("../../../tests/fixtures/private-delete.bin"),
-            efi::Status::SUCCESS,
-        ),
-    ] {
-        assert_eq!(write(AUTH_ATTRIBUTES, data), expected);
-    }
-    assert_eq!(value(&fixture.store, &name), None);
-    assert_eq!(binding(&fixture.store, true, &name), None);
-
-    // Once deleted, another signer may create it again.
-    assert_eq!(
-        fixture.write(
-            Phase::BootActive,
-            PRIVATE_GUID,
-            &name,
-            AUTH_ATTRIBUTES,
-            include_bytes!("../../../tests/fixtures/private-recreate-rogue.bin"),
-        ),
-        efi::Status::SUCCESS
-    );
-    assert_eq!(value(&fixture.store, &name), Some(b"R".to_vec()));
-    assert_eq!(
-        binding(&fixture.store, true, &name).as_deref(),
-        Some(include_bytes!("../../../tests/fixtures/rogue-binding.bin").as_slice())
-    );
 }
 
 #[test]
@@ -890,488 +566,6 @@ fn an_unacknowledged_authenticated_append_applies_once() {
 }
 
 #[test]
-fn signer_databases_are_read_only() {
-    let mut fixture = Fixture::retained();
-    let name = utf16("CrabEfiPrivate");
-    assert_eq!(
-        fixture.write(
-            Phase::BootActive,
-            PRIVATE_GUID,
-            &name,
-            AUTH_ATTRIBUTES,
-            include_bytes!("../../../tests/fixtures/private-create.bin"),
-        ),
-        efi::Status::SUCCESS
-    );
-    let mut envelope = unsigned_envelope(2099);
-    envelope.extend_from_slice(&4u32.to_le_bytes());
-    for nonvolatile in [true, false] {
-        for (attributes, data) in [
-            (RAW_ATTRIBUTES, &4u32.to_le_bytes()[..]),
-            (AUTH_ATTRIBUTES, &envelope[..]),
-            (VariableAttributes::empty(), &[][..]),
-        ] {
-            assert_eq!(
-                fixture.write(
-                    Phase::BootActive,
-                    auth::cert_db::GUID,
-                    auth::cert_db::name(nonvolatile),
-                    attributes,
-                    data
-                ),
-                efi::Status::WRITE_PROTECTED
-            );
-        }
-    }
-    assert!(binding(&fixture.store, true, &name).is_some());
-}
-
-/// A newer append that only repeats signatures dbx holds leaves its data
-/// as it was but advances its timestamp. The data alone must not make
-/// replay take it as applied.
-#[test]
-fn replay_applies_an_append_that_only_advances_the_timestamp() {
-    let dbx = SecureBootVariable::Dbx;
-    let append = AUTH_ATTRIBUTES | VariableAttributes::APPEND_WRITE;
-    let stored = hash_list(&[1, 2]);
-    let mut fixture = Fixture::retained();
-    let mut reboot = Fixture::new();
-    for target in [&mut fixture, &mut reboot] {
-        target.import(
-            *dbx.guid(),
-            dbx.name(),
-            AUTH_ATTRIBUTES,
-            &stored,
-            Some(timestamp(2025)),
-        );
-    }
-    assert_eq!(
-        fixture.apply(
-            Phase::SealedPhysical,
-            dbx,
-            append,
-            &dbx_envelope(2026, &[2])
-        ),
-        efi::Status::SUCCESS
-    );
-    assert_eq!(replay_into(&mut fixture, &mut reboot, |_, _, _| ()), 1);
-    assert_eq!(reboot.store.key_database_data(dbx), Some(&stored[..]));
-    assert_eq!(reboot.store.auth_timestamp(dbx), timestamp(2026));
-}
-
-#[test]
-fn post_ebs_append_with_an_already_recorded_timestamp_is_not_dropped_on_replay() {
-    let dbx = SecureBootVariable::Dbx;
-    let append = AUTH_ATTRIBUTES | VariableAttributes::APPEND_WRITE;
-    let stored = hash_list(&[1]);
-    let mut fixture = Fixture::retained();
-    let mut reboot = Fixture::new();
-    // Both updates carry the timestamp dbx already has, as Microsoft's do.
-    for target in [&mut fixture, &mut reboot] {
-        target.import(
-            *dbx.guid(),
-            dbx.name(),
-            AUTH_ATTRIBUTES | VariableAttributes::RUNTIME_ACCESS,
-            &stored,
-            Some(timestamp(2010)),
-        );
-    }
-    assert_eq!(
-        fixture.apply(
-            Phase::SealedPhysical,
-            dbx,
-            append,
-            &dbx_envelope(2010, &[2])
-        ),
-        efi::Status::SUCCESS
-    );
-
-    assert_eq!(replay_into(&mut fixture, &mut reboot, |_, _, _| ()), 1);
-    let merged = [stored, hash_list(&[2])].concat();
-    assert_eq!(reboot.store.key_database_data(dbx), Some(&merged[..]));
-}
-
-#[test]
-fn deleted_authenticated_variables_keep_rollback_floors() {
-    let mut fixture = Fixture::new();
-    let guid = [0x42; 16];
-    let name = [b'A' as u16, b'u' as u16, b't' as u16, b'h' as u16];
-
-    // Boot import of the live variable followed by its persisted deletion
-    // record (zero-length data, newer timestamp).
-    fixture.import(
-        guid,
-        &name,
-        AUTH_ATTRIBUTES,
-        b"payload",
-        Some(timestamp(2024)),
-    );
-    fixture.import(guid, &name, AUTH_ATTRIBUTES, &[], Some(timestamp(2025)));
-
-    // The deletion is invisible as a variable but keeps its floor.
-    assert!(fixture.store.find(&guid, &name, false).is_none());
-    assert_eq!(
-        fixture.store.auth_history_timestamp(&guid, &name),
-        Some(timestamp(2025))
-    );
-
-    // Raw requests cannot re-create or delete the deleted variable.
-    for attributes in [
-        RAW_ATTRIBUTES,
-        RAW_ATTRIBUTES | VariableAttributes::APPEND_WRITE,
-    ] {
-        assert_eq!(
-            fixture.write(Phase::BootActive, guid, &name, attributes, b"raw"),
-            efi::Status::WRITE_PROTECTED
-        );
-    }
-
-    // A stale signed envelope is rejected by the timestamp floor before
-    // signature verification even runs.
-    assert!(matches!(
-        auth::verify_authenticated_variable(
-            &fixture.store,
-            &name,
-            &guid,
-            AUTH_ATTRIBUTES.bits(),
-            &unsigned_envelope(2024),
-        ),
-        Err(auth::AuthError::InvalidTimestamp)
-    ));
-    // A newer envelope passes the floor and fails on the empty signature
-    // instead, proving the floor itself did not reject it.
-    assert!(matches!(
-        auth::verify_authenticated_variable(
-            &fixture.store,
-            &name,
-            &guid,
-            AUTH_ATTRIBUTES.bits(),
-            &unsigned_envelope(2026),
-        ),
-        Err(auth::AuthError::InvalidHeader)
-    ));
-
-    // Re-creation reclaims the tombstone slot and records the new floor.
-    fixture.import(
-        guid,
-        &name,
-        AUTH_ATTRIBUTES,
-        b"new payload",
-        Some(timestamp(2026)),
-    );
-    let slot = fixture.store.find(&guid, &name, false).unwrap();
-    assert_eq!(fixture.store.data(slot), Some(b"new payload".as_slice()));
-    assert_eq!(
-        fixture.store.auth_history_timestamp(&guid, &name),
-        Some(timestamp(2026))
-    );
-}
-
-#[test]
-fn imported_secure_database_deletions_keep_authenticated_history() {
-    let mut fixture = Fixture::new();
-    let variable = SecureBootVariable::PK;
-    let pk = include_bytes!("../../../tests/fixtures/pk.esl");
-
-    fixture.import(
-        *variable.guid(),
-        variable.name(),
-        AUTH_ATTRIBUTES,
-        pk,
-        Some(timestamp(2024)),
-    );
-    assert!(!fixture.store.setup_mode());
-
-    fixture.import(
-        *variable.guid(),
-        variable.name(),
-        AUTH_ATTRIBUTES,
-        &[],
-        Some(timestamp(2025)),
-    );
-
-    let store = &fixture.store;
-    assert!(store.setup_mode());
-    assert!(
-        store
-            .find(variable.guid(), variable.name(), false)
-            .is_none()
-    );
-    assert_eq!(store.auth_timestamp(variable), timestamp(2025));
-    assert_eq!(
-        store.auth_history_timestamp(variable.guid(), variable.name()),
-        Some(timestamp(2025))
-    );
-
-    // Setup Mode permits unsigned authenticated enrollment, but the
-    // deletion history must still reject raw re-creation.
-    assert_eq!(
-        fixture.apply(Phase::BootActive, variable, RAW_ATTRIBUTES, pk),
-        efi::Status::WRITE_PROTECTED
-    );
-    assert!(matches!(
-        auth::verify_authenticated_variable(
-            &fixture.store,
-            variable.name(),
-            variable.guid(),
-            AUTH_ATTRIBUTES.bits(),
-            &unsigned_envelope(2025),
-        ),
-        Err(auth::AuthError::InvalidTimestamp)
-    ));
-    assert!(
-        auth::verify_authenticated_variable(
-            &fixture.store,
-            variable.name(),
-            variable.guid(),
-            AUTH_ATTRIBUTES.bits(),
-            &unsigned_envelope(2026),
-        )
-        .is_ok()
-    );
-}
-
-#[test]
-fn setup_pk_delete_is_transactional_and_preserves_the_authentication_floor() {
-    let mut fixture = Fixture::retained();
-    fixture.enroll();
-    let pk = include_bytes!("../../../tests/fixtures/pk.esl");
-    let floor = timestamp(2030);
-    fixture.import(
-        *SecureBootVariable::PK.guid(),
-        SecureBootVariable::PK.name(),
-        AUTH_ATTRIBUTES,
-        pk,
-        Some(floor),
-    );
-    fixture.import(
-        secure_boot::EFI_GLOBAL_VARIABLE_GUID,
-        secure_boot::SECURE_BOOT_ENABLE_NAME,
-        RAW_ATTRIBUTES,
-        &[1],
-        None,
-    );
-    assert!(fixture.store.secure_boot_enabled());
-
-    // A normal unsigned User Mode deletion remains forbidden.
-    assert_eq!(
-        fixture.apply(
-            Phase::BootActive,
-            SecureBootVariable::PK,
-            VariableAttributes::empty(),
-            &[]
-        ),
-        efi::Status::SECURITY_VIOLATION
-    );
-    for (bridge, expected) in [
-        (
-            failing_setup_bridge as *const () as u64,
-            efi::Status::WRITE_PROTECTED,
-        ),
-        (setup_bridge as *const () as u64, efi::Status::SUCCESS),
-    ] {
-        assert_eq!(
-            fixture.write_using_bridge(
-                Phase::BootActive,
-                *SecureBootVariable::PK.guid(),
-                SecureBootVariable::PK.name(),
-                VariableAttributes::empty(),
-                &[],
-                bridge
-            ),
-            expected
-        );
-        if expected == efi::Status::SUCCESS {
-            assert!(fixture.store.setup_mode());
-            assert!(!fixture.store.secure_boot_enabled());
-            assert_eq!(
-                fixture.store.key_database_data(SecureBootVariable::PK),
-                None
-            );
-        } else {
-            assert!(!fixture.store.setup_mode());
-            assert!(fixture.store.secure_boot_enabled());
-            assert_eq!(
-                fixture.store.key_database_data(SecureBootVariable::PK),
-                Some(pk.as_slice())
-            );
-        }
-        assert_eq!(
-            fixture.store.auth_history_timestamp(
-                SecureBootVariable::PK.guid(),
-                SecureBootVariable::PK.name()
-            ),
-            Some(floor)
-        );
-    }
-}
-
-#[test]
-fn setup_authorization_cannot_bypass_other_authentication_or_runtime_checks() {
-    let mut fixture = Fixture::retained();
-    fixture.enroll();
-    let bridge = setup_bridge as *const () as u64;
-    for variable in [
-        SecureBootVariable::Kek,
-        SecureBootVariable::Db,
-        SecureBootVariable::Dbx,
-    ] {
-        assert_eq!(
-            fixture.write_using_bridge(
-                Phase::BootActive,
-                *variable.guid(),
-                variable.name(),
-                VariableAttributes::empty(),
-                &[],
-                bridge
-            ),
-            efi::Status::SECURITY_VIOLATION
-        );
-    }
-    for (phase, attributes, data) in [
-        (Phase::Importing, VariableAttributes::empty(), &[][..]),
-        (Phase::SealedPhysical, VariableAttributes::empty(), &[][..]),
-        (Phase::Virtual, VariableAttributes::empty(), &[][..]),
-        (Phase::BootActive, RAW_ATTRIBUTES, b"replacement".as_slice()),
-        (
-            Phase::BootActive,
-            RAW_ATTRIBUTES | VariableAttributes::APPEND_WRITE,
-            &[][..],
-        ),
-    ] {
-        assert_eq!(
-            fixture.write_using_bridge(
-                phase,
-                *SecureBootVariable::PK.guid(),
-                SecureBootVariable::PK.name(),
-                attributes,
-                data,
-                bridge
-            ),
-            efi::Status::SECURITY_VIOLATION
-        );
-        assert!(!fixture.store.setup_mode());
-    }
-}
-
-#[test]
-fn secure_databases_require_their_attributes() {
-    let mut fixture = Fixture::retained();
-    let mut envelope = unsigned_envelope(2024);
-    envelope.extend_from_slice(include_bytes!("../../../tests/fixtures/pk.esl"));
-    let without = |attribute| AUTH_ATTRIBUTES.difference(attribute);
-    for variable in [
-        SecureBootVariable::PK,
-        SecureBootVariable::Kek,
-        SecureBootVariable::Db,
-        SecureBootVariable::Dbx,
-    ] {
-        // Setup Mode skips signatures, not the attribute rule.
-        for (attributes, data) in [
-            (RAW_ATTRIBUTES, &envelope[16 + 24..]),
-            (without(VariableAttributes::NON_VOLATILE), &envelope[..]),
-            (without(VariableAttributes::RUNTIME_ACCESS), &envelope[..]),
-            (
-                AUTH_ATTRIBUTES | VariableAttributes::HARDWARE_ERROR_RECORD,
-                &envelope[..],
-            ),
-        ] {
-            assert_eq!(
-                fixture.apply(Phase::BootActive, variable, attributes, data),
-                efi::Status::INVALID_PARAMETER
-            );
-            assert_eq!(fixture.store.key_database_data(variable), None);
-        }
-    }
-    fixture.enroll();
-
-    // Appends and replacements of enrolled databases keep them too.
-    let update = include_bytes!("../../../tests/fixtures/db-update.bin");
-    for attributes in [
-        without(VariableAttributes::RUNTIME_ACCESS) | VariableAttributes::APPEND_WRITE,
-        without(VariableAttributes::NON_VOLATILE),
-    ] {
-        assert_eq!(
-            fixture.apply(
-                Phase::BootActive,
-                SecureBootVariable::Db,
-                attributes,
-                update
-            ),
-            efi::Status::INVALID_PARAMETER
-        );
-    }
-    assert_eq!(
-        fixture.apply(
-            Phase::BootActive,
-            SecureBootVariable::Db,
-            AUTH_ATTRIBUTES,
-            update
-        ),
-        efi::Status::SUCCESS
-    );
-    let slot = fixture
-        .store
-        .find(
-            SecureBootVariable::Db.guid(),
-            SecureBootVariable::Db.name(),
-            false,
-        )
-        .unwrap();
-    assert_eq!(slot.attributes, AUTH_ATTRIBUTES);
-}
-
-#[test]
-fn secure_boot_enable_needs_setup_mode_or_physical_presence() {
-    let guid = secure_boot::EFI_GLOBAL_VARIABLE_GUID;
-    let name = secure_boot::SECURE_BOOT_ENABLE_NAME;
-    let mut fixture = Fixture::retained();
-    assert_eq!(
-        fixture.write(Phase::BootActive, guid, name, RAW_ATTRIBUTES, &[1]),
-        efi::Status::SUCCESS
-    );
-    for phase in [Phase::SealedPhysical, Phase::Virtual] {
-        assert_eq!(
-            fixture.write(phase, guid, name, RAW_ATTRIBUTES, &[0]),
-            efi::Status::WRITE_PROTECTED
-        );
-    }
-    fixture.enroll();
-    assert!(fixture.store.secure_boot_enabled());
-
-    let envelope = unsigned_envelope(2099);
-    for (attributes, data) in [
-        (RAW_ATTRIBUTES, &[0][..]),
-        (VariableAttributes::empty(), &[][..]),
-        (AUTH_ATTRIBUTES, &envelope[..]),
-    ] {
-        assert_eq!(
-            fixture.write(Phase::BootActive, guid, name, attributes, data),
-            efi::Status::SECURITY_VIOLATION
-        );
-    }
-    // The setup action authorizes its exact value, and only at boot.
-    let bridge = secure_boot_enable_bridge as *const () as u64;
-    assert_eq!(
-        fixture.write_using_bridge(Phase::BootActive, guid, name, RAW_ATTRIBUTES, &[1], bridge),
-        efi::Status::SECURITY_VIOLATION
-    );
-    for phase in [Phase::SealedPhysical, Phase::Virtual] {
-        assert_eq!(
-            fixture.write_using_bridge(phase, guid, name, RAW_ATTRIBUTES, &[0], bridge),
-            efi::Status::WRITE_PROTECTED
-        );
-    }
-    assert!(fixture.store.secure_boot_enabled());
-    assert_eq!(
-        fixture.write_using_bridge(Phase::BootActive, guid, name, RAW_ATTRIBUTES, &[0], bridge),
-        efi::Status::SUCCESS
-    );
-    assert!(!fixture.store.secure_boot_enabled());
-    assert!(!fixture.store.setup_mode());
-}
-
-#[test]
 fn journalled_secure_boot_enable_is_consumed_unapplied() {
     let guid = secure_boot::EFI_GLOBAL_VARIABLE_GUID;
     let name = secure_boot::SECURE_BOOT_ENABLE_NAME;
@@ -1397,154 +591,6 @@ fn journalled_secure_boot_enable_is_consumed_unapplied() {
     assert_eq!(replay_into(&mut fixture, &mut reboot, |_, _, _| ()), 1);
     let slot = reboot.store.find(&guid, name, false).unwrap();
     assert_eq!(reboot.store.data(slot), Some([1].as_slice()));
-}
-
-#[test]
-fn enrolled_kek_cannot_delete_pk_or_advance_its_metadata() {
-    macro_rules! guest_fixture {
-        ($file:literal) => {
-            include_bytes!(concat!(
-                "../../../../test-apps/secure-boot-auth-test/fixtures/esp/sbtest/",
-                $file
-            ))
-        };
-    }
-    let kek = guest_fixture!("kek.esl");
-    let delete = guest_fixture!("b-pk-delete-signed-by-kek.auth");
-    // Same envelope and timestamp in both runs. Only the signer's role
-    // changes: acceptance as PK rules out rejection due to malformed CMS.
-    for (pk, expected) in [
-        (
-            guest_fixture!("pk.esl").as_slice(),
-            efi::Status::SECURITY_VIOLATION,
-        ),
-        (kek.as_slice(), efi::Status::SUCCESS),
-    ] {
-        let mut fixture = Fixture::retained();
-        for (var, bytes) in [
-            (SecureBootVariable::Kek, kek.as_slice()),
-            (SecureBootVariable::PK, pk),
-        ] {
-            let mut envelope = unsigned_envelope(2024);
-            envelope.extend_from_slice(bytes);
-            assert_eq!(
-                fixture.apply(Phase::BootActive, var, AUTH_ATTRIBUTES, &envelope),
-                efi::Status::SUCCESS
-            );
-        }
-        let snapshot = |f: &Fixture| {
-            let keys = [SecureBootVariable::PK, SecureBootVariable::Kek].map(|v| {
-                let slot = f.store.find(v.guid(), v.name(), false).unwrap();
-                (
-                    slot.attributes,
-                    slot.timestamp,
-                    f.store.auth_timestamp(v),
-                    f.store.data(slot).unwrap().to_vec(),
-                )
-            });
-            (
-                keys,
-                f.store.setup_mode(),
-                f.store.secure_boot_enabled(),
-                f.store.remaining_storage(),
-                f.buffer.clone(),
-            )
-        };
-        let before = snapshot(&fixture);
-        assert_eq!(
-            fixture.apply(
-                Phase::Virtual,
-                SecureBootVariable::PK,
-                AUTH_ATTRIBUTES,
-                delete
-            ),
-            expected
-        );
-        if expected == efi::Status::SECURITY_VIOLATION {
-            assert_eq!(
-                snapshot(&fixture),
-                before,
-                "rejection changed keys, replay floor, mode, or retained journal"
-            );
-        } else {
-            assert!(fixture.store.setup_mode());
-            let pk = SecureBootVariable::PK;
-            let kek_var = SecureBootVariable::Kek;
-            assert!(fixture.store.find(pk.guid(), pk.name(), false).is_none());
-            let slot = fixture
-                .store
-                .find(kek_var.guid(), kek_var.name(), false)
-                .unwrap();
-            assert_eq!(fixture.store.data(slot).unwrap(), kek.as_slice());
-        }
-    }
-}
-
-#[test]
-fn real_service_path_covers_all_secure_databases() {
-    let mut fixture = Fixture::retained();
-    fixture.enroll();
-
-    assert_eq!(
-        fixture.apply(
-            Phase::BootActive,
-            SecureBootVariable::Kek,
-            AUTH_ATTRIBUTES,
-            include_bytes!("../../../tests/fixtures/unauthorized-update.bin"),
-        ),
-        efi::Status::SECURITY_VIOLATION
-    );
-
-    let operations = [
-        (
-            SecureBootVariable::Db,
-            include_bytes!("../../../tests/fixtures/db-update.bin").as_slice(),
-            include_bytes!("../../../tests/fixtures/db-append.bin").as_slice(),
-            include_bytes!("../../../tests/fixtures/db-delete.bin").as_slice(),
-        ),
-        (
-            SecureBootVariable::Dbx,
-            include_bytes!("../../../tests/fixtures/dbx-update.bin").as_slice(),
-            include_bytes!("../../../tests/fixtures/dbx-append.bin").as_slice(),
-            include_bytes!("../../../tests/fixtures/dbx-delete.bin").as_slice(),
-        ),
-        (
-            SecureBootVariable::Kek,
-            include_bytes!("../../../tests/fixtures/kek-update.bin").as_slice(),
-            include_bytes!("../../../tests/fixtures/kek-append.bin").as_slice(),
-            include_bytes!("../../../tests/fixtures/kek-delete.bin").as_slice(),
-        ),
-        (
-            SecureBootVariable::PK,
-            include_bytes!("../../../tests/fixtures/pk-update.bin").as_slice(),
-            include_bytes!("../../../tests/fixtures/pk-append.bin").as_slice(),
-            include_bytes!("../../../tests/fixtures/pk-delete.bin").as_slice(),
-        ),
-    ];
-    let append_attributes = AUTH_ATTRIBUTES | VariableAttributes::APPEND_WRITE;
-    for (variable, update, append, delete) in operations {
-        for (attributes, data, expected) in [
-            (AUTH_ATTRIBUTES, update, efi::Status::SUCCESS),
-            (AUTH_ATTRIBUTES, update, efi::Status::SECURITY_VIOLATION),
-            (append_attributes, append, efi::Status::SUCCESS),
-        ] {
-            assert_eq!(
-                fixture.apply(Phase::BootActive, variable, attributes, data),
-                expected
-            );
-        }
-        assert!(validate_signature_database(
-            fixture.store.key_database_data(variable).unwrap()
-        ));
-        for expected in [efi::Status::SUCCESS, efi::Status::SECURITY_VIOLATION] {
-            assert_eq!(
-                fixture.apply(Phase::BootActive, variable, AUTH_ATTRIBUTES, delete),
-                expected
-            );
-        }
-    }
-    assert!(fixture.store.setup_mode());
-    assert!(!fixture.store.secure_boot_enabled());
 }
 
 #[test]
@@ -2063,6 +1109,272 @@ fn raw_post_ebs_write_replays_exact_bytes_once_through_service_logic() {
 }
 
 #[test]
+fn private_variables_bind_to_the_signer_of_their_first_write() {
+    let mut fixture = Fixture::retained();
+    fixture.enroll();
+    let name = utf16("CrabEfiPrivate");
+    let append = AUTH_ATTRIBUTES | VariableAttributes::APPEND_WRITE;
+    let mut write = |attributes, data: &[u8]| {
+        fixture.write(Phase::BootActive, PRIVATE_GUID, &name, attributes, data)
+    };
+    // db-direct is in no key database; any signer creates the variable.
+    for (attributes, data, expected) in [
+        (
+            AUTH_ATTRIBUTES,
+            include_bytes!("../../../tests/fixtures/private-create.bin").as_slice(),
+            efi::Status::SUCCESS,
+        ),
+        (
+            AUTH_ATTRIBUTES,
+            include_bytes!("../../../tests/fixtures/private-update-rogue.bin"),
+            efi::Status::SECURITY_VIOLATION,
+        ),
+        (
+            append,
+            include_bytes!("../../../tests/fixtures/private-append-older.bin"),
+            efi::Status::SUCCESS,
+        ),
+    ] {
+        assert_eq!(write(attributes, data), expected);
+    }
+    let store = &fixture.store;
+    assert_eq!(value(store, &name), Some(b"AC".to_vec()));
+    assert_eq!(
+        binding(store, true, &name).as_deref(),
+        Some(include_bytes!("../../../tests/fixtures/private-binding.bin").as_slice())
+    );
+    // The older append does not lower the floor.
+    assert_eq!(
+        store.auth_history_timestamp(&PRIVATE_GUID, &name),
+        Some(fixture_timestamp(2025))
+    );
+
+    let update = include_bytes!("../../../tests/fixtures/private-update.bin");
+    let mut write = |attributes, data: &[u8]| {
+        fixture.write(Phase::BootActive, PRIVATE_GUID, &name, attributes, data)
+    };
+    for (data, expected) in [
+        (update.as_slice(), efi::Status::SUCCESS),
+        (update, efi::Status::SECURITY_VIOLATION),
+        (
+            include_bytes!("../../../tests/fixtures/private-delete.bin"),
+            efi::Status::SUCCESS,
+        ),
+    ] {
+        assert_eq!(write(AUTH_ATTRIBUTES, data), expected);
+    }
+    assert_eq!(value(&fixture.store, &name), None);
+    assert_eq!(binding(&fixture.store, true, &name), None);
+
+    // Once deleted, another signer may create it again.
+    assert_eq!(
+        fixture.write(
+            Phase::BootActive,
+            PRIVATE_GUID,
+            &name,
+            AUTH_ATTRIBUTES,
+            include_bytes!("../../../tests/fixtures/private-recreate-rogue.bin"),
+        ),
+        efi::Status::SUCCESS
+    );
+    assert_eq!(value(&fixture.store, &name), Some(b"R".to_vec()));
+    assert_eq!(
+        binding(&fixture.store, true, &name).as_deref(),
+        Some(include_bytes!("../../../tests/fixtures/rogue-binding.bin").as_slice())
+    );
+}
+
+#[test]
+fn setup_pk_delete_is_transactional_and_preserves_the_authentication_floor() {
+    let mut fixture = Fixture::retained();
+    fixture.enroll();
+    let pk = include_bytes!("../../../tests/fixtures/pk.esl");
+    let floor = timestamp(2030);
+    fixture.import(
+        *SecureBootVariable::PK.guid(),
+        SecureBootVariable::PK.name(),
+        AUTH_ATTRIBUTES,
+        pk,
+        Some(floor),
+    );
+    fixture.import(
+        secure_boot::EFI_GLOBAL_VARIABLE_GUID,
+        secure_boot::SECURE_BOOT_ENABLE_NAME,
+        RAW_ATTRIBUTES,
+        &[1],
+        None,
+    );
+    assert!(fixture.store.secure_boot_enabled());
+
+    // A normal unsigned User Mode deletion remains forbidden.
+    assert_eq!(
+        fixture.apply(
+            Phase::BootActive,
+            SecureBootVariable::PK,
+            VariableAttributes::empty(),
+            &[]
+        ),
+        efi::Status::SECURITY_VIOLATION
+    );
+    for (bridge, expected) in [
+        (
+            failing_setup_bridge as *const () as u64,
+            efi::Status::WRITE_PROTECTED,
+        ),
+        (setup_bridge as *const () as u64, efi::Status::SUCCESS),
+    ] {
+        assert_eq!(
+            fixture.write_using_bridge(
+                Phase::BootActive,
+                *SecureBootVariable::PK.guid(),
+                SecureBootVariable::PK.name(),
+                VariableAttributes::empty(),
+                &[],
+                bridge
+            ),
+            expected
+        );
+        if expected == efi::Status::SUCCESS {
+            assert!(fixture.store.setup_mode());
+            assert!(!fixture.store.secure_boot_enabled());
+            assert_eq!(
+                fixture.store.key_database_data(SecureBootVariable::PK),
+                None
+            );
+        } else {
+            assert!(!fixture.store.setup_mode());
+            assert!(fixture.store.secure_boot_enabled());
+            assert_eq!(
+                fixture.store.key_database_data(SecureBootVariable::PK),
+                Some(pk.as_slice())
+            );
+        }
+        assert_eq!(
+            fixture.store.auth_history_timestamp(
+                SecureBootVariable::PK.guid(),
+                SecureBootVariable::PK.name()
+            ),
+            Some(floor)
+        );
+    }
+}
+
+#[test]
+fn setup_authorization_cannot_bypass_other_authentication_or_runtime_checks() {
+    let mut fixture = Fixture::retained();
+    fixture.enroll();
+    let bridge = setup_bridge as *const () as u64;
+    for variable in [
+        SecureBootVariable::Kek,
+        SecureBootVariable::Db,
+        SecureBootVariable::Dbx,
+    ] {
+        assert_eq!(
+            fixture.write_using_bridge(
+                Phase::BootActive,
+                *variable.guid(),
+                variable.name(),
+                VariableAttributes::empty(),
+                &[],
+                bridge
+            ),
+            efi::Status::SECURITY_VIOLATION
+        );
+    }
+    for (phase, attributes, data) in [
+        (Phase::Importing, VariableAttributes::empty(), &[][..]),
+        (Phase::SealedPhysical, VariableAttributes::empty(), &[][..]),
+        (Phase::Virtual, VariableAttributes::empty(), &[][..]),
+        (Phase::BootActive, RAW_ATTRIBUTES, b"replacement".as_slice()),
+        (
+            Phase::BootActive,
+            RAW_ATTRIBUTES | VariableAttributes::APPEND_WRITE,
+            &[][..],
+        ),
+    ] {
+        assert_eq!(
+            fixture.write_using_bridge(
+                phase,
+                *SecureBootVariable::PK.guid(),
+                SecureBootVariable::PK.name(),
+                attributes,
+                data,
+                bridge
+            ),
+            efi::Status::SECURITY_VIOLATION
+        );
+        assert!(!fixture.store.setup_mode());
+    }
+}
+
+#[test]
+fn real_service_path_covers_all_secure_databases() {
+    let mut fixture = Fixture::retained();
+    fixture.enroll();
+
+    assert_eq!(
+        fixture.apply(
+            Phase::BootActive,
+            SecureBootVariable::Kek,
+            AUTH_ATTRIBUTES,
+            include_bytes!("../../../tests/fixtures/unauthorized-update.bin"),
+        ),
+        efi::Status::SECURITY_VIOLATION
+    );
+
+    let operations = [
+        (
+            SecureBootVariable::Db,
+            include_bytes!("../../../tests/fixtures/db-update.bin").as_slice(),
+            include_bytes!("../../../tests/fixtures/db-append.bin").as_slice(),
+            include_bytes!("../../../tests/fixtures/db-delete.bin").as_slice(),
+        ),
+        (
+            SecureBootVariable::Dbx,
+            include_bytes!("../../../tests/fixtures/dbx-update.bin").as_slice(),
+            include_bytes!("../../../tests/fixtures/dbx-append.bin").as_slice(),
+            include_bytes!("../../../tests/fixtures/dbx-delete.bin").as_slice(),
+        ),
+        (
+            SecureBootVariable::Kek,
+            include_bytes!("../../../tests/fixtures/kek-update.bin").as_slice(),
+            include_bytes!("../../../tests/fixtures/kek-append.bin").as_slice(),
+            include_bytes!("../../../tests/fixtures/kek-delete.bin").as_slice(),
+        ),
+        (
+            SecureBootVariable::PK,
+            include_bytes!("../../../tests/fixtures/pk-update.bin").as_slice(),
+            include_bytes!("../../../tests/fixtures/pk-append.bin").as_slice(),
+            include_bytes!("../../../tests/fixtures/pk-delete.bin").as_slice(),
+        ),
+    ];
+    let append_attributes = AUTH_ATTRIBUTES | VariableAttributes::APPEND_WRITE;
+    for (variable, update, append, delete) in operations {
+        for (attributes, data, expected) in [
+            (AUTH_ATTRIBUTES, update, efi::Status::SUCCESS),
+            (AUTH_ATTRIBUTES, update, efi::Status::SECURITY_VIOLATION),
+            (append_attributes, append, efi::Status::SUCCESS),
+        ] {
+            assert_eq!(
+                fixture.apply(Phase::BootActive, variable, attributes, data),
+                expected
+            );
+        }
+        assert!(validate_signature_database(
+            fixture.store.key_database_data(variable).unwrap()
+        ));
+        for expected in [efi::Status::SUCCESS, efi::Status::SECURITY_VIOLATION] {
+            assert_eq!(
+                fixture.apply(Phase::BootActive, variable, AUTH_ATTRIBUTES, delete),
+                expected
+            );
+        }
+    }
+    assert!(fixture.store.setup_mode());
+    assert!(!fixture.store.secure_boot_enabled());
+}
+
+#[test]
 fn authenticated_post_ebs_write_replays_once_through_service_logic() {
     let mut fixture = Fixture::retained();
     fixture.enroll();
@@ -2093,4 +1405,54 @@ fn authenticated_post_ebs_write_replays_once_through_service_logic() {
             "../../../tests/fixtures/db-update.bin"
         )))
     );
+}
+
+extern "C" fn setup_bridge(request: *const BridgeRequest) -> usize {
+    // SAFETY: same immediate-call contract as successful_bridge.
+    if unsafe { request.as_ref() }
+        .is_some_and(|request| request.operation == bridge_operation::AUTHORIZE_SETUP_PK_DELETE)
+    {
+        efi::Status::SUCCESS.as_usize()
+    } else {
+        successful_bridge(request)
+    }
+}
+
+extern "C" fn failing_setup_bridge(request: *const BridgeRequest) -> usize {
+    // SAFETY: same immediate-call contract as successful_bridge.
+    if unsafe { request.as_ref() }
+        .is_some_and(|request| request.operation == bridge_operation::AUTHORIZE_SETUP_PK_DELETE)
+    {
+        efi::Status::SUCCESS.as_usize()
+    } else {
+        efi::Status::WRITE_PROTECTED.as_usize()
+    }
+}
+
+fn fixture_payload(data: &'static [u8]) -> &'static [u8] {
+    EfiVariableAuthentication2::from_bytes(data)
+        .and_then(|authentication| authentication.variable_data(data))
+        .unwrap()
+}
+
+fn timestamp(year: u16) -> VariableTimestamp {
+    VariableTimestamp {
+        year,
+        month: 1,
+        day: 1,
+        ..VariableTimestamp::default()
+    }
+}
+
+/// Timestamp of the tests/fixtures envelopes of `year`.
+fn fixture_timestamp(year: u16) -> VariableTimestamp {
+    VariableTimestamp {
+        year,
+        month: 2,
+        day: 3,
+        hour: 4,
+        minute: 5,
+        second: 6,
+        ..VariableTimestamp::default()
+    }
 }

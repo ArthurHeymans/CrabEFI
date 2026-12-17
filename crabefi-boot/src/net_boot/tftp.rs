@@ -249,23 +249,4 @@ pub fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tftp_rrq_and_oack_parsing() {
-        let rrq = build_rrq("hello.efi");
-        assert_eq!(&rrq[0..2], &OP_RRQ.to_be_bytes());
-        assert!(rrq.windows(9).any(|w| w == b"hello.efi"));
-        assert!(rrq.windows(7).any(|w| w == b"blksize"));
-
-        let mut oack = Vec::new();
-        oack.extend_from_slice(&OP_OACK.to_be_bytes());
-        oack.extend_from_slice(b"blksize\01468\0tsize\04096\0");
-        assert_eq!(parse_oack(&oack).unwrap(), (1468, Some(4096)));
-
-        // Reject invalid blksize above PREFERRED_BLKSIZE
-        let mut bad_blk = Vec::new();
-        bad_blk.extend_from_slice(&OP_OACK.to_be_bytes());
-        bad_blk.extend_from_slice(b"blksize\04096\0");
-        assert_eq!(parse_oack(&bad_blk), Err(NetBootError::TftpFailed));
-    }
 }

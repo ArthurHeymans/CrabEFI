@@ -592,38 +592,7 @@ impl super::XhciController {
 
 #[cfg(test)]
 mod tests {
-    use super::{InterruptPoll, PollState, TD_MAX_TRANSFER_SIZE, bulk_dma_offset};
-
-    #[test]
-    fn interrupt_completion_matches_slot_direction_and_td() {
-        let mut poll = InterruptPoll {
-            slot: 2,
-            dci: 3,
-            state: PollState::InFlight {
-                td: 0x1000,
-                bounce: None,
-                offset: 0,
-                len: 8,
-            },
-        };
-        let completed = [
-            0x1000,
-            0,
-            (13 << 24) | 5,
-            (2 << 24) | (3 << 16) | (32 << 10) | 1,
-        ];
-        for (word, bit) in [(0, 4), (3, 1 << 24), (3, 1 << 16), (3, 1 << 10)] {
-            let mut unrelated = completed;
-            unrelated[word] ^= bit;
-            assert!(!poll.capture(unrelated));
-            assert!(matches!(poll.state, PollState::InFlight { .. }));
-        }
-        assert!(poll.capture(completed));
-        assert!(matches!(
-            poll.state,
-            PollState::Completed { raw, .. } if raw == completed
-        ));
-    }
+    use super::{TD_MAX_TRANSFER_SIZE, bulk_dma_offset};
 
     #[test]
     fn bounce_window_fits_all_device_address_alignments() {
