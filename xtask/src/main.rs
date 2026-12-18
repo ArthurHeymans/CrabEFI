@@ -781,6 +781,12 @@ fn cmd_run(
     // The PS/2 mouse (built into Q35's i8042) receives window mouse events
     // by default when no USB pointing device is present.
     if ui {
+        // USB storage already brings the xHCI controller; a second `xhci`
+        // ID would clash.
+        if !matches!(storage, qemu::StorageType::Usb) {
+            config.extra_devices.push("-device".to_string());
+            config.extra_devices.push("qemu-xhci,id=xhci".to_string());
+        }
         config.extra_devices.push("-device".to_string());
         config.extra_devices.push("usb-kbd,bus=xhci.0".to_string());
     }
