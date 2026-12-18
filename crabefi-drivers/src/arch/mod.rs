@@ -60,6 +60,17 @@ pub fn invalidate_cache_range(addr: u64, size: usize) {
     riscv64::cache::invalidate_cache_range(addr, size);
 }
 
+/// Minimum data-cache line size for non-coherent DMA alignment checks.
+///
+/// Architectures without per-line cache maintenance return `1`.
+#[inline]
+pub fn dma_cache_line_size() -> usize {
+    #[cfg(target_arch = "aarch64")]
+    return aarch64::cache::data_cache_line_size();
+    #[cfg(not(target_arch = "aarch64"))]
+    return 1;
+}
+
 /// Perform non-coherent cache maintenance before device ownership.
 #[inline]
 pub fn dma_cache_for_device(

@@ -6,7 +6,8 @@ use core::marker::PhantomData;
 use core::ops::{Range, RangeInclusive};
 
 use crabefi_bounds::dma::{
-    allocation_fits_mask, checked_subrange, pages_for_len, translate_dma_range,
+    align_sync_prefix, allocation_fits_mask, checked_subrange, is_cache_aligned_subrange,
+    pages_for_len, translate_dma_range,
 };
 use spin::Mutex;
 use zerocopy::{FromBytes, IntoBytes};
@@ -362,9 +363,38 @@ impl DmaBuffer {
         Ok(&mut self.as_mut_slice()[start..start + len])
     }
 
+    /// Round a prefix length `0..len` up to a valid sync boundary for this buffer.
+    ///
+    /// Only appropriate when the caller owns the entire buffer for one transfer
+    /// (such as a bounce or staging buffer) and keeps no live CPU data in `len..`.
+    pub fn align_sync_len(&self, len: usize) -> Result<usize, DmaError> {
+        if self.coherency == DmaCoherency::Coherent {
+            return if len <= self.byte_len {
+                Ok(len)
+            } else {
+                Err(DmaError::InvalidRange)
+            };
+        }
+        align_sync_prefix(
+            self.address,
+            len,
+            self.byte_len,
+            crate::arch::dma_cache_line_size(),
+        )
+        .ok_or(DmaError::InvalidRange)
+    }
+
     fn sync_range(&self, range: Range<usize>) -> Result<(u64, usize), DmaError> {
         let (start, len) = checked_subrange(&range, self.byte_len).ok_or(DmaError::InvalidRange)?;
-        if self.coherency == DmaCoherency::NonCoherent && (start != 0 || len != self.byte_len) {
+        if self.coherency == DmaCoherency::NonCoherent
+            && !is_cache_aligned_subrange(
+                self.address,
+                start,
+                len,
+                self.byte_len,
+                crate::arch::dma_cache_line_size(),
+            )
+        {
             return Err(DmaError::InvalidRange);
         }
         let address = self
