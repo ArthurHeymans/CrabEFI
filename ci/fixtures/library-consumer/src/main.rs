@@ -51,10 +51,10 @@ impl ResetHandler for FixtureReset {
 }
 
 #[repr(C, align(4096))]
-struct DeferredBuffer([u8; 4096]);
+struct DeferredBuffer([u8; 3 * 4096]);
 
 #[unsafe(link_section = ".deferred_buffer")]
-static mut DEFERRED_BUFFER: DeferredBuffer = DeferredBuffer([0; 4096]);
+static mut DEFERRED_BUFFER: DeferredBuffer = DeferredBuffer([0; 3 * 4096]);
 
 static TIMER: FixtureTimer = FixtureTimer;
 static RESET: FixtureReset = FixtureReset;
@@ -70,7 +70,7 @@ pub extern "C" fn _start() -> ! {
         },
         MemoryRegion {
             base: deferred_base,
-            size: 4096,
+            size: core::mem::size_of::<DeferredBuffer>() as u64,
             region_type: MemoryType::BootServicesData,
         },
     ];
@@ -89,7 +89,7 @@ pub extern "C" fn _start() -> ! {
                 external_ranges: &[],
                 deferred_buffer: DeferredBufferConfig {
                     base: deferred_base,
-                    size: 4096,
+                    size: core::mem::size_of::<DeferredBuffer>(),
                 },
                 mm_proxy: Default::default(),
             },

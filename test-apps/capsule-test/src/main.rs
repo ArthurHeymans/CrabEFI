@@ -173,6 +173,7 @@ pub unsafe extern "efiapi" fn efi_main(
 
     test_esrt_present(&mut ctx);
     test_os_indications_supported(&mut ctx);
+    test_runtime_properties(&mut ctx);
     test_query_capsule_capabilities(&mut ctx);
     test_update_capsule_validation(&mut ctx);
 
@@ -328,8 +329,34 @@ struct EsrtEntry {
 }
 
 // ============================================================================
-// Test: OsIndicationsSupported
+// Test: advertised capsule services and OsIndicationsSupported
 // ============================================================================
+
+fn test_runtime_properties(ctx: &mut TestCtx) {
+    // SAFETY: EFI supplies a live system table and configuration tables for this boot.
+    let st = unsafe { &*ctx.system_table };
+    if st.configuration_table.is_null() {
+        ctx.fail("capsule_runtime_properties");
+        return;
+    }
+    for i in 0..st.number_of_table_entries {
+        // SAFETY: i is within EFI's configuration table array.
+        let entry = unsafe { &*st.configuration_table.add(i) };
+        if guid_eq(&entry.vendor_guid, &efi::RT_PROPERTIES_TABLE_GUID) {
+            // SAFETY: the matching GUID identifies an EFI_RT_PROPERTIES_TABLE.
+            let properties =
+                unsafe { entry.vendor_table.cast::<efi::RtPropertiesTable>().as_ref() };
+            let bits =
+                efi::RT_SUPPORTED_UPDATE_CAPSULE | efi::RT_SUPPORTED_QUERY_CAPSULE_CAPABILITIES;
+            let expected = if DISK_ONLY { 0 } else { bits };
+            if properties.is_some_and(|p| p.runtime_services_supported & bits == expected) {
+                ctx.pass("capsule_runtime_properties");
+                return;
+            }
+        }
+    }
+    ctx.fail("capsule_runtime_properties");
+}
 
 fn test_os_indications_supported(ctx: &mut TestCtx) {
     ctx.print_str("\nTest: OsIndicationsSupported variable\n");

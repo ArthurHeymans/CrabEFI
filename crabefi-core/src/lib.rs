@@ -88,13 +88,13 @@ pub use crabefi_runtime_abi::{
     time_mechanism,
 };
 pub use platform::{
-    BlockDevice, BlockDeviceInfo, BlockError, BootResult, CapsuleBackend, CapsuleRegion,
-    ConsoleInput, CrbStart, DebugOutput, DeferredBufferConfig, FirmwareInfo, FirmwareSlots,
-    FmapRegion, FramebufferConfig, Key, KeyState, MemoryRegion, MemoryType, PciEcamRegion,
-    PlatformConfig, PlatformConfigBuilder, PlatformEventLog, PlatformHooks, ResetHandler,
-    ResetType, Rng, RngError, RuntimeImageSource, RuntimePlatformConfig, StorageBackend,
-    StorageError, Timer, TimestampRecorder, Tpm2Device, Tpm2DeviceConfig, TpmDigest, TpmError,
-    TpmEventLogConfig, TpmLogFormat, TpmPcrBanks, VariableStorage,
+    BlockDevice, BlockDeviceInfo, BlockError, BootResult, CapsuleBackend, CapsuleDelivery,
+    CapsuleRegion, ConsoleInput, CrbStart, DebugOutput, DeferredBufferConfig, FirmwareInfo,
+    FirmwareSlots, FmapRegion, FramebufferConfig, Key, KeyState, MemoryRegion, MemoryType,
+    PciEcamRegion, PlatformConfig, PlatformConfigBuilder, PlatformEventLog, PlatformHooks,
+    ResetHandler, ResetType, Rng, RngError, RuntimeImageSource, RuntimePlatformConfig,
+    StorageBackend, StorageError, Timer, TimestampRecorder, Tpm2Device, Tpm2DeviceConfig,
+    TpmDigest, TpmError, TpmEventLogConfig, TpmLogFormat, TpmPcrBanks, VariableStorage,
 };
 #[cfg(feature = "spi-flash")]
 pub use platform::{
@@ -189,12 +189,33 @@ const fn checked_linker_range_size(start: usize, end: usize) -> Option<usize> {
     end.checked_sub(start)
 }
 
+/// Failure to replay previously acknowledged OS writes must block updates.
+/// Having no journal in the first place does not block boot-service requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Journal {
+    Unavailable,
+    Ready,
+    ReplayFailed,
+}
+
 const fn supports_capsule_delivery(
     writable_persistence: bool,
     retained_staging_ready: bool,
     backend_available: bool,
 ) -> bool {
     writable_persistence && retained_staging_ready && backend_available
+}
+
+/// Consume the last boot-time writer, including on paths that skip updates.
+fn lock_firmware(backend: Option<&mut dyn CapsuleBackend>) {
+    if let Some(backend) = backend
+        && let Err(error) = backend.lock_firmware()
+    {
+        log::error!("Firmware lock failed: {:?}; halting", error);
+        loop {
+            arch::halt();
+        }
+    }
 }
 
 /// Common boot tail: variable persistence, Secure Boot, and boot manager.
@@ -208,7 +229,7 @@ fn init_persistence_and_boot(
     capsule_backend: Option<&mut dyn platform::CapsuleBackend>,
     retained_staging: bool,
     mm_variables: bool,
-    capsule_on_disk_only: bool,
+    delivery: CapsuleDelivery<'_>,
 ) -> ! {
     // ---- Variable persistence ----
     // SAFETY: init_platform and this tail never return, so the caller's borrowed
@@ -262,33 +283,19 @@ fn init_persistence_and_boot(
     let runtime = crate::efi::runtime_image::installed()
         .expect("runtime image missing before deferred replay");
     let capsule_backend_available = cfg!(feature = "capsule-update") && capsule_backend.is_some();
-    let mut capsule_delivery_usable = false;
-    let mut retained_staging_ready = false;
-    // Runtime writes the OS made last session were replayed (or there were
-    // none to replay).
-    let mut journal_drained = true;
-    if persistence_available && persistence_writable && retained_staging {
-        match runtime.prepare_retained_staging() {
-            Ok(()) => {
-                retained_staging_ready = true;
-                let boot_consumer_ready = supports_capsule_delivery(
-                    persistence_writable,
-                    true,
-                    capsule_backend_available,
-                );
-                if boot_consumer_ready {
-                    match runtime.enable_capsule_delivery() {
-                        Ok(()) => capsule_delivery_usable = true,
-                        Err(status) => {
-                            log::warn!("Runtime capsule delivery setup failed: {:?}", status)
-                        }
-                    }
+    let journal = if persistence_writable && retained_staging {
+        // Disk-only platforms retain the variable journal themselves. Only a
+        // platform that coalesces capsules needs the reservation descriptor.
+        let prepared = match delivery {
+            CapsuleDelivery::DiskOnly => Journal::Ready,
+            CapsuleDelivery::RuntimeAndDisk(_) => match runtime.prepare_retained_staging() {
+                Ok(()) => Journal::Ready,
+                Err(status) => {
+                    log::warn!("Runtime image retained staging setup failed: {:?}", status);
+                    Journal::Unavailable
                 }
-            }
-            Err(status) => {
-                log::warn!("Runtime image retained staging setup failed: {:?}", status)
-            }
-        }
+            },
+        };
         // With payload MM the local store never imported MM's variables, so
         // replaying against it could acknowledge a record that did nothing:
         // leave any journal untouched.
@@ -298,25 +305,44 @@ fn init_persistence_and_boot(
         let mm_owns_variables = false;
         if mm_owns_variables {
             log::info!("Payload MM owns the variables; the retained journal is not replayed");
+            prepared
         } else if let Err(status) = runtime.replay_deferred() {
-            retained_staging_ready = false;
-            journal_drained = false;
             log::warn!("Runtime image deferred replay failed: {:?}", status);
+            Journal::ReplayFailed
+        } else {
+            prepared
         }
-    }
-    // Capsule-on-disk does not need retained staging.
-    let file_capsules_usable = if capsule_on_disk_only {
-        persistence_writable && capsule_backend_available
     } else {
-        capsule_delivery_usable
+        Journal::Unavailable
     };
-    if capsule_on_disk_only && persistence_writable {
-        efi::capsule::delete_capsule_update_data();
-    }
-
-    // Only capsule processing below waits for the journal.
-    #[cfg(not(feature = "capsule-update"))]
-    let _ = journal_drained;
+    let advertised = match delivery {
+        CapsuleDelivery::DiskOnly => {
+            if persistence_writable {
+                efi::capsule::delete_capsule_update_data();
+            }
+            // Boot services can also request delivery before a reset.
+            let files = persistence_writable
+                && journal != Journal::ReplayFailed
+                && capsule_backend_available;
+            files.then_some(delivery)
+        }
+        CapsuleDelivery::RuntimeAndDisk(_)
+            if supports_capsule_delivery(
+                persistence_writable,
+                journal == Journal::Ready,
+                capsule_backend_available,
+            ) =>
+        {
+            match runtime.enable_capsule_delivery() {
+                Ok(()) => Some(delivery),
+                Err(status) => {
+                    log::warn!("Runtime capsule delivery setup failed: {:?}", status);
+                    None
+                }
+            }
+        }
+        CapsuleDelivery::RuntimeAndDisk(_) => None,
+    };
 
     if persistence_available {
         logger::apply_persisted_level();
@@ -348,10 +374,12 @@ fn init_persistence_and_boot(
     // new firmware may not replay it (payload MM does not), and the OS was
     // told those writes succeeded.
     #[cfg(feature = "capsule-update")]
-    if persistence_writable && !journal_drained {
+    let mut capsule_backend = capsule_backend;
+    #[cfg(feature = "capsule-update")]
+    if journal == Journal::ReplayFailed {
         log::error!("Skipping pending capsules: the runtime variable journal was not replayed");
     } else if persistence_writable {
-        if let Some(backend) = capsule_backend {
+        if let Some(backend) = capsule_backend.as_deref_mut() {
             efi::capsule::latch_update_boot();
             // Before any capsule: a rollback boot must not re-apply one.
             if efi::capsule::trial::check(backend) {
@@ -364,7 +392,7 @@ fn init_persistence_and_boot(
             {
                 boot_manager::ensure_usb("capsule-on-disk request pending");
             }
-            let applied = efi::capsule::process_pending_capsules(backend);
+            let applied = efi::capsule::process_pending_capsules(backend, delivery);
             if applied != 0 {
                 log::info!("Applied {} pending firmware capsule(s)", applied);
                 // Run the new firmware; the OS must not boot on the old one.
@@ -375,11 +403,16 @@ fn init_persistence_and_boot(
         log::warn!("Skipping pending capsules because writable result persistence is unavailable");
     }
 
+    lock_firmware(capsule_backend);
+
     // Reinstall ESRT after persistent variables and this boot's capsule attempts
     // are visible so its last-attempt fields are authoritative across reboots.
     let firmware_info = handoff::get().efi_fw_info;
     if let Some(firmware) = firmware_info {
-        efi::esrt::install_esrt(&firmware, capsule_delivery_usable);
+        efi::esrt::install_esrt(
+            &firmware,
+            matches!(advertised, Some(CapsuleDelivery::RuntimeAndDisk(_))),
+        );
     }
     // Persistent records and firmware-created status values have now been
     // copied into the authoritative Runtime Services store.
@@ -418,7 +451,7 @@ fn init_persistence_and_boot(
     let firmware_ui_supported = os_indications::firmware_ui_supported(
         persistence_writable,
         // Payload MM persists OS runtime writes without the retained journal.
-        retained_staging_ready || mm_variables,
+        journal == Journal::Ready || mm_variables,
         handoff::framebuffer().is_some(),
         // Deferred USB and pending PS/2 BAT settle before a requested setup session.
         drivers::keyboard_common::is_available()
@@ -428,7 +461,7 @@ fn init_persistence_and_boot(
         drivers::serial::supports_console_input(),
     );
     efi::capsule::disk::install_os_indications_supported(
-        file_capsules_usable,
+        advertised.is_some(),
         firmware_ui_supported,
     );
     let boot_var_state = boot_vars::read_boot_var_state();
@@ -537,7 +570,8 @@ impl<const NATIVE: bool> BootTail for BootManager<NATIVE> {
 
 impl BootTail for StagedImage<'_> {
     const MODE: Mode = Mode::Staged;
-    fn run(self, _: PlatformConfig<'_>) -> ! {
+    fn run(self, config: PlatformConfig<'_>) -> ! {
+        lock_firmware(config.capsule_backend);
         memory_boot::run(self)
     }
 }
@@ -725,13 +759,6 @@ fn init_platform_inner<T: BootTail>(mut config: PlatformConfig, tail: T) -> ! {
             // platform_events() stays within the capacity.
             let _ = h.boot_events.extend_from_slice(&events);
         }
-        h.capsule_regions.clear();
-        for region in config.capsule_regions {
-            if h.capsule_regions.push(*region).is_err() {
-                log::warn!("Too many platform capsule regions for state storage");
-                break;
-            }
-        }
     });
 
     // ---- 7. Initialize timing subsystem from platform timer ----
@@ -755,11 +782,6 @@ fn init_platform_inner<T: BootTail>(mut config: PlatformConfig, tail: T) -> ! {
     log::info!("Total RAM: {} MB", total_ram / (1024 * 1024));
 
     boot_policy::configure(config.boot_policy);
-
-    if config.capsule_on_disk_only {
-        // coreboot retains this buffer only as a capsule in CapsuleUpdateData.
-        config.runtime.deferred_buffer = DeferredBufferConfig::disabled();
-    }
 
     // Native keyboard registration allocates, even without a platform keyboard.
     if T::MODE == Mode::Native {
@@ -874,6 +896,7 @@ fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'_>) -> ! {
 
     if NATIVE {
         log::info!("Native-only boot: UEFI services are disabled");
+        lock_firmware(config.capsule_backend);
         boot_manager::run_native();
         log::info!("Boot manager finished — halting");
         loop {
@@ -899,6 +922,6 @@ fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'_>) -> ! {
         config.capsule_backend,
         config.runtime.deferred_buffer.size != 0,
         mm_variables,
-        config.capsule_on_disk_only,
+        config.capsule_delivery,
     );
 }

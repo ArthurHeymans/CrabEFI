@@ -104,7 +104,9 @@ fn stage_capsule(
 /// the platform can apply capsules and persist their results. ESRT contents are
 /// discovery data and never control the runtime service.
 fn capsule_delivery_available(runtime: &state::RuntimeState) -> bool {
-    runtime.capsule_delivery_enabled && runtime.retained.is_some()
+    runtime
+        .retained
+        .is_some_and(|b| b.staging == state::Staging::Enabled)
 }
 
 pub extern "efiapi" fn query_capsule_capabilities(

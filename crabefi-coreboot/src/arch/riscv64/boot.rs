@@ -199,9 +199,12 @@ fn riscv_fdt_only_boot(fdt_ptr: u64, fdt_size: u32) -> ! {
         acpi_info: None,
         discover_mmio: true,
         firmware_info: None,
-        capsule_regions: &[],
+        capsule_delivery: if cfg!(feature = "capsule-on-disk-only") {
+            crabefi::CapsuleDelivery::DiskOnly
+        } else {
+            crabefi::CapsuleDelivery::RuntimeAndDisk(&[])
+        },
         capsule_backend: None,
-        capsule_on_disk_only: cfg!(feature = "capsule-on-disk-only"),
         boot_events: None,
         hooks: Some(&hooks),
         rng: None,

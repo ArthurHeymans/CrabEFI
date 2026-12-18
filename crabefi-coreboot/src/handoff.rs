@@ -73,8 +73,7 @@ pub(crate) fn boot(
         fw_size: fw_info.fw_size,
     });
 
-    let mut capsule_regions =
-        [crabefi::CapsuleRegion { base: 0, size: 0 }; crabefi::handoff::MAX_CAPSULES];
+    let mut capsule_regions = [crabefi::CapsuleRegion { base: 0, size: 0 }; tables::MAX_CAPSULES];
     let mut capsule_count = 0;
     for capsule in cb_info.capsules.iter() {
         if capsule_count >= capsule_regions.len() {
@@ -101,9 +100,12 @@ pub(crate) fn boot(
     )
     .variable_store_locator(&variable_store_locator)
     .discover_mmio(cfg!(any(target_arch = "aarch64", target_arch = "riscv64")))
-    .capsule_regions(&capsule_regions[..capsule_count])
+    .capsule_delivery(if cfg!(feature = "capsule-on-disk-only") {
+        crabefi::CapsuleDelivery::DiskOnly
+    } else {
+        crabefi::CapsuleDelivery::RuntimeAndDisk(&capsule_regions[..capsule_count])
+    })
     .capsule_backend(&mut capsule_backend)
-    .capsule_on_disk_only(cfg!(feature = "capsule-on-disk-only"))
     .hooks(&hooks)
     .tpm_event_log(crate::measured_boot::event_log(cb_info))
     .boot_policy(boot_policy())

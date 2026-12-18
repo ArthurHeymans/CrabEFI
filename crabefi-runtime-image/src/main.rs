@@ -213,10 +213,16 @@ unsafe fn import_variable(import: Option<&VariableImport>) -> Result<(), efi::St
 /// Initialize retained staging and publish its capsule pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_image_prepare_retained_staging() -> usize {
-    export_status(
-        state::lease_in(&[Phase::Importing])
-            .and_then(|mut lease| services::prepare_retained_staging(&mut lease)),
-    )
+    export_status(state::lease_in(&[Phase::Importing]).and_then(|mut lease| {
+        services::prepare_retained_staging(&mut lease)?;
+        let buffer = lease
+            .state_mut()
+            .retained
+            .as_mut()
+            .ok_or(efi::Status::UNSUPPORTED)?;
+        buffer.staging = state::Staging::Prepared;
+        Ok(())
+    }))
 }
 
 /// Replay and durably consume retained deferred writes.
@@ -231,8 +237,17 @@ pub extern "C" fn runtime_image_replay_deferred() -> usize {
 /// Confirm that boot can consume staged capsules and persist their results.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_image_enable_capsule_delivery() -> usize {
-    export_status(state::lease_in(&[Phase::Importing]).map(|mut lease| {
-        lease.state_mut().capsule_delivery_enabled = true;
+    export_status(state::lease_in(&[Phase::Importing]).and_then(|mut lease| {
+        let runtime = lease.state_mut();
+        let buffer = runtime
+            .retained
+            .as_mut()
+            .filter(|b| b.staging == state::Staging::Prepared)
+            .ok_or(efi::Status::UNSUPPORTED)?;
+        buffer.staging = state::Staging::Enabled;
+        runtime.tables.properties.runtime_services_supported |=
+            efi::RT_SUPPORTED_UPDATE_CAPSULE | efi::RT_SUPPORTED_QUERY_CAPSULE_CAPABILITIES;
+        Ok(())
     }))
 }
 

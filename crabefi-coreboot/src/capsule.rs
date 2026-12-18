@@ -202,6 +202,14 @@ impl CorebootCapsuleBackend {
 include!(concat!(env!("OUT_DIR"), "/capsule_trust.rs"));
 
 impl crabefi::CapsuleBackend for CorebootCapsuleBackend {
+    fn lock_firmware(&mut self) -> Result<(), crabefi::StorageError> {
+        // This backend never opens an additional write window. The SPI
+        // variable store retains its own access through boot services;
+        // ending capsule writes does not lock that shared controller.
+        // Payload MM, when present, seals separately at ReadyToBoot.
+        Ok(())
+    }
+
     fn firmware_info(&self) -> Option<&crabefi::FirmwareInfo> {
         self.firmware_info.as_ref()
     }
@@ -316,8 +324,12 @@ impl crabefi::CapsuleBackend for CorebootCapsuleBackend {
             };
         }
         crabefi::efi::varstore::with_spi_storage_mut(|storage| {
+            // Do not change chipset protection for a capsule. The locator's
+            // SPI store already requested write access during probe.
+            if crabefi::StorageBackend::is_write_protected(storage) {
+                return Err(crabefi::StorageError::WriteProtected);
+            }
             let controller = storage.controller_mut();
-            crabefi::FirmwareStorage::enable_writes(controller)?;
             crabefi::FirmwareStorage::erase(
                 controller,
                 u64::from(region.offset),

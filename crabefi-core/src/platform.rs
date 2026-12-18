@@ -402,6 +402,18 @@ pub struct CapsuleRegion {
     pub size: u32,
 }
 
+/// How the platform delivers firmware updates. A deferred variable buffer
+/// is independent of this choice: it can carry just `OsIndications`.
+#[derive(Clone, Copy)]
+pub enum CapsuleDelivery<'a> {
+    /// Accept only ESP files requested via `OsIndications`. The platform
+    /// reserves any deferred variable buffer itself across warm resets.
+    DiskOnly,
+    /// Also accept `UpdateCapsule()` at runtime. The platform coalesces
+    /// the descriptors on reboot and supplies the resulting regions here.
+    RuntimeAndDisk(&'a [CapsuleRegion]),
+}
+
 /// An FMAP region descriptor.
 ///
 /// Represents a named region within the SPI flash layout. Used by the
@@ -446,6 +458,13 @@ pub struct FirmwareSlots {
 /// Secure Boot's `db`/`dbx` — a capsule can be signed by a different
 /// key than the boot images.
 pub trait CapsuleBackend {
+    /// End the firmware update window before dispatching external code.
+    /// Called even when no update was requested or persistence failed.
+    /// Platforms that leave flash writable for updates must apply and verify
+    /// their hardware protection here. An error stops boot. This does not
+    /// close the separate EFI variable store used by the boot manager.
+    fn lock_firmware(&mut self) -> Result<(), StorageError>;
+
     /// Firmware identity and version information.
     ///
     /// Returns `None` if the platform doesn't support capsule updates.
@@ -1009,7 +1028,8 @@ pub struct RuntimeImageSource<'a> {
 pub struct DeferredBufferConfig {
     /// Page-aligned physical base of the exclusively owned retained buffer.
     pub base: u64,
-    /// Nonzero page-aligned buffer size in bytes.
+    /// Page-aligned size, at least 12 KiB and below 4 GiB. The first
+    /// two pages are reserved for the optional capsule descriptors.
     pub size: usize,
 }
 
@@ -1139,18 +1159,12 @@ pub struct PlatformConfig<'a> {
     /// Firmware identity and version information for ESRT/capsule updates.
     pub firmware_info: Option<FirmwareInfo>,
 
-    /// Platform-provided in-memory capsules to process during boot.
-    pub capsule_regions: &'a [CapsuleRegion],
+    /// Capsule transports supported by this platform.
+    pub capsule_delivery: CapsuleDelivery<'a>,
 
     /// Backend used to validate and apply pending firmware capsules.
     pub capsule_backend: Option<&'a mut dyn CapsuleBackend>,
 
-    /// Accept capsules only as files on the ESP, for platforms whose DRAM
-    /// does not survive a warm reset. The retained deferred buffer is not
-    /// used: `UpdateCapsule()` returns `UNSUPPORTED`, so do NV writes after
-    /// ExitBootServices unless payload MM serves variables. No
-    /// `CapsuleUpdateData*` variable is written; stale ones are deleted.
-    pub capsule_on_disk_only: bool,
     /// Events of this boot from the platform firmware, as a coreboot event
     /// log image (`commonlib/bsd/elog.h`), appended to the boot event log;
     /// see [`crate::boot_event_log`].
@@ -1260,9 +1274,8 @@ pub struct PlatformConfigBuilder<'a> {
     acpi_info: Option<crate::fdt::PlatformInfo>,
     discover_mmio: bool,
     firmware_info: Option<FirmwareInfo>,
-    capsule_regions: &'a [CapsuleRegion],
+    capsule_delivery: CapsuleDelivery<'a>,
     capsule_backend: Option<&'a mut dyn CapsuleBackend>,
-    capsule_on_disk_only: bool,
     boot_events: Option<&'a [u8]>,
     hooks: Option<&'a dyn PlatformHooks>,
     rng: Option<&'a dyn Rng>,
@@ -1302,9 +1315,8 @@ impl<'a> PlatformConfigBuilder<'a> {
             acpi_info: None,
             discover_mmio: false,
             firmware_info: None,
-            capsule_regions: &[],
+            capsule_delivery: CapsuleDelivery::DiskOnly,
             capsule_backend: None,
-            capsule_on_disk_only: false,
             boot_events: None,
             hooks: None,
             rng: None,
@@ -1427,21 +1439,16 @@ impl<'a> PlatformConfigBuilder<'a> {
         self
     }
 
-    /// In-memory capsules to process during boot.
-    pub fn capsule_regions(mut self, value: &'a [CapsuleRegion]) -> Self {
-        self.capsule_regions = value;
+    /// Select how the platform delivers capsules. Defaults to disk only:
+    /// runtime delivery requires a platform coalescer on the next boot.
+    pub fn capsule_delivery(mut self, value: CapsuleDelivery<'a>) -> Self {
+        self.capsule_delivery = value;
         self
     }
 
     /// Backend used to validate and apply pending capsules.
     pub fn capsule_backend(mut self, value: &'a mut dyn CapsuleBackend) -> Self {
         self.capsule_backend = Some(value);
-        self
-    }
-
-    /// Accept capsules only from the ESP; see [`PlatformConfig::capsule_on_disk_only`].
-    pub fn capsule_on_disk_only(mut self, value: bool) -> Self {
-        self.capsule_on_disk_only = value;
         self
     }
 
@@ -1509,9 +1516,8 @@ impl<'a> PlatformConfigBuilder<'a> {
             acpi_info: self.acpi_info,
             discover_mmio: self.discover_mmio,
             firmware_info: self.firmware_info,
-            capsule_regions: self.capsule_regions,
+            capsule_delivery: self.capsule_delivery,
             capsule_backend: self.capsule_backend,
-            capsule_on_disk_only: self.capsule_on_disk_only,
             boot_events: self.boot_events,
             hooks: self.hooks,
             rng: self.rng,

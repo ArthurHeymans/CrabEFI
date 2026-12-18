@@ -30,12 +30,14 @@ fn optional_retained_buffer_requires_both_zero_or_a_complete_valid_range() {
     handoff.deferred_buffer_size = 0;
     assert_eq!(handoff.validate(), Ok(()));
     for (base, size) in [
-        (0, 4096),
+        (0, 12288),
         (0x30_0000, 0),
-        (0x30_0001, 4096),
-        (0x30_0000, 4095),
-        (u64::MAX - 4095, 8192),
-        (handoff.image_base, 4096),
+        (0x30_0001, 12288),
+        (0x30_0000, 8192),
+        (0x30_0000, 12289),
+        (0x30_0000, 1 << 32),
+        (u64::MAX - 4095, 12288),
+        (handoff.image_base, 12288),
     ] {
         handoff.deferred_buffer_base = base;
         handoff.deferred_buffer_size = size;

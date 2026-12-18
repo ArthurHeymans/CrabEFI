@@ -3,6 +3,7 @@
 #![no_std]
 
 pub mod authentication;
+pub mod capsule;
 pub mod crc32;
 pub mod secure_boot;
 pub mod varstore;

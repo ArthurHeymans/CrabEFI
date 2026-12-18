@@ -31,32 +31,11 @@ use crabefi_runtime_abi::capsule::{
 };
 
 #[cfg(feature = "capsule-update")]
-use crate::platform::CapsuleBackend;
+use crate::platform::{CapsuleBackend, CapsuleDelivery};
 
 pub use header::{CapsuleError, CapsuleType};
 pub use result::{CapsuleResult, CapsuleResultStatus};
 
-/// Process all pending capsules from both delivery paths.
-///
-/// This is the main entry point called during boot initialization.
-///
-/// # Capsule Sources
-///
-/// 1. **Coreboot table capsules** (`LB_TAG_CAPSULE`): Capsules that were
-///    delivered via `UpdateCapsule()` on the previous boot, stored in
-///    `CapsuleUpdateData*` variables, and coalesced by coreboot.
-///
-/// 2. **ESP capsule files**: Capsule files placed in `\EFI\UpdateCapsule\`
-///    on the EFI System Partition by the OS.
-///
-/// # Arguments
-///
-/// - `backend`: Platform-specific capsule operations (flash writes, trust store, etc.)
-///
-/// # Returns
-///
-/// The number of capsules successfully applied. If any capsule was applied,
-/// the caller should trigger a system reset.
 /// Whether this boot started with a capsule-on-disk request, before capsule
 /// processing cleared it. Backends whose slots may only change in a
 /// capsule-update boot can ask this. Set by [`latch_update_boot`].
@@ -77,12 +56,18 @@ pub fn update_boot() -> bool {
     UPDATE_BOOT.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// Apply platform-coalesced capsules and requested ESP files. The caller
+/// must reset before booting an OS if any update succeeded.
 #[cfg(feature = "capsule-update")]
-pub fn process_pending_capsules(backend: &mut dyn CapsuleBackend) -> usize {
+pub fn process_pending_capsules(
+    backend: &mut dyn CapsuleBackend,
+    delivery: CapsuleDelivery<'_>,
+) -> usize {
     let mut applied_count = 0;
-
-    // Source 1: Capsules from platform-provided reserved memory regions.
-    let platform_capsules = crate::handoff::get().capsule_regions.clone();
+    let platform_capsules = match delivery {
+        CapsuleDelivery::RuntimeAndDisk(regions) => regions,
+        CapsuleDelivery::DiskOnly => &[],
+    };
     let platform_capsule_count = platform_capsules.len();
     if platform_capsule_count > 0 {
         log::info!("Processing {} platform capsule(s)", platform_capsule_count);

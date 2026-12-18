@@ -148,21 +148,34 @@ retained staging. Disabled post-EBS NV writes and capsule staging return
 `UNSUPPORTED`, while boot-time backend writes, reads, volatile variables and
 other runtime services remain available. This is not native runtime persistence.
 
-When enabled, the buffer's base and size must be nonzero and page aligned, the complete range must be reserved as `RuntimeServicesData`, and it
+The buffer needs at least 12 KiB: two reserved pages followed by at least
+one journal page. Its size must fit in a `u32`. When enabled, its base and
+size must be nonzero and page aligned. Reserve it as `RuntimeServicesData`. It
 must overlap neither the runtime image nor an external MMIO range. The runtime
 image owns the range exclusively; boot code and the OS must not allocate or
 reuse it. Both its contents and physical address must survive a warm reset.
 
 After ExitBootServices, runtime nonvolatile variable writes are queued in a
 bounded journal in this buffer. Success means warm-reset-retained staging,
-not power-loss durability; a RAM CRC does not make volatile memory persistent. `UpdateCapsule()` stages its descriptor there
-and requires `PERSIST_ACROSS_RESET`. On the next boot, CrabEFI reserves the
-range via a coreboot-compatible capsule-on-disk wrapper around its private
-reservation capsule, replays deferred records through the temporary persistence
-bridge, processes a staged capsule, and acknowledges records only after durable
-completion. The wrapper is transport only: reservation recognition still
-requires the nested CrabEFI-private GUID and marker. Capsule and journal
-capacity remain bounded by the configured buffer and runtime ABI limits.
+not power-loss durability. CrabEFI replays these writes before processing
+capsules and acknowledges each record only after durable completion.
+
+Choose the capsule transport in `PlatformConfig::capsule_delivery`:
+
+- `CapsuleDelivery::DiskOnly` processes ESP files only when `OsIndications`
+  requests them. A platform that reserves the deferred buffer itself can
+  retain this variable across warm reset without publishing `CapsuleUpdateData`
+  or enabling runtime `UpdateCapsule()`. Without that buffer or payload MM,
+  only boot services can persist the request.
+- `CapsuleDelivery::RuntimeAndDisk(regions)` also accepts capsules the platform
+  coalesced in RAM. The runtime prepares a reservation capsule for coreboot
+  and publishes its descriptor address in `CapsuleUpdateData`. Runtime
+  `UpdateCapsule()` requires `PERSIST_ACROSS_RESET` and a working backend.
+
+`CapsuleBackend::lock_firmware` ends the platform's update window before
+CrabEFI enters the boot manager or a staged image, even if persistence or
+capsule processing failed. A lock error stops boot. Keep EFI variable storage
+separate so the boot manager can still write variables.
 
 ## Variables
 

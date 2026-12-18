@@ -170,9 +170,8 @@ fn validate_deferred_buffer(
     let size = u64::try_from(deferred.size).map_err(|_| LoadError::InvalidLayout)?;
     let end = base.checked_add(size).ok_or(LoadError::InvalidLayout)?;
     if base == 0
-        || size == 0
+        || !crabefi_runtime_abi::valid_deferred_size(size)
         || !base.is_multiple_of(PAGE_SIZE)
-        || !size.is_multiple_of(PAGE_SIZE)
         || external_ranges.iter().any(|range| {
             let Some(range_end) = range.physical_base.checked_add(range.byte_len) else {
                 return true;
@@ -282,6 +281,10 @@ mod tests {
         for invalid in [
             DeferredBufferConfig { base: 0, ..valid },
             DeferredBufferConfig { size: 0, ..valid },
+            DeferredBufferConfig {
+                size: 8192,
+                ..valid
+            },
             DeferredBufferConfig {
                 base: valid.base + 1,
                 ..valid

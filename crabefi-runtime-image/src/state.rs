@@ -141,9 +141,18 @@ pub struct ResetConfig {
     pub base: u64,
 }
 
+/// Only a successfully published reservation can accept runtime capsules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Staging {
+    VariablesOnly,
+    Prepared,
+    Enabled,
+}
+
 /// Retained deferred buffer described by the handoff.
 #[derive(Clone, Copy)]
 pub struct RetainedBuffer {
+    pub staging: Staging,
     pub physical_base: u64,
     /// Zero until SetVirtualAddressMap commits.
     pub virtual_base: u64,
@@ -158,7 +167,6 @@ pub struct RuntimeState {
     pub time: TimeConfig,
     pub boot_bridge: u64,
     pub retained: Option<RetainedBuffer>,
-    pub capsule_delivery_enabled: bool,
 }
 
 impl RuntimeState {
@@ -174,7 +182,6 @@ impl RuntimeState {
             },
             boot_bridge: 0,
             retained: None,
-            capsule_delivery_enabled: false,
         }
     }
 
@@ -209,6 +216,7 @@ impl RuntimeState {
         self.retained = match (handoff.deferred_buffer_base, handoff.deferred_buffer_size) {
             (0, 0) => None,
             (physical_base, size) => Some(RetainedBuffer {
+                staging: Staging::VariablesOnly,
                 physical_base,
                 virtual_base: 0,
                 size: usize::try_from(size).map_err(|_| efi::Status::INVALID_PARAMETER)?,
