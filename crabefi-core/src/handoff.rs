@@ -2,20 +2,17 @@
 //!
 //! Data the platform layer (coreboot payload or library consumer) hands to the
 //! core before boot: the memory map, ACPI/FDT discovery results, firmware
-//! identity, capsule regions, the framebuffer, and the platform trait objects.
+//! identity, the framebuffer, and the platform trait objects.
 //! Nothing here is touched from the log path, so borrowing it never conflicts
 //! with logging.
 
 use heapless::Vec;
 
 use crate::cell::{Local, LocalCell};
-use crate::platform::{CapsuleRegion, FirmwareInfo, FramebufferConfig, MemoryRegion};
+use crate::platform::{FirmwareInfo, FramebufferConfig, MemoryRegion};
 
 /// Maximum number of memory regions we can store.
 pub const MAX_MEMORY_REGIONS: usize = 96;
-
-/// Maximum number of capsule regions we can store.
-pub const MAX_CAPSULES: usize = 32;
 
 /// Platform handoff data.
 pub struct Handoff {
@@ -27,9 +24,6 @@ pub struct Handoff {
 
     /// EFI firmware info (GUID, version, LSV) provided by the platform.
     pub efi_fw_info: Option<FirmwareInfo>,
-
-    /// Capsule regions provided by the platform.
-    pub capsule_regions: Vec<CapsuleRegion, MAX_CAPSULES>,
 
     /// Valid platform events of this boot, see [`crate::boot_event_log`].
     pub boot_events: Vec<u8, { crate::boot_event_log::MAX_BOOT_EVENTS_SIZE }>,
@@ -55,7 +49,6 @@ impl Handoff {
             memory_regions: Vec::new(),
             acpi_rsdp: None,
             efi_fw_info: None,
-            capsule_regions: Vec::new(),
             boot_events: Vec::new(),
             fdt_info: crate::fdt::PlatformInfo::new(),
             acpi_info: crate::fdt::PlatformInfo::new(),

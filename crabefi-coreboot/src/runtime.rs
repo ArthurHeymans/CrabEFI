@@ -21,7 +21,10 @@ pub(crate) fn runtime_platform_config() -> crabefi::RuntimePlatformConfig<'stati
         static _deferred_buffer_end: u8;
     }
 
-    let deferred_buffer = {
+    // Coreboot only preserves this range via the CapsuleUpdateData reservation.
+    let deferred_buffer = if cfg!(feature = "capsule-on-disk-only") {
+        crabefi::DeferredBufferConfig::disabled()
+    } else {
         let start = core::ptr::addr_of!(_deferred_buffer_start) as usize;
         let end = core::ptr::addr_of!(_deferred_buffer_end) as usize;
         let size = end

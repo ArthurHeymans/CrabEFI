@@ -2,6 +2,17 @@
 
 use crate::format::{EFI_PAGE_SIZE, MAX_SECTIONS, architecture};
 
+/// Two pages precede the journal, even when the platform retains it directly.
+pub const JOURNAL_OFFSET: usize = 2 * EFI_PAGE_SIZE as usize;
+
+/// Leave at least one page for the journal. Both capsule and journal lengths
+/// are represented by 32-bit fields on the wire.
+pub const fn valid_deferred_size(size: u64) -> bool {
+    size > JOURNAL_OFFSET as u64
+        && size <= u32::MAX as u64
+        && size.is_multiple_of(EFI_PAGE_SIZE as u64)
+}
+
 pub const MAX_EXTERNAL_RANGES: usize = 8;
 pub const MAX_VARIABLES: usize = 64;
 pub const MAX_VARIABLE_NAME_LEN: usize = 64;
@@ -333,12 +344,9 @@ impl RuntimeHandoff {
         let deferred_disabled = self.deferred_buffer_base == 0 && self.deferred_buffer_size == 0;
         if !deferred_disabled
             && (self.deferred_buffer_base == 0
-                || self.deferred_buffer_size == 0
+                || !valid_deferred_size(self.deferred_buffer_size)
                 || !self
                     .deferred_buffer_base
-                    .is_multiple_of(u64::from(EFI_PAGE_SIZE))
-                || !self
-                    .deferred_buffer_size
                     .is_multiple_of(u64::from(EFI_PAGE_SIZE))
                 || self
                     .deferred_buffer_base

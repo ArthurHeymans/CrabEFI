@@ -47,7 +47,7 @@ const DEFERRED_VERSION: u8 = 3;
 const HEADER_SIZE: usize = core::mem::size_of::<DeferredHeader>();
 const ENTRY_HEADER_SIZE: usize = core::mem::size_of::<EntryHeader>();
 const RESERVATION_CAPSULE_OFFSET: usize = 4096;
-const JOURNAL_OFFSET: usize = 8192;
+use crabefi_runtime_abi::JOURNAL_OFFSET;
 const CAPSULE_FLAGS_PERSIST_ACROSS_RESET: u32 = 0x0001_0000;
 
 mod entry_flags {
@@ -353,23 +353,30 @@ impl<'a> DeferredRegion<'a> {
     /// # Returns
     /// The address of the descriptor list.
     pub fn prepare_retained(&mut self) -> Result<u64, efi::Status> {
+        self.open_journal()?;
+        self.write_reservation_capsule()?;
+        self.descriptors()?.staged = CapsuleBlockDescriptor::new(0, 0);
+        Ok(self.bytes.as_ptr() as u64)
+    }
+
+    // A platform that reserves the buffer itself goes straight to replay,
+    // without publishing capsule descriptors or a CapsuleUpdateData variable.
+    fn open_journal(&mut self) -> Result<(&mut [u8], DeferredHeader), efi::Status> {
         if !self.has_journal() || u32::try_from(self.bytes.len()).is_err() {
             return Err(efi::Status::OUT_OF_RESOURCES);
         }
         let journal = self.journal_mut()?;
-        let header = read_header(journal)?;
+        let mut header = read_header(journal)?;
         reject_profile_mismatch(&header)?;
         if !header.same_format() {
             // Journal wire formats are not replay-compatible. Discard entries
             // from other formats rather than permanently rejecting retained
             // memory that still carries our magic with a different version.
-            initialize_journal(journal)?;
+            header = initialize_journal(journal)?;
         } else if !valid_journal(journal, &header) {
             return Err(efi::Status::DEVICE_ERROR);
         }
-        self.write_reservation_capsule()?;
-        self.descriptors()?.staged = CapsuleBlockDescriptor::new(0, 0);
-        Ok(self.bytes.as_ptr() as u64)
+        Ok((journal, header))
     }
 
     fn write_reservation_capsule(&mut self) -> Result<(), efi::Status> {
@@ -501,12 +508,7 @@ impl<'a> DeferredRegion<'a> {
         &mut self,
         mut apply: impl FnMut(&VariableRecord, bool, bool) -> Result<(), efi::Status>,
     ) -> Result<usize, efi::Status> {
-        let journal = self.journal_mut()?;
-        let header = read_header(journal)?;
-        reject_profile_mismatch(&header)?;
-        if !valid_journal(journal, &header) {
-            return Err(efi::Status::DEVICE_ERROR);
-        }
+        let (journal, header) = self.open_journal()?;
         let mut offset = 0;
         let mut processed = 0usize;
         for _ in 0..header.entry_count.get() {
@@ -791,6 +793,21 @@ mod tests {
 
     fn journal_header(buffer: &[u8]) -> DeferredHeader {
         read_header(&buffer[JOURNAL_OFFSET..]).unwrap()
+    }
+
+    #[test]
+    fn platform_reserved_journal_replays_without_capsule_staging() {
+        let mut buffer = vec![0; 64 * 1024];
+        let mut transaction = DeferredTransaction::new();
+        let mut first = DeferredRegion::new(&mut buffer);
+        assert_eq!(first.replay(|_, _, _| unreachable!()), Ok(0));
+        first
+            .queue_write(&mut transaction, test_write(&[b'N' as u16]))
+            .unwrap();
+        let mut next = DeferredRegion::new(&mut buffer);
+        assert_eq!(next.replay(|_, _, _| Ok(())), Ok(1));
+        assert_eq!(next.replay(|_, _, _| unreachable!()), Ok(0));
+        assert!(buffer[..JOURNAL_OFFSET].iter().all(|&b| b == 0));
     }
 
     #[test]

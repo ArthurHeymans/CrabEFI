@@ -202,6 +202,12 @@ impl CorebootCapsuleBackend {
 include!(concat!(env!("OUT_DIR"), "/capsule_trust.rs"));
 
 impl crabefi::CapsuleBackend for CorebootCapsuleBackend {
+    fn lock_firmware(&mut self) -> Result<(), crabefi::StorageError> {
+        // The coreboot payload leaves chipset protection to coreboot.
+        // Payload MM, when present, seals separately at ReadyToBoot.
+        Ok(())
+    }
+
     fn firmware_info(&self) -> Option<&crabefi::FirmwareInfo> {
         self.firmware_info.as_ref()
     }

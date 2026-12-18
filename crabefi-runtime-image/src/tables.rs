@@ -138,8 +138,6 @@ impl ImageTables {
                     | efi::RT_SUPPORTED_SET_VIRTUAL_ADDRESS_MAP
                     | efi::RT_SUPPORTED_CONVERT_POINTER
                     | efi::RT_SUPPORTED_RESET_SYSTEM
-                    | efi::RT_SUPPORTED_UPDATE_CAPSULE
-                    | efi::RT_SUPPORTED_QUERY_CAPSULE_CAPABILITIES
                     | efi::RT_SUPPORTED_QUERY_VARIABLE_INFO,
             },
             memory_attributes: efi::MemoryAttributesTable {

@@ -1721,6 +1721,7 @@ pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Resul
                     "os_ind_supported_read",
                     "os_ind_fmp_capsule_bit",
                     "os_ind_file_capsule_bit",
+                    "capsule_runtime_properties",
                     "query_caps_persist_unsupported",
                     "update_capsule_null_rejected",
                     "update_capsule_runtime_unsupported",
@@ -1732,6 +1733,7 @@ pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Resul
                     "os_ind_supported_read",
                     "os_ind_fmp_capsule_bit",
                     "os_ind_file_capsule_bit",
+                    "capsule_runtime_properties",
                     "query_caps_call",
                     "query_caps_max_size",
                     "update_capsule_null_rejected",
@@ -1750,12 +1752,6 @@ pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Resul
                     println!("[FAIL] {}: Test not executed", test_name);
                     failed += 1;
                 }
-            }
-
-            // Check for UpdateCapsule/QueryCapsuleCapabilities in RT properties
-            if result.output.contains("UpdateCapsule") || result.output.contains("query_caps_call")
-            {
-                // At least one capsule runtime service was exercised
             }
 
             // Overall result
