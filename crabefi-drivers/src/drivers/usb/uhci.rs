@@ -293,7 +293,7 @@ impl UhciController {
     pub async fn new(pci_dev: &PciDevice) -> Result<Self, UsbError> {
         // UHCI uses I/O ports, not MMIO
         // BAR4 (or BAR0 on some) contains the I/O base
-        let io_base = pci_dev.io_base().ok_or(UsbError::NotReady)? as u16;
+        let io_base = pci_dev.io_base().ok_or(UsbError::NotReady)?.get();
 
         // Enable the device (bus master + I/O space)
         pci::enable_device(pci_dev);
