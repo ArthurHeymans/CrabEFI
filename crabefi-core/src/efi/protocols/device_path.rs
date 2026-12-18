@@ -1187,6 +1187,8 @@ pub enum DevicePathInfo {
     },
     /// SDHCI (SD card) - uses USB device path with port=0
     Sdhci { pci_device: u8, pci_function: u8 },
+    /// Virtio block device: the PCI node alone, as OVMF publishes it
+    Virtio { pci_device: u8, pci_function: u8 },
     /// Platform-provided block device (non-PCI).
     ///
     /// Uses a vendor-defined device path node since these devices have no
@@ -1250,6 +1252,25 @@ pub struct PlatformBlockPartitionDevicePath {
     pub end: End,
 }
 
+/// `ACPI/PCI/End` for a disk that is a whole PCI function.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct PciDiskDevicePath {
+    pub acpi: AcpiDevicePathNode,
+    pub pci: PciDevicePathNode,
+    pub end: End,
+}
+
+/// `ACPI/PCI/HD(...)/End` for a partition on such a disk.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct PciDiskPartitionDevicePath {
+    pub acpi: AcpiDevicePathNode,
+    pub pci: PciDevicePathNode,
+    pub hard_drive: HardDriveMedia,
+    pub end: End,
+}
+
 /// Create a whole-disk device path from a DevicePathInfo
 ///
 /// # Arguments
@@ -1284,6 +1305,14 @@ pub fn create_disk_device_path(info: &DevicePathInfo) -> *mut Protocol {
             pci_device,
             pci_function,
         } => create_usb_device_path(pci_device, pci_function, 0),
+        DevicePathInfo::Virtio {
+            pci_device,
+            pci_function,
+        } => allocate_device_path(PciDiskDevicePath {
+            acpi: AcpiDevicePathNode::new(0),
+            pci: PciDevicePathNode::new(pci_device, pci_function),
+            end: create_end_node(),
+        }),
         // Loaders build file paths from their device's path (systemd-boot:
         // "Error making file device path" without one), so every platform
         // disk needs one.
@@ -1379,6 +1408,20 @@ pub fn create_partition_device_path(
             partition_size,
             signature,
         ),
+        DevicePathInfo::Virtio {
+            pci_device,
+            pci_function,
+        } => allocate_device_path(PciDiskPartitionDevicePath {
+            acpi: AcpiDevicePathNode::new(0),
+            pci: PciDevicePathNode::new(pci_device, pci_function),
+            hard_drive: create_hard_drive_node(
+                partition_number,
+                partition_start,
+                partition_size,
+                signature,
+            ),
+            end: create_end_node(),
+        }),
         DevicePathInfo::Platform { index } => {
             allocate_device_path(PlatformBlockPartitionDevicePath {
                 device: PlatformBlockNode::new(index),

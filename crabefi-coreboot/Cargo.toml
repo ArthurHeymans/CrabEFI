@@ -14,7 +14,7 @@ external-runtime-image = ["crabefi/full", "firmware"]
 # Start a single EFI application from a LinuxBoot handoff, without disk drivers.
 memory-boot = ["entry64", "efi", "crabefi/bundled-runtime-image"]
 # Boot Linux directly from disk on x86-64, without a UEFI environment.
-native-only = ["crabefi/native-boot", "crabefi/xhci", "discovery"]
+native-only = ["crabefi/native-boot", "crabefi/xhci", "crabefi/virtio", "discovery"]
 # Capabilities the profiles above select; enable a profile, not these.
 # Publish UEFI services: every profile but native-only.
 efi = []

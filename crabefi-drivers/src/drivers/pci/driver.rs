@@ -46,6 +46,8 @@ pub enum InitError {
     IntelNet(crate::drivers::net::NetError),
     #[cfg(feature = "net")]
     I40e(crate::drivers::net::i40e::I40eInitError),
+    #[cfg(feature = "virtio")]
+    Virtio(crate::drivers::virtio::VirtioError),
 }
 
 macro_rules! init_error_from {
@@ -68,6 +70,8 @@ init_error_from!(
     IntelNet(crate::drivers::net::NetError),
     #[cfg(feature = "net")]
     I40e(crate::drivers::net::i40e::I40eInitError),
+    #[cfg(feature = "virtio")]
+    Virtio(crate::drivers::virtio::VirtioError),
 );
 
 impl core::fmt::Display for InitError {
@@ -81,6 +85,8 @@ impl core::fmt::Display for InitError {
             Self::IntelNet(e) => write!(f, "{e:?}"),
             #[cfg(feature = "net")]
             Self::I40e(e) => write!(f, "{e}"),
+            #[cfg(feature = "virtio")]
+            Self::Virtio(e) => write!(f, "{e:?}"),
         }
     }
 }
@@ -413,6 +419,41 @@ impl PciDriver for I40eNetPciDriver {
     }
 }
 
+/// Virtio block driver. Virtio devices are identified by vendor and device
+/// ID; their class code varies between hypervisors.
+#[cfg(feature = "virtio")]
+struct VirtioBlkPciDriver;
+
+#[cfg(feature = "virtio")]
+impl PciDriver for VirtioBlkPciDriver {
+    fn name(&self) -> &'static str {
+        "VirtIO block"
+    }
+
+    fn match_criteria(&self) -> &'static [PciDriverMatch] {
+        &crate::drivers::virtio::blk::PCI_IDS
+    }
+
+    fn probe(&self, _device: &PciDevice) -> bool {
+        true
+    }
+
+    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
+        Box::pin(async move {
+            let disk = crate::drivers::virtio::blk::init_controller(device).await;
+            registration(
+                device,
+                disk,
+                crate::drivers::virtio::blk::register_controller,
+            )
+        })
+    }
+
+    fn shutdown(&self) -> Result<(), ShutdownError> {
+        crate::drivers::virtio::blk::shutdown().map_err(|_| ShutdownError)
+    }
+}
+
 /// Static table of all PCI drivers
 ///
 /// Drivers are probed in order. The first driver that matches and successfully
@@ -426,6 +467,8 @@ static PCI_DRIVERS: &[&dyn PciDriver] = &[
     &IntelNetPciDriver,
     #[cfg(feature = "net")]
     &I40eNetPciDriver,
+    #[cfg(feature = "virtio")]
+    &VirtioBlkPciDriver,
 ];
 
 static BOUND_DRIVERS: AtomicU8 = AtomicU8::new(0);

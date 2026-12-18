@@ -578,6 +578,10 @@ pub fn device_path_info_from_entry(entry: &menu::BootEntry) -> DevicePathInfo {
             pci_device,
             pci_function,
         },
+        StorageId::Virtio { .. } => DevicePathInfo::Virtio {
+            pci_device,
+            pci_function,
+        },
         StorageId::Platform { index } => DevicePathInfo::Platform { index },
     }
 }

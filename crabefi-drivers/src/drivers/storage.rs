@@ -2,7 +2,7 @@
 //!
 //! Every disk CrabEFI can boot from is identified by a [`StorageId`].
 //! [`devices()`] enumerates all of them (NVMe namespaces, AHCI ports, USB mass
-//! storage, SDHCI cards and platform-provided devices) and [`with_disk()`]
+//! storage, SDHCI cards, virtio disks and platform-provided devices) and [`with_disk()`]
 //! lends one out as a `&mut dyn BlockDevice` for the duration of a closure.
 
 use alloc::vec::Vec;
@@ -14,6 +14,8 @@ use heapless::String;
 use crate::cell::Local;
 use crate::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError, Transfer};
 use crate::drivers::pci::PciAddress;
+#[cfg(feature = "virtio")]
+use crate::drivers::virtio;
 use crate::drivers::{ahci, nvme, sdhci, usb};
 
 /// Platform-provided block devices registered by [`crate::init_platform()`].
@@ -65,6 +67,9 @@ pub enum StorageId {
     },
     /// SDHCI (SD card / eMMC)
     Sdhci { controller_id: usize },
+    /// Virtio block device. Present without the `virtio` feature too, so
+    /// consumers that match on it keep compiling under feature unification.
+    Virtio { controller_id: usize },
     /// Platform-provided block device (via [`crate::PlatformConfig::block_devices`]).
     Platform { index: usize },
 }
@@ -77,6 +82,7 @@ impl StorageId {
             StorageId::Ahci { .. } => "SATA",
             StorageId::Usb { .. } => "USB",
             StorageId::Sdhci { .. } => "SD",
+            StorageId::Virtio { .. } => "VirtIO",
             StorageId::Platform { .. } => "Platform",
         }
     }
@@ -100,8 +106,8 @@ pub struct StorageDevice {
 
 /// Enumerate every available storage device.
 ///
-/// Order: NVMe namespaces, AHCI ports, USB mass storage, SDHCI cards, then
-/// platform-provided devices. USB mass-storage devices are initialized on
+/// Order: NVMe namespaces, AHCI ports, USB mass storage, SDHCI cards, virtio
+/// disks, then platform-provided devices. USB mass-storage devices are initialized on
 /// first sight and stay registered afterwards.
 pub fn devices() -> Vec<StorageDevice> {
     let mut devices = Vec::new();
@@ -182,6 +188,19 @@ pub fn devices() -> Vec<StorageDevice> {
                     "{}",
                     if pci.is_some() { "SD card" } else { "eMMC" }
                 )),
+            });
+        });
+    }
+
+    #[cfg(feature = "virtio")]
+    for controller_id in 0..virtio::blk::device_count() {
+        virtio::blk::with_device(controller_id, |device| {
+            push(StorageDevice {
+                id: StorageId::Virtio { controller_id },
+                pci: Some(device.pci_address()),
+                info: virtio_disk_info(device),
+                external: false,
+                label: label(format_args!("VirtIO disk {}", controller_id)),
             });
         });
     }
@@ -269,6 +288,14 @@ fn with_disk_dyn(id: StorageId, f: &mut dyn FnMut(&mut dyn BlockDevice)) -> Resu
             f(&mut Disk::new(id, info, controller));
             Some(())
         }),
+        #[cfg(feature = "virtio")]
+        StorageId::Virtio { controller_id } => virtio::blk::with_device(controller_id, |device| {
+            let info = virtio_disk_info(device);
+            f(&mut Disk::new(id, info, device));
+            Some(())
+        }),
+        #[cfg(not(feature = "virtio"))]
+        StorageId::Virtio { .. } => None,
         StorageId::Platform { index } => Some(PLATFORM_BLOCK_DEVICES.with_mut(|devices| {
             let &device = devices.get(index)?;
             // SAFETY: registered devices outlive the firmware and the mutable
@@ -331,6 +358,18 @@ impl Driver for &mut sdhci::SdhciController {
     fn flush(&mut self) -> Result<(), Self::Error> {
         // Each write waits for card programming to finish. Caching is disabled.
         Ok(())
+    }
+}
+
+#[cfg(feature = "virtio")]
+impl Driver for &mut virtio::blk::VirtioBlk {
+    type Error = virtio::VirtioError;
+    fn transfer(&mut self, lba: u64, count: u32, buffer: Transfer<'_>) -> Result<(), Self::Error> {
+        virtio::blk::VirtioBlk::transfer(self, lba, count, buffer)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        virtio::blk::VirtioBlk::flush(self)
     }
 }
 
@@ -492,6 +531,14 @@ fn sdhci_disk_info(controller: &sdhci::SdhciController) -> BlockDeviceInfo {
     }
 }
 
+#[cfg(feature = "virtio")]
+fn virtio_disk_info(device: &virtio::blk::VirtioBlk) -> BlockDeviceInfo {
+    BlockDeviceInfo {
+        read_only: device.read_only(),
+        ..fixed_disk_info(device.num_blocks(), device.block_size())
+    }
+}
+
 /// Format a device label, truncated to the label capacity.
 fn label(args: core::fmt::Arguments<'_>) -> String<32> {
     struct Truncating(String<32>);
@@ -538,6 +585,17 @@ impl From<usb::mass_storage::MassStorageError> for BlockError {
             usb::mass_storage::MassStorageError::NotReady => BlockError::NoMedia,
             usb::mass_storage::MassStorageError::InvalidParameter => BlockError::InvalidParameter,
             usb::mass_storage::MassStorageError::WriteProtected => BlockError::WriteProtected,
+            _ => BlockError::DeviceError,
+        }
+    }
+}
+
+#[cfg(feature = "virtio")]
+impl From<virtio::VirtioError> for BlockError {
+    fn from(e: virtio::VirtioError) -> Self {
+        match e {
+            virtio::VirtioError::NoMedia => BlockError::NoMedia,
+            virtio::VirtioError::InvalidParameter => BlockError::InvalidParameter,
             _ => BlockError::DeviceError,
         }
     }
