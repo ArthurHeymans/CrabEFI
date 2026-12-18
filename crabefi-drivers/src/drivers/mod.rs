@@ -211,6 +211,8 @@ pub mod serial;
 pub mod serial_regs;
 pub mod storage;
 pub mod usb;
+#[cfg(feature = "virtio")]
+pub mod virtio;
 
 /// Stop DMA from shared firmware drivers before transferring control to an
 /// operating system.

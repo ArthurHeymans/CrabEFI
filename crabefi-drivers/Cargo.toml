@@ -13,6 +13,8 @@ default = []
 xhci = ["dep:xhci"]
 ui = []
 net = []
+# Virtio block devices over PCI, for virtual machines.
+virtio = []
 # Let dependent crates test firmware cells concurrently on std hosts.
 host-test-tls = []
 

@@ -76,6 +76,7 @@ impl crabefi_ui::MenuEntry for BootEntry {
             StorageId::Nvme { controller_id, .. } | StorageId::Sdhci { controller_id } => {
                 controller_id
             }
+            StorageId::Virtio { controller_id } => controller_id,
             StorageId::Ahci { port, .. } => port,
             StorageId::Usb { device_addr, .. } => device_addr as usize,
             StorageId::Platform { index } => index,
@@ -108,6 +109,7 @@ fn storage_identity(id: StorageId) -> alloc::string::String {
         StorageId::Sdhci { controller_id } => {
             alloc::format!("{} {controller_id}", id.description())
         }
+        StorageId::Virtio { controller_id } => alloc::format!("VirtIO disk {controller_id}"),
         StorageId::Platform { index } => alloc::format!("{} {index}", id.description()),
     }
 }

@@ -429,16 +429,20 @@ fn enable_device_with_access(
     Ok(())
 }
 
-/// Enable PCI memory-space decoding while keeping Bus Master Enable cleared.
-///
-/// Used by lazy drivers (such as Ethernet NICs) that inspect BAR0 during probe
-/// without authorizing DMA until explicitly started.
-#[cfg(feature = "net")]
-pub fn enable_memory_without_bus_master(address: PciAddress) -> Result<(), ConfigAccessError> {
+/// Set `set` and clear `clear` in a function's command register.
+#[cfg(any(feature = "net", feature = "virtio"))]
+fn update_command(
+    address: PciAddress,
+    set: CommandRegister,
+    clear: CommandRegister,
+) -> Result<(), ConfigAccessError> {
     with_access(|access| {
         let cmd = access.try_read16(address, 0x04)?;
-        let next = (cmd | CommandRegister::MEMORY_ENABLE.bits())
-            & !CommandRegister::BUS_MASTER_ENABLE.bits();
+        // An absent function reads as all ones.
+        if cmd == u16::MAX {
+            return Err(ConfigAccessError::Unavailable);
+        }
+        let next = (cmd | set.bits()) & !clear.bits();
         if next != cmd {
             access.try_write16(address, 0x04, next)?;
         }
@@ -446,21 +450,39 @@ pub fn enable_memory_without_bus_master(address: PciAddress) -> Result<(), Confi
     })
 }
 
+/// Enable PCI memory-space decoding while keeping Bus Master Enable cleared.
+///
+/// Used by drivers that access registers, such as to reset the device,
+/// before authorizing DMA.
+#[cfg(any(feature = "net", feature = "virtio"))]
+pub fn enable_memory_without_bus_master(address: PciAddress) -> Result<(), ConfigAccessError> {
+    update_command(
+        address,
+        CommandRegister::MEMORY_ENABLE,
+        CommandRegister::BUS_MASTER_ENABLE,
+    )
+}
+
 /// Toggle the PCI Bus Master Enable bit for a single PCI function.
-#[cfg(feature = "net")]
+#[cfg(any(feature = "net", feature = "virtio"))]
 pub fn set_bus_master(address: PciAddress, enable: bool) -> Result<(), ConfigAccessError> {
-    with_access(|access| {
-        let cmd = access.try_read16(address, 0x04)?;
-        let next = if enable {
-            cmd | CommandRegister::BUS_MASTER_ENABLE.bits()
-        } else {
-            cmd & !CommandRegister::BUS_MASTER_ENABLE.bits()
-        };
-        if next != cmd {
-            access.try_write16(address, 0x04, next)?;
-        }
-        Ok(())
-    })
+    let bit = CommandRegister::BUS_MASTER_ENABLE;
+    let none = CommandRegister::empty();
+    if enable {
+        update_command(address, bit, none)
+    } else {
+        update_command(address, none, bit)
+    }
+}
+
+/// Stop a polled device from asserting legacy INTx interrupts.
+#[cfg(feature = "virtio")]
+pub fn disable_intx(address: PciAddress) -> Result<(), ConfigAccessError> {
+    update_command(
+        address,
+        CommandRegister::INTERRUPT_DISABLE,
+        CommandRegister::empty(),
+    )
 }
 
 /// Read a 16-bit PCI configuration-space register.

@@ -28,7 +28,7 @@ hide devices even when enumeration succeeds. The sweep reads IDs and command
 registers without probing BARs. Runtime Services never retain the inventory or
 its backing allocation.
 
-The NVMe, AHCI, SDHCI and USB controller registries, NVMe namespaces, xHCI
+The NVMe, AHCI, SDHCI, virtio block and USB controller registries, NVMe namespaces, xHCI
 slot table, partition results, FAT directory listings, BLS and GRUB entries,
 boot menu, BootOrder, platform block devices, and handle and loaded image
 registries use the boot heap instead of fixed list capacities. Hardware

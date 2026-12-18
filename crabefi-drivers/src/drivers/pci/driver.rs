@@ -46,6 +46,8 @@ pub enum InitError {
     IntelNet(crate::drivers::net::NetError),
     #[cfg(feature = "net")]
     I40e(crate::drivers::net::i40e::I40eInitError),
+    #[cfg(feature = "virtio")]
+    Virtio(crate::drivers::virtio::VirtioError),
 }
 
 macro_rules! init_error_from {
@@ -68,6 +70,8 @@ init_error_from!(
     IntelNet(crate::drivers::net::NetError),
     #[cfg(feature = "net")]
     I40e(crate::drivers::net::i40e::I40eInitError),
+    #[cfg(feature = "virtio")]
+    Virtio(crate::drivers::virtio::VirtioError),
 );
 
 impl core::fmt::Display for InitError {
@@ -81,6 +85,8 @@ impl core::fmt::Display for InitError {
             Self::IntelNet(e) => write!(f, "{e:?}"),
             #[cfg(feature = "net")]
             Self::I40e(e) => write!(f, "{e}"),
+            #[cfg(feature = "virtio")]
+            Self::Virtio(e) => write!(f, "{e:?}"),
         }
     }
 }
@@ -96,17 +102,36 @@ impl core::fmt::Display for ShutdownError {
 }
 
 /// Match criteria for PCI driver binding
-///
-/// Specifies which PCI devices a driver can handle, based on class codes
-/// and optionally vendor/device IDs.
 #[derive(Debug, Clone, Copy)]
-pub struct PciDriverMatch {
-    /// PCI class code (e.g., 0x01 for storage, 0x0C for serial bus)
-    pub class: u8,
-    /// PCI subclass code (e.g., 0x08 for NVMe, 0x06 for AHCI)
-    pub subclass: u8,
-    /// Optional programming interface filter (None = match any prog_if)
-    pub prog_if: Option<u8>,
+pub enum PciDriverMatch {
+    /// A device class, for drivers of standard controller interfaces.
+    Class {
+        /// PCI class code (e.g., 0x01 for storage, 0x0C for serial bus)
+        class: u8,
+        /// PCI subclass code (e.g., 0x08 for NVMe, 0x06 for AHCI)
+        subclass: u8,
+        /// Optional programming interface filter (None = match any prog_if)
+        prog_if: Option<u8>,
+    },
+    /// One vendor and device ID, for devices whose class code varies.
+    Id { vendor: u16, device: u16 },
+}
+
+impl PciDriverMatch {
+    fn matches(&self, device: &PciDevice) -> bool {
+        match *self {
+            Self::Class {
+                class,
+                subclass,
+                prog_if,
+            } => {
+                class == device.class_code
+                    && subclass == device.subclass
+                    && prog_if.is_none_or(|pif| pif == device.prog_if)
+            }
+            Self::Id { vendor, device: id } => vendor == device.vendor_id && id == device.device_id,
+        }
+    }
 }
 
 /// PCI driver lifecycle trait
@@ -125,7 +150,7 @@ pub trait PciDriver: Sync {
     /// Human-readable driver name
     fn name(&self) -> &'static str;
 
-    /// PCI class/subclass criteria this driver handles
+    /// PCI class or ID criteria this driver handles
     ///
     /// The driver will be considered for any device matching one of these entries.
     fn match_criteria(&self) -> &'static [PciDriverMatch];
@@ -177,7 +202,7 @@ use crate::drivers::{ahci, nvme, sdhci, usb};
 /// NVMe PCI driver
 struct NvmePciDriver;
 
-static NVME_MATCH: [PciDriverMatch; 1] = [PciDriverMatch {
+static NVME_MATCH: [PciDriverMatch; 1] = [PciDriverMatch::Class {
     class: super::CLASS_STORAGE,
     subclass: super::SUBCLASS_NVME,
     prog_if: None,
@@ -212,7 +237,7 @@ impl PciDriver for NvmePciDriver {
 /// AHCI PCI driver
 struct AhciPciDriver;
 
-static AHCI_MATCH: [PciDriverMatch; 1] = [PciDriverMatch {
+static AHCI_MATCH: [PciDriverMatch; 1] = [PciDriverMatch::Class {
     class: super::CLASS_STORAGE,
     subclass: super::SUBCLASS_SATA,
     prog_if: None,
@@ -247,7 +272,7 @@ impl PciDriver for AhciPciDriver {
 /// USB PCI driver (handles xHCI, EHCI, OHCI, UHCI via prog_if)
 struct UsbPciDriver;
 
-static USB_MATCH: [PciDriverMatch; 1] = [PciDriverMatch {
+static USB_MATCH: [PciDriverMatch; 1] = [PciDriverMatch::Class {
     class: super::CLASS_SERIAL,
     subclass: 0x03, // USB controller
     prog_if: None,  // Match all: xHCI(0x30), EHCI(0x20), OHCI(0x10), UHCI(0x00)
@@ -296,7 +321,7 @@ impl PciDriver for UsbPciDriver {
 /// SDHCI PCI driver
 struct SdhciPciDriver;
 
-static SDHCI_MATCH: [PciDriverMatch; 1] = [PciDriverMatch {
+static SDHCI_MATCH: [PciDriverMatch; 1] = [PciDriverMatch::Class {
     class: super::CLASS_SYSTEM,
     subclass: super::SUBCLASS_SDHCI,
     prog_if: None,
@@ -331,7 +356,7 @@ impl PciDriver for SdhciPciDriver {
 struct IntelNetPciDriver;
 
 #[cfg(feature = "net")]
-static ETHERNET_MATCH: [PciDriverMatch; 1] = [PciDriverMatch {
+static ETHERNET_MATCH: [PciDriverMatch; 1] = [PciDriverMatch::Class {
     class: 0x02,
     subclass: 0x00,
     prog_if: None,
@@ -394,6 +419,41 @@ impl PciDriver for I40eNetPciDriver {
     }
 }
 
+/// Virtio block driver. Virtio devices are identified by vendor and device
+/// ID; their class code varies between hypervisors.
+#[cfg(feature = "virtio")]
+struct VirtioBlkPciDriver;
+
+#[cfg(feature = "virtio")]
+impl PciDriver for VirtioBlkPciDriver {
+    fn name(&self) -> &'static str {
+        "VirtIO block"
+    }
+
+    fn match_criteria(&self) -> &'static [PciDriverMatch] {
+        &crate::drivers::virtio::blk::PCI_IDS
+    }
+
+    fn probe(&self, _device: &PciDevice) -> bool {
+        true
+    }
+
+    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
+        Box::pin(async move {
+            let disk = crate::drivers::virtio::blk::init_controller(device).await;
+            registration(
+                device,
+                disk,
+                crate::drivers::virtio::blk::register_controller,
+            )
+        })
+    }
+
+    fn shutdown(&self) -> Result<(), ShutdownError> {
+        crate::drivers::virtio::blk::shutdown().map_err(|_| ShutdownError)
+    }
+}
+
 /// Static table of all PCI drivers
 ///
 /// Drivers are probed in order. The first driver that matches and successfully
@@ -407,9 +467,12 @@ static PCI_DRIVERS: &[&dyn PciDriver] = &[
     &IntelNetPciDriver,
     #[cfg(feature = "net")]
     &I40eNetPciDriver,
+    #[cfg(feature = "virtio")]
+    &VirtioBlkPciDriver,
 ];
 
 static BOUND_DRIVERS: AtomicU8 = AtomicU8::new(0);
+const _: () = assert!(PCI_DRIVERS.len() <= u8::BITS as usize);
 
 /// Bring up a discovered PCI device with the first matching driver.
 ///
@@ -420,14 +483,7 @@ static BOUND_DRIVERS: AtomicU8 = AtomicU8::new(0);
 /// The claiming driver's table index and its pending registration, or None
 async fn init_device(device: &PciDevice) -> Option<(usize, Registration)> {
     for (driver_index, driver) in PCI_DRIVERS.iter().enumerate() {
-        // Check match criteria
-        let matches = driver.match_criteria().iter().any(|m| {
-            m.class == device.class_code
-                && m.subclass == device.subclass
-                && m.prog_if.is_none_or(|pif| pif == device.prog_if)
-        });
-
-        if !matches {
+        if !driver.match_criteria().iter().any(|m| m.matches(device)) {
             continue;
         }
 

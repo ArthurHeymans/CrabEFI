@@ -95,7 +95,17 @@ pub(crate) fn check(root: &Path) -> Result<()> {
             select_features(&mut check, features, no_defaults).checked_status()?;
         }
     }
-    for features in ["tpm", "secure-boot", "capsule-update", "ui", "cfr"] {
+    // `crabefi-drivers/virtio` alone: another consumer may enable the
+    // driver without the core feature.
+    for features in [
+        "tpm",
+        "secure-boot",
+        "capsule-update",
+        "ui",
+        "cfr",
+        "virtio",
+        "crabefi-drivers/virtio",
+    ] {
         select_features(&mut cargo(root, "check", CORE), features, true)
             .arg("--release")
             .checked_status()?;

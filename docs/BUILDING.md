@@ -333,6 +333,7 @@ done
 ./crabefi test --app hello --nvme
 ./crabefi test --app hello --ahci
 ./crabefi test --app hello --sdhci
+./crabefi test --app hello --virtio
 
 # Run RNG protocol test
 ./crabefi test --app rng-test

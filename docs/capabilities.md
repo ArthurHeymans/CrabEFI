@@ -12,6 +12,7 @@ when measuring its dependency closure.
 | `spi-flash` | `variable-store` plus the standalone SPI/rflasher adapter |
 | `tpm` | TPM transport, TCG protocols, event tables and boot measurements |
 | `xhci` | USB 3 host controller implementation and dependency |
+| `virtio` | Virtio block devices over PCI (modern interface), for virtual machines |
 | `secure-boot` | UEFI image/key verification and authenticated-variable runtime |
 | `capsule-update` | Signed firmware capsule application and bounded variable-store result persistence (no SPI dependency) |
 | `pkcs7` | Shared verifier dependencies, used by Secure Boot and capsules |

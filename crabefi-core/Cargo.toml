@@ -15,6 +15,8 @@ default = []
 native-boot = []
 # Capabilities are additive; external firmware opts into its exact hardware set.
 xhci = ["crabefi-drivers/xhci"]
+# Virtio block devices over PCI, for virtual machines.
+virtio = ["crabefi-drivers/virtio"]
 # TPM devices, TCG protocols, event tables and measured boot.
 tpm = ["dep:sha1"]
 # UEFI image/key authentication, independent of a host firmware's signed FFS.
@@ -41,7 +43,7 @@ capsule-update = ["pkcs7", "variable-store"]
 # image.
 pkcs7 = ["dep:sha1", "dep:crabefi-pkcs7"]
 # Capabilities bundled by the standalone payload.
-full = ["tpm", "xhci", "spi-flash", "secure-boot", "capsule-update", "cfr"]
+full = ["tpm", "xhci", "virtio", "spi-flash", "secure-boot", "capsule-update", "cfr"]
 # Experimental read-only ext2/ext3/ext4 from trusted fixed disks.
 ext4 = ["crabefi-boot/ext4"]
 # CFR (coreboot form representation) firmware settings: the parser and the

@@ -207,6 +207,8 @@ pub enum StorageType {
     Nvme,
     /// SDHCI (SD card)
     Sdhci,
+    /// Virtio block device over PCI
+    Virtio,
 }
 
 /// QEMU configuration
@@ -594,6 +596,16 @@ fn add_storage_args_x86_64(
             ]);
             cmd.args(["-device", "sd-card,drive=sddrive0"]);
         }
+        StorageType::Virtio => {
+            cmd.args([
+                "-drive",
+                &format!(
+                    "file={},if=none,id=vblk0,format=raw{}",
+                    disk_path_str, snapshot_arg
+                ),
+            ]);
+            cmd.args(["-device", "virtio-blk-pci,drive=vblk0"]);
+        }
     }
 }
 
@@ -732,6 +744,13 @@ fn add_storage_args_aarch64(cmd: &mut Command, config: &QemuConfig, disk_path: &
             // This shouldn't be reached due to validation in build_qemu_command_aarch64,
             // but handle gracefully
             unreachable!("SDHCI is not supported on SBSA");
+        }
+        StorageType::Virtio => {
+            cmd.args([
+                "-drive",
+                &format!("file={},if=none,id=vblk0,format=raw", disk_path_str),
+            ]);
+            cmd.args(["-device", "virtio-blk-pci,drive=vblk0"]);
         }
     }
 }
@@ -2453,7 +2472,7 @@ fn build_qemu_command_riscv64(config: &QemuConfig, disk_path: &Path) -> Result<C
     Ok(cmd)
 }
 
-/// Add storage arguments for riscv64 (virtio-based)
+/// Add storage arguments for riscv64
 fn add_storage_args_riscv64(cmd: &mut Command, config: &QemuConfig, disk_path: &Path) {
     let disk_path_str = disk_path.to_string_lossy();
     match config.storage {
@@ -2486,6 +2505,13 @@ fn add_storage_args_riscv64(cmd: &mut Command, config: &QemuConfig, disk_path: &
         }
         StorageType::Sdhci => {
             unreachable!("SDHCI is not supported on riscv64 virt");
+        }
+        StorageType::Virtio => {
+            cmd.args([
+                "-drive",
+                &format!("file={},if=none,id=vblk0,format=raw", disk_path_str),
+            ]);
+            cmd.args(["-device", "virtio-blk-pci,drive=vblk0"]);
         }
     }
 }
