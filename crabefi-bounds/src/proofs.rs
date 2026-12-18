@@ -91,6 +91,25 @@ fn cache_maintenance_covers_the_buffer_and_at_most_one_extra_line_each_side() {
 }
 
 #[kani::proof]
+fn aligned_sync_prefix_is_valid_cache_subrange() {
+    let (base, len, byte_len, line): (u64, usize, usize, usize) = kani::any();
+    kani::assume(wide(base) + byte_len as u128 <= wide(u64::MAX));
+    let aligned = dma::align_sync_prefix(base, len, byte_len, line);
+    let valid = len <= byte_len && line > 0 && line.is_power_of_two();
+    assert_eq!(aligned.is_some(), valid);
+    if let Some(aligned_len) = aligned {
+        assert!(aligned_len >= len && aligned_len <= byte_len);
+        assert!(dma::is_cache_aligned_subrange(
+            base,
+            0,
+            aligned_len,
+            byte_len,
+            line
+        ));
+    }
+}
+
+#[kani::proof]
 fn block_range_stays_inside_the_device() {
     let (start, lba, blocks, total): (u64, u64, u64, u64) = kani::any();
     let absolute = block::checked_absolute_lba(start, lba, blocks, total);

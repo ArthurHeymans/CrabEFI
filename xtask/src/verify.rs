@@ -113,6 +113,10 @@ const WORKSPACE_KANI_HARNESSES: &[KaniHarness] = &[
     },
     KaniHarness {
         package: "crabefi-bounds",
+        harness: "proofs::aligned_sync_prefix_is_valid_cache_subrange",
+    },
+    KaniHarness {
+        package: "crabefi-bounds",
         harness: "proofs::block_range_stays_inside_the_device",
     },
     KaniHarness {

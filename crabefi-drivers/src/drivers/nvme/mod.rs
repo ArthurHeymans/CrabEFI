@@ -172,9 +172,9 @@ mod io_cmd {
 const ADMIN_QUEUE_LIMIT: u16 = 16;
 const IO_QUEUE_LIMIT: u16 = 64;
 const CONTROLLER_PAGE_SIZE: usize = 4096;
-/// Smallest staging area. A single page split every transfer into 4 KiB
+/// Target staging area. A single page split every transfer into 4 KiB
 /// commands; an 832 KiB boot loader then took 208 commands instead of four.
-const MIN_STAGING_BYTES: usize = 256 * 1024;
+const TARGET_STAGING_BYTES: usize = 256 * 1024;
 
 /// NSIDs in one Identify CNS 02h (active namespace ID list) page.
 ///
@@ -531,8 +531,9 @@ pub struct NvmeController {
     max_transfer_bytes: Option<usize>,
     /// Number of namespaces (`NN`) reported by Identify Controller.
     num_namespaces: u32,
-    /// Page-backed staging area: `MIN_STAGING_BYTES`, or the largest accepted
-    /// logical block if that is bigger; less if the DMA window has no room.
+    /// Page-backed staging area: up to `TARGET_STAGING_BYTES` (bounded by
+    /// `MDTS`), or the largest accepted logical block if bigger; less if the
+    /// DMA window has no room.
     staging: Option<DmaBuffer>,
     /// One page containing PRP-list entries for transfers over two pages.
     prp_list: DmaBuffer,
@@ -1402,10 +1403,14 @@ impl NvmeController {
             .map(|namespace| namespace.block_size as usize)
             .max()
             .unwrap_or(0);
-        // A DMA window without that much contiguous space gets a smaller
-        // staging area, down to the one page (or block) it always needed.
+        // Size to the controller's MDTS (up to TARGET_STAGING_BYTES), and fall
+        // back down to the one page (or block) the driver always needed if the
+        // DMA window has no room for a larger contiguous allocation.
         let floor = largest_block.max(CONTROLLER_PAGE_SIZE);
-        let mut size = largest_block.max(MIN_STAGING_BYTES);
+        let target = self
+            .max_transfer_bytes
+            .map_or(TARGET_STAGING_BYTES, |mdts| TARGET_STAGING_BYTES.min(mdts));
+        let mut size = target.max(floor);
         let staging = loop {
             match DmaBuffer::allocate_in_domain(size, DmaMask::bits64(), self.dma_domain) {
                 Ok(staging) => break staging,
@@ -1745,8 +1750,11 @@ impl NvmeController {
         if buffer.len() > staging.len() {
             return Err(NvmeError::InvalidParameter);
         }
+        let sync_len = staging
+            .align_sync_len(buffer.len())
+            .map_err(|_| NvmeError::DmaError)?;
         staging
-            .sync_for_device(0..staging.len(), DmaDirection::FromDevice)
+            .sync_for_device(0..sync_len, DmaDirection::FromDevice)
             .map_err(|_| NvmeError::DmaError)?;
         cmd.nsid = nsid;
         cmd.prp1 = staging.dma_address();
@@ -1758,8 +1766,11 @@ impl NvmeController {
 
         let bytes_transferred = buffer.len();
         let staging = self.staging.as_ref().ok_or(NvmeError::NotReady)?;
+        let sync_len = staging
+            .align_sync_len(bytes_transferred)
+            .map_err(|_| NvmeError::DmaError)?;
         staging
-            .sync_for_cpu(0..staging.len(), DmaDirection::FromDevice)
+            .sync_for_cpu(0..sync_len, DmaDirection::FromDevice)
             .map_err(|_| NvmeError::DmaError)?;
         unsafe {
             ptr::copy_nonoverlapping(
@@ -1813,8 +1824,11 @@ impl NvmeController {
             return Err(NvmeError::InvalidParameter);
         }
         staging.as_mut_slice()[..buffer.len()].copy_from_slice(buffer);
+        let sync_len = staging
+            .align_sync_len(buffer.len())
+            .map_err(|_| NvmeError::DmaError)?;
         staging
-            .sync_for_device(0..staging.len(), DmaDirection::ToDevice)
+            .sync_for_device(0..sync_len, DmaDirection::ToDevice)
             .map_err(|_| NvmeError::DmaError)?;
         let staging_address = staging.dma_address();
 

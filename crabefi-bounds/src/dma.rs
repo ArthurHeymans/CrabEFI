@@ -85,6 +85,70 @@ pub const fn cache_line_range(addr: u64, size: usize, line_size: usize) -> Optio
     Some(start..end)
 }
 
+/// Return whether `[start, start + len)` inside a buffer at `base` of length
+/// `byte_len` can undergo cache maintenance without sharing a cache line with
+/// bytes inside the buffer outside that subrange.
+pub const fn is_cache_aligned_subrange(
+    base: u64,
+    start: usize,
+    len: usize,
+    byte_len: usize,
+    line_size: usize,
+) -> bool {
+    if line_size == 0 || !line_size.is_power_of_two() {
+        return false;
+    }
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    if end > byte_len {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    let mask = line_size as u64 - 1;
+    let Some(start_addr) = base.checked_add(start as u64) else {
+        return false;
+    };
+    let Some(end_addr) = base.checked_add(end as u64) else {
+        return false;
+    };
+    let start_ok = start == 0 || (start_addr & mask) == 0;
+    let end_ok = end == byte_len || (end_addr & mask) == 0;
+    start_ok && end_ok
+}
+
+/// Round a prefix length `len` up to the next `line_size` boundary from
+/// `base`, capped at `byte_len`.
+pub const fn align_sync_prefix(
+    base: u64,
+    len: usize,
+    byte_len: usize,
+    line_size: usize,
+) -> Option<usize> {
+    if len > byte_len || line_size == 0 || !line_size.is_power_of_two() {
+        return None;
+    }
+    if len == 0 || len == byte_len {
+        return Some(len);
+    }
+    let mask = line_size as u64 - 1;
+    let Some(end_addr) = base.checked_add(len as u64) else {
+        return None;
+    };
+    let Some(rounded_end) = end_addr.checked_add(mask) else {
+        return Some(byte_len);
+    };
+    let aligned_end = rounded_end & !mask;
+    let offset = aligned_end - base;
+    if offset >= byte_len as u64 {
+        Some(byte_len)
+    } else {
+        Some(offset as usize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +205,28 @@ mod tests {
         assert_eq!(cache_line_range(0x1000, 0, 64), None);
         assert_eq!(cache_line_range(u64::MAX - 1, 4, 64), None);
         assert_eq!(cache_line_range(0x1000, 4, 96), None);
+    }
+
+    #[test]
+    fn cache_aligned_subranges_guard_shared_lines() {
+        assert!(is_cache_aligned_subrange(0x1000, 0, 4096, 4096, 64));
+        assert!(is_cache_aligned_subrange(0x1000, 0, 512, 4096, 64));
+        assert!(is_cache_aligned_subrange(0x1000, 64, 128, 4096, 64));
+        assert!(is_cache_aligned_subrange(0x1000, 64, 36, 100, 64));
+        assert!(is_cache_aligned_subrange(0x1000, 13, 0, 4096, 64));
+        assert!(!is_cache_aligned_subrange(0x1000, 0, 100, 4096, 64));
+        assert!(!is_cache_aligned_subrange(0x1000, 32, 64, 4096, 64));
+        assert!(!is_cache_aligned_subrange(0x1000, 0, 64, 4096, 96));
+    }
+
+    #[test]
+    fn sync_prefix_rounds_up_within_buffer() {
+        assert_eq!(align_sync_prefix(0x1000, 0, 4096, 64), Some(0));
+        assert_eq!(align_sync_prefix(0x1000, 1, 4096, 64), Some(64));
+        assert_eq!(align_sync_prefix(0x1000, 512, 4096, 64), Some(512));
+        assert_eq!(align_sync_prefix(0x1000, 100, 4096, 64), Some(128));
+        assert_eq!(align_sync_prefix(0x1000, 80, 100, 64), Some(100));
+        assert_eq!(align_sync_prefix(0x1000, 4097, 4096, 64), None);
+        assert_eq!(align_sync_prefix(0x1000, 64, 4096, 0), None);
     }
 }

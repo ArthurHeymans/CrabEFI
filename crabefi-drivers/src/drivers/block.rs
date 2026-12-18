@@ -62,22 +62,20 @@ impl Transfer<'_> {
     }
 
     pub fn prepare(&self, dma: &mut DmaBuffer) -> Result<(), DmaError> {
+        let len = self.len();
         if let Self::Write(data) = self {
-            dma.range_mut(0..data.len())?.copy_from_slice(data);
+            dma.range_mut(0..len)?.copy_from_slice(data);
         }
-        // Non-coherent bounce buffers must transfer ownership as a whole,
-        // even for the final short command. Only copy the requested bytes.
-        dma.sync_for_device(0..dma.len(), self.direction())
+        let sync_len = dma.align_sync_len(len)?;
+        dma.sync_for_device(0..sync_len, self.direction())
     }
 
     pub fn complete(self, dma: &mut DmaBuffer) -> Result<(), DmaError> {
-        dma.sync_for_cpu(0..dma.len(), self.direction())?;
+        let len = self.len();
+        let sync_len = dma.align_sync_len(len)?;
+        dma.sync_for_cpu(0..sync_len, self.direction())?;
         if let Self::Read(data) = self {
-            data.copy_from_slice(
-                dma.as_slice()
-                    .get(..data.len())
-                    .ok_or(DmaError::InvalidRange)?,
-            );
+            data.copy_from_slice(dma.as_slice().get(..len).ok_or(DmaError::InvalidRange)?);
         }
         Ok(())
     }
