@@ -8,23 +8,9 @@
 //! - UEFI Specification 2.10, Section 8.5.3 — EFI_CAPSULE_HEADER
 //! - UEFI Specification 2.10, Table 8-11 — Capsule Header Flags
 
+use crabefi_efi_types::capsule::RawCapsuleHeader;
 use r_efi::efi::Guid;
-use zerocopy::little_endian::U32;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
-
-// ============================================================================
-// Capsule Header
-// ============================================================================
-
-/// On-wire `EFI_CAPSULE_HEADER` layout (28 bytes).
-#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-#[repr(C)]
-pub(crate) struct RawCapsuleHeader {
-    pub capsule_guid: [u8; 16],
-    pub header_size: U32,
-    pub flags: U32,
-    pub capsule_image_size: U32,
-}
+use zerocopy::FromBytes;
 
 /// Parsed EFI capsule header.
 ///
