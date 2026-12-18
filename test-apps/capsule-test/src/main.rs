@@ -593,7 +593,7 @@ fn test_update_capsule_validation(ctx: &mut TestCtx) {
 
 #[cfg(target_arch = "x86_64")]
 mod disk_only {
-    use super::{CapsuleHeader, EFI_FMP_CAPSULE_GUID, TestCtx, print_summary};
+    use super::{print_summary, CapsuleHeader, TestCtx, EFI_FMP_CAPSULE_GUID};
     use r_efi::efi::{self, Guid, Handle, Status};
 
     const NV_BS_RT: u32 = efi::VARIABLE_NON_VOLATILE
