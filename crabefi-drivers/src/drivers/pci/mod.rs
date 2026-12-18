@@ -29,6 +29,8 @@ pub(crate) mod command;
 pub mod driver;
 
 pub use access::ConfigAccessError;
+use core::num::NonZeroU16;
+
 use access::{AnyPciAccess, PciAccess};
 
 use crate::cell::Local;
@@ -148,6 +150,15 @@ impl PciBar {
             is_mem
         }
     }
+
+    /// The port of an I/O BAR the firmware assigned. An unassigned one reads
+    /// back address 0, and x86 I/O space ends at 0xffff.
+    pub fn io_port(&self) -> Option<NonZeroU16> {
+        if self.bar_type != BarType::Io {
+            return None;
+        }
+        u16::try_from(self.address).ok().and_then(NonZeroU16::new)
+    }
 }
 
 /// PCI device information
@@ -204,13 +215,11 @@ impl PciDevice {
     /// Get the I/O base address for the device
     ///
     /// This is used by controllers like UHCI that use I/O ports instead of MMIO.
-    pub fn io_base(&self) -> Option<u64> {
-        for bar in &self.bars {
-            if bar.bar_type == BarType::Io {
-                return Some(bar.address);
-            }
-        }
-        None
+    pub fn io_base(&self) -> Option<NonZeroU16> {
+        self.bars
+            .iter()
+            .find(|bar| bar.bar_type == BarType::Io)
+            .and_then(PciBar::io_port)
     }
 
     /// Check if this is a USB host controller
@@ -372,10 +381,7 @@ fn scan_device(
 }
 
 fn enabled_command(dev: &PciDevice, original: CommandRegister) -> CommandRegister {
-    let has_io = dev
-        .bars
-        .iter()
-        .any(|bar| bar.bar_type == BarType::Io && bar.address != 0);
+    let has_io = dev.bars.iter().any(|bar| bar.io_port().is_some());
     let has_memory = dev.bars.iter().any(|bar| {
         matches!(bar.bar_type, BarType::Memory32 | BarType::Memory64) && bar.address != 0
     });
