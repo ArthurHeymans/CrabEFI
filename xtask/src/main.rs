@@ -114,6 +114,40 @@ struct Cli {
     command: Commands,
 }
 
+/// Controller for the test disk; USB mass storage when none is given.
+#[derive(clap::Args, Clone, Copy)]
+#[group(multiple = false)]
+struct StorageArgs {
+    /// Use AHCI/SATA storage instead of USB
+    #[arg(long)]
+    ahci: bool,
+
+    /// Use NVMe storage instead of USB
+    #[arg(long)]
+    nvme: bool,
+
+    /// Use SDHCI (SD card) storage instead of USB
+    #[arg(long)]
+    sdhci: bool,
+
+    /// Use a virtio block device instead of USB
+    #[arg(long)]
+    virtio: bool,
+}
+
+impl StorageArgs {
+    fn storage_type(self) -> Option<qemu::StorageType> {
+        [
+            (self.ahci, qemu::StorageType::Ahci),
+            (self.nvme, qemu::StorageType::Nvme),
+            (self.sdhci, qemu::StorageType::Sdhci),
+            (self.virtio, qemu::StorageType::Virtio),
+        ]
+        .into_iter()
+        .find_map(|(selected, storage)| selected.then_some(storage))
+    }
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Build CrabEFI
@@ -188,17 +222,8 @@ enum Commands {
         #[arg(long)]
         coreboot_rom: Option<String>,
 
-        /// Use AHCI/SATA storage instead of USB
-        #[arg(long)]
-        ahci: bool,
-
-        /// Use NVMe storage instead of USB
-        #[arg(long)]
-        nvme: bool,
-
-        /// Use SDHCI (SD card) storage instead of USB
-        #[arg(long)]
-        sdhci: bool,
+        #[command(flatten)]
+        storage: StorageArgs,
 
         /// Run without graphical display (serial only)
         #[arg(long)]
@@ -253,17 +278,8 @@ enum Commands {
         #[arg(long, default_value = "hello")]
         app: String,
 
-        /// Use AHCI storage
-        #[arg(long)]
-        ahci: bool,
-
-        /// Use NVMe storage
-        #[arg(long)]
-        nvme: bool,
-
-        /// Use SDHCI (SD card) storage
-        #[arg(long)]
-        sdhci: bool,
+        #[command(flatten)]
+        storage: StorageArgs,
 
         /// Disable KVM acceleration
         #[arg(long)]
@@ -410,9 +426,7 @@ fn main() -> Result<()> {
         Commands::Verify { command } => verify::run(project_root(), command),
         Commands::Run {
             coreboot_rom,
-            ahci,
-            nvme,
-            sdhci,
+            storage,
             headless,
             disable_kvm,
             app,
@@ -423,9 +437,7 @@ fn main() -> Result<()> {
             native_only,
         } => cmd_run(
             coreboot_rom,
-            ahci,
-            nvme,
-            sdhci,
+            storage.storage_type().unwrap_or(qemu::StorageType::Usb),
             headless,
             disable_kvm,
             app,
@@ -440,9 +452,7 @@ fn main() -> Result<()> {
             coreboot_rom,
             elf,
             app,
-            ahci,
-            nvme,
-            sdhci,
+            storage,
             disable_kvm,
             timeout,
             ui,
@@ -457,9 +467,7 @@ fn main() -> Result<()> {
             coreboot_rom,
             elf,
             &app,
-            ahci,
-            nvme,
-            sdhci,
+            storage.storage_type(),
             disable_kvm,
             timeout,
             ui,
@@ -718,9 +726,7 @@ fn commit_epoch(project_root: &Path) -> Option<String> {
 #[allow(clippy::too_many_arguments)]
 fn cmd_run(
     coreboot_rom: Option<String>,
-    ahci: bool,
-    nvme: bool,
-    sdhci: bool,
+    storage: qemu::StorageType,
     headless: bool,
     disable_kvm: bool,
     app: Option<String>,
@@ -734,16 +740,6 @@ fn cmd_run(
     if runtime_replay && arch != Arch::X86_64 {
         bail!("--runtime-replay is only supported on x86-64");
     }
-    let storage = if ahci {
-        qemu::StorageType::Ahci
-    } else if nvme {
-        qemu::StorageType::Nvme
-    } else if sdhci {
-        qemu::StorageType::Sdhci
-    } else {
-        qemu::StorageType::Usb
-    };
-
     // Create temp dir for ROM and disk (needs to live for duration of QEMU run)
     let temp_dir = tempfile::tempdir()?;
 
@@ -885,9 +881,7 @@ fn cmd_test(
     coreboot_rom: Option<String>,
     elf: Option<PathBuf>,
     app: &str,
-    ahci: bool,
-    nvme: bool,
-    sdhci: bool,
+    storage: Option<qemu::StorageType>,
     disable_kvm: bool,
     timeout: u64,
     ui: bool,
@@ -901,7 +895,7 @@ fn cmd_test(
     windows_media_dir: Option<PathBuf>,
     windows_success_markers: Vec<String>,
 ) -> Result<()> {
-    if app == "usb-hotplug-test" && (arch != Arch::X86_64 || ahci || nvme || sdhci) {
+    if app == "usb-hotplug-test" && (arch != Arch::X86_64 || storage.is_some()) {
         bail!("usb-hotplug-test needs x86-64 USB storage");
     }
     // Payload MM persists runtime writes at once; there is no journal
@@ -917,17 +911,19 @@ fn cmd_test(
     if native_fat && arch != Arch::X86_64 {
         bail!("{app} needs x86-64");
     }
-    if ext_filesystem.is_some() && (arch != Arch::X86_64 || sdhci) {
+    if ext_filesystem.is_some()
+        && (arch != Arch::X86_64
+            || !matches!(
+                storage,
+                None | Some(qemu::StorageType::Ahci | qemu::StorageType::Nvme)
+            ))
+    {
         bail!("{app} needs x86-64 with AHCI or NVMe storage");
     }
-    let storage = if ahci || (ext_filesystem.is_some() && !nvme) {
-        qemu::StorageType::Ahci
-    } else if nvme {
-        qemu::StorageType::Nvme
-    } else if sdhci {
-        qemu::StorageType::Sdhci
-    } else {
-        qemu::StorageType::Usb
+    let storage = match storage {
+        Some(storage) => storage,
+        None if ext_filesystem.is_some() => qemu::StorageType::Ahci,
+        None => qemu::StorageType::Usb,
     };
 
     if app != "uefi-sct-smoke" && (sct_sequence.is_some() || sct_report_dir.is_some()) {

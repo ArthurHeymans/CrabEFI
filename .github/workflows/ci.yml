@@ -457,6 +457,11 @@ jobs:
           ELF=target/x86_64-unknown-none/release/crabefi
           ./crabefi test --elf "$ELF" --app hello --sdhci --disable-kvm --timeout 120
           ./crabefi test --elf "$ELF" --app directory-test --sdhci --disable-kvm --timeout 180
+      - name: Virtio storage (hello, directory)
+        run: |
+          ELF=target/x86_64-unknown-none/release/crabefi
+          ./crabefi test --elf "$ELF" --app hello --virtio --disable-kvm --timeout 120
+          ./crabefi test --elf "$ELF" --app directory-test --virtio --disable-kvm --timeout 180
       - name: QMP USB hotplug and input (UI build)
         run: ./crabefi test --app usb-hotplug-test --disable-kvm --timeout 120
 
@@ -901,6 +906,10 @@ jobs:
           chmod +x "$CRABEFI_XTASK_BIN"
           ./crabefi test --elf target/x86_64-unknown-none/release/crabefi \
             --app grub-linux --boot-assets-dir boot-assets/x86_64 --disable-kvm --timeout 180
+      - name: Run GRUB + Linux boot-chain test from virtio
+        run: |
+          ./crabefi test --elf target/x86_64-unknown-none/release/crabefi \
+            --app grub-linux --boot-assets-dir boot-assets/x86_64 --virtio --disable-kvm --timeout 180
       - name: Run native ext4 Linux boot smoke test
         run: |
           ./crabefi test --app ext4-linux --boot-assets-dir boot-assets/x86_64 \
@@ -1023,6 +1032,8 @@ jobs:
         run: |
           ./crabefi test --elf target/virt/aarch64-unknown-none/release/crabefi \
             --arch aarch64 --machine virt --app hello --nvme --disable-kvm --timeout 120
+          ./crabefi test --elf target/virt/aarch64-unknown-none/release/crabefi \
+            --arch aarch64 --machine virt --app hello --virtio --disable-kvm --timeout 120
 
   # ── riscv64 ──────────────────────────────────────────────────────────
   clippy-riscv64:
@@ -1170,4 +1181,5 @@ jobs:
           qemu-system-riscv64 --version
           ELF=target/riscv64gc-unknown-none-elf/release/crabefi
           ./crabefi test --elf "$ELF" --arch riscv64 --app hello --disable-kvm --timeout 120
+          ./crabefi test --elf "$ELF" --arch riscv64 --app hello --virtio --disable-kvm --timeout 120
           ./crabefi test --elf "$ELF" --arch riscv64 --app grub-linux --boot-assets-dir boot-assets/riscv64 --disable-kvm --timeout 180
