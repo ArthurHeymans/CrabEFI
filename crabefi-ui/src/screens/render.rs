@@ -232,12 +232,8 @@ pub fn draw_char_styled(fb: &FramebufferInfo, px: i32, py: i32, ch: char, style:
         },
     };
 
-    let rows = raster.raster();
-    let w = raster.width();
-    let h = raster.height();
-
-    for (row, raster_row) in rows.iter().enumerate().take(h) {
-        for (col, &alpha) in raster_row.iter().enumerate().take(w) {
+    for (row, raster_row) in raster.rows().enumerate() {
+        for (col, &alpha) in raster_row.iter().enumerate() {
             let sx = px + col as i32;
             let sy = py + row as i32;
             if sx < 0 || sy < 0 || sx >= fb.width as i32 || sy >= fb.height as i32 {
