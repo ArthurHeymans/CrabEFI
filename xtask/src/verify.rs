@@ -17,6 +17,8 @@ use crate::{checks, parse_rustc_host, pinned_toolchain, runtime};
 /// Verification subcommands exposed under `./crabefi verify`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum VerifyCommand {
+    /// Check the firmware contracts with the pinned Verus distribution
+    Verus,
     /// Run Kani formal verification proofs by exact harness name
     Kani {
         /// Proof group to run (default: all)
@@ -65,7 +67,7 @@ pub(crate) enum VerifyCommand {
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
     },
-    /// Run full verification: fast checks, Miri, Kani, and runtime bundle check
+    /// Run full verification: fast checks, Miri, Kani, Verus, and runtime bundle check
     Full {
         /// Also rebuild all six runtime images to check bundle freshness
         #[arg(long)]
@@ -262,6 +264,7 @@ const STANDALONE_TESTS: &[StandaloneTest] = &[
 
 pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
     match command {
+        VerifyCommand::Verus => run_verus(root),
         VerifyCommand::Kani { group } => run_kani(root, group),
         VerifyCommand::Miri => run_miri(root),
         VerifyCommand::Fuzz {
@@ -302,12 +305,40 @@ pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
             }
         }
         VerifyCommand::Full { rebuild_bundle } => {
+            run_verus(root)?;
             run_fast(root)?;
             run_miri(root)?;
             run_kani(root, KaniGroup::All)?;
             runtime::check_bundle(rebuild_bundle)
         }
     }
+}
+
+fn run_verus(root: &Path) -> Result<()> {
+    const VERSION: &str = "0.2026.12.13.c2ee748";
+    let version = Command::new("verus")
+        .arg("--version")
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .context("run verus --version (see docs/BUILDING.md)")?;
+    ensure!(version.status.success(), "verus --version failed");
+    let output = String::from_utf8(version.stdout)?;
+    let found = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Version: "));
+    ensure!(
+        found == Some(VERSION),
+        "expected Verus {VERSION}, got {output}"
+    );
+
+    run_checked(
+        Command::new("verus").current_dir(root).args([
+            "--crate-type=lib",
+            "--no-cheating",
+            "crabefi-memmap/verus.rs",
+        ]),
+        "Verus page ownership proofs",
+    )
 }
 
 fn run_kani(root: &Path, group: KaniGroup) -> Result<()> {

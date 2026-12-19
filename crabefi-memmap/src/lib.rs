@@ -11,8 +11,8 @@
 //!
 //! [`MemoryMap::check_well_formed`] states the invariant every public page
 //! operation preserves (excluding trusted platform construction). Property
-//! tests check it after every step; Kani proves the underlying range-splitting
-//! and exact-cover arithmetic over all 64-bit inputs.
+//! tests check it after every step. Kani checks bounded ownership operations;
+//! Verus proves the range and exact-cover contracts for arbitrary slice lengths.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -41,7 +41,7 @@ pub use crabefi_runtime_abi::MemoryDescriptor;
 pub mod page_ownership;
 mod region;
 
-pub use page_ownership::PAGE_SIZE;
+pub use page_ownership::{MemoryType, PAGE_SIZE};
 pub use region::{MemoryRegion, RegionType};
 
 use page_ownership::{
@@ -96,27 +96,6 @@ impl TryFrom<u32> for AllocateType {
             other => Err(InvalidAllocateType(other)),
         }
     }
-}
-
-/// EFI memory types
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-pub enum MemoryType {
-    ReservedMemoryType = 0,
-    LoaderCode = 1,
-    LoaderData = 2,
-    BootServicesCode = 3,
-    BootServicesData = 4,
-    RuntimeServicesCode = 5,
-    RuntimeServicesData = 6,
-    ConventionalMemory = 7,
-    UnusableMemory = 8,
-    AcpiReclaimMemory = 9,
-    AcpiMemoryNvs = 10,
-    MemoryMappedIo = 11,
-    MemoryMappedIoPortSpace = 12,
-    PalCode = 13,
-    PersistentMemory = 14,
 }
 
 impl MemoryType {

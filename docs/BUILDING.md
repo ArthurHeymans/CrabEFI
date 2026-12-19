@@ -605,6 +605,21 @@ Test apps live in `test-apps/` and target `x86_64-unknown-uefi` / `aarch64-unkno
 ./crabefi create-disk --output test.img --efi-app path/to/app.efi
 ```
 
+### Verus page ownership proofs
+
+Install Rust 1.100.1 and put [Verus 0.2026.12.13.c2ee748](https://github.com/verus-lang/verus/releases/tag/release/0.2026.12.13.c2ee748)
+on `PATH` for `./crabefi verify verus` or `./crabefi verify full`. With Nix:
+
+```bash
+rustup toolchain install 1.100.1 --profile minimal --no-self-update
+nix shell github:JakeGinesin/verus-flake/0eca650f54a2cdef6a88c125afd23381730a22ac#verus -c ./crabefi verify verus
+```
+
+`crabefi-memmap/verus.rs` imports the firmware's `src/page_ownership.rs`
+directly. It checks page arithmetic, splits and exact coverage for arbitrary
+ownership tables, not the allocator's map mutations. Firmware builds do not
+need Verus.
+
 ### CI Checks
 
 The CI pipeline runs (replicate locally before pushing):
@@ -617,6 +632,7 @@ The CI pipeline runs (replicate locally before pushing):
 ./crabefi verify host
 ./crabefi verify miri
 ./crabefi verify kani
+./crabefi verify verus
 ./crabefi verify fuzz --seconds 60
 
 # Complete release builds (each creates and binds the matching runtime image)
