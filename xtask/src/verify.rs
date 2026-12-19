@@ -14,9 +14,13 @@ use clap::{Subcommand, ValueEnum};
 
 use crate::{checks, parse_rustc_host, pinned_toolchain, runtime};
 
+mod verus;
+
 /// Verification subcommands exposed under `./crabefi verify`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum VerifyCommand {
+    /// Check the firmware contracts with the pinned Verus distribution
+    Verus,
     /// Run Kani formal verification proofs by exact harness name
     Kani {
         /// Proof group to run (default: all)
@@ -65,7 +69,7 @@ pub(crate) enum VerifyCommand {
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
     },
-    /// Run full verification: fast checks, Miri, Kani, and runtime bundle check
+    /// Run full verification: fast checks, Miri, Kani, Verus, and runtime bundle check
     Full {
         /// Also rebuild all six runtime images to check bundle freshness
         #[arg(long)]
@@ -262,6 +266,7 @@ const STANDALONE_TESTS: &[StandaloneTest] = &[
 
 pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
     match command {
+        VerifyCommand::Verus => verus::run(root),
         VerifyCommand::Kani { group } => run_kani(root, group),
         VerifyCommand::Miri => run_miri(root),
         VerifyCommand::Fuzz {
@@ -302,6 +307,7 @@ pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
             }
         }
         VerifyCommand::Full { rebuild_bundle } => {
+            verus::run(root)?;
             run_fast(root)?;
             run_miri(root)?;
             run_kani(root, KaniGroup::All)?;

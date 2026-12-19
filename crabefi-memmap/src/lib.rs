@@ -11,11 +11,16 @@
 //!
 //! [`MemoryMap::check_well_formed`] states the invariant every public page
 //! operation preserves (excluding trusted platform construction). Property
-//! tests check it after every step; Kani proves the underlying range-splitting
-//! and exact-cover arithmetic over all 64-bit inputs.
+//! tests check it after every step. Kani checks bounded ownership operations;
+//! Verus proves the range and exact-cover contracts for arbitrary slice lengths.
 
 #![no_std]
 #![deny(unsafe_code)]
+#![cfg_attr(verus_only, feature(proc_macro_hygiene))]
+#![cfg_attr(verus_only, verus::untrusted)]
+
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 // Logging is diagnostics only. Kani does not model the `log` crate's atomic
 // level check, and `core::fmt` would dominate every proof, so proofs build
@@ -44,9 +49,7 @@ mod region;
 pub use page_ownership::PAGE_SIZE;
 pub use region::{MemoryRegion, RegionType};
 
-use page_ownership::{
-    PageCount, PageRange, RangeSplit, exact_cover, fits_after_replacement, split_allocation,
-};
+use page_ownership::{PageCount, PageRange, RangeSplit, fits_after_replacement, split_allocation};
 
 /// Exact ownership record of one live page allocation.
 pub type PageAllocation = page_ownership::PageAllocation<MemoryType>;
@@ -101,6 +104,7 @@ impl TryFrom<u32> for AllocateType {
 /// EFI memory types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
+#[cfg_attr(verus_only, verus_verify)]
 pub enum MemoryType {
     ReservedMemoryType = 0,
     LoaderCode = 1,
@@ -117,6 +121,32 @@ pub enum MemoryType {
     MemoryMappedIoPortSpace = 12,
     PalCode = 13,
     PersistentMemory = 14,
+}
+
+// Verus checks the derived PartialEq implementation against this contract.
+#[cfg(verus_only)]
+verus! {
+    impl vstd::std_specs::cmp::PartialEqSpecImpl for MemoryType {
+        open spec fn obeys_eq_spec() -> bool { true }
+        open spec fn eq_spec(&self, other: &Self) -> bool { self == other }
+    }
+}
+
+/// The allocator needs both directions: reject gaps and overlaps, and accept
+/// every complete tiling with uniform EFI type and restore attributes.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        result.is_some() == page_ownership::coverable(owners@, range),
+        result matches Some(m) ==> m.range == range && page_ownership::uniform(
+            owners@, page_ownership::touching(owners@, owners@.len() as int, range), m),
+))]
+fn exact_cover(owners: &[PageAllocation], range: PageRange) -> Option<PageAllocation> {
+    #[cfg(verus_only)]
+    proof! {
+        reveal(vstd::laws_eq::obeys_concrete_eq);
+        assert(vstd::laws_eq::obeys_concrete_eq::<MemoryType>());
+    }
+    page_ownership::exact_cover(owners, range)
 }
 
 impl MemoryType {
@@ -1653,3 +1683,6 @@ mod tests;
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(verus_only)]
+mod contracts;

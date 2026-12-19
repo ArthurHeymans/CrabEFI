@@ -605,6 +605,55 @@ Test apps live in `test-apps/` and target `x86_64-unknown-uefi` / `aarch64-unkno
 ./crabefi create-disk --output test.img --efi-app path/to/app.efi
 ```
 
+### Verus page ownership proofs
+
+Verus is optional. On x86-64 Linux, use the [standalone Nix package](https://github.com/JakeGinesin/verus-flake)
+without changing the firmware development shell:
+
+```bash
+export VERUS_ROOT=$(nix build --no-link --print-out-paths \
+  github:JakeGinesin/verus-flake/0eca650f54a2cdef6a88c125afd23381730a22ac#verus)
+```
+
+Alternatively, extract the [Verus release](https://github.com/verus-lang/verus/releases)
+listed in `ci/verus.json` and set `VERUS_ROOT` to the directory containing
+`cargo-verus`, `libvstd.rlib` and `vstd.vir`. CI checks the x86-64 Linux archive
+against `x86_linux_sha256`.
+
+Run the proofs with the matching host compiler, without the firmware nightly
+or cross targets:
+
+```bash
+rust=$(jq -er .rust ci/verus.json)
+rustup toolchain install "$rust" --profile minimal --no-self-update
+RUSTUP_TOOLCHAIN="$rust" ./crabefi verify verus
+```
+
+`./crabefi verify full` also runs these proofs. Firmware builds and consumers
+do not depend on Verus.
+
+Verus checks annotated Rust in `crabefi-memmap` with `--no-cheating`. The
+contracts cover page arithmetic, `split_around`, `split_allocation` and
+`exact_cover`. Splitting preserves ownership and metadata outside the edited
+range. For any slice length, `exact_cover` accepts a nonempty range if and only
+if whole records cover it exactly once with matching EFI types and restore
+attributes. The proof does not assume sorted or disjoint input. It does not
+cover the `RangeSplit::parts` iterator or the caller's map mutations.
+Kani and the operation sequence tests still run separately.
+
+`crabefi-memmap/src/contracts.rs` calls the production functions with arbitrary
+arguments and asserts what their callers need. Removing a postcondition can
+leave the function name and verified count unchanged, but must break any
+caller that needs it. Register these checks by name under `targets` in
+`ci/verus.json`. Each target names the directory containing its Cargo manifest
+and its Rust crate name. The runner uses a fresh build directory and checks
+the release, proof results and exact set of reported `contracts` functions.
+`required_items` also pins derived implementations such as `MemoryType::eq`.
+The crate's `verus::untrusted` attribute prevents nested trust exemptions.
+Keep executable logic outside verification-only
+branches. The source lint checks direct uses of Verus cfgs, not arbitrary
+macro expansions or platform-specific builds.
+
 ### CI Checks
 
 The CI pipeline runs (replicate locally before pushing):
@@ -617,6 +666,7 @@ The CI pipeline runs (replicate locally before pushing):
 ./crabefi verify host
 ./crabefi verify miri
 ./crabefi verify kani
+./crabefi verify verus
 ./crabefi verify fuzz --seconds 60
 
 # Complete release builds (each creates and binds the matching runtime image)

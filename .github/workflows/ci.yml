@@ -64,6 +64,41 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts
 
+  verus:
+    name: Verus page ownership proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the Verus host compiler
+        id: verus
+        run: |
+          echo "sha=$(jq -er .x86_linux_sha256 ci/verus.json)" >> "$GITHUB_OUTPUT"
+          rust=$(jq -er .rust ci/verus.json)
+          rustup toolchain install "$rust" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/verus.zip
+          key: verus-x86-linux-${{ steps.verus.outputs.sha }}
+      - name: Check and extract the pinned Verus release
+        env:
+          VERUS_SHA256: ${{ steps.verus.outputs.sha }}
+        run: |
+          version=$(jq -er .version ci/verus.json)
+          cd "$RUNNER_TEMP"
+          if [ ! -f verus.zip ]; then
+            curl -fsSL --retry 3 "https://github.com/verus-lang/verus/releases/download/release/$version/verus-$version-x86-linux.zip" -o verus.zip
+          fi
+          echo "$VERUS_SHA256  verus.zip" | sha256sum -c -
+          unzip -qo verus.zip
+      - name: Verify firmware contracts
+        env:
+          VERUS_ROOT: ${{ runner.temp }}/verus-x86-linux
+        run: ./crabefi verify verus
+
   kani:
     name: Kani proofs
     runs-on: ubuntu-latest

@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "Allocation-free EFI memory map and page ownership"
 
+[package.metadata.verus]
+verify = true
+
 [dependencies]
 crabefi-runtime-abi = { path = "../crabefi-runtime-abi" }
 heapless = { workspace = true }
@@ -17,4 +20,4 @@ r-efi = { workspace = true }
 proptest = { version = "1.10", default-features = false, features = ["std"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_only)'] }
