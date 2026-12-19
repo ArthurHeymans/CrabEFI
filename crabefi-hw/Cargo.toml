@@ -10,3 +10,6 @@ description = "Polled controller drivers shared by firmware and its payload"
 [dependencies]
 embedded-hal = "1"
 tock-registers = "0.10"
+
+[lints]
+workspace = true

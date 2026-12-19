@@ -966,7 +966,13 @@ impl PortController for OhciController {
         )
     }
 
-    #[allow(clippy::needless_update)]
+    #[cfg_attr(
+        not(feature = "xhci"),
+        expect(
+            clippy::needless_update,
+            reason = "extra fields exist when the xhci feature is enabled"
+        )
+    )]
     fn root_status(&self, port: u8) -> RootStatus {
         let status = self.port(port).portsc.extract();
         RootStatus {

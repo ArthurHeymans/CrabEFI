@@ -128,3 +128,6 @@ path = "src/main.rs"
 # Host-testable leaf modules are covered by `./crabefi verify feature-tests`.
 test = false
 bench = false
+
+[lints]
+workspace = true

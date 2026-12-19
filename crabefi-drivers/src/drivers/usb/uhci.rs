@@ -137,7 +137,10 @@ impl TransferDescriptor {
 
     /// Create a SETUP TD
     // Sequential TD field setup reads clearer than one large struct literal.
-    #[allow(clippy::field_reassign_with_default)]
+    #[expect(
+        clippy::field_reassign_with_default,
+        reason = "existing descriptor/controller setup"
+    )]
     pub fn setup(device: u8, buffer: u32, next: u32, is_low_speed: bool) -> Self {
         let mut td = Self::default();
         td.link_ptr = if next != 0 {
@@ -160,7 +163,11 @@ impl TransferDescriptor {
     // TD fields mirror the UHCI packet layout; a parameter struct would add
     // indirection at every call site, and sequential setup reads clearer
     // than one large struct literal here.
-    #[allow(clippy::too_many_arguments, clippy::field_reassign_with_default)]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::field_reassign_with_default,
+        reason = "existing test/driver setup helper"
+    )]
     pub fn data(
         device: u8,
         endpoint: u8,
@@ -205,7 +212,10 @@ impl TransferDescriptor {
 
     /// Create a STATUS TD
     // Sequential TD field setup reads clearer than one large struct literal.
-    #[allow(clippy::field_reassign_with_default)]
+    #[expect(
+        clippy::field_reassign_with_default,
+        reason = "existing descriptor/controller setup"
+    )]
     pub fn status(device: u8, is_in: bool, next: u32, is_low_speed: bool) -> Self {
         let mut td = Self::default();
         td.link_ptr = if next != 0 {

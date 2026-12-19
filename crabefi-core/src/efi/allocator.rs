@@ -444,7 +444,10 @@ pub fn allocate_pool(memory_type: MemoryType, size: usize) -> Result<*mut u8, ef
 ///
 /// `buffer` must be a pointer previously returned by [`allocate_pool`], as
 /// required by the UEFI `FreePool` contract.
-#[allow(clippy::not_unsafe_ptr_arg_deref)]
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "UEFI FreePool ABI requires a safe wrapper around the raw pointer"
+)]
 pub fn free_pool(buffer: *mut u8) -> efi::Status {
     if buffer.is_null() || POOL_DISABLED.load(Ordering::Acquire) {
         return efi::Status::INVALID_PARAMETER;

@@ -45,7 +45,10 @@ pub(crate) enum MenuAction {
     /// USB storage changed; re-discover entries and reopen the menu.
     Refresh { interacted: bool },
     /// Menu exited without selecting an entry.
-    #[cfg_attr(not(feature = "ui"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "ui"),
+        expect(dead_code, reason = "only used when the ui feature is enabled")
+    )]
     Exit,
 }
 

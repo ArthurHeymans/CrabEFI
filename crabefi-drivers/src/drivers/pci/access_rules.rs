@@ -54,7 +54,10 @@ pub const fn decode_bar64_address(bar_index: usize, lo: u32, hi: u32) -> Option<
 /// Calculate an ECAM byte offset relative to a region's physical base.
 // Parameters mirror the ECAM address components; grouping them would hide the
 // 1:1 mapping with the PCI address layout validated here.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 pub const fn ecam_offset(
     region_segment: u16,
     bus_start: u8,

@@ -418,7 +418,13 @@ impl PciAccess for EcamAccess {
 }
 
 /// Runtime-selected PCI configuration backend.
-#[allow(clippy::large_enum_variant)]
+#[cfg_attr(
+    target_pointer_width = "64",
+    expect(
+        clippy::large_enum_variant,
+        reason = "single PCI access handle held per controller"
+    )
+)]
 pub enum AnyPciAccess {
     /// PCI is not described on this platform.
     Unavailable,
