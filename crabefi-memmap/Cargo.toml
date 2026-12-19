@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "Allocation-free EFI memory map and page ownership"
 
+[package.metadata.verus]
+verify = true
+
 [dependencies]
 crabefi-runtime-abi = { path = "../crabefi-runtime-abi" }
 heapless = { workspace = true }

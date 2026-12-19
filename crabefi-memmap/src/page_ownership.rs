@@ -397,6 +397,7 @@ pub const fn fits_after_replacement(
 /// Ownership record parameterized by memory type so this leaf module remains
 /// independent of the allocator's EFI `MemoryType` definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct PageAllocation<T: Copy> {
     pub range: PageRange,
     pub memory_type: T,
@@ -415,6 +416,150 @@ pub enum SplitError {
     ReplacementRangeMismatch,
 }
 
+#[cfg(verus_only)]
+use vstd::laws_eq::obeys_concrete_eq;
+
+#[cfg(verus_only)]
+verus! {
+    // Count indices, not values: two identical records are two claims.
+    pub open spec fn touching<T: Copy>(a: Seq<PageAllocation<T>>, n: int, r: PageRange) -> Set<int> {
+        Set::range(0, n).filter(|i: int| exists|p: int| a[i].range.holds(p) && r.holds(p))
+    }
+
+    pub open spec fn owned<T: Copy>(a: Seq<PageAllocation<T>>, ids: Set<int>, p: int) -> bool {
+        exists|i: int| ids.contains(i) && a[i].range.holds(p)
+    }
+
+    pub open spec fn tiles<T: Copy>(a: Seq<PageAllocation<T>>, ids: Set<int>, lo: int, hi: int) -> bool {
+        &&& forall|i: int| ids.contains(i) ==> 0 <= i < a.len()
+            && lo <= a[i].range.lo() < a[i].range.hi() <= hi
+        &&& forall|p: int| lo <= p < hi ==> owned(a, ids, p)
+        &&& forall|i: int, j: int| ids.contains(i) && ids.contains(j) && i != j ==>
+            a[i].range.hi() <= a[j].range.lo() || a[j].range.hi() <= a[i].range.lo()
+    }
+
+    pub open spec fn uniform<T: Copy>(a: Seq<PageAllocation<T>>, ids: Set<int>, m: PageAllocation<T>) -> bool {
+        forall|i: int| ids.contains(i) ==> a[i].memory_type == m.memory_type
+            && a[i].restore_attribute == m.restore_attribute
+    }
+
+    pub open spec fn coverable<T: Copy>(a: Seq<PageAllocation<T>>, r: PageRange) -> bool {
+        let all = touching(a, a.len() as int, r);
+        r.lo() < r.hi() && tiles(a, all, r.lo(), r.hi())
+            && exists|m: PageAllocation<T>| uniform(a, all, m)
+    }
+
+    // In a valid tiling the record holding the first uncovered page must
+    // start there. Otherwise it would overlap the last record of the prefix.
+    proof fn next_exists<T: Copy>(a: Seq<PageAllocation<T>>, r: PageRange, seen: Set<int>, c: int)
+        requires
+            r.lo() <= c < r.hi(),
+            seen.subset_of(touching(a, a.len() as int, r)),
+            tiles(a, seen, r.lo(), c),
+            coverable(a, r),
+        ensures exists|i: int| 0 <= i < a.len() && a[i].range.lo() == c
+            && c < a[i].range.hi() <= r.hi(),
+    {
+        let all = touching(a, a.len() as int, r);
+        assert(owned(a, all, c));
+        let i = choose|i: int| all.contains(i) && a[i].range.holds(c);
+        if c > r.lo() {
+            assert(owned(a, seen, c - 1));
+            let j = choose|j: int| seen.contains(j) && a[j].range.holds(c - 1);
+            assert(all.contains(j));
+        }
+        assert(a[i].range.lo() == c);
+    }
+
+    // Once the prefix reaches the end, a disjoint table cannot contain
+    // another touching record: its first page is already accounted for.
+    proof fn all_seen<T: Copy>(a: Seq<PageAllocation<T>>, r: PageRange, seen: Set<int>)
+        requires
+            seen.subset_of(touching(a, a.len() as int, r)),
+            tiles(a, seen, r.lo(), r.hi()),
+            coverable(a, r),
+        ensures seen == touching(a, a.len() as int, r),
+    {
+        let all = touching(a, a.len() as int, r);
+        assert forall|i: int| all.contains(i) implies seen.contains(i) by {
+            let p = a[i].range.lo();
+            assert(owned(a, seen, p));
+            let j = choose|j: int| seen.contains(j) && a[j].range.holds(p);
+            assert(all.contains(j));
+            assert(i == j);
+        }
+        assert(seen =~= all);
+    }
+}
+
+#[cfg_attr(verus_only, verus_spec(count =>
+    ensures count == touching(allocations@, allocations@.len() as int, range).len(),
+))]
+fn touching_count<T: Copy>(allocations: &[PageAllocation<T>], range: PageRange) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    #[cfg(verus_only)]
+    proof! {
+        assert(touching(allocations@, 0, range) =~= Set::empty());
+    }
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            count <= i <= allocations.len(),
+            count == touching(allocations@, i as int, range).len(),
+        decreases allocations.len() - i,
+    ))]
+    while i < allocations.len() {
+        if allocations[i].range.overlaps(range) {
+            #[cfg(verus_only)]
+            proof! {
+                let prev = touching(allocations@, i as int, range);
+                assert(!prev.contains(i as int));
+                assert(touching(allocations@, i + 1, range) =~= prev.insert(i as int));
+            }
+            count += 1;
+        } else {
+            #[cfg(verus_only)]
+            proof! {
+                assert(touching(allocations@, i + 1, range) =~= touching(allocations@, i as int, range));
+            }
+        }
+        i += 1;
+    }
+    count
+}
+
+// A successful lookup advances the cursor by at least one page.
+#[cfg_attr(verus_only, verus_spec(r =>
+    ensures
+        r matches Some(i) ==> i < allocations.len()
+            && allocations@[i as int].range.lo() == cursor@
+            && cursor@ < allocations@[i as int].range.hi() <= end@,
+        r.is_none() ==> forall|i: int| 0 <= i < allocations.len()
+            && allocations@[i].range.lo() == cursor@ ==> !(cursor@ < allocations@[i].range.hi() <= end@),
+))]
+fn next_tile<T: Copy>(
+    allocations: &[PageAllocation<T>],
+    cursor: PageAddr,
+    end: PageAddr,
+) -> Option<usize> {
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            i <= allocations.len(),
+            forall|j: int| 0 <= j < i && allocations@[j].range.lo() == cursor@
+                ==> !(cursor@ < allocations@[j].range.hi() <= end@),
+        decreases allocations.len() - i,
+    ))]
+    while i < allocations.len() {
+        let tile = allocations[i].range;
+        if tile.start.0 == cursor.0 && cursor.0 < tile.end.0 && tile.end.0 <= end.0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Find records whose exact, gap-free union covers `range`.
 ///
 /// All records in the cover must share one memory type and one set of restore
@@ -428,42 +573,117 @@ pub enum SplitError {
 /// Records are expected to be disjoint. That invariant is verified here rather
 /// than assumed: the caller drops every record inside `range`, so an unnoticed
 /// overlap would retype pages that another record still claims.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        obeys_concrete_eq::<T>() ==> (result.is_some() == coverable(allocations@, range)),
+        result matches Some(m) ==> m.range == range && range.lo() < range.hi()
+            && tiles(allocations@, touching(allocations@, allocations@.len() as int, range), range.lo(), range.hi())
+            && (obeys_concrete_eq::<T>() ==> uniform(allocations@, touching(allocations@, allocations@.len() as int, range), m)),
+))]
 pub fn exact_cover<T: Copy + Eq>(
     allocations: &[PageAllocation<T>],
     range: PageRange,
 ) -> Option<PageAllocation<T>> {
-    let mut cursor = range.start();
-    let first = allocations.iter().find(|allocation| {
-        allocation.range.start() == cursor && range.contains(allocation.range)
-    })?;
-    let memory_type = first.memory_type;
-    let restore_attribute = first.restore_attribute;
-    let mut chain_len = 0usize;
-
-    while cursor < range.end() {
-        let allocation = allocations.iter().find(|allocation| {
-            allocation.range.start() == cursor
-                && !allocation.range.is_empty()
-                && range.contains(allocation.range)
-                && allocation.memory_type == memory_type
-                && allocation.restore_attribute == restore_attribute
-        })?;
+    if range.start.0 >= range.end.0 {
+        return None;
+    }
+    let start = range.start();
+    #[cfg(verus_only)]
+    proof_decl! {
+        let ghost mut seen = Set::<int>::empty();
+        let ghost all = touching(allocations@, allocations@.len() as int, range);
+        if coverable(allocations@, range) {
+            next_exists(allocations@, range, seen, start@);
+        }
+    }
+    let first_index = next_tile(allocations, start, range.end())?;
+    let first = allocations[first_index];
+    #[cfg(verus_only)]
+    proof! {
+        assert(range.holds(start@) && first.range.holds(start@));
+        assert(all.contains(first_index as int));
+        seen = seen.insert(first_index as int);
+        assert forall|p: int| range.lo() <= p < first.range.hi() implies
+            owned(allocations@, seen, p) by {
+            assert(seen.contains(first_index as int));
+        }
+        if coverable(allocations@, range) {
+            let m = choose|m: PageAllocation<T>| uniform(allocations@, all, m);
+            assert(uniform(allocations@, all, first));
+        }
+    }
+    let mut cursor = first.range.end();
+    let mut chain_len = 1usize;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            range.lo() < range.hi(), range.lo() <= cursor@ <= range.hi(),
+            coverable(allocations@, range) ==> uniform(allocations@, all, first),
+            all == touching(allocations@, allocations@.len() as int, range),
+            seen.subset_of(all), seen.len() == chain_len,
+            tiles(allocations@, seen, range.lo(), cursor@),
+            obeys_concrete_eq::<T>() ==> uniform(allocations@, seen, first),
+        decreases range.hi() - cursor@,
+    ))]
+    while cursor.0 < range.end.0 {
+        #[cfg(verus_only)]
+        proof! {
+            if coverable(allocations@, range) {
+                next_exists(allocations@, range, seen, cursor@);
+            }
+        }
+        let i = next_tile(allocations, cursor, range.end())?;
+        let allocation = allocations[i];
+        #[cfg(verus_only)]
+        proof! {
+            reveal(obeys_concrete_eq);
+            assert(allocation.range.holds(cursor@) && range.holds(cursor@));
+            assert(all.contains(i as int));
+        }
+        if allocation.memory_type != first.memory_type
+            || allocation.restore_attribute != first.restore_attribute
+        {
+            return None;
+        }
+        #[cfg(verus_only)]
+        proof! {
+            let a = allocations@;
+            assert(!seen.contains(i as int));
+            let extended = seen.insert(i as int);
+            assert forall|p: int| range.lo() <= p < allocation.range.hi() implies
+                owned(a, extended, p) by {
+                if p >= cursor@ {
+                    assert(extended.contains(i as int) && a[i as int].range.holds(p));
+                } else {
+                    assert(owned(a, seen, p));
+                    let j = choose|j: int| seen.contains(j) && a[j].range.holds(p);
+                    assert(extended.contains(j));
+                }
+            }
+            assert(tiles(a, extended, range.lo(), allocation.range.hi()));
+            assert(extended.subset_of(Set::range(0, a.len() as int)));
+            vstd::set_lib::lemma_len_subset(extended, Set::range(0, a.len() as int));
+            vstd::set_lib::lemma_int_range(0, a.len() as int);
+            seen = extended;
+        }
         cursor = allocation.range.end();
         chain_len += 1;
     }
 
-    // The chain tiles `range` exactly, so any further record touching `range`
-    // is a duplicate or a partial overlap and the table cannot be trusted.
-    let touching = allocations
-        .iter()
-        .filter(|allocation| allocation.range.overlaps(range))
-        .count();
-
-    (cursor == range.end() && touching == chain_len).then_some(PageAllocation {
-        range,
-        memory_type,
-        restore_attribute,
-    })
+    // A duplicate or partial overlap is a touching record outside the chain.
+    if touching_count(allocations, range) != chain_len {
+        #[cfg(verus_only)]
+        proof! {
+            if coverable(allocations@, range) {
+                all_seen(allocations@, range, seen);
+            }
+        }
+        return None;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        vstd::set_lib::lemma_subset_equality(seen, all);
+    }
+    Some(PageAllocation { range, ..first })
 }
 
 /// Split one ownership record around a subrange.
