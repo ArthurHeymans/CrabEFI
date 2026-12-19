@@ -321,13 +321,14 @@ fn run_verus(root: &Path) -> Result<()> {
     )
     .canonicalize()
     .context("locating VERUS_ROOT")?;
-    // Use the release's matching vstd only for verification. A fresh target
-    // directory guarantees that Cargo cannot replace the proof report with a
-    // cached build, even if only Verus flags or the verifier changed.
+    // Keep both Cargo outputs and intermediate files local to this proof run.
     let target = tempfile::tempdir()?;
     let output = Command::new(dist.join("cargo-verus"))
         .current_dir(root)
+        // `cargo run` sets CARGO to the nightly binary, bypassing rustup.
+        .env_remove("CARGO")
         .env("RUSTUP_TOOLCHAIN", "1.100.1")
+        .env("CARGO_BUILD_BUILD_DIR", target.path())
         .env_remove("RUSTC_WRAPPER")
         .args(["verus", "verify", "-p", "crabefi-memmap", "--locked"])
         .arg("--target-dir")
