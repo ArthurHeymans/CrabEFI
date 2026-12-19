@@ -13,15 +13,15 @@ use vstd::prelude::*;
 
 verus! {
 
-// A literal BLS entry ID matches itself. A bare star matches every ID.
-proof fn literal_id(id: Seq<u8>, i: int)
-    requires 0 <= i <= id.len(), forall|j: int| i <= j < id.len() ==> id[j] != b'*',
+// An ID matches itself, even if it contains wildcards. A bare star matches every ID.
+proof fn same_id(id: Seq<u8>, i: int)
+    requires 0 <= i <= id.len(),
     ensures glob::matches_from(id, id, i, i),
     decreases id.len() - i,
 {
     if i < id.len() {
-        assert(id[i] != b'*');
-        literal_id(id, i + 1);
+        same_id(id, i + 1);
+        if id[i] == b'*' { assert(glob::matches_from(id, id, i, i + 1)); }
     }
 }
 
@@ -38,8 +38,8 @@ fn bls_entry_match(pattern: &[u8], text: &[u8]) {
     let matched = glob::glob_match(pattern, text);
     assert(matched == glob::matches_from(pattern@, text@, 0, 0));
     proof {
-        if pattern@ == text@ && (forall|j: int| 0 <= j < text.len() ==> text@[j] != b'*') {
-            literal_id(text@, 0);
+        if pattern@ == text@ {
+            same_id(text@, 0);
             assert(matched);
         }
         if pattern.len() == 1 && pattern@[0] == b'*' {
