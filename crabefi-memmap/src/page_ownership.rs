@@ -110,16 +110,14 @@ impl PageCount {
         ensures r@ * PAGE_SIZE >= bytes, r@ * PAGE_SIZE < bytes + PAGE_SIZE,
     ))]
     pub const fn covering_bytes(bytes: u64) -> Self {
-        // Count complete pages and a possible partial page without rounding
-        // the byte count up past u64::MAX. Verus has no contract for div_ceil.
+        // Verus models division and is_multiple_of but not div_ceil.
         Self(bytes / PAGE_SIZE + !bytes.is_multiple_of(PAGE_SIZE) as u64)
     }
 }
 
 /// A half-open range of pages: `start` inclusive, `end` exclusive.
 ///
-/// The `start <= end` invariant is established at construction, so `pages()`,
-/// `head_before()`, and `tail_after()` never underflow.
+/// Construction establishes `start <= end`, so the page count fits in `u64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct PageRange {
@@ -401,12 +399,16 @@ pub struct PageAllocation<T: Copy> {
 }
 
 impl<T: Copy> PageAllocation<T> {
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures r == (self.range.lo() <= range.lo() && range.hi() <= self.range.hi()),
+    ))]
     pub const fn contains(self, range: PageRange) -> bool {
         self.range.contains(range)
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
 pub enum SplitError {
     RangeNotContained,
     ReplacementRangeMismatch,
@@ -419,23 +421,23 @@ use vstd::laws_eq::obeys_concrete_eq;
 verus! {
     // Count indices, not values: two identical records are two claims.
     pub open spec fn touching<T: Copy>(a: Seq<PageAllocation<T>>, n: int, r: PageRange) -> Set<int> {
-        Set::range(0, n).filter(|i: int| exists|p: int| a[i].range.holds(p) && r.holds(p))
+        Set::range(0, n).filter(|i: int| exists|p: int| a[i].range.holds(p) && #[trigger] r.holds(p))
     }
 
     pub open spec fn owned<T: Copy>(a: Seq<PageAllocation<T>>, ids: Set<int>, p: int) -> bool {
-        exists|i: int| ids.contains(i) && a[i].range.holds(p)
+        exists|i: int| #[trigger] ids.contains(i) && a[i].range.holds(p)
     }
 
     pub open spec fn tiles<T: Copy>(a: Seq<PageAllocation<T>>, ids: Set<int>, lo: int, hi: int) -> bool {
         &&& forall|i: int| ids.contains(i) ==> 0 <= i < a.len()
             && lo <= a[i].range.lo() < a[i].range.hi() <= hi
         &&& forall|p: int| lo <= p < hi ==> owned(a, ids, p)
-        &&& forall|i: int, j: int| ids.contains(i) && ids.contains(j) && i != j ==>
+        &&& forall|i: int, j: int| #[trigger] ids.contains(i) && #[trigger] ids.contains(j) && i != j ==>
             a[i].range.hi() <= a[j].range.lo() || a[j].range.hi() <= a[i].range.lo()
     }
 
     pub open spec fn uniform<T: Copy>(a: Seq<PageAllocation<T>>, ids: Set<int>, m: PageAllocation<T>) -> bool {
-        forall|i: int| ids.contains(i) ==> a[i].memory_type == m.memory_type
+        forall|i: int| #[trigger] ids.contains(i) ==> a[i].memory_type == m.memory_type
             && a[i].restore_attribute == m.restore_attribute
     }
 
@@ -453,15 +455,15 @@ verus! {
             seen.subset_of(touching(a, a.len() as int, r)),
             tiles(a, seen, r.lo(), c),
             coverable(a, r),
-        ensures exists|i: int| 0 <= i < a.len() && a[i].range.lo() == c
+        ensures exists|i: int| 0 <= i < a.len() && #[trigger] a[i].range.lo() == c
             && c < a[i].range.hi() <= r.hi(),
     {
         let all = touching(a, a.len() as int, r);
         assert(owned(a, all, c));
-        let i = choose|i: int| all.contains(i) && a[i].range.holds(c);
+        let i = choose|i: int| #[trigger] all.contains(i) && a[i].range.holds(c);
         if c > r.lo() {
             assert(owned(a, seen, c - 1));
-            let j = choose|j: int| seen.contains(j) && a[j].range.holds(c - 1);
+            let j = choose|j: int| #[trigger] seen.contains(j) && a[j].range.holds(c - 1);
             assert(all.contains(j));
         }
         assert(a[i].range.lo() == c);
@@ -480,7 +482,7 @@ verus! {
         assert forall|i: int| all.contains(i) implies seen.contains(i) by {
             let p = a[i].range.lo();
             assert(owned(a, seen, p));
-            let j = choose|j: int| seen.contains(j) && a[j].range.holds(p);
+            let j = choose|j: int| #[trigger] seen.contains(j) && a[j].range.holds(p);
             assert(all.contains(j));
             assert(i == j);
         }
@@ -531,7 +533,7 @@ fn touching_count<T: Copy>(allocations: &[PageAllocation<T>], range: PageRange) 
             && allocations@[i as int].range.lo() == cursor@
             && cursor@ < allocations@[i as int].range.hi() <= end@,
         r.is_none() ==> forall|i: int| 0 <= i < allocations.len()
-            && allocations@[i].range.lo() == cursor@ ==> !(cursor@ < allocations@[i].range.hi() <= end@),
+            && #[trigger] allocations@[i].range.lo() == cursor@ ==> !(cursor@ < allocations@[i].range.hi() <= end@),
 ))]
 fn next_tile<T: Copy>(
     allocations: &[PageAllocation<T>],
@@ -542,7 +544,7 @@ fn next_tile<T: Copy>(
     #[cfg_attr(verus_only, verus_spec(
         invariant
             i <= allocations.len(),
-            forall|j: int| 0 <= j < i && allocations@[j].range.lo() == cursor@
+            forall|j: int| 0 <= j < i && #[trigger] allocations@[j].range.lo() == cursor@
                 ==> !(cursor@ < allocations@[j].range.hi() <= end@),
         decreases allocations.len() - i,
     ))]
@@ -564,7 +566,8 @@ fn next_tile<T: Copy>(
 /// example a loader image holding a subclaim of a different memory type) has
 /// no single descriptor to retype and is therefore not coverable.
 ///
-/// The returned synthesized record describes the full union.
+/// The returned synthesized record describes the full union. Empty records
+/// own no pages and are ignored. An empty request is never a cover.
 ///
 /// Records are expected to be disjoint. That invariant is verified here rather
 /// than assumed: the caller drops every record inside `range`, so an unnoticed
@@ -653,7 +656,7 @@ pub fn exact_cover<T: Copy + Eq>(
                     assert(extended.contains(i as int) && a[i as int].range.holds(p));
                 } else {
                     assert(owned(a, seen, p));
-                    let j = choose|j: int| seen.contains(j) && a[j].range.holds(p);
+                    let j = choose|j: int| #[trigger] seen.contains(j) && a[j].range.holds(p);
                     assert(extended.contains(j));
                 }
             }
@@ -684,10 +687,54 @@ pub fn exact_cover<T: Copy + Eq>(
     Some(PageAllocation { range, ..first })
 }
 
+#[cfg(verus_only)]
+verus! {
+    // Each present slot contributes either zero or one owner of a given page.
+    pub open spec fn claims<T: Copy>(slot: Option<PageAllocation<T>>, p: int) -> int {
+        if slot matches Some(o) && o.range.holds(p) { 1 } else { 0 }
+    }
+
+    pub open spec fn valid_part<T: Copy>(
+        part: Option<PageAllocation<T>>, original: PageAllocation<T>,
+        cut: PageRange, replacement: Option<PageAllocation<T>>,
+    ) -> bool {
+        part matches Some(o) ==> Some(o) == replacement || (
+            o.range.lo() < o.range.hi()
+            && o.memory_type == original.memory_type
+            && o.restore_attribute == original.restore_attribute
+            && (o.range.hi() <= cut.lo() || cut.hi() <= o.range.lo()))
+    }
+
+    pub open spec fn packed_before<T: Copy>(
+        left: Option<PageAllocation<T>>, right: Option<PageAllocation<T>>,
+    ) -> bool {
+        right matches Some(b) ==> left matches Some(a) && a.range.hi() <= b.range.lo()
+    }
+
+    pub open spec fn correct_split<T: Copy>(
+        parts: [Option<PageAllocation<T>>; 3], original: PageAllocation<T>,
+        cut: PageRange, replacement: Option<PageAllocation<T>>,
+    ) -> bool {
+        &&& forall|p: int| #![auto] claims(parts[0], p) + claims(parts[1], p) + claims(parts[2], p)
+            == if cut.holds(p) { claims(replacement, p) } else { claims(Some(original), p) }
+        &&& valid_part(parts[0], original, cut, replacement)
+        &&& valid_part(parts[1], original, cut, replacement)
+        &&& valid_part(parts[2], original, cut, replacement)
+        &&& packed_before(parts[0], parts[1]) && packed_before(parts[1], parts[2])
+        &&& replacement.is_some() ==> parts[0] == replacement || parts[1] == replacement
+    }
+}
+
 /// Split one ownership record around a subrange.
 ///
 /// The output is ordered as residual prefix, optional replacement, and residual
 /// suffix. Empty slots are omitted from the returned array.
+#[cfg_attr(verus_only, verus_spec(result =>
+    ensures
+        result.is_ok() == (allocation.range.lo() <= range.lo() && range.hi() <= allocation.range.hi()
+            && (replacement matches Some(o) ==> o.range == range)),
+        result matches Ok(parts) ==> correct_split(parts, allocation, range, replacement),
+))]
 pub fn split_allocation<T: Copy>(
     allocation: PageAllocation<T>,
     range: PageRange,
@@ -695,28 +742,35 @@ pub fn split_allocation<T: Copy>(
 ) -> Result<[Option<PageAllocation<T>>; 3], SplitError> {
     // The residuals are computed around `range`, so a replacement covering
     // anything else would leave a gap or an overlap in the ownership table.
-    if replacement.is_some_and(|replacement| replacement.range != range) {
+    if matches!(replacement, Some(o) if o.range.start.0 != range.start.0 || o.range.end.0 != range.end.0)
+    {
         return Err(SplitError::ReplacementRangeMismatch);
     }
-    let split = allocation
-        .range
-        .split_around(range)
-        .ok_or(SplitError::RangeNotContained)?;
-
-    let residual = |range| PageAllocation {
-        range,
-        ..allocation
+    let Some(split) = allocation.range.split_around(range) else {
+        return Err(SplitError::RangeNotContained);
     };
-    let mut output = [None; 3];
-    let parts = [
-        split.head.map(residual),
-        replacement,
-        split.tail.map(residual),
-    ];
-    for (slot, part) in output.iter_mut().zip(parts.into_iter().flatten()) {
-        *slot = Some(part);
-    }
-    Ok(output)
+    let head = match split.head {
+        Some(range) => Some(PageAllocation {
+            range,
+            ..allocation
+        }),
+        None => None,
+    };
+    let tail = match split.tail {
+        Some(range) => Some(PageAllocation {
+            range,
+            ..allocation
+        }),
+        None => None,
+    };
+    #[cfg(verus_only)]
+    proof! { use_type_invariant(&range); }
+    // Keep occupied slots contiguous, including when freeing a prefix.
+    Ok(match (head, replacement) {
+        (None, None) => [tail, None, None],
+        (Some(first), None) | (None, Some(first)) => [Some(first), tail, None],
+        (Some(_), Some(_)) => [head, replacement, tail],
+    })
 }
 
 #[cfg(test)]

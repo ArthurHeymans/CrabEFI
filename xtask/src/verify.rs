@@ -333,7 +333,7 @@ fn run_verus(root: &Path) -> Result<()> {
         .arg("--target-dir")
         .arg(target.path())
         .args(["--", "--no-cheating", "--output-json"])
-        .args(["--triggers-mode", "silent", "-L"])
+        .arg("-L")
         .arg(&dist)
         .arg("--extern")
         .arg(format!("vstd={}", dist.join("libvstd.rlib").display()))
@@ -359,10 +359,33 @@ fn run_verus(root: &Path) -> Result<()> {
         "MemoryType::eq",
         "exact_cover",
         "page_ownership::exact_cover",
-        "page_ownership::PageRange::from_bytes",
-        "page_ownership::PageRange::intersection",
-        "page_ownership::PageRange::split_around",
+        "page_ownership::next_tile",
+        "page_ownership::touching_count",
+        "page_ownership::split_allocation",
+        "page_ownership::PageAllocation::contains",
+        "page_ownership::PageAddr::from_bytes",
+        "page_ownership::PageAddr::bytes",
+        "page_ownership::PageAddr::checked_add",
+        "page_ownership::PageAddr::pages_since",
+        "page_ownership::PageCount::new",
+        "page_ownership::PageCount::get",
+        "page_ownership::PageCount::is_zero",
+        "page_ownership::PageCount::bytes",
         "page_ownership::PageCount::covering_bytes",
+        "page_ownership::PageRange::new",
+        "page_ownership::PageRange::spanning",
+        "page_ownership::PageRange::from_bytes",
+        "page_ownership::PageRange::start",
+        "page_ownership::PageRange::end",
+        "page_ownership::PageRange::pages",
+        "page_ownership::PageRange::start_bytes",
+        "page_ownership::PageRange::end_bytes",
+        "page_ownership::PageRange::is_empty",
+        "page_ownership::PageRange::contains",
+        "page_ownership::PageRange::intersection",
+        "page_ownership::PageRange::overlaps",
+        "page_ownership::PageRange::is_adjacent_to",
+        "page_ownership::PageRange::split_around",
         "page_ownership::RangeSplit::replacement_count",
         "page_ownership::fits_after_replacement",
     ] {

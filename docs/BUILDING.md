@@ -615,10 +615,12 @@ and set `VERUS_ROOT` to the absolute path of the directory containing
 Ordinary builds do not need Verus.
 
 Verus checks annotated Rust in `crabefi-memmap` with `--no-cheating`. The
-contracts cover page arithmetic, range splitting and `exact_cover` for any
-slice length. A nonempty range must be covered exactly once by whole records
-with matching EFI types and restore attributes. The proof does not assume
-sorted or disjoint input. It does not yet cover the caller's map mutations.
+contracts cover page arithmetic, `split_around`, `split_allocation` and
+`exact_cover`. Splitting preserves ownership and metadata outside the edited
+range. For any slice length, `exact_cover` accepts a nonempty range if and only
+if whole records cover it exactly once with matching EFI types and restore
+attributes. The proof does not assume sorted or disjoint input. It does not
+cover the `RangeSplit::parts` iterator or the caller's map mutations.
 Kani and the operation sequence tests still run separately.
 
 ### CI Checks
