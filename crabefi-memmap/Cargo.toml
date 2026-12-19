@@ -17,4 +17,4 @@ r-efi = { workspace = true }
 proptest = { version = "1.10", default-features = false, features = ["std"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_only)'] }

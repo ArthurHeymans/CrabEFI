@@ -5,13 +5,18 @@
 //! and the conversion is where overflow and misalignment are rejected, so the
 //! interior arithmetic needs no `checked_mul`/`checked_add` and no `/ PAGE_SIZE`.
 //!
-//! This module is dependency-free so ownership behavior can be tested directly
-//! with `rustc --test` in the host regression job.
+//! Verus checks the executable functions annotated with `verus_spec` directly.
+//! Normal Rust builds and standalone tests do not depend on the verifier.
+
+#[cfg(verus_only)]
+use vstd::prelude::*;
 
 /// Page size (4KB)
+#[cfg_attr(verus_only, verus_verify)]
 pub const PAGE_SIZE: u64 = 4096;
 
 /// Largest page index whose byte address still fits in a `u64`.
+#[cfg_attr(verus_only, verus_verify)]
 const MAX_PAGE_INDEX: u64 = u64::MAX / PAGE_SIZE;
 
 /// A page-aligned physical address, stored as a page index.
@@ -19,10 +24,17 @@ const MAX_PAGE_INDEX: u64 = u64::MAX / PAGE_SIZE;
 /// Constructing one proves the address is page-aligned and that its byte form
 /// fits in a `u64`, so [`PageAddr::bytes`] is infallible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct PageAddr(u64);
 
+#[cfg_attr(verus_only, verus_verify)]
 impl PageAddr {
     /// Convert a byte address, rejecting anything not page-aligned.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r.is_some() == (address % PAGE_SIZE == 0),
+            r matches Some(p) ==> p@ * PAGE_SIZE == address,
+    ))]
     pub const fn from_bytes(address: u64) -> Option<Self> {
         if address.is_multiple_of(PAGE_SIZE) {
             Some(Self(address / PAGE_SIZE))
@@ -32,11 +44,20 @@ impl PageAddr {
     }
 
     /// Byte address of the start of this page.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self@ * PAGE_SIZE <= u64::MAX,
+        ensures r == self@ * PAGE_SIZE,
+    ))]
     pub const fn bytes(self) -> u64 {
         self.0 * PAGE_SIZE
     }
 
     /// Advance by `count` pages, rejecting addresses beyond the `u64` byte space.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r.is_some() == ((self@ + count@) * PAGE_SIZE <= u64::MAX),
+            r matches Some(p) ==> p@ == self@ + count@,
+    ))]
     pub const fn checked_add(self, count: PageCount) -> Option<Self> {
         match self.0.checked_add(count.0) {
             Some(index) if index <= MAX_PAGE_INDEX => Some(Self(index)),
@@ -45,6 +66,9 @@ impl PageAddr {
     }
 
     /// Pages from `earlier` to `self`, or zero when `self` is not later.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures r@ == if self@ < earlier@ { 0 } else { self@ - earlier@ },
+    ))]
     pub const fn pages_since(self, earlier: Self) -> PageCount {
         PageCount(self.0.saturating_sub(earlier.0))
     }
@@ -52,29 +76,44 @@ impl PageAddr {
 
 /// A number of pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct PageCount(u64);
 
+#[cfg_attr(verus_only, verus_verify)]
 impl PageCount {
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == pages))]
     pub const fn new(pages: u64) -> Self {
         Self(pages)
     }
 
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == self@))]
     pub const fn get(self) -> u64 {
         self.0
     }
 
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == (self@ == 0)))]
     pub const fn is_zero(self) -> bool {
         self.0 == 0
     }
 
     /// Size in bytes, or `None` when it does not fit in a `u64`.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r.is_some() == (self@ * PAGE_SIZE <= u64::MAX),
+            r matches Some(n) ==> n == self@ * PAGE_SIZE,
+    ))]
     pub const fn bytes(self) -> Option<u64> {
         self.0.checked_mul(PAGE_SIZE)
     }
 
     /// Pages needed to cover `bytes`, rounding up.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures r@ * PAGE_SIZE >= bytes, r@ * PAGE_SIZE < bytes + PAGE_SIZE,
+    ))]
     pub const fn covering_bytes(bytes: u64) -> Self {
-        Self(bytes.div_ceil(PAGE_SIZE))
+        // Count complete pages and a possible partial page without rounding
+        // the byte count up past u64::MAX. Verus has no contract for div_ceil.
+        Self(bytes / PAGE_SIZE + !bytes.is_multiple_of(PAGE_SIZE) as u64)
     }
 }
 
@@ -83,13 +122,20 @@ impl PageCount {
 /// The `start <= end` invariant is established at construction, so `pages()`,
 /// `head_before()`, and `tail_after()` never underflow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct PageRange {
     start: PageAddr,
     end: PageAddr,
 }
 
+#[cfg_attr(verus_only, verus_verify)]
 impl PageRange {
     /// Build a range from a start page and a length.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r.is_some() == ((start@ + count@) * PAGE_SIZE <= u64::MAX),
+            r matches Some(a) ==> a.lo() == start@ && a.hi() == start@ + count@,
+    ))]
     pub const fn new(start: PageAddr, count: PageCount) -> Option<Self> {
         match start.checked_add(count) {
             Some(end) => Some(Self { start, end }),
@@ -98,6 +144,11 @@ impl PageRange {
     }
 
     /// Build a range from its bounds, rejecting an inverted pair.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r.is_some() == (start@ <= end@),
+            r matches Some(a) ==> a.lo() == start@ && a.hi() == end@,
+    ))]
     pub const fn spanning(start: PageAddr, end: PageAddr) -> Option<Self> {
         if start.0 <= end.0 {
             Some(Self { start, end })
@@ -110,6 +161,13 @@ impl PageRange {
     ///
     /// Rejects misaligned addresses, zero-length ranges, and ranges whose end
     /// would leave the `u64` byte space.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r.is_some() == (address % PAGE_SIZE == 0 && number_of_pages > 0
+                && address + number_of_pages * PAGE_SIZE <= u64::MAX),
+            r matches Some(a) ==> a.lo() * PAGE_SIZE == address
+                && a.hi() * PAGE_SIZE == address + number_of_pages * PAGE_SIZE,
+    ))]
     pub const fn from_bytes(address: u64, number_of_pages: u64) -> Option<Self> {
         if number_of_pages == 0 {
             return None;
@@ -120,36 +178,62 @@ impl PageRange {
         }
     }
 
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == self.lo()))]
     pub const fn start(self) -> PageAddr {
         self.start
     }
 
+    #[cfg_attr(verus_only, verus_spec(r => ensures r@ == self.hi()))]
     pub const fn end(self) -> PageAddr {
         self.end
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.lo() <= self.hi(),
+        ensures r@ == self.hi() - self.lo(),
+    ))]
     pub const fn pages(self) -> PageCount {
         self.end.pages_since(self.start)
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.lo() * PAGE_SIZE <= u64::MAX,
+        ensures r == self.lo() * PAGE_SIZE,
+    ))]
     pub const fn start_bytes(self) -> u64 {
         self.start.bytes()
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.hi() * PAGE_SIZE <= u64::MAX,
+        ensures r == self.hi() * PAGE_SIZE,
+    ))]
     pub const fn end_bytes(self) -> u64 {
         self.end.bytes()
     }
 
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires self.lo() <= self.hi(),
+        ensures r == (self.lo() == self.hi()),
+    ))]
     pub const fn is_empty(self) -> bool {
         self.pages().is_zero()
     }
 
     /// Whether `other` lies entirely within `self`.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures r == (self.lo() <= other.lo() && other.hi() <= self.hi()),
+    ))]
     pub const fn contains(self, other: Self) -> bool {
         self.start.0 <= other.start.0 && self.end.0 >= other.end.0
     }
 
     /// The pages shared by both ranges, or `None` when they are disjoint.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures
+            r.is_some() == (exists|p: int| self.holds(p) && other.holds(p)),
+            r matches Some(a) ==> forall|p: int| a.holds(p) == (self.holds(p) && other.holds(p)),
+    ))]
     pub const fn intersection(self, other: Self) -> Option<Self> {
         let start = if self.start.0 > other.start.0 {
             self.start
@@ -162,6 +246,10 @@ impl PageRange {
             other.end
         };
         if start.0 < end.0 {
+            #[cfg(verus_only)]
+            proof! {
+                assert(self.holds(start@) && other.holds(start@));
+            }
             Some(Self { start, end })
         } else {
             None
@@ -169,11 +257,15 @@ impl PageRange {
     }
 
     /// Whether the two ranges share at least one page.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures r == (exists|p: int| self.holds(p) && other.holds(p)),
+    ))]
     pub const fn overlaps(self, other: Self) -> bool {
         self.intersection(other).is_some()
     }
 
     /// Whether `later` begins exactly where `self` ends.
+    #[cfg_attr(verus_only, verus_spec(r => ensures r == (self.hi() == later.lo())))]
     pub const fn is_adjacent_to(self, later: Self) -> bool {
         self.end.0 == later.start.0
     }
@@ -182,6 +274,18 @@ impl PageRange {
     ///
     /// Returns `None` when `inner` is not contained, so callers cannot compute
     /// a residual from ranges that do not nest.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        requires inner.lo() <= inner.hi(),
+        ensures
+            r.is_some() == (self.lo() <= inner.lo() && inner.hi() <= self.hi()),
+            r matches Some(s) ==> s.middle == inner
+                && s.head.is_some() == (self.lo() != inner.lo())
+                && s.tail.is_some() == (self.hi() != inner.hi())
+                && (s.head matches Some(h) ==> h.lo() == self.lo() && h.hi() == inner.lo())
+                && (s.tail matches Some(t) ==> t.lo() == inner.hi() && t.hi() == self.hi())
+                && (forall|p: int| self.holds(p) == (s.multiplicity(p) == 1)
+                    && s.multiplicity(p) <= 1),
+    ))]
     pub const fn split_around(self, inner: Self) -> Option<RangeSplit> {
         if !self.contains(inner) {
             return None;
@@ -212,14 +316,49 @@ impl PageRange {
 
 /// The ranges that replace a range when a contained subrange is carved out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(verus_only, verus_verify)]
 pub struct RangeSplit {
     pub head: Option<PageRange>,
     pub middle: PageRange,
     pub tail: Option<PageRange>,
 }
 
+#[cfg(verus_only)]
+verus! {
+    impl View for PageAddr {
+        type V = int;
+        closed spec fn view(&self) -> int { self.0 as int }
+    }
+
+    impl View for PageCount {
+        type V = int;
+        closed spec fn view(&self) -> int { self.0 as int }
+    }
+
+    impl PageRange {
+        pub closed spec fn lo(self) -> int { self.start@ }
+        pub closed spec fn hi(self) -> int { self.end@ }
+
+        pub open spec fn holds(self, p: int) -> bool {
+            self.lo() <= p < self.hi()
+        }
+    }
+
+    impl RangeSplit {
+        pub open spec fn multiplicity(self, p: int) -> int {
+            (if self.head matches Some(h) && h.holds(p) { 1int } else { 0int })
+            + (if self.middle.holds(p) { 1int } else { 0int })
+            + (if self.tail matches Some(t) && t.holds(p) { 1int } else { 0int })
+        }
+    }
+}
+
 impl RangeSplit {
     /// How many ranges replace the original one.
+    #[cfg_attr(verus_only, verus_spec(r =>
+        ensures r == 1 + (if self.head.is_some() { 1int } else { 0int })
+            + (if self.tail.is_some() { 1int } else { 0int }),
+    ))]
     pub const fn replacement_count(self) -> usize {
         1 + self.head.is_some() as usize + self.tail.is_some() as usize
     }
@@ -237,6 +376,9 @@ impl RangeSplit {
 ///
 /// Written as checked arithmetic so an inconsistent `removed` count can never
 /// wrap the subtraction into a spuriously successful capacity check.
+#[cfg_attr(verus_only, verus_spec(fits =>
+    ensures fits == (removed <= len && len as int - removed + inserted <= capacity),
+))]
 pub const fn fits_after_replacement(
     len: usize,
     removed: usize,
