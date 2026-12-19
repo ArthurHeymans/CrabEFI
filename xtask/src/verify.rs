@@ -331,14 +331,15 @@ fn run_verus(root: &Path) -> Result<()> {
         "expected Verus {VERSION}, got {output}"
     );
 
-    run_checked(
-        Command::new("verus").current_dir(root).args([
-            "--crate-type=lib",
-            "--no-cheating",
-            "crabefi-memmap/verus.rs",
-        ]),
-        "Verus page ownership proofs",
-    )
+    for source in ["crabefi-memmap/verus.rs", "crabefi-boot/verus.rs"] {
+        run_checked(
+            Command::new("verus")
+                .current_dir(root)
+                .args(["--crate-type=lib", "--no-cheating", source]),
+            source,
+        )?;
+    }
+    Ok(())
 }
 
 fn run_kani(root: &Path, group: KaniGroup) -> Result<()> {
