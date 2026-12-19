@@ -16,12 +16,39 @@
       system:
       let
         pkgs = import nixpkgs { inherit system; };
+        pin = builtins.fromJSON (builtins.readFile ./ci/verus.json);
+        platform =
+          (if pkgs.stdenv.hostPlatform.isAarch64 then "arm64" else "x86")
+          + (if pkgs.stdenv.hostPlatform.isDarwin then "-macos" else "-linux");
+        verus = pkgs.stdenvNoCC.mkDerivation {
+          pname = "verus";
+          inherit (pin) version;
+          src = pkgs.fetchurl {
+            url = "https://github.com/verus-lang/verus/releases/download/release/${pin.version}/verus-${pin.version}-${platform}.zip";
+            sha256 = pin.sha256.${platform};
+          };
+          nativeBuildInputs = [
+            pkgs.unzip
+          ]
+          ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.autoPatchelfHook;
+          # The Verus launcher locates rustc_driver in the pinned rustup sysroot.
+          autoPatchelfIgnoreMissingDeps = [ "librustc_driver-*.so" ];
+          buildInputs = pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.stdenv.cc.cc.lib;
+          dontStrip = true;
+          installPhase = ''
+            mkdir -p "$out"
+            cp -r . "$out/"
+          '';
+        };
       in
       {
+        packages.verus = verus;
         devShells.default = pkgs.mkShell {
+          VERUS_ROOT = verus;
           buildInputs = with pkgs; [
-            # Rust
+            # Rust and the verification toolchain manifest
             rustup
+            jq
 
             # QEMU and TPM emulator for testing
             qemu
