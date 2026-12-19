@@ -53,7 +53,13 @@ pub(super) struct RootStatus {
     pub(super) warm_reset_done: bool,
 }
 
-#[allow(dead_code)] // Some commands are specific to a host controller or architecture.
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64")),
+    expect(
+        dead_code,
+        reason = "some commands are only constructed for x86 host controllers"
+    )
+)]
 #[derive(Clone, Copy)]
 pub(super) enum RootCommand {
     ClearChanges,

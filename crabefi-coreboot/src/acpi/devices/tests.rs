@@ -21,7 +21,10 @@ fn interpreter() -> Interpreter<CrabEfiHandler> {
     let event = unsafe { MappedGas::map_gas(gas, &handler) }.unwrap();
     let control = unsafe { MappedGas::map_gas(gas, &handler) }.unwrap();
     // The interpreter API requires Arc; the handler stays on this thread.
-    #[allow(clippy::arc_with_non_send_sync)]
+    #[expect(
+        clippy::arc_with_non_send_sync,
+        reason = "single-threaded host test harness"
+    )]
     let registers = Arc::new(FixedRegisters {
         pm1_event_registers: Pm1EventRegisterBlock {
             pm1_event_length: 4,

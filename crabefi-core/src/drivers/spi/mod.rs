@@ -252,7 +252,7 @@ pub trait SpiController {
 }
 
 /// Enum containing an rflasher Intel/AMD controller or CrabEFI QEMU pflash.
-#[allow(
+#[expect(
     clippy::large_enum_variant,
     reason = "the boot-lifetime controller is stored statically; avoid a heap allocation"
 )]

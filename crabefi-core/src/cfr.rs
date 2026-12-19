@@ -56,7 +56,6 @@ pub const CFR_OPTFLAG_SUPPRESS: u32 = 1 << 2;
 pub const CFR_OPTFLAG_VOLATILE: u32 = 1 << 3;
 // Set by coreboot for options that remain visible at runtime; parsed but not
 // acted on yet — kept so the flags word stays a complete transcription.
-#[allow(dead_code)]
 pub const CFR_OPTFLAG_RUNTIME: u32 = 1 << 4;
 
 // Numeric display flags
@@ -157,7 +156,6 @@ pub use crabefi_ui::cfr::{
 #[derive(Debug, Clone)]
 pub struct CfrInfo {
     /// CFR version
-    #[allow(dead_code)] // Parsed header field; version gating not implemented yet.
     pub version: u32,
     /// Top-level forms
     pub forms: Vec<CfrForm>,
@@ -205,7 +203,6 @@ impl CfrInfo {
     /// - dep_values is empty and the dependency value != 0
     ///
     /// Not yet wired into the menu renderer; dependency gating is a TODO.
-    #[allow(dead_code)]
     pub fn is_dependency_met(&self, dependency_id: u64, dep_values: &[u32]) -> bool {
         if dependency_id == 0 {
             return true;
@@ -1007,7 +1004,6 @@ pub fn write_option_value(option: &CfrOption, value: &CfrValue) -> Result<(), &'
 
 /// Delete a CFR option from storage (revert to default)
 // No menu path calls this yet; the runtime lifecycle test covers the facade.
-#[allow(dead_code)]
 pub fn delete_option_value(option: &CfrOption) -> Result<(), &'static str> {
     if store_of(option).is_some() {
         return Err("Cannot delete option kept by platform store");

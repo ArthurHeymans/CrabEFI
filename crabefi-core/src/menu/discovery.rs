@@ -13,14 +13,20 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 /// A deferred `configfile` stub reference waiting for its target volume.
-#[cfg_attr(not(all(feature = "ext4", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "ext4", target_arch = "x86_64")),
+    expect(dead_code, reason = "only used with ext4 on x86_64")
+)]
 struct PendingConfigRef {
     cfg_ref: GrubConfigRef,
     consumed: bool,
 }
 
 /// A deferred cross-partition GRUB entry carrying its default status.
-#[cfg_attr(not(all(feature = "ext4", target_arch = "x86_64")), allow(dead_code))]
+#[cfg_attr(
+    not(all(feature = "ext4", target_arch = "x86_64")),
+    expect(dead_code, reason = "only used with ext4 on x86_64")
+)]
 struct PendingGrubEntry {
     entry: GrubEntry,
     is_default: bool,

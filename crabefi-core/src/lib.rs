@@ -13,7 +13,10 @@ extern crate std;
 
 pub mod arch;
 pub(crate) use crabefi_boot::bls;
-#[allow(unused_imports)]
+#[cfg_attr(
+    not(target_arch = "riscv64"),
+    expect(unused_imports, reason = "only used by arch/riscv64")
+)]
 pub(crate) use crabefi_drivers::barrier;
 pub(crate) mod boot;
 pub mod boot_event_log;

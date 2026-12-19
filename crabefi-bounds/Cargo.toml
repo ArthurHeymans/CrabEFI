@@ -7,5 +7,5 @@ license.workspace = true
 repository.workspace = true
 description = "Checked address, DMA window, MMIO and block-range arithmetic"
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+[lints]
+workspace = true

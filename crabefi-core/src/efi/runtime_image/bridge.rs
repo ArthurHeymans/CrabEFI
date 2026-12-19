@@ -60,7 +60,10 @@ const SECURE_BOOT_ENABLE_ATTRIBUTES: u32 = r_efi::efi::VARIABLE_NON_VOLATILE
 /// setup action. Outside Setup Mode the runtime image accepts it only while
 /// this synchronous scope names the same value; it is never retained.
 #[cfg(feature = "secure-boot")]
-#[cfg_attr(not(feature = "variable-store"), allow(unused_variables))]
+#[cfg_attr(
+    not(feature = "variable-store"),
+    expect(unused_variables, reason = "only used with the variable-store feature")
+)]
 pub(crate) fn set_secure_boot_enable_from_setup(enabled: bool) -> Status {
     #[cfg(not(feature = "variable-store"))]
     return Status::UNSUPPORTED;
