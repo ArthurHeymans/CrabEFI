@@ -388,8 +388,29 @@ pub const fn fits_after_replacement(
     }
 }
 
-/// Ownership record parameterized by memory type so this leaf module remains
-/// independent of the allocator's EFI `MemoryType` definition.
+/// EFI memory types shared by the allocator and the standalone Verus checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+#[cfg_attr(verus_only, verus_verify)]
+pub enum MemoryType {
+    ReservedMemoryType = 0,
+    LoaderCode = 1,
+    LoaderData = 2,
+    BootServicesCode = 3,
+    BootServicesData = 4,
+    RuntimeServicesCode = 5,
+    RuntimeServicesData = 6,
+    ConventionalMemory = 7,
+    UnusableMemory = 8,
+    AcpiReclaimMemory = 9,
+    AcpiMemoryNvs = 10,
+    MemoryMappedIo = 11,
+    MemoryMappedIoPortSpace = 12,
+    PalCode = 13,
+    PersistentMemory = 14,
+}
+
+/// One live ownership record, parameterized by memory type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct PageAllocation<T: Copy> {

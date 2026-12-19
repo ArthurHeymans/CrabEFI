@@ -2,13 +2,28 @@
 //! Each argument is arbitrary. Keep these checks outside `page_ownership` so
 //! they use the public contracts, not the private page representations.
 
-use super::page_ownership::{
-    PageAddr, PageCount, PageRange, fits_after_replacement, split_allocation,
+#![no_std]
+#![feature(proc_macro_hygiene)]
+#![verus::untrusted]
+
+#[path = "src/page_ownership.rs"]
+mod page_ownership;
+
+use page_ownership::{
+    MemoryType, PageAddr, PageCount, PageRange, claims, coverable, exact_cover,
+    fits_after_replacement, owned, split_allocation, touching,
 };
-use super::{PageAllocation, exact_cover};
 use vstd::prelude::*;
 
+type PageAllocation = page_ownership::PageAllocation<MemoryType>;
+
 verus! {
+
+// Verus checks the derived EFI equality implementation against this contract.
+impl vstd::std_specs::cmp::PartialEqSpecImpl for MemoryType {
+    open spec fn obeys_eq_spec() -> bool { true }
+    open spec fn eq_spec(&self, other: &Self) -> bool { self == other }
+}
 
 fn page_units(address: u64, pages: u64, earlier: PageAddr, start: PageAddr) {
     let start_bytes = start.bytes();
@@ -94,16 +109,18 @@ fn capacity(len: usize, remove: usize, insert: usize, limit: usize) {
 // whereas exact_cover counts intersections. Prove these agree for every live
 // (nonempty) record, and that one restore attribute suffices for the free.
 fn free_selection(owners: &[PageAllocation], range: PageRange, index: usize, page: u64) {
+    reveal(vstd::laws_eq::obeys_concrete_eq);
+    assert(vstd::laws_eq::obeys_concrete_eq::<MemoryType>());
     let result = exact_cover(owners, range);
-    assert(result.is_some() == super::page_ownership::coverable(owners@, range));
+    assert(result.is_some() == coverable(owners@, range));
     if let Some(cover) = result {
         assert(cover.range == range);
         proof {
             let p = page as int;
             if range.lo() <= p < range.hi() {
-                let touched = super::page_ownership::touching(owners@, owners@.len() as int, range);
+                let touched = touching(owners@, owners@.len() as int, range);
                 assert(range.holds(p));
-                assert(super::page_ownership::owned(owners@, touched, p));
+                assert(owned(owners@, touched, p));
                 let i = choose|i: int| #[trigger] touched.contains(i) && owners@[i].range.holds(p);
                 assert(0 <= i < owners.len());
                 assert forall|j: int| 0 <= j < owners.len() && #[trigger] owners@[j].range.holds(p)
@@ -117,7 +134,7 @@ fn free_selection(owners: &[PageAllocation], range: PageRange, index: usize, pag
             let selected = range.contains(owner.range);
             let overlaps = owner.range.overlaps(range);
             proof {
-                let touched = super::page_ownership::touching(owners@, owners@.len() as int, range);
+                let touched = touching(owners@, owners@.len() as int, range);
                 assert(touched.contains(index as int) == overlaps);
                 if owner.range.lo() < owner.range.hi() {
                     if selected {
@@ -148,8 +165,7 @@ fn ownership_edit(owner: PageAllocation, cut: PageRange, replacement: Option<Pag
             assert(b matches Some(y) ==> (a matches Some(x) && x.range.hi() <= y.range.lo()));
             assert(c matches Some(z) ==> (b matches Some(y) && y.range.hi() <= z.range.lo()));
             assert(replacement.is_some() ==> a == replacement || b == replacement);
-            assert(super::page_ownership::claims(a, p) + super::page_ownership::claims(b, p)
-                + super::page_ownership::claims(c, p) == super::page_ownership::claims(expected, p));
+            assert(claims(a, p) + claims(b, p) + claims(c, p) == claims(expected, p));
             assert forall|i: int| 0 <= i < 3 implies (#[trigger] parts[i] matches Some(o) ==>
                 (Some(o) == replacement || o.range.lo() < o.range.hi())
                 && (o.range.holds(p) ==> (expected matches Some(e)
