@@ -9,10 +9,5 @@
       "contracts": ["page_units", "range_bounds", "range_edits", "capacity", "free_selection", "ownership_edit"]
     }
   ],
-  "sha256": {
-    "x86-linux": "89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865",
-    "arm64-linux": "5911851bd2a2083bf4072359f14d06c57f92c31ab17237f6e75506f3d4dfc5ac",
-    "x86-macos": "70042d176161d91590d1fc5ba785dcc510ae02ffeec040948108c99a96d2c4ef",
-    "arm64-macos": "cd4dadc450ecead8bc9b52a7e14f8da43d9d38d4fc57f157a23fc06a08afa6e3"
-  }
+  "x86_linux_sha256": "89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865"
 }

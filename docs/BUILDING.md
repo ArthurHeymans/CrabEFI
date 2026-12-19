@@ -607,13 +607,21 @@ Test apps live in `test-apps/` and target `x86_64-unknown-uefi` / `aarch64-unkno
 
 ### Verus page ownership proofs
 
-`ci/verus.json` pins the host Rust compiler, Verus release and archive hashes.
-`nix develop` sets `VERUS_ROOT` to the matching distribution, including Z3.
-Outside Nix, download the matching [release](https://github.com/verus-lang/verus/releases),
-check its SHA-256 against the pin and set `VERUS_ROOT` to the absolute path of
-its extracted directory containing `cargo-verus`, `libvstd.rlib` and `vstd.vir`.
+Verus is optional. On x86-64 Linux, use the [standalone Nix package](https://github.com/JakeGinesin/verus-flake)
+without changing the firmware development shell:
 
-To run just this job without installing the firmware nightly or cross targets:
+```bash
+export VERUS_ROOT=$(nix build --no-link --print-out-paths \
+  github:JakeGinesin/verus-flake/0eca650f54a2cdef6a88c125afd23381730a22ac#verus)
+```
+
+Alternatively, extract the [Verus release](https://github.com/verus-lang/verus/releases)
+listed in `ci/verus.json` and set `VERUS_ROOT` to the directory containing
+`cargo-verus`, `libvstd.rlib` and `vstd.vir`. CI checks the x86-64 Linux archive
+against `x86_linux_sha256`.
+
+Run the proofs with the matching host compiler, without the firmware nightly
+or cross targets:
 
 ```bash
 rust=$(jq -er .rust ci/verus.json)

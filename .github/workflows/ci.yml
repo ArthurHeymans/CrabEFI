@@ -75,7 +75,7 @@ jobs:
       - name: Install the Verus host compiler
         id: verus
         run: |
-          echo "sha=$(jq -er '.sha256["x86-linux"]' ci/verus.json)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(jq -er .x86_linux_sha256 ci/verus.json)" >> "$GITHUB_OUTPUT"
           rust=$(jq -er .rust ci/verus.json)
           rustup toolchain install "$rust" --profile minimal --no-self-update
           echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
