@@ -240,7 +240,10 @@ unsafe fn hash_tile(
 ///
 /// Source and destination rows in `y0..y0 + th` must be valid. They may
 /// overlap.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 unsafe fn blit_tile(
     shadow_base: *const u8,
     shadow_bpl: usize,

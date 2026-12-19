@@ -75,7 +75,10 @@ pub const FMAP_AREA_SIZE: usize = core::mem::size_of::<FmapArea>();
 /// Parsed FMAP information
 #[derive(Debug, Clone)]
 // Header fields are parsed for completeness; consumers currently use `areas`.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "retained for protocol/hardware completeness or other features"
+)]
 pub struct FmapInfo {
     /// Base address of the firmware
     pub base: u64,
@@ -90,7 +93,10 @@ pub struct FmapInfo {
 /// Parsed FMAP area information
 #[derive(Debug, Clone)]
 // `flags` is parsed for completeness; area lookup currently matches names.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "retained for protocol/hardware completeness or other features"
+)]
 pub struct FmapAreaInfo {
     /// Offset from flash base
     pub offset: u32,

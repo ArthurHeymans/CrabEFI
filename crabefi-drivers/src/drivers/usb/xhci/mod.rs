@@ -35,7 +35,7 @@ use zerocopy::{FromBytes, IntoBytes};
 struct IdentityMapper;
 
 impl Mapper for IdentityMapper {
-    #[allow(unused_unsafe)]
+    #[expect(unused_unsafe, reason = "Mapper::map is unsafe by trait contract")]
     unsafe fn map(&mut self, phys_start: usize, _bytes: usize) -> core::num::NonZeroUsize {
         unsafe {
             core::num::NonZeroUsize::new(phys_start).expect("xHCI MMIO address must be non-zero")
@@ -162,7 +162,10 @@ pub struct XhciController {
     /// PCI address (bus:device.function)
     pci_address: PciAddress,
     /// MMIO region (kept alive so the mapping is not dropped)
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "retained for protocol/hardware completeness or other features"
+    )]
     // Retained for the mapping lifetime; register I/O goes through `registers`.
     mmio: MmioRegion,
     /// xHCI register accessors.

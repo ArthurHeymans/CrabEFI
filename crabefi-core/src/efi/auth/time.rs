@@ -42,7 +42,10 @@ pub(crate) fn read_rtc_time() -> Result<DateTime, &'static str> {
 
 /// x86 CMOS RTC implementation
 #[cfg(target_arch = "x86_64")]
-#[cfg_attr(test, allow(dead_code))] // Test builds use the stubbed read_rtc_time above.
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "test builds use the stubbed read_rtc_time above")
+)]
 fn read_rtc_time_x86() -> Result<DateTime, &'static str> {
     use crate::arch::x86_64::io;
 

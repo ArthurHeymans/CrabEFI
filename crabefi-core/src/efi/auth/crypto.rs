@@ -448,7 +448,10 @@ pub fn build_and_verify_chain(
 /// Recursively build the certificate chain
 // Chain state threads through each recursion level; grouping it would hide
 // which state each level reads versus mutates.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 fn build_chain_recursive(
     current_cert: &Certificate<'_>,
     current_cert_der: &[u8],

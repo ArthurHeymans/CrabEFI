@@ -35,5 +35,5 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 [target.'cfg(not(target_arch = "x86"))'.dependencies]
 mem-barrier = { workspace = true }
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+[lints]
+workspace = true

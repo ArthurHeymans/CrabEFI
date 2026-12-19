@@ -369,7 +369,10 @@ pub(crate) fn parse_dhcp_reply(data: &[u8]) -> Option<ParsedDhcpReply> {
 }
 
 /// Query a PXE 2.1 ProxyDHCP server on UDP port 4011 after obtaining an IPv4 lease.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 fn query_proxy_dhcp_4011(
     phy: &mut NetDevicePhy<'_>,
     iface: &mut Interface,

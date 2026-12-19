@@ -294,7 +294,10 @@ impl Qh {
 
     /// Configure QH with hub support for split transactions
     // Split-transaction parameters mirror the EHCI QH layout 1:1.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "existing signature; bundle into a struct if touched further"
+    )]
     pub fn configure_with_hub(
         &mut self,
         device_addr: u8,
@@ -2054,7 +2057,13 @@ impl PortController for EhciController {
         )
     }
 
-    #[cfg_attr(not(feature = "xhci"), allow(clippy::needless_update))]
+    #[cfg_attr(
+        not(feature = "xhci"),
+        expect(
+            clippy::needless_update,
+            reason = "extra fields exist when the xhci feature is enabled"
+        )
+    )]
     fn root_status(&self, port: u8) -> RootStatus {
         let status = self.port(port).portsc.extract();
         if status.is_set(PORTSC::PO) {

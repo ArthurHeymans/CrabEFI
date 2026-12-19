@@ -109,13 +109,14 @@ pub struct UsbHidKeyboard {
     /// Interface owning the boot-protocol interrupt endpoint.
     interface_number: u8,
     /// Interrupt endpoint number (USB endpoint hardware property)
-    #[allow(dead_code)] // Endpoint descriptor shadow; completeness for re-enumeration.
     endpoint: u8,
     /// Max packet size (USB endpoint hardware property)
-    #[allow(dead_code)] // Endpoint descriptor shadow; completeness for re-enumeration.
     max_packet: u16,
     /// Polling interval in ms (USB endpoint hardware property)
-    #[allow(dead_code)] // Endpoint descriptor shadow; completeness for re-enumeration.
+    #[expect(
+        dead_code,
+        reason = "endpoint descriptor shadow kept for re-enumeration"
+    )]
     interval: u8,
     /// Key translation, buffer and repeat
     pub(crate) keys: BootKeys,

@@ -122,7 +122,10 @@ pub struct UsbMassStorage {
     /// Bulk OUT endpoint number
     bulk_out: u8,
     /// Maximum packet size (USB endpoint hardware property)
-    #[allow(dead_code)] // Endpoint descriptor shadow; completeness for re-enumeration.
+    #[expect(
+        dead_code,
+        reason = "endpoint descriptor shadow kept for re-enumeration"
+    )]
     max_packet: u16,
     /// USB interface number for BOT reset recovery
     interface_number: u8,
@@ -516,7 +519,10 @@ impl UsbMassStorage {
     /// - Stalled data endpoints are cleared before reading CSW
     /// - Phase errors and invalid CSW trigger BOT Reset Recovery
     // Sequential CBW field setup reads clearer than one large struct literal.
-    #[allow(clippy::field_reassign_with_default)]
+    #[expect(
+        clippy::field_reassign_with_default,
+        reason = "existing descriptor/controller setup"
+    )]
     async fn scsi_command_with(
         &mut self,
         transport: &mut Transport<'_>,
