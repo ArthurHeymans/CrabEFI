@@ -605,7 +605,7 @@ Test apps live in `test-apps/` and target `x86_64-unknown-uefi` / `aarch64-unkno
 ./crabefi create-disk --output test.img --efi-app path/to/app.efi
 ```
 
-### Verus page ownership proofs
+### Verus proofs
 
 Install Rust 1.100.1 and put [Verus 0.2026.12.13.c2ee748](https://github.com/verus-lang/verus/releases/tag/release/0.2026.12.13.c2ee748)
 on `PATH` for `./crabefi verify verus` or `./crabefi verify full`. With Nix:
@@ -617,8 +617,12 @@ nix shell github:JakeGinesin/verus-flake/0eca650f54a2cdef6a88c125afd23381730a22a
 
 `crabefi-memmap/verus.rs` imports the firmware's `src/page_ownership.rs`
 directly. It checks page arithmetic, splits and exact coverage for arbitrary
-ownership tables, not the allocator's map mutations. Firmware builds do not
-need Verus.
+ownership tables, not the allocator's map mutations.
+
+`crabefi-boot/verus.rs` checks the BLS byte glob matcher against the recursive
+meaning of `*` and `?`, and proves GRUB path normalization for arbitrary input
+and output lengths. These checks cover the byte helpers, not the whole config
+parser or filesystem lookup. Firmware builds do not need Verus.
 
 ### CI Checks
 
