@@ -50,6 +50,17 @@ rust-version = "1.100"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/ArthurHeymans/CrabEFI"
 
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+[workspace.lints.clippy]
+# A suppression is `#[expect(lint, reason = "...")]`: it states why, and
+# fails once the code no longer needs it, so stale ones cannot spread.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+# Enforce clippy.toml's volatile-access bans on local `cargo clippy`, not only CI.
+disallowed_methods = "deny"
+
 [workspace.dependencies]
 crabefi-efi-types = { path = "crabefi-efi-types" }
 crabefi-pkcs7 = { path = "crabefi-pkcs7" }

@@ -115,7 +115,10 @@ pub struct DbxEnrollmentResult {
 
 /// Verified preview of the exact owned update the user may choose to import.
 /// Text-only builds consume `entries` but do not display the identity metadata.
-#[cfg_attr(not(feature = "ui"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "ui"),
+    expect(dead_code, reason = "only used when the ui feature is enabled")
+)]
 pub(crate) struct DbxPreview {
     pub entries: DbxEnrollmentResult,
     pub timestamp: Option<EfiTime>,

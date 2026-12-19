@@ -444,7 +444,10 @@ impl LoadedLinux<'_> {
 /// `LoadedLinux` ready to boot.
 // Boot inputs span disk, kernel, and platform concerns; callers pass them
 // straight through from handoff data, so a parameter struct adds no clarity.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 pub fn load_linux_from_disk<'a>(
     disk: &mut dyn BlockDevice,
     partition_start: u64,
@@ -472,7 +475,10 @@ pub fn load_linux_from_disk<'a>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "existing signature; bundle into a struct if touched further"
+)]
 pub fn load_linux_from_fs<'a, const NATIVE: bool>(
     fs: &mut dyn crate::fs::boot::BootFilesystem,
     memory: &'a dyn LinuxMemoryBackend,

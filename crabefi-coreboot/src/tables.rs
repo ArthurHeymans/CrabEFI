@@ -16,7 +16,10 @@ const MAX_MEMORY_REGIONS: usize = 64;
 /// Complete transcription of the tag list in coreboot's `coreboot_tables.h`;
 /// parsers match on a subset, so unused tags are expected here rather than
 /// deleted one by one as parser coverage grows.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "retained for protocol/hardware completeness or other features"
+)]
 pub mod tags {
     pub const CB_TAG_UNUSED: u32 = 0x0000;
     pub const CB_TAG_MEMORY: u32 = 0x0001;
@@ -366,7 +369,10 @@ impl SerialInfo {
 /// through coreboot's SMMSTORE v2 interface.
 // The SMMSTORE driver is not written yet; the struct is parsed for handoff
 // completeness so only the allow below goes stale when it lands.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "retained for protocol/hardware completeness or other features"
+)]
 #[derive(Debug, Clone, Copy)]
 pub struct Smmstorev2Info {
     /// Number of writable blocks in SMM
@@ -390,7 +396,10 @@ pub const MAX_FLASH_MMAP_WINDOWS: usize = 4;
 ///
 /// Contains information about the system's SPI flash from coreboot tables.
 // Consumed incrementally as the SPI backends grow; parsed fields stay.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(feature = "firmware"),
+    expect(dead_code, reason = "only used when the firmware feature is enabled")
+)]
 #[derive(Debug, Clone)]
 pub struct SpiFlashInfo {
     /// Total flash size in bytes
@@ -408,7 +417,10 @@ pub struct SpiFlashInfo {
 /// Contains information about the boot media layout from coreboot tables.
 // CBFS fields are parsed for handoff completeness; only the FMAP and CBFS
 // offsets are consumed so far.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "retained for protocol/hardware completeness or other features"
+)]
 #[derive(Debug, Clone, Copy)]
 pub struct BootMediaInfo {
     /// Offset of FMAP in boot media (relative to start of flash)
@@ -429,7 +441,10 @@ pub const MAX_CAPSULES: usize = 32;
 /// Contains the firmware identity and version information used for
 /// ESRT (EFI System Resource Table) and capsule update validation.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
-#[cfg_attr(not(feature = "firmware"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "firmware"),
+    expect(dead_code, reason = "only used when the firmware feature is enabled")
+)]
 #[derive(Debug, Clone, Copy)]
 pub struct EfiFwInfo {
     /// Firmware class GUID (identifies the firmware component for updates)
@@ -447,7 +462,10 @@ pub struct EfiFwInfo {
 /// Points to a coalesced capsule in memory that coreboot prepared from
 /// CapsuleUpdateData* EFI variables after a warm reboot.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
-#[cfg_attr(not(feature = "firmware"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "firmware"),
+    expect(dead_code, reason = "only used when the firmware feature is enabled")
+)]
 #[derive(Debug, Clone, Copy)]
 pub struct CapsuleRegion {
     /// Physical base address of the capsule data
@@ -546,7 +564,10 @@ pub struct FramebufferRecord {
 }
 
 /// Information about a TPM event log found in CBMEM.
-#[cfg_attr(not(feature = "firmware"), allow(dead_code))]
+#[cfg_attr(
+    not(feature = "firmware"),
+    expect(dead_code, reason = "only used when the firmware feature is enabled")
+)]
 #[derive(Debug, Clone, Copy)]
 pub struct TpmLogInfo {
     /// Physical address of the log data.

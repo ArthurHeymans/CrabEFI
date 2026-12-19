@@ -12,3 +12,6 @@ sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 proptest = { version = "1.10", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true
