@@ -5,12 +5,16 @@ use core::ffi::c_void;
 use crabefi_efi_types::crc32;
 use crabefi_runtime_abi::{
     ConfigurationRegistration, ConsoleRegistration, EsrtRegistration, MAX_CONFIGURATION_TABLES,
-    MAX_RUNTIME_DESCRIPTORS, MemoryDescriptor, configuration_policy, section_flags,
+    MAX_RUNTIME_DESCRIPTORS, MemoryDescriptor, configuration_policy,
 };
 
 use heapless::Vec;
 
-use crate::{efi, entry, services, state::SectionRecord};
+use crate::{
+    efi, entry,
+    relocation::{SectionKind, SectionRecord},
+    services,
+};
 
 const UEFI_REVISION: u32 = (2 << 16) | 100;
 const FIRMWARE_REVISION: u32 = 0x0001_0000;
@@ -305,7 +309,7 @@ impl ImageTables {
     ) -> Result<(), efi::Status> {
         let mut count = 0usize;
         for section in sections {
-            let memory_type = if section.flags & section_flags::EXECUTE != 0 {
+            let memory_type = if matches!(section.kind, SectionKind::Code) {
                 efi::RUNTIME_SERVICES_CODE
             } else {
                 efi::RUNTIME_SERVICES_DATA
@@ -316,13 +320,13 @@ impl ImageTables {
                 u64::from(section.byte_len),
                 memory_type,
             )?;
-            if section.flags & section_flags::EXECUTE != 0 {
-                descriptor.attribute = (descriptor.attribute | efi::MEMORY_RO) & !efi::MEMORY_XP;
-            } else if section.flags & section_flags::WRITE != 0 {
-                descriptor.attribute = (descriptor.attribute | efi::MEMORY_XP) & !efi::MEMORY_RO;
-            } else {
-                descriptor.attribute |= efi::MEMORY_RO | efi::MEMORY_XP;
-            }
+            descriptor.attribute = match section.kind {
+                SectionKind::Code => (descriptor.attribute | efi::MEMORY_RO) & !efi::MEMORY_XP,
+                SectionKind::ReadOnly => descriptor.attribute | efi::MEMORY_RO | efi::MEMORY_XP,
+                SectionKind::Data | SectionKind::RelocationSlots => {
+                    (descriptor.attribute | efi::MEMORY_XP) & !efi::MEMORY_RO
+                }
+            };
             let slot = self
                 .memory_attributes
                 .entry
@@ -389,7 +393,7 @@ impl ImageTables {
         });
     }
 
-    fn recompute_system_crc(&mut self) {
+    pub(crate) fn recompute_system_crc(&mut self) {
         const {
             assert!(
                 core::mem::size_of::<efi::TableHeader>() == 24,

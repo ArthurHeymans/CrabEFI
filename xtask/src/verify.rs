@@ -323,7 +323,11 @@ fn run_verus(root: &Path) -> Result<()> {
         "expected Verus {VERSION}, got {output}"
     );
 
-    for source in ["crabefi-memmap/verus.rs", "crabefi-boot/verus.rs"] {
+    for source in [
+        "crabefi-memmap/verus.rs",
+        "crabefi-boot/verus.rs",
+        "crabefi-runtime-image/verus.rs",
+    ] {
         run_checked(
             Command::new("verus").current_dir(root).args([
                 "--crate-type=lib",

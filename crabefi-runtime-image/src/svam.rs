@@ -1,20 +1,25 @@
 //! Validate-then-commit SetVirtualAddressMap implementation.
 
-use crabefi_runtime_abi::{
-    MAX_EXTERNAL_RANGES, MAX_RELOCATIONS, MAX_SECTIONS, relocation_kind, section_flags,
-};
+use crabefi_runtime_abi::{MAX_EXTERNAL_RANGES, MAX_RELOCATIONS, MAX_SECTIONS};
 use heapless::Vec;
 
 use crate::{
     efi,
+    relocation::{self, SectionKind, SlotPatch, Transition},
     state::{self, TimeConfig, collect_bounded},
 };
 
 const MAX_DESCRIPTORS: usize = 256;
 const PAGE_SIZE: u64 = 4096;
-// Every format-valid relocation can target transition-sensitive storage, so
-// the no-allocation commit tail must cover the ABI's complete relocation bound.
-const MAX_TAIL_RELOCATIONS: usize = MAX_RELOCATIONS;
+const EMPTY_PATCH: SlotPatch = SlotPatch {
+    address: 0,
+    value: 0,
+};
+
+struct RelocationPlan<'a> {
+    immediate: &'a [SlotPatch],
+    tail: &'a [SlotPatch],
+}
 
 #[derive(Clone, Copy)]
 struct Mapping {
@@ -35,18 +40,6 @@ impl Mapping {
     }
 }
 
-#[derive(Clone, Copy)]
-struct SlotPatch {
-    address: u64,
-    value: u64,
-}
-
-struct RelocationPlan {
-    tail: Vec<SlotPatch, MAX_TAIL_RELOCATIONS>,
-    runtime_table_start: u64,
-    runtime_table_end: u64,
-}
-
 pub fn set_virtual_address_map(
     memory_map_size: usize,
     descriptor_size: usize,
@@ -65,12 +58,13 @@ pub fn set_virtual_address_map(
     if descriptor_count == 0 || descriptor_count > MAX_DESCRIPTORS {
         return Err(efi::Status::INVALID_PARAMETER);
     }
+    let mut scratch = [EMPTY_PATCH; MAX_RELOCATIONS];
     let state_pointer = state::begin_virtual_transition()?;
-    // SAFETY: begin_virtual_transition owns the global lease. The physical
-    // state pointer is snapshotted once and is used through the whole commit.
+    // SAFETY: begin_virtual_transition owns the global lease. The borrow
+    // ends after preparation, before any relocation writes or unlock.
     let runtime = unsafe { &mut *state_pointer };
 
-    validate_descriptor_stream(virtual_map.cast(), descriptor_size, descriptor_count)
+    let patches = validate_descriptor_stream(virtual_map.cast(), descriptor_size, descriptor_count)
         .and_then(|()| {
             let section_mappings = resolve_sections(
                 runtime,
@@ -109,8 +103,8 @@ pub fn set_virtual_address_map(
                 .transpose()?;
             #[cfg(not(all(target_arch = "x86_64", not(feature = "mm"))))]
             let proxy_virtual: Option<u64> = None;
-            validate_and_commit(
-                state_pointer,
+            prepare_transition(
+                &mut scratch,
                 runtime,
                 &section_mappings,
                 &range_mappings,
@@ -118,7 +112,18 @@ pub fn set_virtual_address_map(
                 proxy_virtual,
             )
         })
-        .inspect_err(|_| state::abort_virtual_transition())
+        .inspect_err(|_| state::abort_virtual_transition())?;
+
+    // The borrow of RuntimeState has ended. The plan contains only checked,
+    // disjoint slots in the loader-exposed image.
+    for slot in patches.immediate {
+        // SAFETY: the complete slot was validated before the first write.
+        unsafe { write_slot_at_address(slot.address, slot.value) };
+    }
+    state::publish_virtual_and_unlock();
+    // No access to image state after this point.
+    runtime_image_commit_tail_and_return(patches.tail);
+    Ok(())
 }
 
 fn validate_descriptor_stream(
@@ -234,7 +239,7 @@ fn resolve_sections(
     count: usize,
 ) -> Result<Vec<Mapping, MAX_SECTIONS>, efi::Status> {
     collect_bounded(runtime.sections.iter().map(|section| {
-        let expected_type = if section.flags & section_flags::EXECUTE != 0 {
+        let expected_type = if matches!(section.kind, SectionKind::Code) {
             efi::RUNTIME_SERVICES_CODE
         } else {
             efi::RUNTIME_SERVICES_DATA
@@ -346,14 +351,14 @@ fn virtual_bases<const N: usize>(
     )
 }
 
-fn validate_and_commit(
-    state_pointer: *mut state::RuntimeState,
+fn prepare_transition<'a>(
+    scratch: &'a mut [SlotPatch; MAX_RELOCATIONS],
     runtime: &mut state::RuntimeState,
     section_mappings: &[Mapping],
     range_mappings: &[Mapping],
     deferred_mapping: Option<Mapping>,
     proxy_virtual: Option<u64>,
-) -> Result<(), efi::Status> {
+) -> Result<RelocationPlan<'a>, efi::Status> {
     let section_virtual_bases: Vec<u64, MAX_SECTIONS> = virtual_bases(
         runtime.sections.iter().map(|section| section.physical_base),
         section_mappings,
@@ -371,11 +376,7 @@ fn validate_and_commit(
         .map(|(retained, mapping)| virtual_base(retained.physical_base, &mapping))
         .transpose()?;
 
-    let RelocationPlan {
-        tail,
-        runtime_table_start,
-        runtime_table_end,
-    } = plan_relocations(runtime, &section_virtual_bases)?;
+    let patches = plan_relocations(runtime, &section_virtual_bases, scratch)?;
 
     // Infallible commit begins. First publish resolved bases in image state.
     for (section, virtual_base) in runtime.sections.iter_mut().zip(&section_virtual_bases) {
@@ -404,168 +405,49 @@ fn validate_and_commit(
         })
     });
 
-    // Code and GOT slots are deferred until this function has released the
-    // physical transition lock. Their table bytes still contribute their final
-    // virtual values to the Runtime Services CRC.
+    // The CRC must include the final virtual values of the deferred slots.
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    runtime.tables.recompute_crcs();
+    runtime.tables.recompute_system_crc();
     runtime.tables.recompute_runtime_crc_with(|address, byte| {
-        tail.iter()
-            .find_map(|slot| {
-                let offset = address.checked_sub(slot.address)?;
-                slot.value.to_le_bytes().get(offset as usize).copied()
-            })
-            .unwrap_or(byte)
+        relocation::projected_byte(patches.tail, address, byte)
     });
 
-    // Patch every non-tail slot while physical aliases are executable.
-    commit_matching(runtime, &section_virtual_bases, |address| {
-        !(address >= runtime_table_start && address < runtime_table_end)
-            && !tail.iter().any(|slot| slot.address == address)
-    });
-
-    // No image state or transition atomic is accessed after this release.
-    state::publish_virtual_and_unlock();
-    runtime_image_commit_tail_and_return(state_pointer, tail.as_ptr(), tail.len());
-    Ok(())
+    Ok(patches)
 }
 
-/// Validate all relocation destinations and collect transition-sensitive writes
-/// without mutating image state or publishing a lifecycle phase.
-fn plan_relocations(
+/// The returned plan borrows only stack scratch, not the image it patches.
+fn plan_relocations<'a>(
     runtime: &state::RuntimeState,
     section_virtual_bases: &[u64],
-) -> Result<RelocationPlan, efi::Status> {
+    scratch: &'a mut [SlotPatch; MAX_RELOCATIONS],
+) -> Result<RelocationPlan<'a>, efi::Status> {
     let runtime_table_start = core::ptr::addr_of!(runtime.tables.runtime) as u64;
     let runtime_table_end = runtime_table_start
         .checked_add(runtime.tables.runtime.hdr.header_size.into())
         .ok_or(efi::Status::INVALID_PARAMETER)?;
     let state_address = runtime as *const state::RuntimeState as u64;
-    let transition_tail_addresses = state::transition_tail_addresses();
+    let [lock, phase, reset] = state::transition_tail_addresses();
     let store_address = core::ptr::addr_of!(state::RUNTIME_VARIABLE_STORE) as u64;
-    let mut tail: Vec<SlotPatch, MAX_TAIL_RELOCATIONS> = Vec::new();
-
-    for relocation in &runtime.relocations {
-        let patch_section = runtime
-            .sections
-            .get(usize::from(relocation.patch_section))
-            .ok_or(efi::Status::INVALID_PARAMETER)?;
-        let target_section = runtime
-            .sections
-            .get(usize::from(relocation.target_section))
-            .ok_or(efi::Status::INVALID_PARAMETER)?;
-        let patch_relative = relocation
-            .patch_offset
-            .checked_sub(patch_section.image_offset)
-            .ok_or(efi::Status::INVALID_PARAMETER)?;
-        if patch_relative
-            .checked_add(8)
-            .is_none_or(|end| end > patch_section.byte_len)
-            || !patch_relative.is_multiple_of(8)
-        {
-            return Err(efi::Status::INVALID_PARAMETER);
-        }
-        let target_relative = relocation
-            .target_offset
-            .checked_sub(target_section.image_offset)
-            .ok_or(efi::Status::INVALID_PARAMETER)?;
-        if target_relative >= target_section.byte_len
-            || relocation.kind != relocation_kind::ABSOLUTE64
-        {
-            return Err(efi::Status::INVALID_PARAMETER);
-        }
-        let patch_address = patch_section
-            .physical_base
-            .checked_add(u64::from(patch_relative))
-            .ok_or(efi::Status::INVALID_PARAMETER)?;
-        let virtual_target = section_virtual_bases
-            .get(usize::from(relocation.target_section))
-            .and_then(|base| base.checked_add(u64::from(target_relative)))
-            .ok_or(efi::Status::INVALID_PARAMETER)?;
-        let physical_target = target_section
-            .physical_base
-            .checked_add(u64::from(target_relative))
-            .ok_or(efi::Status::INVALID_PARAMETER)?;
-        let tail_required = target_section.flags & section_flags::EXECUTE != 0
-            || physical_target == state_address
-            || physical_target == store_address
-            || transition_tail_addresses.contains(&physical_target);
-        // `commit_matching` skips Runtime Services table slots; a slot there
-        // not assigned to the tail would otherwise retain its physical value.
-        if patch_address >= runtime_table_start
-            && patch_address < runtime_table_end
-            && !tail_required
-        {
-            return Err(efi::Status::INVALID_PARAMETER);
-        }
-        if tail_required {
-            tail.push(SlotPatch {
-                address: patch_address,
-                value: virtual_target,
-            })
-            .map_err(|_| efi::Status::OUT_OF_RESOURCES)?;
-        }
-    }
-    Ok(RelocationPlan {
-        tail,
-        runtime_table_start,
-        runtime_table_end,
-    })
-}
-
-fn commit_matching(
-    runtime: &state::RuntimeState,
-    virtual_bases: &[u64],
-    predicate: impl Fn(u64) -> bool,
-) {
-    for relocation in &runtime.relocations {
-        let patch_index = usize::from(relocation.patch_section);
-        let target_index = usize::from(relocation.target_section);
-        // Mirror the validation pass so a future edit there cannot silently
-        // invalidate the safety argument of the unchecked accesses below.
-        debug_assert!(
-            patch_index < runtime.sections.len() && target_index < runtime.sections.len(),
-            "relocation section index escaped validation"
-        );
-        debug_assert!(
-            runtime.sections.get(patch_index).is_some_and(|section| {
-                state::offset_within_section(section, relocation.patch_offset, 8)
-            }),
-            "relocation patch slot escaped validation"
-        );
-        debug_assert!(
-            runtime.sections.get(target_index).is_some_and(|section| {
-                state::offset_within_section(section, relocation.target_offset, 1)
-            }),
-            "relocation target escaped validation"
-        );
-        // SAFETY: the preceding validation pass checked both section indices,
-        // relocation offsets, and both address additions before commit began;
-        // the debug assertions above pin those invariants to this loop.
-        let (patch_section, target_section, target_base) = unsafe {
-            (
-                *runtime.sections.get_unchecked(patch_index),
-                *runtime.sections.get_unchecked(target_index),
-                *virtual_bases.get_unchecked(target_index),
-            )
-        };
-        let patch_relative = relocation
-            .patch_offset
-            .wrapping_sub(patch_section.image_offset);
-        let target_relative = relocation
-            .target_offset
-            .wrapping_sub(target_section.image_offset);
-        let patch_address = patch_section
-            .physical_base
-            .wrapping_add(u64::from(patch_relative));
-        if !predicate(patch_address) {
-            continue;
-        }
-        let value = target_base.wrapping_add(u64::from(target_relative));
-        // SAFETY: the loader exposed these firmware addresses and validation
-        // proved this complete aligned-width destination before commit.
-        unsafe { write_slot_at_address(patch_address, value) };
-    }
+    let transition = Transition {
+        table_start: runtime_table_start,
+        table_end: runtime_table_end,
+        sensitive: &[state_address, store_address, lock, phase, reset],
+    };
+    let slots = scratch
+        .get_mut(..runtime.relocations.len())
+        .ok_or(efi::Status::OUT_OF_RESOURCES)?;
+    let split = relocation::plan(
+        &runtime.sections,
+        section_virtual_bases,
+        &runtime.relocations,
+        &transition,
+        slots,
+    )
+    .ok_or(efi::Status::INVALID_PARAMETER)?;
+    let (immediate, tail) = slots
+        .split_at_checked(split)
+        .ok_or(efi::Status::INVALID_PARAMETER)?;
+    Ok(RelocationPlan { immediate, tail })
 }
 
 #[inline(always)]
@@ -576,24 +458,16 @@ unsafe fn write_slot_at_address(address: u64, value: u64) {
     let slot = core::ptr::with_exposed_provenance_mut::<u64>(address as usize);
     // SAFETY: callers validated the complete width inside a writable relocation
     // slot whose address provenance was exposed by the boot loader.
-    unsafe { slot.write_unaligned(value) };
+    unsafe { slot.write(value) };
 }
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-fn runtime_image_commit_tail_and_return(
-    _state_pointer: *mut state::RuntimeState,
-    tail: *const SlotPatch,
-    count: usize,
-) {
-    let mut index = 0;
-    while index < count {
-        // SAFETY: the stack tail vector has `count` initialized entries.
-        let slot = unsafe { tail.add(index).read() };
-        // SAFETY: validation established this image-local slot and the caller
-        // invokes this only while physical aliases remain valid.
+fn runtime_image_commit_tail_and_return(patches: &[SlotPatch]) {
+    for slot in patches {
+        // SAFETY: validation established this aligned image-local slot and the
+        // caller invokes this only while physical aliases remain valid.
         unsafe { write_slot_at_address(slot.address, slot.value) };
-        index += 1;
     }
 }
 
@@ -884,69 +758,72 @@ mod tests {
 
     #[test]
     fn transition_tail_applies_every_relocation_at_the_format_limit() {
-        use crabefi_runtime_abi::RelocationImport;
-        let mut slots = std::vec![0xdead_beefu64; MAX_RELOCATIONS];
+        use crate::relocation::SectionRecord;
+        use crabefi_runtime_abi::{RelocationImport, relocation_kind};
+        let mut slots = std::vec![0xdead_beefu64; MAX_RELOCATIONS + 1];
         let mut runtime = state::RuntimeState::new();
         let byte_len = (slots.len() * 8) as u32;
         runtime.sections = Vec::from_array([
-            state::SectionRecord {
+            SectionRecord {
                 physical_base: slots.as_mut_ptr() as u64,
                 virtual_base: 0,
                 image_offset: 0,
                 byte_len,
-                flags: section_flags::WRITE | section_flags::RELOCATION_SLOTS,
+                kind: SectionKind::RelocationSlots,
             },
-            state::SectionRecord {
+            SectionRecord {
                 physical_base: 0x40_0000,
                 virtual_base: 0,
                 image_offset: byte_len,
                 byte_len,
-                flags: section_flags::EXECUTE,
+                kind: SectionKind::Code,
             },
         ]);
-        for index in 0..MAX_RELOCATIONS {
-            assert_eq!(
-                runtime.import_relocation(&RelocationImport {
-                    patch_offset: (index * 8) as u32,
-                    target_offset: byte_len + (index * 8) as u32,
-                    patch_section: 0,
-                    target_section: 1,
-                    kind: relocation_kind::ABSOLUTE64,
-                    ..RelocationImport::default()
-                }),
-                Ok(())
-            );
-        }
-        assert_eq!(
-            runtime.import_relocation(&RelocationImport {
-                patch_offset: 0,
-                target_offset: byte_len,
+        for index in 0..=MAX_RELOCATIONS {
+            let mut record = RelocationImport {
+                patch_offset: (index * 8) as u32,
+                target_offset: byte_len + (index * 8) as u32,
                 patch_section: 0,
                 target_section: 1,
                 kind: relocation_kind::ABSOLUTE64,
                 ..RelocationImport::default()
-            }),
-            Err(efi::Status::OUT_OF_RESOURCES)
-        );
+            };
+            if index == MAX_RELOCATIONS {
+                assert_eq!(
+                    runtime.import_relocation(&record),
+                    Err(efi::Status::OUT_OF_RESOURCES)
+                );
+                break;
+            }
+            assert_eq!(runtime.import_relocation(&record), Ok(()));
+            if index == 0 {
+                // A different target still writes the same slot. Reject it
+                // without consuming the space needed by the last record.
+                record.target_offset += 8;
+                assert_eq!(
+                    runtime.import_relocation(&record),
+                    Err(efi::Status::INVALID_PARAMETER)
+                );
+            }
+        }
         let bases = [slots.as_ptr() as u64, 0xffff_8000_0040_0000];
         let last = runtime.relocations.last_mut().unwrap();
         let valid_target = last.target_offset;
         last.target_offset = byte_len * 2;
+        let mut scratch = [EMPTY_PATCH; MAX_RELOCATIONS];
         assert_eq!(
-            plan_relocations(&runtime, &bases).err(),
+            plan_relocations(&runtime, &bases, &mut scratch).err(),
             Some(efi::Status::INVALID_PARAMETER)
         );
         assert!(slots.iter().all(|value| *value == 0xdead_beef));
         runtime.relocations.last_mut().unwrap().target_offset = valid_target;
-        let plan = plan_relocations(&runtime, &bases).unwrap();
+        let plan = plan_relocations(&runtime, &bases, &mut scratch).unwrap();
+        assert!(plan.immediate.is_empty());
         assert_eq!(plan.tail.len(), MAX_RELOCATIONS);
-        runtime_image_commit_tail_and_return(
-            core::ptr::null_mut(),
-            plan.tail.as_ptr(),
-            plan.tail.len(),
-        );
-        for (index, value) in slots.iter().enumerate() {
+        runtime_image_commit_tail_and_return(plan.tail);
+        for (index, value) in slots.iter().take(MAX_RELOCATIONS).enumerate() {
             assert_eq!(*value, 0xffff_8000_0040_0000 + index as u64 * 8);
         }
+        assert_eq!(slots.last(), Some(&0xdead_beef));
     }
 }

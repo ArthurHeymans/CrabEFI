@@ -375,6 +375,9 @@ impl<'a> ValidatedImage<'a> {
             if section.executable() && section.writable() {
                 return Err(AbiError::WritableExecutableSection);
             }
+            if section.flags & section_flags::RELOCATION_SLOTS != 0 && !section.writable() {
+                return Err(AbiError::BadRelocation);
+            }
             if section.file_size != 0 {
                 checked_range(self.bytes, section.file_offset, section.file_size)?;
             }
@@ -394,6 +397,13 @@ impl<'a> ValidatedImage<'a> {
         (0..usize::try_from(self.header.relocation_count).map_err(|_| AbiError::BadRelocation)?)
             .try_for_each(|index| {
                 let relocation = self.relocation(index)?;
+                // Patch offsets are image-relative. Disjoint sections and
+                // aligned 8-byte slots make offset equality the only overlap.
+                for earlier in 0..index {
+                    if self.relocation(earlier)?.patch_offset == relocation.patch_offset {
+                        return Err(AbiError::BadRelocation);
+                    }
+                }
                 let patch_index = usize::from(relocation.patch_section);
                 let target_index = usize::from(relocation.target_section);
                 let patch = self

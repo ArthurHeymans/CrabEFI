@@ -113,14 +113,23 @@ failed validation. It accepts legal runtime descriptors of any UEFI memory
 type, rejects overlap/arithmetic errors, and requires a nonzero virtual mapping
 only for image-owned sections or retained MMIO ranges it must resolve.
 
-It resolves independent section/range deltas; converts image table pointers;
-calculates Runtime Services CRCs against the final virtual function pointers;
-and then publishes the virtual phase. Relocation destinations are reconstructed
-from loader-exposed, range-validated firmware addresses with Rust's explicit
-exposed-provenance API and are fenced before CRC calculation. Relocations to
-executable code, transition atomics, the reset snapshot, and the image-local variable store are
-committed in a no-inline tail after release, so physically executing code never
-calls through a GOT slot that was changed to a virtual address.
+The packager and loader reject duplicate relocation slots and require every
+section marked for relocations to be writable and non-executable. Runtime
+import enforces the same rules before activation.
+
+Before modifying the image, the runtime resolves each relocation into an
+aligned physical slot and the virtual pointer to store there. The plan grows
+from both ends of one stack buffer. Immediate writes occupy the prefix. The
+suffix holds writes to slots whose pointers refer to code or to the base of
+the runtime state, a transition atomic, the reset snapshot or the variable
+store. The planner rejects a slot that overlaps the Runtime Services table
+unless its pointer qualifies for deferral. It also rechecks slot uniqueness
+so the CRC and the final write agree.
+
+The runtime converts table pointers and computes the Runtime Services CRC
+with the deferred bytes substituted. It releases its mutable state borrow,
+applies the prefix, publishes the virtual phase and unlocks. A call-free tail
+then applies the suffix. Both loops use the planned values directly.
 
 The MAT contains only RuntimeServicesCode/Data entries and only UEFI permission
 attributes. Code is RO/executable; writable data is XP; immutable data is

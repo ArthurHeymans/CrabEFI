@@ -14,6 +14,7 @@ use heapless::Vec;
 use crate::{
     deferred::{DeferredRegion, DeferredTransaction},
     efi,
+    relocation::{Absolute64, SectionKind, SectionRecord},
     store::{VariableStore, VariableTransaction},
     tables::ImageTables,
 };
@@ -101,29 +102,11 @@ fn configure_mm_proxy(handoff: &RuntimeHandoff) -> Result<(), efi::Status> {
 }
 
 #[derive(Clone, Copy)]
-pub struct SectionRecord {
-    pub physical_base: u64,
-    pub virtual_base: u64,
-    pub image_offset: u32,
-    pub byte_len: u32,
-    pub flags: u32,
-}
-
-#[derive(Clone, Copy)]
 pub struct RangeRecord {
     pub physical_base: u64,
     pub virtual_base: u64,
     pub byte_len: u64,
     pub attributes: u64,
-}
-
-#[derive(Clone, Copy)]
-pub struct RelocationRecord {
-    pub patch_offset: u32,
-    pub target_offset: u32,
-    pub patch_section: u8,
-    pub target_section: u8,
-    pub kind: u16,
 }
 
 /// Time source selected by the handoff.
@@ -163,7 +146,7 @@ pub struct RuntimeState {
     pub tables: ImageTables,
     pub sections: Vec<SectionRecord, MAX_SECTIONS>,
     pub ranges: Vec<RangeRecord, MAX_EXTERNAL_RANGES>,
-    pub relocations: Vec<RelocationRecord, MAX_RELOCATIONS>,
+    pub relocations: Vec<Absolute64, MAX_RELOCATIONS>,
     pub time: TimeConfig,
     pub boot_bridge: u64,
     pub retained: Option<RetainedBuffer>,
@@ -195,11 +178,7 @@ impl RuntimeState {
         let ranges = handoff
             .ranges()
             .map_err(|_| efi::Status::INVALID_PARAMETER)?;
-        self.sections = collect_bounded(
-            sections
-                .iter()
-                .map(|section| Ok(section_from_handoff(section))),
-        )?;
+        self.sections = collect_bounded(sections.iter().map(section_from_handoff))?;
         self.ranges = collect_bounded(ranges.iter().map(|range| Ok(range_from_handoff(range))))?;
         self.time = TimeConfig {
             mechanism: TimeMechanism::try_from(handoff.time.mechanism)
@@ -244,20 +223,23 @@ impl RuntimeState {
         // invalid record is rejected at import instead of only at
         // SetVirtualAddressMap time.
         if relocation.kind != relocation_kind::ABSOLUTE64
-            || patch.flags & section_flags::RELOCATION_SLOTS == 0
+            || !matches!(patch.kind, SectionKind::RelocationSlots)
             || !relocation.patch_offset.is_multiple_of(8)
             || !offset_within_section(&patch, relocation.patch_offset, 8)
             || !offset_within_section(&target, relocation.target_offset, 1)
+            || self
+                .relocations
+                .iter()
+                .any(|r| r.patch_offset == relocation.patch_offset)
         {
             return Err(efi::Status::INVALID_PARAMETER);
         }
         self.relocations
-            .push(RelocationRecord {
+            .push(Absolute64 {
                 patch_offset: relocation.patch_offset,
                 target_offset: relocation.target_offset,
                 patch_section: relocation.patch_section,
                 target_section: relocation.target_section,
-                kind: relocation.kind,
             })
             .map_err(|_| efi::Status::OUT_OF_RESOURCES)
     }
@@ -292,19 +274,30 @@ pub fn collect_bounded<T, const N: usize>(
     Ok(collected)
 }
 
-fn section_from_handoff(section: &LoadedSection) -> SectionRecord {
-    SectionRecord {
+fn section_from_handoff(section: &LoadedSection) -> Result<SectionRecord, efi::Status> {
+    use section_flags::{EXECUTE, KNOWN, RELOCATION_SLOTS, WRITE};
+    if section.flags & !KNOWN != 0 {
+        return Err(efi::Status::INVALID_PARAMETER);
+    }
+    let kind = match section.flags & (EXECUTE | WRITE | RELOCATION_SLOTS) {
+        EXECUTE => SectionKind::Code,
+        0 => SectionKind::ReadOnly,
+        WRITE => SectionKind::Data,
+        flags if flags == WRITE | RELOCATION_SLOTS => SectionKind::RelocationSlots,
+        _ => return Err(efi::Status::INVALID_PARAMETER),
+    };
+    Ok(SectionRecord {
         physical_base: section.physical_base,
         virtual_base: 0,
         image_offset: section.image_offset,
         byte_len: section.byte_len,
-        flags: section.flags,
-    }
+        kind,
+    })
 }
 
 /// Return whether `[offset, offset + width)` lies fully inside the section's
 /// image-relative `[image_offset, image_offset + byte_len)` range.
-pub(crate) fn offset_within_section(section: &SectionRecord, offset: u32, width: u32) -> bool {
+fn offset_within_section(section: &SectionRecord, offset: u32, width: u32) -> bool {
     section
         .image_offset
         .checked_add(section.byte_len)
