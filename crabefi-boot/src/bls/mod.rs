@@ -16,6 +16,7 @@
 )]
 
 pub mod entry;
+mod glob;
 pub mod osrel;
 pub mod vercmp;
 
@@ -289,38 +290,7 @@ fn try_load_entry(fs: &mut dyn BootFilesystem, path: &str) -> Option<BlsEntry> {
     }
 }
 
-/// Match `text` against a glob `pattern` with `*` (any run) and `?` (any
-/// byte), ignoring ASCII case, as systemd-boot matches entry IDs. Iterative,
-/// backtracking only to the last `*`: at most `pattern.len() * text.len()`
-/// steps.
-pub fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
-    let (mut p, mut t) = (0usize, 0usize);
-    let mut star: Option<(usize, usize)> = None;
-    while let Some(&tb) = text.get(t) {
-        match pattern.get(p) {
-            Some(b'*') => {
-                star = Some((p, t));
-                p = p.saturating_add(1);
-            }
-            Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&tb) => {
-                p = p.saturating_add(1);
-                t = t.saturating_add(1);
-            }
-            _ => match star {
-                Some((star_p, star_t)) => {
-                    let next_t = star_t.saturating_add(1);
-                    star = Some((star_p, next_t));
-                    p = star_p.saturating_add(1);
-                    t = next_t;
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern
-        .get(p..)
-        .is_some_and(|tail| tail.iter().all(|&c| c == b'*'))
-}
+pub use glob::glob_match;
 
 /// Check if a filesystem has BLS entries.
 pub fn has_bls_entries(fs: &mut dyn BootFilesystem) -> bool {

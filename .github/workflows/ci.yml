@@ -65,7 +65,7 @@ jobs:
           path: fuzz/artifacts
 
   verus:
-    name: Verus page ownership proofs
+    name: Verus proofs
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:

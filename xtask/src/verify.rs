@@ -80,7 +80,7 @@ pub(crate) enum VerifyCommand {
 pub(crate) enum KaniGroup {
     /// Run every Kani proof (workspace + runtime SVAM)
     All,
-    /// Run workspace proofs in `crabefi-bounds` and `crabefi-memmap`
+    /// Run workspace proofs in `crabefi-bounds`, `crabefi-memmap` and `crabefi-boot`
     Workspace,
     /// Run runtime address-mapping proofs in `crabefi-runtime-image`
     Svam,
@@ -147,15 +147,7 @@ const WORKSPACE_KANI_HARNESSES: &[KaniHarness] = &[
     },
     KaniHarness {
         package: "crabefi-boot",
-        harness: "proofs::glob_match_is_panic_free_and_matches_wildcards",
-    },
-    KaniHarness {
-        package: "crabefi-boot",
         harness: "proofs::grub_lexer_always_makes_progress_without_panicking",
-    },
-    KaniHarness {
-        package: "crabefi-boot",
-        harness: "proofs::grub_path_normalization_never_emits_traversal_or_nul",
     },
     KaniHarness {
         package: "crabefi-boot",
@@ -331,14 +323,17 @@ fn run_verus(root: &Path) -> Result<()> {
         "expected Verus {VERSION}, got {output}"
     );
 
-    run_checked(
-        Command::new("verus").current_dir(root).args([
-            "--crate-type=lib",
-            "--no-cheating",
-            "crabefi-memmap/verus.rs",
-        ]),
-        "Verus page ownership proofs",
-    )
+    for source in ["crabefi-memmap/verus.rs", "crabefi-boot/verus.rs"] {
+        run_checked(
+            Command::new("verus").current_dir(root).args([
+                "--crate-type=lib",
+                "--no-cheating",
+                source,
+            ]),
+            source,
+        )?;
+    }
+    Ok(())
 }
 
 fn run_kani(root: &Path, group: KaniGroup) -> Result<()> {

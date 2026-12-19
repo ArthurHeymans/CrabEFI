@@ -26,6 +26,7 @@
 )]
 
 pub mod lexer;
+mod path;
 
 use crate::bls::entry::{MAX_INITRDS, MAX_METADATA_LEN, MAX_OPTIONS_LEN, MAX_PATH_LEN};
 use crate::bounded;

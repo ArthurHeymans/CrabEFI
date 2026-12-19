@@ -15,9 +15,7 @@
 use crate::bounded;
 use alloc::string::String;
 
-/// Error returned when a GRUB word or path exceeds its bound or is invalid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LexError;
+pub use super::path::{LexError, normalize_grub_path_bytes};
 
 /// Whether word expansion rejects overflow or truncates at a UTF-8 boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -435,58 +433,6 @@ pub(crate) fn leading_var_name(raw: &str) -> Option<&str> {
         return None;
     }
     parse_var_ref(raw, 0).0
-}
-
-/// Pure, allocation-free byte-level core of [`normalize_grub_path`].
-///
-/// Since every delimiter (`(`, `)`, `/`, `\`, `.`, `\0`) is ASCII (`< 0x80`),
-/// byte-level normalization preserves UTF-8 validity whenever `path` is valid UTF-8.
-/// Returns the number of normalized bytes written into `out`.
-pub fn normalize_grub_path_bytes(path: &[u8], out: &mut [u8]) -> Result<usize, LexError> {
-    let start = if path.first() == Some(&b'(') {
-        if let Some(close) = path
-            .get(1..)
-            .and_then(|b| b.iter().position(|&c| c == b')'))
-        {
-            close.saturating_add(2)
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-    let rest = path.get(start..).unwrap_or(&[]);
-
-    let mut len = 0usize;
-    let mut prev_slash = true;
-    for &b in rest {
-        if b == 0 {
-            return Err(LexError);
-        }
-        let c = if b == b'\\' { b'/' } else { b };
-        if c == b'/' {
-            if prev_slash {
-                continue;
-            }
-            prev_slash = true;
-        } else {
-            prev_slash = false;
-        }
-        let slot = out.get_mut(len).ok_or(LexError)?;
-        *slot = c;
-        len = len.saturating_add(1);
-    }
-
-    while len > 0 && out.get(len.saturating_sub(1)) == Some(&b'/') {
-        len = len.saturating_sub(1);
-    }
-
-    let written = out.get(..len).unwrap_or(&[]);
-    if written.is_empty() || written.split(|&b| b == b'/').any(|part| part == b"..") {
-        return Err(LexError);
-    }
-
-    Ok(len)
 }
 
 /// Normalize an expanded GRUB path into `out`:
