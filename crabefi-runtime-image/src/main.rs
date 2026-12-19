@@ -19,6 +19,7 @@ mod mm_protocol;
 mod mmio;
 #[cfg(all(target_arch = "x86_64", not(feature = "mm")))]
 mod proxy;
+mod relocation;
 mod services;
 mod stack;
 mod state;

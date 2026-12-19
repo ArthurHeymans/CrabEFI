@@ -113,14 +113,19 @@ failed validation. It accepts legal runtime descriptors of any UEFI memory
 type, rejects overlap/arithmetic errors, and requires a nonzero virtual mapping
 only for image-owned sections or retained MMIO ranges it must resolve.
 
-It resolves independent section/range deltas; converts image table pointers;
-calculates Runtime Services CRCs against the final virtual function pointers;
-and then publishes the virtual phase. Relocation destinations are reconstructed
-from loader-exposed, range-validated firmware addresses with Rust's explicit
-exposed-provenance API and are fenced before CRC calculation. Relocations to
-executable code, transition atomics, the reset snapshot, and the image-local variable store are
-committed in a no-inline tail after release, so physically executing code never
-calls through a GOT slot that was changed to a virtual address.
+Before modifying the image, the runtime resolves each relocation into an
+aligned physical slot and its final virtual value. A slot must be in a writable,
+non-executable section marked for relocations. Duplicate destinations are
+rejected so that the CRC and the final write agree. The plan grows from both
+ends of one stack buffer. Immediate writes occupy the prefix. Writes targeting
+code, the runtime state, transition atomics, the reset snapshot or the variable
+store occupy the suffix. Every slot overlapping the Runtime Services table must
+be in that suffix.
+
+The runtime converts table pointers and computes the Runtime Services CRC
+with the deferred bytes substituted. It releases its mutable state borrow,
+applies the prefix, publishes the virtual phase and unlocks. A call-free tail
+then applies the suffix. Both loops use the planned values directly.
 
 The MAT contains only RuntimeServicesCode/Data entries and only UEFI permission
 attributes. Code is RO/executable; writable data is XP; immutable data is

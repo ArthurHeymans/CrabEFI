@@ -622,7 +622,15 @@ ownership tables, not the allocator's map mutations.
 `crabefi-boot/verus.rs` checks the BLS byte glob matcher against the recursive
 meaning of `*` and `?`, and proves GRUB path normalization for arbitrary input
 and output lengths. These checks cover the byte helpers, not the whole config
-parser or filesystem lookup. Firmware builds do not need Verus.
+parser or filesystem lookup.
+
+`crabefi-runtime-image/verus.rs` checks `SetVirtualAddressMap` relocation
+planning given the imported sections, resolved virtual bases and addresses
+that must remain physical until unlock. It proves slot bounds, translation,
+non-overlap, the split between immediate and deferred patches, and the bytes
+substituted for the Runtime Services CRC. Descriptor reads, commit loops,
+raw stores and CPU page tables are outside the proof. Firmware builds do not
+need Verus.
 
 ### CI Checks
 
