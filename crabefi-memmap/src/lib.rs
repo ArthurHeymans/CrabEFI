@@ -17,6 +17,7 @@
 #![no_std]
 #![deny(unsafe_code)]
 #![cfg_attr(verus_only, feature(proc_macro_hygiene))]
+#![cfg_attr(verus_only, verus::untrusted)]
 
 #[cfg(verus_only)]
 use vstd::prelude::*;
@@ -1682,3 +1683,6 @@ mod tests;
 
 #[cfg(kani)]
 mod proofs;
+
+#[cfg(verus_only)]
+mod contracts;
