@@ -64,6 +64,30 @@ jobs:
           name: fuzz-artifacts
           path: fuzz/artifacts
 
+  verus:
+    name: Verus page ownership proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          sccache: "false"
+      - name: Install Verus and its Rust compiler
+        working-directory: ${{ runner.temp }}
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          version=0.2026.12.13.c2ee748
+          curl -fsSL --retry 3 "https://github.com/verus-lang/verus/releases/download/release/$version/verus-$version-x86-linux.zip" -o verus.zip
+          echo '89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865  verus.zip' | sha256sum -c -
+          unzip -q verus.zip
+      - name: Verify the firmware's page ownership code
+        env:
+          VERUS_ROOT: ${{ runner.temp }}/verus-x86-linux
+        run: ./crabefi verify verus
+
   kani:
     name: Kani proofs
     runs-on: ubuntu-latest

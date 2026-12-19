@@ -17,6 +17,8 @@ use crate::{checks, parse_rustc_host, pinned_toolchain, runtime};
 /// Verification subcommands exposed under `./crabefi verify`.
 #[derive(Debug, Subcommand)]
 pub(crate) enum VerifyCommand {
+    /// Prove page ownership with the Verus distribution in VERUS_ROOT
+    Verus,
     /// Run Kani formal verification proofs by exact harness name
     Kani {
         /// Proof group to run (default: all)
@@ -65,7 +67,7 @@ pub(crate) enum VerifyCommand {
         #[arg(short = 'j', long)]
         jobs: Option<usize>,
     },
-    /// Run full verification: fast checks, Miri, Kani, and runtime bundle check
+    /// Run full verification: fast checks, Miri, Kani, Verus, and runtime bundle check
     Full {
         /// Also rebuild all six runtime images to check bundle freshness
         #[arg(long)]
@@ -262,6 +264,7 @@ const STANDALONE_TESTS: &[StandaloneTest] = &[
 
 pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
     match command {
+        VerifyCommand::Verus => run_verus(root),
         VerifyCommand::Kani { group } => run_kani(root, group),
         VerifyCommand::Miri => run_miri(root),
         VerifyCommand::Fuzz {
@@ -302,12 +305,75 @@ pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
             }
         }
         VerifyCommand::Full { rebuild_bundle } => {
+            run_verus(root)?;
             run_fast(root)?;
             run_miri(root)?;
             run_kani(root, KaniGroup::All)?;
             runtime::check_bundle(rebuild_bundle)
         }
     }
+}
+
+fn run_verus(root: &Path) -> Result<()> {
+    let dist = PathBuf::from(
+        env::var_os("VERUS_ROOT")
+            .context("set VERUS_ROOT to the extracted Verus distribution (see docs/BUILDING.md)")?,
+    )
+    .canonicalize()
+    .context("locating VERUS_ROOT")?;
+    // Use the release's matching vstd only for verification. A fresh target
+    // directory guarantees that Cargo cannot replace the proof report with a
+    // cached build, even if only Verus flags or the verifier changed.
+    let target = tempfile::tempdir()?;
+    let output = Command::new(dist.join("cargo-verus"))
+        .current_dir(root)
+        .env("RUSTUP_TOOLCHAIN", "1.100.1")
+        .env_remove("RUSTC_WRAPPER")
+        .args(["verus", "verify", "-p", "crabefi-memmap", "--locked"])
+        .arg("--target-dir")
+        .arg(target.path())
+        .args(["--", "--no-cheating", "--output-json"])
+        .args(["--triggers-mode", "silent", "-L"])
+        .arg(&dist)
+        .arg("--extern")
+        .arg(format!("vstd={}", dist.join("libvstd.rlib").display()))
+        .arg("--import")
+        .arg(format!("vstd={}", dist.join("vstd.vir").display()))
+        .stderr(std::process::Stdio::inherit())
+        .output()
+        .context("running cargo-verus")?;
+    ensure!(output.status.success(), "Verus failed: {}", output.status);
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).context("expected a fresh Verus report")?;
+    let results = &report["verification-results"];
+    ensure!(
+        results["success"] == true
+            && results["errors"] == 0
+            && results["verified"].as_u64().is_some_and(|n| n > 0)
+            && results["is-verifying-entire-crate"] == true,
+        "incomplete Verus run: {results}"
+    );
+    // Derived methods count towards the total. Check the named entry points,
+    // not just that Verus proved some nonzero number of functions.
+    for name in [
+        "MemoryType::eq",
+        "exact_cover",
+        "page_ownership::exact_cover",
+        "page_ownership::PageRange::from_bytes",
+        "page_ownership::PageRange::intersection",
+        "page_ownership::PageRange::split_around",
+        "page_ownership::PageCount::covering_bytes",
+        "page_ownership::RangeSplit::replacement_count",
+        "page_ownership::fits_after_replacement",
+    ] {
+        let path = format!("crabefi_memmap::{name}");
+        ensure!(
+            report["func-details"][&path].is_object(),
+            "Verus skipped {path}"
+        );
+    }
+    println!("crabefi-memmap: {} verified, 0 errors", results["verified"]);
+    Ok(())
 }
 
 fn run_kani(root: &Path, group: KaniGroup) -> Result<()> {

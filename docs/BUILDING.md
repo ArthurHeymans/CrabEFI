@@ -605,6 +605,22 @@ Test apps live in `test-apps/` and target `x86_64-unknown-uefi` / `aarch64-unkno
 ./crabefi create-disk --output test.img --efi-app path/to/app.efi
 ```
 
+### Verus page ownership proofs
+
+Install Rust 1.100.1 with the minimal rustup profile alongside the firmware
+nightly. Extract [Verus 0.2026.12.13.c2ee748](https://github.com/verus-lang/verus/releases/tag/release/0.2026.12.13.c2ee748)
+and set `VERUS_ROOT` to the absolute path of the directory containing
+`cargo-verus`, `libvstd.rlib` and `vstd.vir`. The release includes Z3.
+`./crabefi verify verus` and `./crabefi verify full` use that distribution.
+Ordinary builds do not need Verus.
+
+Verus checks annotated Rust in `crabefi-memmap` with `--no-cheating`. The
+contracts cover page arithmetic, range splitting and `exact_cover` for any
+slice length. A nonempty range must be covered exactly once by whole records
+with matching EFI types and restore attributes. The proof does not assume
+sorted or disjoint input. It does not yet cover the caller's map mutations.
+Kani and the operation sequence tests still run separately.
+
 ### CI Checks
 
 The CI pipeline runs (replicate locally before pushing):
@@ -617,6 +633,7 @@ The CI pipeline runs (replicate locally before pushing):
 ./crabefi verify host
 ./crabefi verify miri
 ./crabefi verify kani
+./crabefi verify verus
 ./crabefi verify fuzz --seconds 60
 
 # Complete release builds (each creates and binds the matching runtime image)
