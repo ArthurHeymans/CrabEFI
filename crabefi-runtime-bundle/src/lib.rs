@@ -106,6 +106,43 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_patch_destinations_before_loading() {
+        use crabefi_runtime_abi::{AbiError, RELOCATION_SIZE};
+        let bytes = include_bytes!("../images/basic/x86_64/runtime.img");
+        let image = ValidatedImage::parse(bytes, architecture::X86_64).unwrap();
+        let first = image.header().relocation_offset as usize;
+        let second = first + RELOCATION_SIZE;
+        let mut duplicate = bytes.to_vec();
+        duplicate.copy_within(first..second, second);
+        assert_eq!(
+            ValidatedImage::parse(&duplicate, architecture::X86_64).err(),
+            Some(AbiError::BadRelocation)
+        );
+    }
+
+    #[test]
+    fn rejects_relocation_slots_in_an_unused_read_only_section() {
+        use crabefi_runtime_abi::{AbiError, SECTION_SIZE, section_flags};
+        let bytes = include_bytes!("../images/basic/x86_64/runtime.img");
+        let image = ValidatedImage::parse(bytes, architecture::X86_64).unwrap();
+        let index = (0..usize::from(image.header().section_count))
+            .find(|&i| {
+                let section = image.section(i).unwrap();
+                !section.writable() && !section.executable()
+            })
+            .unwrap();
+        let mut section = image.section(index).unwrap();
+        section.flags |= section_flags::RELOCATION_SLOTS;
+        let start = image.header().section_offset as usize + index * SECTION_SIZE;
+        let mut invalid = bytes.to_vec();
+        invalid[start..start + SECTION_SIZE].copy_from_slice(&section.to_bytes());
+        assert_eq!(
+            ValidatedImage::parse(&invalid, architecture::X86_64).err(),
+            Some(AbiError::BadRelocation)
+        );
+    }
+
+    #[test]
     fn selected_bundle_matches_cargo_capability() {
         let architecture = if cfg!(target_arch = "x86_64") {
             architecture::X86_64

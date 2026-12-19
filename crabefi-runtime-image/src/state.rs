@@ -227,6 +227,10 @@ impl RuntimeState {
             || !relocation.patch_offset.is_multiple_of(8)
             || !offset_within_section(&patch, relocation.patch_offset, 8)
             || !offset_within_section(&target, relocation.target_offset, 1)
+            || self
+                .relocations
+                .iter()
+                .any(|r| r.patch_offset == relocation.patch_offset)
         {
             return Err(efi::Status::INVALID_PARAMETER);
         }

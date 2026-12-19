@@ -459,6 +459,9 @@ fn normalize(
         write_u32(&mut normalized, exports_offset + index * 4, *value);
     }
 
+    ValidatedImage::parse(&normalized, architecture_id(arch)).map_err(|error| {
+        anyhow::anyhow!("normalized runtime image failed ABI self-validation: {error}")
+    })?;
     let image_path = output.join("runtime.img");
     fs::write(&image_path, &normalized)?;
     fs::write(output.join("runtime-image.bin"), &normalized)?;
@@ -527,9 +530,6 @@ fn normalize(
             panic_symbols.join("\n")
         );
     }
-    ValidatedImage::parse(&normalized, architecture_id(arch)).map_err(|error| {
-        anyhow::anyhow!("normalized runtime image failed ABI self-validation: {error}")
-    })?;
     run_audit_tools(elf_path, output, arch, relocations.len())?;
     stack::audit(&file, arch, &relocations, output)?;
     println!(

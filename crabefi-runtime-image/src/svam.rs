@@ -760,7 +760,7 @@ mod tests {
     fn transition_tail_applies_every_relocation_at_the_format_limit() {
         use crate::relocation::SectionRecord;
         use crabefi_runtime_abi::{RelocationImport, relocation_kind};
-        let mut slots = std::vec![0xdead_beefu64; MAX_RELOCATIONS];
+        let mut slots = std::vec![0xdead_beefu64; MAX_RELOCATIONS + 1];
         let mut runtime = state::RuntimeState::new();
         let byte_len = (slots.len() * 8) as u32;
         runtime.sections = Vec::from_array([
@@ -779,30 +779,33 @@ mod tests {
                 kind: SectionKind::Code,
             },
         ]);
-        for index in 0..MAX_RELOCATIONS {
-            assert_eq!(
-                runtime.import_relocation(&RelocationImport {
-                    patch_offset: (index * 8) as u32,
-                    target_offset: byte_len + (index * 8) as u32,
-                    patch_section: 0,
-                    target_section: 1,
-                    kind: relocation_kind::ABSOLUTE64,
-                    ..RelocationImport::default()
-                }),
-                Ok(())
-            );
-        }
-        assert_eq!(
-            runtime.import_relocation(&RelocationImport {
-                patch_offset: 0,
-                target_offset: byte_len,
+        for index in 0..=MAX_RELOCATIONS {
+            let mut record = RelocationImport {
+                patch_offset: (index * 8) as u32,
+                target_offset: byte_len + (index * 8) as u32,
                 patch_section: 0,
                 target_section: 1,
                 kind: relocation_kind::ABSOLUTE64,
                 ..RelocationImport::default()
-            }),
-            Err(efi::Status::OUT_OF_RESOURCES)
-        );
+            };
+            if index == MAX_RELOCATIONS {
+                assert_eq!(
+                    runtime.import_relocation(&record),
+                    Err(efi::Status::OUT_OF_RESOURCES)
+                );
+                break;
+            }
+            assert_eq!(runtime.import_relocation(&record), Ok(()));
+            if index == 0 {
+                // A different target still writes the same slot. Reject it
+                // without consuming the space needed by the last record.
+                record.target_offset += 8;
+                assert_eq!(
+                    runtime.import_relocation(&record),
+                    Err(efi::Status::INVALID_PARAMETER)
+                );
+            }
+        }
         let bases = [slots.as_ptr() as u64, 0xffff_8000_0040_0000];
         let last = runtime.relocations.last_mut().unwrap();
         let valid_target = last.target_offset;
@@ -818,8 +821,9 @@ mod tests {
         assert!(plan.immediate.is_empty());
         assert_eq!(plan.tail.len(), MAX_RELOCATIONS);
         runtime_image_commit_tail_and_return(plan.tail);
-        for (index, value) in slots.iter().enumerate() {
+        for (index, value) in slots.iter().take(MAX_RELOCATIONS).enumerate() {
             assert_eq!(*value, 0xffff_8000_0040_0000 + index as u64 * 8);
         }
+        assert_eq!(slots.last(), Some(&0xdead_beef));
     }
 }

@@ -113,14 +113,18 @@ failed validation. It accepts legal runtime descriptors of any UEFI memory
 type, rejects overlap/arithmetic errors, and requires a nonzero virtual mapping
 only for image-owned sections or retained MMIO ranges it must resolve.
 
+The packager and loader reject duplicate relocation slots and require every
+section marked for relocations to be writable and non-executable. Runtime
+import enforces the same rules before activation.
+
 Before modifying the image, the runtime resolves each relocation into an
-aligned physical slot and its final virtual value. A slot must be in a writable,
-non-executable section marked for relocations. Duplicate destinations are
-rejected so that the CRC and the final write agree. The plan grows from both
-ends of one stack buffer. Immediate writes occupy the prefix. Writes targeting
-code, the runtime state, transition atomics, the reset snapshot or the variable
-store occupy the suffix. Every slot overlapping the Runtime Services table must
-be in that suffix.
+aligned physical slot and the virtual pointer to store there. The plan grows
+from both ends of one stack buffer. Immediate writes occupy the prefix. The
+suffix holds writes to slots whose pointers refer to code or to the base of
+the runtime state, a transition atomic, the reset snapshot or the variable
+store. The planner rejects a slot that overlaps the Runtime Services table
+unless its pointer qualifies for deferral. It also rechecks slot uniqueness
+so the CRC and the final write agree.
 
 The runtime converts table pointers and computes the Runtime Services CRC
 with the deferred bytes substituted. It releases its mutable state borrow,
