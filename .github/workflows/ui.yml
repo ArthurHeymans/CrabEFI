@@ -60,7 +60,7 @@ jobs:
           echo "version=$(bash ui-harness/build.sh --wasm-bindgen-version)" \
             >> "$GITHUB_OUTPUT"
       # taiki-e/install-action v2
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
         with:
           tool: wasm-bindgen-cli@${{ steps.bindgen.outputs.version }}
       - name: Build the site
