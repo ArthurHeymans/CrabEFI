@@ -24,6 +24,9 @@ use alloc::vec;
 #[cfg(test)]
 use alloc::vec::Vec;
 
+#[cfg(feature = "spi-flash")]
+use crate::drivers::spi::{AnySpiController, SpiError};
+
 /// Shared storage errors used by both platform and region adapters.
 pub use crate::platform::StorageError;
 /// Region operation result.
@@ -78,8 +81,8 @@ pub(crate) fn validate_range(size: u32, offset: u32, len: usize, alignment: u32)
 /// as storage backends without modifying them.
 #[cfg(feature = "spi-flash")]
 pub struct SpiStorageBackend {
-    /// The underlying SPI controller (boxed for dynamic dispatch)
-    controller: crate::drivers::spi::AnySpiController,
+    /// The underlying SPI controller
+    controller: AnySpiController,
     /// Storage size (typically SMMSTORE size)
     storage_size: u32,
     /// Base offset within the flash for this storage region
@@ -91,13 +94,12 @@ pub struct SpiStorageBackend {
 #[cfg(feature = "spi-flash")]
 impl SpiStorageBackend {
     pub(crate) fn prepare_writes(&mut self) -> Result<()> {
-        use crate::drivers::spi::SpiController;
-        self.controller.enable_writes().map_err(|e| {
+        self.controller.enable_bios_writes().map_err(|e| {
             log::warn!("SPI enable_writes failed: {:?}", e);
             match e {
-                crate::drivers::spi::SpiError::WriteProtected => StorageError::WriteProtected,
-                crate::drivers::spi::SpiError::AccessDenied => StorageError::AccessDenied,
-                crate::drivers::spi::SpiError::Timeout => StorageError::Timeout,
+                SpiError::WriteProtected => StorageError::WriteProtected,
+                SpiError::AccessDenied => StorageError::AccessDenied,
+                SpiError::Timeout => StorageError::Timeout,
                 _ => StorageError::IoError,
             }
         })
@@ -109,11 +111,7 @@ impl SpiStorageBackend {
     /// - `controller`: The SPI controller to use
     /// - `base_offset`: Base offset within SPI flash for storage region
     /// - `storage_size`: Size of the storage region in bytes
-    pub fn new(
-        controller: crate::drivers::spi::AnySpiController,
-        base_offset: u32,
-        storage_size: u32,
-    ) -> Self {
+    pub fn new(controller: AnySpiController, base_offset: u32, storage_size: u32) -> Self {
         Self {
             controller,
             storage_size,
@@ -123,12 +121,12 @@ impl SpiStorageBackend {
     }
 
     /// Get a reference to the underlying SPI controller
-    pub fn controller(&self) -> &crate::drivers::spi::AnySpiController {
+    pub fn controller(&self) -> &AnySpiController {
         &self.controller
     }
 
     /// Get a mutable reference to the underlying SPI controller
-    pub fn controller_mut(&mut self) -> &mut crate::drivers::spi::AnySpiController {
+    pub fn controller_mut(&mut self) -> &mut AnySpiController {
         &mut self.controller
     }
 
@@ -163,8 +161,6 @@ impl SpiStorageBackend {
     /// stale, cached, or incorrectly resolved, while the controller path reads
     /// the same address space used for writes.
     pub fn read_controller(&mut self, offset: u32, buffer: &mut [u8]) -> Result<()> {
-        use crate::drivers::spi::SpiController;
-
         if offset as u64 + buffer.len() as u64 > self.storage_size as u64 {
             return Err(StorageError::InvalidArgument);
         }
@@ -174,14 +170,31 @@ impl SpiStorageBackend {
             .checked_add(offset)
             .ok_or(StorageError::InvalidArgument)?;
 
-        self.controller.read(flash_addr, buffer).map_err(|e| {
-            log::warn!("SPI controller read failed at {:#x}: {:?}", flash_addr, e);
-            match e {
-                crate::drivers::spi::SpiError::InvalidArgument => StorageError::InvalidArgument,
-                crate::drivers::spi::SpiError::Timeout => StorageError::Timeout,
-                _ => StorageError::IoError,
-            }
-        })
+        self.controller
+            .read_flash(flash_addr, buffer)
+            .map_err(|e| read_error("controller read", flash_addr, e))
+    }
+}
+
+#[cfg(feature = "spi-flash")]
+fn read_error(operation: &str, flash_addr: u32, error: SpiError) -> StorageError {
+    log::warn!("SPI {operation} failed at {flash_addr:#x}: {error:?}");
+    match error {
+        SpiError::InvalidArgument => StorageError::InvalidArgument,
+        SpiError::Timeout => StorageError::Timeout,
+        _ => StorageError::IoError,
+    }
+}
+
+#[cfg(feature = "spi-flash")]
+fn write_error(operation: &str, flash_addr: u32, error: SpiError) -> StorageError {
+    log::warn!("SPI {operation} failed at {flash_addr:#x}: {error:?}");
+    match error {
+        SpiError::WriteProtected => StorageError::WriteProtected,
+        SpiError::AccessDenied => StorageError::AccessDenied,
+        SpiError::InvalidArgument => StorageError::InvalidArgument,
+        SpiError::Timeout => StorageError::Timeout,
+        _ => StorageError::IoError,
     }
 }
 
@@ -212,7 +225,6 @@ impl StorageBackend for SpiStorageBackend {
     }
 
     fn name(&self) -> &str {
-        use crate::drivers::spi::SpiController;
         self.controller.name()
     }
 
@@ -221,13 +233,10 @@ impl StorageBackend for SpiStorageBackend {
     }
 
     fn is_write_protected(&self) -> bool {
-        use crate::drivers::spi::SpiController;
         !self.controller.writes_enabled()
     }
 
     fn read(&mut self, offset: u32, buffer: &mut [u8]) -> Result<()> {
-        use crate::drivers::spi::SpiController;
-
         // Check bounds
         if offset as u64 + buffer.len() as u64 > self.storage_size as u64 {
             return Err(StorageError::InvalidArgument);
@@ -243,19 +252,12 @@ impl StorageBackend for SpiStorageBackend {
             .checked_add(offset)
             .ok_or(StorageError::InvalidArgument)?;
 
-        self.controller.read(flash_addr, buffer).map_err(|e| {
-            log::warn!("SPI read failed at {:#x}: {:?}", flash_addr, e);
-            match e {
-                crate::drivers::spi::SpiError::InvalidArgument => StorageError::InvalidArgument,
-                crate::drivers::spi::SpiError::Timeout => StorageError::Timeout,
-                _ => StorageError::IoError,
-            }
-        })
+        self.controller
+            .read_flash(flash_addr, buffer)
+            .map_err(|e| read_error("read", flash_addr, e))
     }
 
     fn program(&mut self, offset: u32, data: &[u8]) -> Result<()> {
-        use crate::drivers::spi::SpiController;
-
         // Check bounds
         if offset as u64 + data.len() as u64 > self.storage_size as u64 {
             return Err(StorageError::InvalidArgument);
@@ -267,21 +269,12 @@ impl StorageBackend for SpiStorageBackend {
             .checked_add(offset)
             .ok_or(StorageError::InvalidArgument)?;
 
-        self.controller.write(flash_addr, data).map_err(|e| {
-            log::warn!("SPI write failed at {:#x}: {:?}", flash_addr, e);
-            match e {
-                crate::drivers::spi::SpiError::WriteProtected => StorageError::WriteProtected,
-                crate::drivers::spi::SpiError::AccessDenied => StorageError::AccessDenied,
-                crate::drivers::spi::SpiError::InvalidArgument => StorageError::InvalidArgument,
-                crate::drivers::spi::SpiError::Timeout => StorageError::Timeout,
-                _ => StorageError::IoError,
-            }
-        })
+        self.controller
+            .write_flash(flash_addr, data)
+            .map_err(|e| write_error("write", flash_addr, e))
     }
 
     fn erase(&mut self, offset: u32, size: u32) -> Result<()> {
-        use crate::drivers::spi::SpiController;
-
         // Check bounds
         if offset as u64 + size as u64 > self.storage_size as u64 {
             return Err(StorageError::InvalidArgument);
@@ -303,16 +296,9 @@ impl StorageBackend for SpiStorageBackend {
             .checked_add(offset)
             .ok_or(StorageError::InvalidArgument)?;
 
-        self.controller.erase(flash_addr, size).map_err(|e| {
-            log::warn!("SPI erase failed at {:#x}: {:?}", flash_addr, e);
-            match e {
-                crate::drivers::spi::SpiError::WriteProtected => StorageError::WriteProtected,
-                crate::drivers::spi::SpiError::AccessDenied => StorageError::AccessDenied,
-                crate::drivers::spi::SpiError::InvalidArgument => StorageError::InvalidArgument,
-                crate::drivers::spi::SpiError::Timeout => StorageError::Timeout,
-                _ => StorageError::IoError,
-            }
-        })
+        self.controller
+            .erase_flash(flash_addr, size)
+            .map_err(|e| write_error("erase", flash_addr, e))
     }
 }
 

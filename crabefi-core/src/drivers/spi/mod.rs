@@ -207,50 +207,6 @@ pub enum SpiError {
 /// Result type for SPI operations
 pub type Result<T> = core::result::Result<T, SpiError>;
 
-/// SPI controller operating mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SpiMode {
-    /// Automatic mode selection
-    #[default]
-    Auto,
-    /// Force hardware sequencing
-    HardwareSequencing,
-    /// Force software sequencing
-    SoftwareSequencing,
-}
-
-/// Unified SPI controller trait used by CrabEFI's variable-store backend.
-pub trait SpiController {
-    /// Get the controller name
-    fn name(&self) -> &'static str;
-
-    /// Check if the controller is locked
-    fn is_locked(&self) -> bool;
-
-    /// Check if BIOS writes are enabled
-    fn writes_enabled(&self) -> bool;
-
-    /// Enable BIOS writes if possible
-    fn enable_writes(&mut self) -> Result<()>;
-
-    /// Read data from flash
-    fn read(&mut self, addr: u32, buf: &mut [u8]) -> Result<()>;
-
-    /// Write data to flash (must be erased first)
-    fn write(&mut self, addr: u32, data: &[u8]) -> Result<()>;
-
-    /// Erase a region of flash
-    fn erase(&mut self, addr: u32, len: u32) -> Result<()>;
-
-    /// Get the operating mode
-    fn mode(&self) -> SpiMode;
-
-    /// Get the BIOS region from flash descriptor (Intel IFD)
-    ///
-    /// Returns (base, limit) in flash offsets, or None if not available.
-    fn get_bios_region(&self) -> Option<(u32, u32)>;
-}
-
 /// Enum containing an rflasher Intel/AMD controller or CrabEFI QEMU pflash.
 #[expect(
     clippy::large_enum_variant,
@@ -262,6 +218,8 @@ pub enum AnySpiController {
     Qemu(qemu::QemuPflashController),
 }
 
+/// The flash operations have names of their own, so that calls through the public
+/// [`FirmwareStorage`] trait stay unambiguous.
 impl AnySpiController {
     pub fn erase_granularity(&self) -> u32 {
         match self {
@@ -271,11 +229,84 @@ impl AnySpiController {
             _ => 4096,
         }
     }
+
+    /// Controller name for logging
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Intel(_) => "Intel ICH/PCH SPI",
+            Self::Amd(_) => "AMD SPI100",
+            Self::Qemu(_) => "QEMU pflash",
+        }
+    }
+
+    /// Whether BIOS writes are enabled
+    pub fn writes_enabled(&self) -> bool {
+        use rflasher_internal::controller::Controller;
+
+        match self {
+            Self::Intel(c) => c.writes_enabled(),
+            Self::Amd(c) => c.writes_enabled(),
+            Self::Qemu(_) => true,
+        }
+    }
+
+    /// Enable BIOS writes if possible
+    pub(crate) fn enable_bios_writes(&mut self) -> Result<()> {
+        use rflasher_internal::controller::Controller;
+
+        match self {
+            Self::Intel(c) => c.enable_bios_write().map_err(map_internal_error),
+            Self::Amd(c) => c.enable_bios_write().map_err(map_internal_error),
+            Self::Qemu(_) => Ok(()),
+        }
+    }
+
+    /// Read data from flash
+    pub(crate) fn read_flash(&mut self, addr: u32, buf: &mut [u8]) -> Result<()> {
+        use rflasher_internal::controller::Controller;
+
+        match self {
+            Self::Intel(c) => c.controller_read(addr, buf, 0).map_err(map_core_error),
+            Self::Amd(c) => c.controller_read(addr, buf, 0).map_err(map_core_error),
+            Self::Qemu(c) => c.read(addr, buf),
+        }
+    }
+
+    /// Write data to flash (must be erased first)
+    pub(crate) fn write_flash(&mut self, addr: u32, data: &[u8]) -> Result<()> {
+        use rflasher_internal::controller::Controller;
+
+        match self {
+            Self::Intel(c) => c.controller_write(addr, data).map_err(map_core_error),
+            Self::Amd(c) => c.controller_write(addr, data).map_err(map_core_error),
+            Self::Qemu(c) => c.write(addr, data),
+        }
+    }
+
+    /// Erase a region of flash
+    pub(crate) fn erase_flash(&mut self, addr: u32, len: u32) -> Result<()> {
+        use rflasher_internal::controller::Controller;
+
+        match self {
+            Self::Intel(c) => {
+                if c.mode() == rflasher_internal::SpiMode::SoftwareSequencing
+                    && let Some(geom) = configured_erase_geometry()
+                {
+                    c.swseq_erase_blocks(geom.erase_opcode, geom.block_size, addr, len)
+                        .map_err(map_internal_error)
+                } else {
+                    c.controller_erase(addr, len).map_err(map_core_error)
+                }
+            }
+            Self::Amd(c) => c.controller_erase(addr, len).map_err(map_core_error),
+            Self::Qemu(c) => c.erase(addr, len),
+        }
+    }
 }
 
 impl FirmwareStorage for AnySpiController {
     fn name(&self) -> &str {
-        SpiController::name(self)
+        self.name()
     }
 
     fn capacity(&self) -> Option<u64> {
@@ -305,23 +336,27 @@ impl FirmwareStorage for AnySpiController {
     }
 
     fn enable_writes(&mut self) -> core::result::Result<(), StorageError> {
-        SpiController::enable_writes(self).map_err(spi_error_to_storage_error)
+        self.enable_bios_writes()
+            .map_err(spi_error_to_storage_error)
     }
 
     fn read(&mut self, offset: u64, buffer: &mut [u8]) -> core::result::Result<(), StorageError> {
         let offset = u32::try_from(offset).map_err(|_| StorageError::InvalidArgument)?;
-        SpiController::read(self, offset, buffer).map_err(spi_error_to_storage_error)
+        self.read_flash(offset, buffer)
+            .map_err(spi_error_to_storage_error)
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) -> core::result::Result<(), StorageError> {
         let offset = u32::try_from(offset).map_err(|_| StorageError::InvalidArgument)?;
-        SpiController::write(self, offset, data).map_err(spi_error_to_storage_error)
+        self.write_flash(offset, data)
+            .map_err(spi_error_to_storage_error)
     }
 
     fn erase(&mut self, offset: u64, size: u64) -> core::result::Result<(), StorageError> {
         let offset = u32::try_from(offset).map_err(|_| StorageError::InvalidArgument)?;
         let size = u32::try_from(size).map_err(|_| StorageError::InvalidArgument)?;
-        SpiController::erase(self, offset, size).map_err(spi_error_to_storage_error)
+        self.erase_flash(offset, size)
+            .map_err(spi_error_to_storage_error)
     }
 }
 
@@ -333,105 +368,6 @@ fn spi_error_to_storage_error(e: SpiError) -> StorageError {
         SpiError::InvalidArgument | SpiError::AddressOutOfRange => StorageError::InvalidArgument,
         SpiError::NotSupported => StorageError::NotSupported,
         _ => StorageError::IoError,
-    }
-}
-
-impl SpiController for AnySpiController {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Intel(_) => "Intel ICH/PCH SPI",
-            Self::Amd(_) => "AMD SPI100",
-            Self::Qemu(c) => c.name(),
-        }
-    }
-
-    fn is_locked(&self) -> bool {
-        use rflasher_internal::controller::Controller;
-
-        match self {
-            Self::Intel(c) => c.is_locked(),
-            Self::Amd(c) => c.is_locked(),
-            Self::Qemu(c) => c.is_locked(),
-        }
-    }
-
-    fn writes_enabled(&self) -> bool {
-        use rflasher_internal::controller::Controller;
-
-        match self {
-            Self::Intel(c) => c.writes_enabled(),
-            Self::Amd(c) => c.writes_enabled(),
-            Self::Qemu(c) => c.writes_enabled(),
-        }
-    }
-
-    fn enable_writes(&mut self) -> Result<()> {
-        use rflasher_internal::controller::Controller;
-
-        match self {
-            Self::Intel(c) => c.enable_bios_write().map_err(map_internal_error),
-            Self::Amd(c) => c.enable_bios_write().map_err(map_internal_error),
-            Self::Qemu(c) => c.enable_writes(),
-        }
-    }
-
-    fn read(&mut self, addr: u32, buf: &mut [u8]) -> Result<()> {
-        use rflasher_internal::controller::Controller;
-
-        match self {
-            Self::Intel(c) => c.controller_read(addr, buf, 0).map_err(map_core_error),
-            Self::Amd(c) => c.controller_read(addr, buf, 0).map_err(map_core_error),
-            Self::Qemu(c) => c.read(addr, buf),
-        }
-    }
-
-    fn write(&mut self, addr: u32, data: &[u8]) -> Result<()> {
-        use rflasher_internal::controller::Controller;
-
-        match self {
-            Self::Intel(c) => c.controller_write(addr, data).map_err(map_core_error),
-            Self::Amd(c) => c.controller_write(addr, data).map_err(map_core_error),
-            Self::Qemu(c) => c.write(addr, data),
-        }
-    }
-
-    fn erase(&mut self, addr: u32, len: u32) -> Result<()> {
-        use rflasher_internal::controller::Controller;
-
-        match self {
-            Self::Intel(c) => {
-                if c.mode() == rflasher_internal::SpiMode::SoftwareSequencing
-                    && let Some(geom) = configured_erase_geometry()
-                {
-                    c.swseq_erase_blocks(geom.erase_opcode, geom.block_size, addr, len)
-                        .map_err(map_internal_error)
-                } else {
-                    c.controller_erase(addr, len).map_err(map_core_error)
-                }
-            }
-            Self::Amd(c) => c.controller_erase(addr, len).map_err(map_core_error),
-            Self::Qemu(c) => c.erase(addr, len),
-        }
-    }
-
-    fn mode(&self) -> SpiMode {
-        match self {
-            Self::Intel(c) => match c.mode() {
-                rflasher_internal::SpiMode::Auto => SpiMode::Auto,
-                rflasher_internal::SpiMode::HardwareSequencing => SpiMode::HardwareSequencing,
-                rflasher_internal::SpiMode::SoftwareSequencing => SpiMode::SoftwareSequencing,
-            },
-            Self::Amd(_) => SpiMode::SoftwareSequencing,
-            Self::Qemu(c) => c.mode(),
-        }
-    }
-
-    fn get_bios_region(&self) -> Option<(u32, u32)> {
-        match self {
-            Self::Intel(c) => c.get_bios_region(),
-            Self::Amd(_) => None,
-            Self::Qemu(c) => c.get_bios_region(),
-        }
     }
 }
 
