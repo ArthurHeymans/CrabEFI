@@ -903,6 +903,9 @@ fn cmd_test(
     if app == "runtime-replay-interrupt-test" && std::env::var_os("CRABEFI_PAYLOAD_MM").is_some() {
         bail!("runtime-replay-interrupt-test needs the retained journal, not payload MM");
     }
+    if app == "mm-seal-test" && std::env::var_os("CRABEFI_PAYLOAD_MM").is_none() {
+        bail!("mm-seal-test needs CRABEFI_PAYLOAD_MM=1");
+    }
     let native_fat = app == "native-only-fat-linux";
     if (app == "native-only-linux" || native_fat) && ui {
         bail!("{app} uses the text menu; omit --ui");
