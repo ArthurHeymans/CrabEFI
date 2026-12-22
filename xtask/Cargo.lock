@@ -1018,6 +1018,7 @@ dependencies = [
  "femu-pci",
  "femu-sdhci",
  "femu-spi",
+ "femu-storage",
  "femu-usb",
  "femu-x86",
  "object",

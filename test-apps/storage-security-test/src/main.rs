@@ -17,6 +17,8 @@ mod ata_passthru;
 mod console;
 mod efi_helpers;
 mod nvme_passthru;
+#[cfg(feature = "emulated-opal")]
+mod opal_commands;
 mod scsi_passthru;
 mod storage_security;
 #[cfg(feature = "hardware-security-probes")]
@@ -80,6 +82,8 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
         ),
         #[cfg(feature = "hardware-security-probes")]
         ("TCG Discovery", tcg_discovery::test_tcg_discovery),
+        #[cfg(feature = "emulated-opal")]
+        ("Opal Commands", opal_commands::test_opal_commands),
         (
             "NVMe Pass Through Protocol",
             nvme_passthru::test_nvme_pass_thru,
