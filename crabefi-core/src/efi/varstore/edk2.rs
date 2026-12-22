@@ -129,7 +129,8 @@ pub struct FvVariable {
 /// `data_size` is the size of the variable data area (from `FvValidation`).
 ///
 /// Returns all parsed variables (including deleted ones — caller filters).
-/// The walk is tolerant: it stops at the first record it cannot parse.
+/// The walk is tolerant: it skips a record whose name, data or attributes are
+/// damaged, and stops where it cannot tell where the next record starts.
 pub fn walk_variables<F>(read_fn: &mut F, auth_format: bool, data_size: u32) -> Vec<FvVariable>
 where
     F: FnMut(u32, &mut [u8]) -> bool,
@@ -138,7 +139,7 @@ where
 }
 
 /// Checked variant of [`walk_variables`] for callers that must fail closed:
-/// returns `None` when the walk stopped at a malformed or truncated record
+/// returns `None` when the walk met a malformed or truncated record
 /// (unreadable bytes, out-of-bounds sizes, non-blank garbage) rather than at
 /// the clean end of the record area. A truncated list must never be mistaken
 /// for the complete authentication history.
@@ -248,7 +249,7 @@ where
         } = hdr;
 
         // Sanity check sizes — 0xFFFFFFFF means uninitialized
-        if name_size == 0xFFFFFFFF || data_size_field == 0xFFFFFFFF || attributes == 0xFFFFFFFF {
+        if name_size == 0xFFFFFFFF || data_size_field == 0xFFFFFFFF {
             // Corrupt/uninitialized — skip with zero sizes, but the walk is
             // no longer known-complete for checked callers.
             malformed = true;
@@ -257,30 +258,15 @@ where
             continue;
         }
 
-        // Read name (UTF-16LE). Every size comes from the untrusted flash
-        // image, so each addition is checked: a wrapping comparison would
-        // pass the bounds check and go on to allocate and read out of the
-        // variable region.
+        // Every size comes from the untrusted flash image, so each addition is
+        // checked: a wrapping comparison would pass the bounds check and go on
+        // to allocate and read out of the variable region.
         let Some(name_offset) = offset.checked_add(hdr_size) else {
             return (vars, false);
         };
         let Some(name_end) = name_offset.checked_add(name_size) else {
             return (vars, false);
         };
-        if name_end > end {
-            return (vars, false);
-        }
-        let mut name_bytes = vec![0u8; name_size as usize];
-        if !read_fn(name_offset, &mut name_bytes) {
-            return (vars, false);
-        }
-        // Convert to Vec<u16>
-        let (name_units, _) =
-            <[U16]>::ref_from_prefix_with_elems(&name_bytes, name_bytes.len() / 2)
-                .expect("prefix length is within name_bytes");
-        let name: Vec<u16> = name_units.iter().copied().map(U16::get).collect();
-
-        // Read data
         let data_offset = name_end;
         let Some(data_end) = data_offset.checked_add(data_size_field) else {
             return (vars, false);
@@ -288,12 +274,32 @@ where
         if data_end > end {
             return (vars, false);
         }
-        let mut data = vec![0u8; data_size_field as usize];
-        // Authenticated deletion records have no payload. Some flash backends
-        // reject even an empty read at the exclusive end of their mapping.
-        if !data.is_empty() && !read_fn(data_offset, &mut data) {
+        let Some(next) = checked_align_up(data_end - offset, HEADER_ALIGNMENT)
+            .and_then(|size| offset.checked_add(size))
+        else {
             return (vars, false);
+        };
+
+        // Read name (UTF-16LE) and data. Some flash backends reject even an
+        // empty read at the exclusive end of their mapping, and authenticated
+        // deletion records have no payload.
+        let mut name_bytes = vec![0u8; name_size as usize];
+        let mut data = vec![0u8; data_size_field as usize];
+        if attributes == 0xFFFFFFFF
+            || !read_fn(name_offset, &mut name_bytes)
+            || (!data.is_empty() && !read_fn(data_offset, &mut data))
+        {
+            // The header says where the next record starts, and later writes
+            // go after it (`find_write_offset`), so only this record is lost.
+            malformed = true;
+            offset = next;
+            continue;
         }
+        // Convert to Vec<u16>
+        let (name_units, _) =
+            <[U16]>::ref_from_prefix_with_elems(&name_bytes, name_bytes.len() / 2)
+                .expect("prefix length is within name_bytes");
+        let name: Vec<u16> = name_units.iter().copied().map(U16::get).collect();
 
         // State byte offset (relative to storage region base)
         let state_offset = offset + 2; // State is at offset 2 within the header
@@ -308,19 +314,6 @@ where
             state_offset,
         });
 
-        // Advance to next record (aligned)
-        let Some(total_size) = hdr_size
-            .checked_add(name_size)
-            .and_then(|size| size.checked_add(data_size_field))
-        else {
-            return (vars, false);
-        };
-        let Some(aligned) = checked_align_up(total_size, HEADER_ALIGNMENT) else {
-            return (vars, false);
-        };
-        let Some(next) = offset.checked_add(aligned) else {
-            return (vars, false);
-        };
         offset = next;
     }
 

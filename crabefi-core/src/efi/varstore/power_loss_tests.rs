@@ -400,6 +400,46 @@ fn compaction_refuses_an_incomplete_inventory() {
     detach_backend();
 }
 
+/// A damaged record must not hide those after it, nor a later write that
+/// reports success.
+#[test]
+fn a_damaged_record_hides_only_itself() {
+    let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let unreadable = |media: &mut Media, at| media.unreadable = Some(at);
+    let no_attributes = |media: &mut Media, at: usize| media.bytes[at..at + 4].fill(0xff);
+    let header = edk2::AUTH_VAR_HEADER_SIZE;
+    let damage: [(usize, &dyn Fn(&mut Media, usize)); 3] = [
+        (4, &no_attributes),
+        (header, &unreadable),                         // Name
+        (header + 2 * name("Var").len(), &unreadable), // Data
+    ];
+    for (offset, damage) in damage {
+        let media = boot(vec![0xff; SIZE], None);
+        set(1, &[1; 64]).unwrap();
+        let second = with_store(|store| store.write_offset).unwrap() as usize;
+        set(2, &[2; 64]).unwrap();
+        set(3, &[3; 64]).unwrap();
+        damage(&mut media.lock().unwrap(), second + offset);
+        // The next boot finds where to write from the damaged store.
+        let media = boot(bytes(&media), None);
+        damage(&mut media.lock().unwrap(), second + offset);
+
+        let seen = || {
+            let records = with_store(VarStore::records).unwrap();
+            live_records(&records)
+                .into_iter()
+                .map(|record| (record.guid[0], record.data.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seen(), [(1, vec![1; 64]), (3, vec![3; 64])]);
+        set(4, &[4; 64]).unwrap();
+        assert_eq!(seen().last(), Some(&(4, vec![4; 64])));
+    }
+    detach_backend();
+}
+
 /// A second backend whose contents are not a store must not leave the first
 /// one open.
 #[test]

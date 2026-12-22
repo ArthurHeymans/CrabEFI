@@ -283,7 +283,12 @@ pub fn init(source: VariableStorage<'static>) -> Result<(), VarStoreError> {
         let _dropped = ManuallyDrop::into_inner(replaced.storage);
     }
     let mut store = VarStore::open(storage)?;
-    let variables = store.records();
+    let variables = store.records_checked().unwrap_or_else(|| {
+        // Without its keys Secure Boot would stop enforcing altogether, so use
+        // what is readable. Compaction and authenticated writes still refuse.
+        log::error!("Variable store is damaged: some variables could not be read");
+        store.records()
+    });
     // The store is in place before the runtime image learns of its variables.
     *STORE.borrow_mut() = Some(store);
     import_variables(&variables).inspect_err(|_| detach_backend())
