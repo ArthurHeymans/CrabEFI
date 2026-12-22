@@ -714,19 +714,24 @@ fn build_amd_spi100_rom_armor_wp(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     )));
     attach_amd_spi(&mut board, spi);
     attach_mmap_window(&mut board, &flash, 0xff00_0000, 0, 16 * 1024 * 1024);
-    finish_spi(
-        board,
-        records,
-        SpiExpectations {
-            flash,
-            expectation: FlashExpectation::RemainsErased {
-                smmstore_offset: 0x00e0_0000,
+    // The firmware only learns of the protection by trying to format the store.
+    let expected_violation = Some("while protected (SPI100 write_protected / ROM Armor)");
+    BuiltProfile {
+        expected_violation,
+        ..finish_spi(
+            board,
+            records,
+            SpiExpectations {
+                flash,
+                expectation: FlashExpectation::RemainsErased {
+                    smmstore_offset: 0x00e0_0000,
+                },
+                intel_spi: None,
+                expect_hidden_pci_probe: false,
+                expect_64k_erase: false,
             },
-            intel_spi: None,
-            expect_hidden_pci_probe: false,
-            expect_64k_erase: false,
-        },
-    )
+        )
+    }
 }
 
 const PROFILES: &[Profile] = &[

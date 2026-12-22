@@ -75,6 +75,12 @@ checksum = "a23eb6b1614318a8071c9b2521f36b424b2c83db5eb3a0fead4a6c0809af6e61"
 
 [[package]]
 name = "bitflags"
+version = "1.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
+
+[[package]]
+name = "bitflags"
 version = "2.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "812e12b5285cc515a9c72a5c1d3b6d46a19dac5acfef5265968c166106e31dd3"
@@ -96,6 +102,12 @@ checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
 ]
+
+[[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "capstone"
@@ -163,7 +175,7 @@ dependencies = [
  "heck",
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.114",
 ]
 
 [[package]]
@@ -229,6 +241,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "defmt"
+version = "0.3.101"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4deef977660e373c458df605a913d4ab121db0ccd18d1ad6976dff7d37cddb53"
+dependencies = [
+ "defmt 1.2.0",
+]
+
+[[package]]
+name = "defmt"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4a0795ac740cb54d7b3775c9c17345f6aaecf884c01733b39d6017738e0e3e1"
+dependencies = [
+ "bitflags 1.3.2",
+ "defmt-macros",
+]
+
+[[package]]
+name = "defmt-macros"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "840bb056bd99c495c9188198a258ab787c79f306d864db3e6e8451442d6d8366"
+dependencies = [
+ "defmt-parser",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "defmt-parser"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -267,20 +319,24 @@ checksum = "37909eebbb50d72f9059c3b6d82c0463f2ff062c9e95845c43a6c9c0355411be"
 [[package]]
 name = "femu-ahci"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
  "femu-pci",
+ "femu-storage",
+ "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]
 name = "femu-amd"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
+ "femu-ahci",
+ "femu-aspeed",
  "femu-bus",
  "femu-core",
- "femu-derive",
  "femu-i2c",
  "femu-net",
  "femu-nvme",
@@ -291,12 +347,37 @@ dependencies = [
  "femu-usb",
  "miniz_oxide",
  "tock-registers",
+ "zerocopy",
+]
+
+[[package]]
+name = "femu-arm"
+version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
+dependencies = [
+ "femu-bus",
+ "femu-core",
+]
+
+[[package]]
+name = "femu-aspeed"
+version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
+dependencies = [
+ "femu-arm",
+ "femu-bus",
+ "femu-core",
+ "femu-net",
+ "femu-pci",
+ "femu-spi",
+ "miniz_oxide",
+ "zerocopy",
 ]
 
 [[package]]
 name = "femu-bus"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-derive",
  "tock-registers",
@@ -305,7 +386,7 @@ dependencies = [
 [[package]]
 name = "femu-core"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
 ]
@@ -313,17 +394,17 @@ dependencies = [
 [[package]]
 name = "femu-derive"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.114",
 ]
 
 [[package]]
 name = "femu-i2c"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
 ]
@@ -331,51 +412,58 @@ dependencies = [
 [[package]]
 name = "femu-i40e"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
  "femu-net",
  "femu-pci",
+ "zerocopy",
 ]
 
 [[package]]
 name = "femu-net"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
  "femu-pci",
+ "smoltcp",
  "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]
 name = "femu-nvme"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
  "femu-pci",
+ "femu-storage",
+ "zerocopy",
 ]
 
 [[package]]
 name = "femu-pc"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
  "femu-core",
  "femu-i2c",
  "femu-pci",
+ "femu-storage",
  "femu-x86",
  "sha1",
  "sha2 0.10.9",
  "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]
 name = "femu-pci"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
 ]
@@ -383,41 +471,52 @@ dependencies = [
 [[package]]
 name = "femu-sdhci"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
  "femu-pci",
+ "zerocopy",
 ]
 
 [[package]]
 name = "femu-smbus"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 
 [[package]]
 name = "femu-spi"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
  "femu-pci",
+]
+
+[[package]]
+name = "femu-storage"
+version = "0.1.0"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
+dependencies = [
+ "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]
 name = "femu-usb"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
- "femu-pc",
  "femu-pci",
+ "femu-storage",
  "tock-registers",
+ "zerocopy",
 ]
 
 [[package]]
 name = "femu-x86"
 version = "0.1.0"
-source = "git+https://github.com/ArthurHeymans/femu.git?rev=cf7ee6eb0650269524ab985093862800146697a2#cf7ee6eb0650269524ab985093862800146697a2"
+source = "git+https://github.com/ArthurHeymans/femu.git?rev=90e7244708b193909cecdf3e7779bd08b5404bbb#90e7244708b193909cecdf3e7779bd08b5404bbb"
 dependencies = [
  "femu-bus",
  "iced-x86",
@@ -459,6 +558,25 @@ dependencies = [
  "libc",
  "r-efi",
  "wasip2",
+]
+
+[[package]]
+name = "hash32"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d60b12902ba28e2730cd37e95b8c9223af2808df9e902d4df49588d1470606"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
+name = "heapless"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "411fdef4df93751117bd9ef8caa0e7f99c65dafec5bd84313eb8e2fdd75e32f2"
+dependencies = [
+ "hash32",
+ "stable_deref_trait",
 ]
 
 [[package]]
@@ -514,6 +632,12 @@ name = "linux-raw-sys"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df1d3c3b53da64cf5760482273a98e575c651a67eec7f77df96b5b642de8f039"
+
+[[package]]
+name = "managed"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 
 [[package]]
 name = "memchr"
@@ -619,7 +743,7 @@ version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "146c9e247ccc180c1f61615433868c99f3de3ae256a30a43b49f67c2d9171f34"
 dependencies = [
- "bitflags",
+ "bitflags 2.10.0",
  "errno",
  "libc",
  "linux-raw-sys",
@@ -661,7 +785,7 @@ checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 2.0.114",
 ]
 
 [[package]]
@@ -723,6 +847,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
+name = "smoltcp"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f73d40463bba65efc9adc6370b56df76d563cc46e2482bba58351b4afb7535e"
+dependencies = [
+ "bitflags 1.3.2",
+ "byteorder",
+ "cfg-if",
+ "defmt 0.3.101",
+ "heapless",
+ "managed",
+]
+
+[[package]]
+name = "stable_deref_trait"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
 name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -746,6 +890,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "syn"
+version = "3.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -756,6 +911,26 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -851,8 +1026,29 @@ dependencies = [
  "rustc-demangle",
  "serde_json",
  "sha2 0.11.0",
- "syn",
+ "syn 2.0.114",
  "tempfile",
+ "zerocopy",
+]
+
+[[package]]
+name = "zerocopy"
+version = "0.8.66"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a"
+dependencies = [
+ "zerocopy-derive",
+]
+
+[[package]]
+name = "zerocopy-derive"
+version = "0.8.66"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.114",
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
 //! Shared `femu` hardware/driver validation harness and suite registry.
 
+mod acpi;
 pub(crate) mod elf;
 mod entry64;
 pub(crate) mod esp;
@@ -174,6 +175,8 @@ pub(crate) struct BuiltProfile {
     pub(crate) milestone_settle: Option<MilestoneSettle>,
     pub(crate) check: Option<ProfileCheck>,
     pub(crate) init_error: Option<String>,
+    /// Text of the one kind of violation the profile provokes on purpose.
+    pub(crate) expected_violation: Option<&'static str>,
 }
 
 impl BuiltProfile {
@@ -186,6 +189,7 @@ impl BuiltProfile {
             milestone_settle: None,
             check: None,
             init_error: None,
+            expected_violation: None,
         }
     }
 
