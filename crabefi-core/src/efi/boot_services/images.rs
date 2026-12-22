@@ -543,9 +543,8 @@ pub(super) extern "efiapi" fn start_image(
     // reenter UnloadImage.
     let started = with_tables_mut(|state| {
         state
-            .loaded_images
-            .iter_mut()
-            .find(|entry| entry.handle == image_handle && entry.phase == ImagePhase::Loaded)
+            .image_mut(image_handle)
+            .filter(|entry| entry.phase == ImagePhase::Loaded)
             .map(|entry| entry.phase = ImagePhase::Running)
     });
     if started.is_none() {

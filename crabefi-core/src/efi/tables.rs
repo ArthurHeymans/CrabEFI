@@ -414,14 +414,15 @@ impl Tables {
         self.handles.iter().find(|entry| entry.handle == handle)
     }
 
-    /// The loaded image with this handle.
+    /// The loaded image with this handle, which must not be null: released
+    /// slots have a null handle.
     pub fn image(&self, handle: Handle) -> Option<&LoadedImageEntry> {
         self.loaded_images
             .iter()
             .find(|entry| entry.handle == handle)
     }
 
-    /// The loaded image with this handle, to change it.
+    /// Like [`Self::image`], to change it.
     pub fn image_mut(&mut self, handle: Handle) -> Option<&mut LoadedImageEntry> {
         self.loaded_images
             .iter_mut()
