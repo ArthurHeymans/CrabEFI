@@ -1894,11 +1894,6 @@ impl EhciController {
         }
     }
 
-    /// Get PCI address
-    pub fn pci_address(&self) -> PciAddress {
-        self.pci_address
-    }
-
     /// Clean up the controller before handing off to the OS
     pub fn cleanup(&mut self) {
         log::debug!("EHCI cleanup: stopping controller");
@@ -1945,6 +1940,10 @@ impl EhciController {
 impl UsbController for EhciController {
     fn controller_type(&self) -> &'static str {
         "EHCI"
+    }
+
+    fn pci_address(&self) -> PciAddress {
+        self.pci_address
     }
 
     fn control_transfer(

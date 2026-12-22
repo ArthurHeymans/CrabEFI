@@ -11,6 +11,7 @@
 //! - The core layer handles enumeration and device management
 
 use super::port::{self, Control};
+use crate::drivers::pci::PciAddress;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 // ============================================================================
@@ -653,6 +654,9 @@ pub fn detach_legacy_device(
 pub trait UsbController {
     /// Get the controller type name (for debugging)
     fn controller_type(&self) -> &'static str;
+
+    /// Get the PCI address of the controller
+    fn pci_address(&self) -> PciAddress;
 
     /// Perform a control transfer
     ///
