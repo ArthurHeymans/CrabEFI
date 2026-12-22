@@ -495,11 +495,17 @@ pub const ATA_CMD_IDENTIFY_PACKET: u8 = 0xA1;
 /// ATAPI Packet Command
 pub const ATA_CMD_PACKET: u8 = 0xA0;
 
-/// Trusted Receive (PIO; the DMA variant is 0x5D) - for TCG Opal/IEEE 1667
+// TRUSTED commands carry TCG Opal and IEEE 1667 traffic.
+/// Trusted Non-Data
+pub const ATA_CMD_TRUSTED_NON_DATA: u8 = 0x5B;
+/// Trusted Receive (PIO)
 pub const ATA_CMD_TRUSTED_RECEIVE: u8 = 0x5C;
-
-/// Trusted Send (PIO; the DMA variant is 0x5F) - for TCG Opal/IEEE 1667
+/// Trusted Receive DMA
+pub const ATA_CMD_TRUSTED_RECEIVE_DMA: u8 = 0x5D;
+/// Trusted Send (PIO)
 pub const ATA_CMD_TRUSTED_SEND: u8 = 0x5E;
+/// Trusted Send DMA
+pub const ATA_CMD_TRUSTED_SEND_DMA: u8 = 0x5F;
 
 // ============================================================================
 // SCSI Commands (used with ATAPI)
