@@ -551,12 +551,18 @@ pub(super) extern "efiapi" fn start_image(
         return Status::SECURITY_VIOLATION;
     }
 
-    // An image starts only once.
-    if image_phase(image_handle) != Some(ImagePhase::Loaded) {
+    // An image starts only once. Mark it running before ReadyToBoot can
+    // reenter UnloadImage.
+    let started = with_tables_mut(|state| {
+        state
+            .loaded_images
+            .iter_mut()
+            .find(|entry| entry.handle == image_handle && entry.phase == ImagePhase::Loaded)
+            .map(|entry| entry.phase = ImagePhase::Running)
+    });
+    if started.is_none() {
         return Status::INVALID_PARAMETER;
     }
-    // Mark running before ReadyToBoot can reenter UnloadImage.
-    set_image_phase(image_handle, ImagePhase::Running);
 
     log::info!(
         "BS.StartImage: Executing image at {:#x} (base={:#x})",
@@ -770,13 +776,18 @@ mod tests {
             });
         });
         let status = unload_image(image);
-        // An image that is not current can be neither exited nor restarted.
+        // A started image that is not current can be neither exited nor
+        // restarted.
         let exit = prepare_exit(image, Status::SUCCESS, 0, core::ptr::null_mut());
+        // An enforced build refuses every start here: this test has no runtime
+        // image to confirm enforcement with.
+        #[cfg(not(feature = "secure-boot-enforced"))]
         let restart = start_image(image, core::ptr::null_mut(), core::ptr::null_mut());
         let phase = image_phase(image);
         with_tables_mut(|state| state.loaded_images.retain(|entry| entry.handle != image));
         assert_eq!(status, Status::ACCESS_DENIED);
         assert_eq!(exit, Status::INVALID_PARAMETER.as_usize());
+        #[cfg(not(feature = "secure-boot-enforced"))]
         assert_eq!(restart, Status::INVALID_PARAMETER);
         assert_eq!(phase, Some(ImagePhase::Running));
     }
