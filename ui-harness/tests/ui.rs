@@ -97,6 +97,33 @@ fn wheel_moves_the_viewport_without_retargeting_selection() {
 }
 
 #[test]
+fn wheel_down_shows_the_next_page_of_a_long_dialog() {
+    let open = || {
+        let mut host = Playground::new(640, 400, "secure").unwrap();
+        select_security(&mut host, 5);
+        key(&mut host, "Enter");
+        assert_eq!(state(&host)["dialog"], "Clear all Secure Boot keys?");
+        host
+    };
+    let mut paged = open();
+    let first = paged.rgba();
+    key(&mut paged, "PageDown");
+    let second = paged.rgba();
+    assert!(first != second, "the dialog must have a second page");
+
+    let mut wheel = open();
+    wheel.scroll(1).unwrap();
+    wheel.advance(0);
+    assert!(wheel.rgba() == second, "wheel down must show the next page");
+    wheel.scroll(-1).unwrap();
+    wheel.advance(0);
+    assert!(
+        wheel.rgba() == first,
+        "wheel up must show the previous page"
+    );
+}
+
+#[test]
 fn variable_write_failures_do_not_change_security_state() {
     let mut host = Playground::new(640, 400, "write-error").unwrap();
     select_security(&mut host, 4);

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::KeyPress;
 use crate::cursor::CursorRenderer;
-use crate::screens::controls::ButtonKind;
+use crate::screens::controls::{self, ButtonKind};
 use crate::screens::kit::Tone;
 use crate::screens::layout::Metrics;
 use crate::screens::{Hover, kit, layout, poll_and_render_cursor, track_hover};
@@ -115,14 +115,16 @@ pub async fn modal(
                         page = 0;
                         break;
                     }
-                    KeyPress::PageUp | KeyPress::PageDown | KeyPress::MouseScroll(_) => {
-                        if key == KeyPress::PageUp
-                            || matches!(key, KeyPress::MouseScroll(z) if z > 0)
-                        {
-                            page = page.saturating_sub(1);
-                        } else {
-                            page = (page + 1).min(page_count - 1);
-                        }
+                    KeyPress::PageUp => {
+                        page = page.saturating_sub(1);
+                        break;
+                    }
+                    KeyPress::PageDown => {
+                        page = (page + 1).min(page_count - 1);
+                        break;
+                    }
+                    KeyPress::MouseScroll(delta) => {
+                        controls::scroll(&mut page, delta, page_count, 1);
                         break;
                     }
                     KeyPress::Tab | KeyPress::Right | KeyPress::Down => {
