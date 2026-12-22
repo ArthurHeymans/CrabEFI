@@ -16,7 +16,9 @@ use crate::efi;
 use crate::efi::boot_services;
 use crate::efi::protocols::block_io::{self, BLOCK_IO_PROTOCOL_GUID};
 use crate::efi::protocols::device_path::{self, DEVICE_PATH_PROTOCOL_GUID, DevicePathInfo};
+use crate::efi::protocols::disk_io::DISK_IO_PROTOCOL_GUID;
 use crate::efi::protocols::simple_file_system::{self, SIMPLE_FILE_SYSTEM_GUID};
+use crate::efi::protocols::storage_security::STORAGE_SECURITY_COMMAND_GUID;
 use crate::fs;
 use crate::menu;
 
@@ -55,6 +57,46 @@ fn measure_gpt_once(disk: &mut dyn BlockDevice, header: &fs::gpt::GptHeader, is_
 #[cfg(not(feature = "tpm"))]
 fn measure_gpt_once(_disk: &mut dyn BlockDevice, _header: &fs::gpt::GptHeader, _is_hybrid: bool) {}
 
+/// What a block device handle carries besides its device path.
+pub(crate) const BLOCK_DEVICE_GUIDS: [r_efi::efi::Guid; 3] = [
+    SIMPLE_FILE_SYSTEM_GUID,
+    DISK_IO_PROTOCOL_GUID,
+    BLOCK_IO_PROTOCOL_GUID,
+];
+
+/// Withdraw the block devices of the previous boot attempt, whose image exited.
+///
+/// Otherwise the next attempt repeats their device paths, and the old handles
+/// keep the geometry of swapped media and open whichever volume is mounted last.
+/// A handle that a resident driver still holds stays as it is.
+pub(crate) fn retire_block_devices() {
+    let mut handles = alloc::vec::Vec::new();
+    for entry in &efi::tables::tables().handles {
+        let ours = entry.protocols.iter().any(|protocol| {
+            protocol.guid == BLOCK_IO_PROTOCOL_GUID
+                && block_io::is_instance(protocol.interface.cast())
+        });
+        if ours {
+            let has_security = entry
+                .protocols
+                .iter()
+                .any(|protocol| protocol.guid == STORAGE_SECURITY_COMMAND_GUID);
+            handles.push((entry.handle, has_security));
+        }
+    }
+    for (handle, has_security) in handles {
+        let mut guids = BLOCK_DEVICE_GUIDS.to_vec();
+        // Storage Security keeps its handle and needs the path there.
+        if !has_security {
+            guids.push(DEVICE_PATH_PROTOCOL_GUID);
+        }
+        let status = boot_services::uninstall_protocols(handle, &guids);
+        if status != Status::SUCCESS {
+            log::warn!("Block device handle {handle:?} is still in use: {status:?}");
+        }
+    }
+}
+
 /// Install BlockIO, DiskIO and DevicePath protocols for a disk and all its partitions
 ///
 /// # Arguments
@@ -72,8 +114,7 @@ pub fn install_block_io_protocols(
     path_info: &DevicePathInfo,
     boot_partition: &fs::gpt::Partition,
 ) -> Option<r_efi::efi::Handle> {
-    // Share the Storage Security handle, which has the same device path. Disks
-    // without one, and all partitions, get new handles on each boot attempt.
+    // Share the Storage Security handle, which has the same device path.
     publish_block_device(
         "whole disk",
         efi::protocols::storage_security::disk_handle(storage),

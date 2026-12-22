@@ -317,6 +317,11 @@ fn create_block_io_internal(
     protocol_ptr
 }
 
+/// Whether the firmware created this instance, rather than a loaded driver.
+pub fn is_instance(protocol: *mut BlockIoProtocol) -> bool {
+    INSTANCES.get(protocol).is_some()
+}
+
 /// Invalidate every handle for this attachment, including partition handles.
 pub fn mark_usb_removed(controller_id: usize, device_addr: u8, removed: core::num::NonZeroU64) {
     INSTANCES.for_each(|protocol, ctx| {

@@ -1155,6 +1155,17 @@ pub(super) fn remove_protocol(
     })
 }
 
+/// Remove those of `guids` that are on `handle`: all of them, or none when an
+/// agent such as a resident driver still holds one. An empty handle goes away.
+pub(crate) fn uninstall_protocols(handle: Handle, guids: &[Guid]) -> Status {
+    let pairs: Vec<(Guid, *mut c_void)> = guids
+        .iter()
+        .map(|guid| (*guid, get_protocol_on_handle(handle, guid)))
+        .filter(|(_, interface)| !interface.is_null())
+        .collect();
+    uninstall_multiple_pairs(handle, &pairs)
+}
+
 /// Install a protocol on an existing handle
 pub fn install_protocol(handle: Handle, guid: &Guid, interface: *mut c_void) -> Status {
     install_protocol_internal(handle, guid, interface, true)

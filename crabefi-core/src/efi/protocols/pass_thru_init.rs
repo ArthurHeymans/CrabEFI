@@ -24,7 +24,7 @@ pub fn init() {
 
     init_nvme_pass_thru();
     init_ahci_pass_thru();
-    init_usb_pass_thru();
+    update_usb_pass_thru();
 
     log::info!("Pass-through protocol initialization complete");
 }
@@ -264,15 +264,47 @@ fn init_ahci_pass_thru() {
     }
 }
 
-/// Initialize USB SCSI pass-through protocols
-pub(crate) fn init_usb_pass_thru() {
+/// Give each attached USB disk its pass-through protocols, and withdraw those of
+/// disks that are gone: another disk on the same port has the same device path.
+pub(crate) fn update_usb_pass_thru() {
     log::info!("Scanning for USB mass storage devices...");
     let devices = usb::mass_storage::attachments();
     if devices.is_empty() {
         log::info!("No USB mass storage devices found for pass-through protocols");
     }
+    let mut published = storage_security::disk_handles();
+    published.retain(|&(handle, disk)| {
+        let StorageId::Usb {
+            controller_id,
+            device_addr,
+            attachment_id,
+        } = disk
+        else {
+            return false;
+        };
+        if devices.contains(&(controller_id, device_addr, attachment_id)) {
+            return true;
+        }
+        // All or nothing, so a block device still in use keeps its path.
+        let mut guids = crate::boot::BLOCK_DEVICE_GUIDS.to_vec();
+        guids.extend([
+            EXT_SCSI_PASS_THRU_GUID,
+            STORAGE_SECURITY_COMMAND_GUID,
+            device_path::DEVICE_PATH_PROTOCOL_GUID,
+        ]);
+        let status = boot_services::uninstall_protocols(handle, &guids);
+        log::info!("Withdrew handle {handle:?} of a removed USB disk: {status:?}");
+        false
+    });
     for (controller_index, device_addr, attachment_id) in devices {
-        init_usb_device_pass_thru(controller_index, device_addr, attachment_id);
+        let storage = StorageId::Usb {
+            controller_id: controller_index,
+            device_addr,
+            attachment_id,
+        };
+        if !published.iter().any(|&(_, disk)| disk == storage) {
+            init_usb_device_pass_thru(controller_index, device_addr, attachment_id);
+        }
     }
 }
 

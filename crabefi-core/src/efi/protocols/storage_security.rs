@@ -9,6 +9,7 @@
 //! - ATA/SATA: TRUSTED SEND (0x5E) / TRUSTED RECEIVE (0x5C)
 //! - SCSI: SECURITY PROTOCOL OUT (0xB5) / SECURITY PROTOCOL IN (0xA2)
 
+use alloc::vec::Vec;
 use core::ffi::c_void;
 
 use r_efi::efi::{Guid, Handle, Status};
@@ -461,19 +462,27 @@ pub(super) fn discard_unpublished(protocol: *mut StorageSecurityCommandProtocol)
     INSTANCES.remove(protocol);
 }
 
-/// The handle that carries this protocol for the disk `storage`.
-pub fn disk_handle(storage: StorageId) -> Option<Handle> {
+/// Every handle that carries this protocol, and its disk.
+pub fn disk_handles() -> Vec<(Handle, StorageId)> {
     tables()
         .handles
         .iter()
-        .find(|entry| {
-            entry.protocols.iter().any(|protocol| {
-                protocol.guid == STORAGE_SECURITY_COMMAND_GUID
-                    && get_context(protocol.interface.cast())
-                        .is_some_and(|ctx| ctx.storage_type == storage)
-            })
+        .filter_map(|entry| {
+            let protocol = entry
+                .protocols
+                .iter()
+                .find(|protocol| protocol.guid == STORAGE_SECURITY_COMMAND_GUID)?;
+            let ctx = get_context(protocol.interface.cast())?;
+            Some((entry.handle, ctx.storage_type))
         })
-        .map(|entry| entry.handle)
+        .collect()
+}
+
+/// The handle that carries this protocol for the disk `storage`.
+pub fn disk_handle(storage: StorageId) -> Option<Handle> {
+    disk_handles()
+        .into_iter()
+        .find_map(|(handle, disk)| (disk == storage).then_some(handle))
 }
 
 /// Create a Storage Security Command Protocol instance.
