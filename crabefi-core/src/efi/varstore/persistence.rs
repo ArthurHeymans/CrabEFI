@@ -36,6 +36,7 @@ use crabefi_runtime_abi::VariableTimestamp;
 use crate::cell::{Local, LocalCell};
 #[cfg(feature = "spi-flash")]
 use crate::drivers::spi::{self, SpiController};
+use crate::efi::utils::{TerminatedName, ucs2_len};
 #[cfg(feature = "spi-flash")]
 use crate::platform::{
     FirmwareStorage, FirmwareStorageLocation, FirmwareStorageRegion, VariableStoreLocator,
@@ -583,11 +584,7 @@ fn load_variables_from_storage() -> Result<(), VarStoreError> {
 
     let client = crate::efi::runtime_image::installed().ok_or(VarStoreError::NotInitialized)?;
     for variable in &active_vars {
-        let name_len = variable
-            .name
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(variable.name.len());
+        let name_len = ucs2_len(&variable.name);
         if name_len == 0
             || name_len > crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN
             || variable.data.len() > crabefi_runtime_abi::MAX_VARIABLE_DATA_SIZE
@@ -955,8 +952,8 @@ fn log_record_mismatch(kind: &str, offset: u32, expected: &[u8], actual: &[u8]) 
 }
 
 fn variable_name_for_log(name: &[u16]) -> alloc::string::String {
-    name.iter()
-        .take_while(|&&ch| ch != 0)
+    name[..ucs2_len(name)]
+        .iter()
         .map(|&ch| char::from_u32(ch as u32).unwrap_or('?'))
         .collect()
 }
@@ -1065,18 +1062,10 @@ pub(crate) fn persist_firmware_variable_if_room(
         // Payload MM compacts into a spare half, keeping a durable copy.
         return persist_firmware_variable(guid, name, attributes, data);
     }
-    let name_len = name
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(name.len());
-    let mut terminated_name = [0u16; crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN + 1];
-    terminated_name
-        .get_mut(..name_len)
-        .ok_or(VarStoreError::InvalidArgument)?
-        .copy_from_slice(&name[..name_len]);
+    let terminated = TerminatedName::new(name).ok_or(VarStoreError::InvalidArgument)?;
     let record = edk2::build_variable_record(
         &edk2::guid_to_bytes(guid),
-        &terminated_name[..=name_len],
+        terminated.with_nul(),
         attributes,
         data,
         None,
@@ -1110,32 +1099,18 @@ pub(crate) fn persist_firmware_variable(
             _ => Err(VarStoreError::StorageFailure),
         };
     }
-    let name_len = name
-        .iter()
-        .position(|unit| *unit == 0)
-        .unwrap_or(name.len());
-    if name_len == 0 || name_len > crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN {
-        return Err(VarStoreError::InvalidArgument);
-    }
+    let name = TerminatedName::new(name).ok_or(VarStoreError::InvalidArgument)?;
     if data.len() > crabefi_runtime_abi::MAX_VARIABLE_DATA_SIZE {
         return Err(VarStoreError::DataTooLarge);
     }
     let data_len = u32::try_from(data.len()).map_err(|_| VarStoreError::DataTooLarge)?;
-    let mut terminated_name = [0u16; crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN + 1];
-    terminated_name[..name_len].copy_from_slice(&name[..name_len]);
-    write_variable_to_storage_internal(
-        guid,
-        &terminated_name[..=name_len],
-        attributes,
-        data,
-        None,
-    )?;
+    write_variable_to_storage_internal(guid, name.with_nul(), attributes, data, None)?;
 
     let client = crate::efi::runtime_image::installed().ok_or(VarStoreError::NotInitialized)?;
     client
         .import_variable(&crabefi_runtime_abi::VariableImport {
-            name_address: terminated_name.as_ptr() as u64,
-            name_len: name_len as u32,
+            name_address: name.as_units().as_ptr() as u64,
+            name_len: name.as_units().len() as u32,
             attributes,
             guid: edk2::guid_to_bytes(guid),
             data_address: data.as_ptr() as u64,
