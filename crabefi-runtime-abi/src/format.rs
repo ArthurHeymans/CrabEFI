@@ -2,10 +2,15 @@
 
 use core::fmt;
 
+use zerocopy::{
+    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+    little_endian::{U16, U32, U64},
+};
+
 use crate::exports::{EXPORT_COUNT, ExportOffsets};
 
 pub const MAGIC: [u8; 8] = *b"CRABRTI\0";
-pub const HEADER_SIZE: usize = 48;
+pub const HEADER_SIZE: usize = size_of::<HeaderRecord>();
 /// Version of the boot<->runtime wire ABI: the normalized image format in
 /// this module and [`crate::handoff::RuntimeHandoff`].
 ///
@@ -14,10 +19,10 @@ pub const HEADER_SIZE: usize = 48;
 /// with a clear error instead of silently misinterpreting the other
 /// side's bytes. Pre-versioning images read as version 0 and are rejected.
 pub const ABI_VERSION: u32 = 2;
-pub const SECTION_SIZE: usize = 32;
-pub const RELOCATION_SIZE: usize = 24;
+pub const SECTION_SIZE: usize = size_of::<SectionRecord>();
+pub const RELOCATION_SIZE: usize = size_of::<RelocationRecord>();
 /// Byte size of the export table: one image-relative `u32` per export.
-pub const EXPORTS_SIZE: usize = EXPORT_COUNT * 4;
+pub const EXPORTS_SIZE: usize = size_of::<[U32; EXPORT_COUNT]>();
 pub const MAX_SECTIONS: usize = 8;
 /// Bound on the relocation manifest; the image keeps every record resident.
 pub const MAX_RELOCATIONS: usize = 128;
@@ -80,24 +85,56 @@ impl fmt::Display for AbiError {
     }
 }
 
+/// [`RuntimeImageHeader`] as it is in the file.
+///
+/// Readers ignore the reserved fields of all records, which are zero on write.
+/// The relocation addend is not reserved: it must be zero.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct HeaderRecord {
+    magic: [u8; 8],
+    architecture: U16,
+    section_count: U16,
+    image_size: U32,
+    section_offset: U32,
+    relocation_offset: U32,
+    relocation_count: U32,
+    exports_offset: U32,
+    feature_bits: U64,
+    abi_version: U32,
+    reserved: U32,
+}
+
+/// [`RuntimeSection`] as it is in the file.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct SectionRecord {
+    file_offset: U32,
+    image_offset: U32,
+    file_size: U32,
+    memory_size: U32,
+    alignment: U32,
+    flags: U32,
+    reserved: U64,
+}
+
+/// [`RuntimeRelocation`] as it is in the file.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct RelocationRecord {
+    patch_offset: U32,
+    target_offset: U32,
+    addend: U64,
+    patch_section: u8,
+    target_section: u8,
+    kind: U16,
+    reserved: U32,
+}
+
+// The layout is ABI: it may only change together with ABI_VERSION.
+const _: () = assert!(HEADER_SIZE == 48 && SECTION_SIZE == 32 && RELOCATION_SIZE == 24);
+
 /// Normalized image header.
-///
-/// | offset | field               |
-/// |--------|---------------------|
-/// | 0      | magic `[u8; 8]`     |
-/// | 8      | architecture `u16`  |
-/// | 10     | section_count `u16` |
-/// | 12     | image_size `u32`    |
-/// | 16     | section_offset `u32`|
-/// | 20     | relocation_offset `u32` |
-/// | 24     | relocation_count `u32`  |
-/// | 28     | exports_offset `u32`    |
-/// | 32     | feature_bits `u64`      |
-/// | 40     | abi_version `u32`       |
-/// | 44     | reserved `u32` (zero on write) |
-///
-/// ABI v1 readers ignore reserved padding in the header, section, and
-/// relocation records. The relocation addend is not padding and must be zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeImageHeader {
     pub architecture: u16,
@@ -114,18 +151,35 @@ pub struct RuntimeImageHeader {
 impl RuntimeImageHeader {
     /// Serialize the header in its normalized little-endian layout.
     pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
-        let mut bytes = [0u8; HEADER_SIZE];
-        bytes[..8].copy_from_slice(&MAGIC);
-        bytes[8..10].copy_from_slice(&self.architecture.to_le_bytes());
-        bytes[10..12].copy_from_slice(&self.section_count.to_le_bytes());
-        bytes[12..16].copy_from_slice(&self.image_size.to_le_bytes());
-        bytes[16..20].copy_from_slice(&self.section_offset.to_le_bytes());
-        bytes[20..24].copy_from_slice(&self.relocation_offset.to_le_bytes());
-        bytes[24..28].copy_from_slice(&self.relocation_count.to_le_bytes());
-        bytes[28..32].copy_from_slice(&self.exports_offset.to_le_bytes());
-        bytes[32..40].copy_from_slice(&self.feature_bits.to_le_bytes());
-        bytes[40..44].copy_from_slice(&self.abi_version.to_le_bytes());
-        bytes
+        zerocopy::transmute!(HeaderRecord {
+            magic: MAGIC,
+            architecture: self.architecture.into(),
+            section_count: self.section_count.into(),
+            image_size: self.image_size.into(),
+            section_offset: self.section_offset.into(),
+            relocation_offset: self.relocation_offset.into(),
+            relocation_count: self.relocation_count.into(),
+            exports_offset: self.exports_offset.into(),
+            feature_bits: self.feature_bits.into(),
+            abi_version: self.abi_version.into(),
+            reserved: U32::ZERO,
+        })
+    }
+}
+
+impl From<&HeaderRecord> for RuntimeImageHeader {
+    fn from(record: &HeaderRecord) -> Self {
+        Self {
+            architecture: record.architecture.get(),
+            section_count: record.section_count.get(),
+            image_size: record.image_size.get(),
+            section_offset: record.section_offset.get(),
+            relocation_offset: record.relocation_offset.get(),
+            relocation_count: record.relocation_count.get(),
+            exports_offset: record.exports_offset.get(),
+            feature_bits: record.feature_bits.get(),
+            abi_version: record.abi_version.get(),
+        }
     }
 }
 
@@ -142,18 +196,15 @@ pub struct RuntimeSection {
 impl RuntimeSection {
     /// Serialize a normalized little-endian section table entry.
     pub fn to_bytes(self) -> [u8; SECTION_SIZE] {
-        let mut bytes = [0; SECTION_SIZE];
-        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip([
-            self.file_offset,
-            self.image_offset,
-            self.file_size,
-            self.memory_size,
-            self.alignment,
-            self.flags,
-        ]) {
-            *chunk = value.to_le_bytes();
-        }
-        bytes
+        zerocopy::transmute!(SectionRecord {
+            file_offset: self.file_offset.into(),
+            image_offset: self.image_offset.into(),
+            file_size: self.file_size.into(),
+            memory_size: self.memory_size.into(),
+            alignment: self.alignment.into(),
+            flags: self.flags.into(),
+            reserved: U64::ZERO,
+        })
     }
 
     pub const fn image_end(self) -> Option<u32> {
@@ -173,6 +224,19 @@ impl RuntimeSection {
     }
 }
 
+impl From<&SectionRecord> for RuntimeSection {
+    fn from(record: &SectionRecord) -> Self {
+        Self {
+            file_offset: record.file_offset.get(),
+            image_offset: record.image_offset.get(),
+            file_size: record.file_size.get(),
+            memory_size: record.memory_size.get(),
+            alignment: record.alignment.get(),
+            flags: record.flags.get(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeRelocation {
     pub patch_offset: u32,
@@ -185,17 +249,36 @@ pub struct RuntimeRelocation {
 impl RuntimeRelocation {
     /// Serialize a normalized little-endian relocation table entry.
     pub fn to_bytes(self) -> [u8; RELOCATION_SIZE] {
-        let mut bytes = [0; RELOCATION_SIZE];
-        bytes[..4].copy_from_slice(&self.patch_offset.to_le_bytes());
-        bytes[4..8].copy_from_slice(&self.target_offset.to_le_bytes());
-        // Absolute64 has a zero addend. The trailing reserved field is zero too.
-        bytes[16] = self.patch_section;
-        bytes[17] = self.target_section;
-        let wire_kind = match self.kind {
+        let kind = match self.kind {
             RelocationKind::Absolute64 => relocation_kind::ABSOLUTE64,
         };
-        bytes[18..20].copy_from_slice(&wire_kind.to_le_bytes());
-        bytes
+        zerocopy::transmute!(RelocationRecord {
+            patch_offset: self.patch_offset.into(),
+            target_offset: self.target_offset.into(),
+            // Absolute64 has a zero addend.
+            addend: U64::ZERO,
+            patch_section: self.patch_section,
+            target_section: self.target_section,
+            kind: kind.into(),
+            reserved: U32::ZERO,
+        })
+    }
+}
+
+impl TryFrom<&RelocationRecord> for RuntimeRelocation {
+    type Error = AbiError;
+
+    fn try_from(record: &RelocationRecord) -> Result<Self, Self::Error> {
+        if record.addend != U64::ZERO {
+            return Err(AbiError::BadRelocation);
+        }
+        Ok(Self {
+            patch_offset: record.patch_offset.get(),
+            target_offset: record.target_offset.get(),
+            patch_section: record.patch_section,
+            target_section: record.target_section,
+            kind: record.kind.get().try_into()?,
+        })
     }
 }
 
@@ -219,27 +302,18 @@ impl TryFrom<u16> for RelocationKind {
 pub struct ValidatedImage<'a> {
     bytes: &'a [u8],
     header: RuntimeImageHeader,
+    sections: &'a [SectionRecord],
+    relocations: &'a [RelocationRecord],
+    exports: &'a [U32; EXPORT_COUNT],
 }
 
 impl<'a> ValidatedImage<'a> {
     pub fn parse(bytes: &'a [u8], architecture: u16) -> Result<Self, AbiError> {
-        if bytes.len() < HEADER_SIZE {
-            return Err(AbiError::Truncated);
-        }
-        if bytes.get(..8) != Some(MAGIC.as_slice()) {
+        let (record, _) = HeaderRecord::ref_from_prefix(bytes).map_err(|_| AbiError::Truncated)?;
+        if record.magic != MAGIC {
             return Err(AbiError::BadMagic);
         }
-        let header = RuntimeImageHeader {
-            architecture: read_u16(bytes, 8)?,
-            section_count: read_u16(bytes, 10)?,
-            image_size: read_u32(bytes, 12)?,
-            section_offset: read_u32(bytes, 16)?,
-            relocation_offset: read_u32(bytes, 20)?,
-            relocation_count: read_u32(bytes, 24)?,
-            exports_offset: read_u32(bytes, 28)?,
-            feature_bits: read_u64(bytes, 32)?,
-            abi_version: read_u32(bytes, 40)?,
-        };
+        let header = RuntimeImageHeader::from(record);
         if header.architecture != architecture {
             return Err(AbiError::BadArchitecture);
         }
@@ -263,21 +337,15 @@ impl<'a> ValidatedImage<'a> {
         {
             return Err(AbiError::TooManyRelocations);
         }
-        table_range(
+        let image = Self {
             bytes,
-            header.section_offset,
-            u32::from(header.section_count),
-            SECTION_SIZE,
-        )?;
-        table_range(
-            bytes,
-            header.relocation_offset,
-            header.relocation_count,
-            RELOCATION_SIZE,
-        )?;
-        checked_range(bytes, header.exports_offset, EXPORTS_SIZE as u32)?;
-
-        let image = Self { bytes, header };
+            header,
+            sections: table(bytes, header.section_offset, header.section_count.into())?,
+            relocations: table(bytes, header.relocation_offset, header.relocation_count)?,
+            exports: table(bytes, header.exports_offset, EXPORT_COUNT as u32)?
+                .as_array()
+                .ok_or(AbiError::BadExports)?,
+        };
         image.validate_sections()?;
         image.validate_relocations()?;
         image.exports()?;
@@ -289,58 +357,21 @@ impl<'a> ValidatedImage<'a> {
     }
 
     pub fn section(&self, index: usize) -> Result<RuntimeSection, AbiError> {
-        if index >= usize::from(self.header.section_count) {
-            return Err(AbiError::ImageRange);
-        }
-        let offset = usize::try_from(self.header.section_offset)
-            .ok()
-            .and_then(|start| {
-                index
-                    .checked_mul(SECTION_SIZE)
-                    .and_then(|n| start.checked_add(n))
-            })
-            .ok_or(AbiError::RangeOverflow)?;
-        Ok(RuntimeSection {
-            file_offset: read_u32(self.bytes, offset)?,
-            image_offset: read_u32(self.bytes, offset + 4)?,
-            file_size: read_u32(self.bytes, offset + 8)?,
-            memory_size: read_u32(self.bytes, offset + 12)?,
-            alignment: read_u32(self.bytes, offset + 16)?,
-            flags: read_u32(self.bytes, offset + 20)?,
-        })
+        self.sections
+            .get(index)
+            .map(RuntimeSection::from)
+            .ok_or(AbiError::ImageRange)
     }
 
     pub fn relocation(&self, index: usize) -> Result<RuntimeRelocation, AbiError> {
-        if index >= usize::try_from(self.header.relocation_count).unwrap_or(usize::MAX) {
-            return Err(AbiError::BadRelocation);
-        }
-        let offset = usize::try_from(self.header.relocation_offset)
-            .ok()
-            .and_then(|start| {
-                index
-                    .checked_mul(RELOCATION_SIZE)
-                    .and_then(|n| start.checked_add(n))
-            })
-            .ok_or(AbiError::RangeOverflow)?;
-        if read_u64(self.bytes, offset + 8)? != 0 {
-            return Err(AbiError::BadRelocation);
-        }
-        Ok(RuntimeRelocation {
-            patch_offset: read_u32(self.bytes, offset)?,
-            target_offset: read_u32(self.bytes, offset + 4)?,
-            patch_section: *self.bytes.get(offset + 16).ok_or(AbiError::Truncated)?,
-            target_section: *self.bytes.get(offset + 17).ok_or(AbiError::Truncated)?,
-            kind: RelocationKind::try_from(read_u16(self.bytes, offset + 18)?)?,
-        })
+        self.relocations
+            .get(index)
+            .ok_or(AbiError::BadRelocation)?
+            .try_into()
     }
 
     pub fn exports(&self) -> Result<ExportOffsets, AbiError> {
-        let start =
-            usize::try_from(self.header.exports_offset).map_err(|_| AbiError::BadExports)?;
-        let mut offsets = [0u32; EXPORT_COUNT];
-        for (index, offset) in offsets.iter_mut().enumerate() {
-            *offset = read_u32(self.bytes, start + index * 4)?;
-        }
+        let offsets = self.exports.map(U32::get);
         if offsets
             .iter()
             .any(|offset| *offset >= self.header.image_size)
@@ -355,8 +386,8 @@ impl<'a> ValidatedImage<'a> {
     }
 
     fn validate_sections(&self) -> Result<(), AbiError> {
-        (0..usize::from(self.header.section_count)).try_fold(0u32, |watermark, index| {
-            let section = self.section(index)?;
+        self.sections.iter().try_fold(0u32, |watermark, section| {
+            let section = RuntimeSection::from(section);
             if section.memory_size == 0
                 || section.file_size > section.memory_size
                 || (section.file_size < section.memory_size
@@ -394,38 +425,37 @@ impl<'a> ValidatedImage<'a> {
     }
 
     fn validate_relocations(&self) -> Result<(), AbiError> {
-        (0..usize::try_from(self.header.relocation_count).map_err(|_| AbiError::BadRelocation)?)
-            .try_for_each(|index| {
-                let relocation = self.relocation(index)?;
-                // Patch offsets are image-relative. Disjoint sections and
-                // aligned 8-byte slots make offset equality the only overlap.
-                for earlier in 0..index {
-                    if self.relocation(earlier)?.patch_offset == relocation.patch_offset {
-                        return Err(AbiError::BadRelocation);
-                    }
-                }
-                let patch_index = usize::from(relocation.patch_section);
-                let target_index = usize::from(relocation.target_section);
-                let patch = self
-                    .section(patch_index)
-                    .map_err(|_| AbiError::BadRelocation)?;
-                let target = self
-                    .section(target_index)
-                    .map_err(|_| AbiError::BadRelocation)?;
-                if patch.flags & section_flags::RELOCATION_SLOTS == 0
-                    || relocation.patch_offset < patch.image_offset
-                    || relocation
-                        .patch_offset
-                        .checked_add(8)
-                        .is_none_or(|end| patch.image_end().is_none_or(|patch_end| end > patch_end))
-                    || !relocation.patch_offset.is_multiple_of(8)
-                    || relocation.target_offset < target.image_offset
-                    || relocation.target_offset >= target.image_end().unwrap_or(0)
-                {
+        (0..self.relocations.len()).try_for_each(|index| {
+            let relocation = self.relocation(index)?;
+            // Patch offsets are image-relative. Disjoint sections and
+            // aligned 8-byte slots make offset equality the only overlap.
+            for earlier in 0..index {
+                if self.relocation(earlier)?.patch_offset == relocation.patch_offset {
                     return Err(AbiError::BadRelocation);
                 }
-                Ok(())
-            })
+            }
+            let patch_index = usize::from(relocation.patch_section);
+            let target_index = usize::from(relocation.target_section);
+            let patch = self
+                .section(patch_index)
+                .map_err(|_| AbiError::BadRelocation)?;
+            let target = self
+                .section(target_index)
+                .map_err(|_| AbiError::BadRelocation)?;
+            if patch.flags & section_flags::RELOCATION_SLOTS == 0
+                || relocation.patch_offset < patch.image_offset
+                || relocation
+                    .patch_offset
+                    .checked_add(8)
+                    .is_none_or(|end| patch.image_end().is_none_or(|patch_end| end > patch_end))
+                || !relocation.patch_offset.is_multiple_of(8)
+                || relocation.target_offset < target.image_offset
+                || relocation.target_offset >= target.image_end().unwrap_or(0)
+            {
+                return Err(AbiError::BadRelocation);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -436,38 +466,16 @@ fn checked_range(bytes: &[u8], offset: u32, size: u32) -> Result<&[u8], AbiError
     bytes.get(start..end).ok_or(AbiError::FileRange)
 }
 
-fn table_range(bytes: &[u8], offset: u32, count: u32, width: usize) -> Result<(), AbiError> {
+/// The `count` records at `offset` in the file.
+fn table<T: FromBytes + Immutable + KnownLayout + Unaligned>(
+    bytes: &[u8],
+    offset: u32,
+    count: u32,
+) -> Result<&[T], AbiError> {
     let size = usize::try_from(count)
         .ok()
-        .and_then(|n| n.checked_mul(width))
+        .and_then(|n| n.checked_mul(size_of::<T>()))
         .and_then(|n| u32::try_from(n).ok())
         .ok_or(AbiError::RangeOverflow)?;
-    checked_range(bytes, offset, size).map(drop)
-}
-
-fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, AbiError> {
-    let raw: [u8; 2] = bytes
-        .get(offset..offset.checked_add(2).ok_or(AbiError::RangeOverflow)?)
-        .ok_or(AbiError::Truncated)?
-        .try_into()
-        .map_err(|_| AbiError::Truncated)?;
-    Ok(u16::from_le_bytes(raw))
-}
-
-fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, AbiError> {
-    let raw: [u8; 4] = bytes
-        .get(offset..offset.checked_add(4).ok_or(AbiError::RangeOverflow)?)
-        .ok_or(AbiError::Truncated)?
-        .try_into()
-        .map_err(|_| AbiError::Truncated)?;
-    Ok(u32::from_le_bytes(raw))
-}
-
-fn read_u64(bytes: &[u8], offset: usize) -> Result<u64, AbiError> {
-    let raw: [u8; 8] = bytes
-        .get(offset..offset.checked_add(8).ok_or(AbiError::RangeOverflow)?)
-        .ok_or(AbiError::Truncated)?
-        .try_into()
-        .map_err(|_| AbiError::Truncated)?;
-    Ok(u64::from_le_bytes(raw))
+    <[T]>::ref_from_bytes(checked_range(bytes, offset, size)?).map_err(|_| AbiError::Truncated)
 }

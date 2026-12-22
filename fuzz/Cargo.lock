@@ -78,7 +78,6 @@ dependencies = [
  "crabefi-ui",
  "heapless",
  "log",
- "spin",
  "zerocopy",
 ]
 
@@ -132,7 +131,6 @@ dependencies = [
  "pci_types",
  "spin",
  "tock-registers",
- "x86_64",
  "zerocopy",
 ]
 
@@ -172,6 +170,9 @@ dependencies = [
 [[package]]
 name = "crabefi-runtime-abi"
 version = "0.1.0"
+dependencies = [
+ "zerocopy",
+]
 
 [[package]]
 name = "crabefi-ui"
