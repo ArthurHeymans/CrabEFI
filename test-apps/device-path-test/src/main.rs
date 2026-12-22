@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 use r_efi::efi::{self, Boolean, Char16, Guid, Handle, Status, SystemTable};
 use r_efi::protocols::{
-    device_path, device_path_from_text, device_path_to_text, device_path_utilities,
+    block_io, device_path, device_path_from_text, device_path_to_text, device_path_utilities,
 };
 
 static mut BOOT_SERVICES: *mut efi::BootServices = core::ptr::null_mut();
@@ -872,6 +872,66 @@ fn test_device_path_from_text(
     (passed, failed)
 }
 
+/// A device path names one disk or partition handle: LocateDevicePath and boot
+/// loaders that match on a path would otherwise find the wrong one.
+///
+/// Checks block devices only. The storage security handles of NVMe namespaces
+/// still repeat the path of their disk.
+fn test_block_device_paths_are_unique(
+    dpu: &device_path_utilities::Protocol,
+    dpt: &device_path_to_text::Protocol,
+) -> bool {
+    let bs = unsafe { &*BOOT_SERVICES };
+    let mut guid = block_io::PROTOCOL_GUID;
+    let mut count = 0usize;
+    let mut handles: *mut Handle = core::ptr::null_mut();
+    let status = unsafe {
+        (bs.locate_handle_buffer)(
+            efi::BY_PROTOCOL,
+            &mut guid,
+            core::ptr::null_mut(),
+            &mut count,
+            &mut handles,
+        )
+    };
+    if status != Status::SUCCESS {
+        return false;
+    }
+    let guid = device_path::PROTOCOL_GUID;
+    let bytes = |index: usize| -> &[u8] {
+        let mut path: *mut c_void = core::ptr::null_mut();
+        // SAFETY: LocateHandleBuffer returned `count` handles, and a device
+        // path interface is a complete path.
+        unsafe {
+            let handle = *handles.add(index);
+            if (bs.handle_protocol)(handle, &mut guid.clone(), &mut path) != Status::SUCCESS {
+                return &[];
+            }
+            let size = (dpu.get_device_path_size)(path.cast());
+            core::slice::from_raw_parts(path.cast(), size)
+        }
+    };
+    let mut unique = true;
+    for a in 0..count {
+        for b in a + 1..count {
+            if bytes(a) == bytes(b) {
+                print("  duplicate: ");
+                let text = unsafe {
+                    (dpt.convert_device_path_to_text)(
+                        bytes(a).as_ptr() as *mut _,
+                        Boolean::FALSE,
+                        Boolean::FALSE,
+                    )
+                };
+                ucs2_to_ascii_print(text);
+                println("");
+                unique = false;
+            }
+        }
+    }
+    unique
+}
+
 // ============================================================================
 // Entry point
 // ============================================================================
@@ -921,6 +981,14 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             let (p, f) = test_device_path_to_text(dpu, dpt);
             total_passed += p;
             total_failed += f;
+
+            if test_block_device_paths_are_unique(dpu, dpt) {
+                println("[PASS] unique_paths: every block device has its own path");
+                total_passed += 1;
+            } else {
+                println("[FAIL] unique_paths: two block devices share a path");
+                total_failed += 1;
+            }
 
             // Locate Device Path From Text
             let mut dpft_guid = device_path_from_text::PROTOCOL_GUID;
