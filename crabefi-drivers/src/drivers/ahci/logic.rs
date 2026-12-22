@@ -179,6 +179,29 @@ pub const fn encode_read_fis(addressing: AtaAddressing, lba: u64, count: u32) ->
     }
 }
 
+/// Register-FIS fields required for one TRUSTED SEND or TRUSTED RECEIVE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustedFis {
+    /// Security Protocol.
+    pub feature: u8,
+    /// Transfer length bits 15:8, then the SP Specific field, low byte first.
+    pub lba: [u8; 3],
+    /// Transfer length bits 7:0.
+    pub count: u8,
+}
+
+/// Encode the TRUSTED SEND/RECEIVE fields, with the transfer length in
+/// 512-byte blocks. Linux: `ata_scsi_security_inout_xlat()`.
+pub const fn encode_trusted_fis(protocol_id: u8, sp_specific: u16, blocks: u16) -> TrustedFis {
+    let [sp_low, sp_high] = sp_specific.to_le_bytes();
+    let [blocks_low, blocks_high] = blocks.to_le_bytes();
+    TrustedFis {
+        feature: protocol_id,
+        lba: [blocks_high, sp_low, sp_high],
+        count: blocks_low,
+    }
+}
+
 /// Return whether an ATAPI task-file error (`PxTFD`) reports a `CHECK CONDITION`
 /// whose high error nibble warrants issuing SCSI `REQUEST SENSE`
 /// (`0x02` = NOT READY, `0x06` = UNIT ATTENTION).
@@ -272,5 +295,17 @@ mod tests {
         assert_eq!(classify_signature(0), None);
         assert_eq!(classify_signature(u32::MAX), None);
         assert_eq!(classify_signature(0x1234_0101), None);
+    }
+
+    #[test]
+    fn trusted_fis_matches_the_linux_layout() {
+        assert_eq!(
+            encode_trusted_fis(0x01, 0x07fe, 0x0204),
+            TrustedFis {
+                feature: 0x01,
+                lba: [0x02, 0xfe, 0x07],
+                count: 0x04,
+            }
+        );
     }
 }

@@ -22,8 +22,9 @@ use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 use zerocopy::{FromBytes, IntoBytes};
 
 use logic::{
-    AtaAddressing, AtapiSense, AtapiSenseDisposition, SignatureKind, atapi_tfd_needs_request_sense,
-    classify_signature, encode_read_fis, identify_geometry, read_range_valid,
+    AtaAddressing, AtapiSense, AtapiSenseDisposition, SignatureKind, TrustedFis,
+    atapi_tfd_needs_request_sense, classify_signature, encode_read_fis, encode_trusted_fis,
+    identify_geometry, read_range_valid,
 };
 use regs::*;
 
@@ -140,6 +141,19 @@ impl FisRegH2D {
             fis_type: FIS_TYPE_REG_H2D,
             pm_c: 0x80, // Command bit set
             ..Default::default()
+        }
+    }
+
+    fn trusted(command: u8, fields: TrustedFis) -> Self {
+        Self {
+            command,
+            feature_l: fields.feature,
+            lba0: fields.lba[0],
+            lba1: fields.lba[1],
+            lba2: fields.lba[2],
+            device: 0x40, // LBA mode
+            count_l: fields.count,
+            ..Self::new()
         }
     }
 
@@ -2021,24 +2035,11 @@ impl AhciController {
         };
         *table = CommandTable::default();
 
-        // Setup FIS for TRUSTED RECEIVE DMA
-        // The ATA TRUSTED RECEIVE DMA command layout:
-        // - Command: 0x5C
-        // - Features (7:0): Security Protocol
-        // - LBA (15:0): Transfer Length in 512-byte blocks
-        // - LBA (31:24): Security Protocol Specific (high byte)
-        // - Device (7:0): Security Protocol Specific (low byte) | 0x40 (LBA mode)
         let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
-        *fis = FisRegH2D::new();
-        fis.set_command(ATA_CMD_TRUSTED_RECEIVE_DMA);
-        fis.feature_l = protocol_id;
-
-        // Transfer length in 512-byte blocks
-        fis.lba0 = (transfer_blocks & 0xFF) as u8;
-        fis.lba1 = ((transfer_blocks >> 8) & 0xFF) as u8;
-        fis.lba2 = 0;
-        fis.lba3 = (sp_specific >> 8) as u8;
-        fis.device = ((sp_specific & 0xFF) as u8) | 0x40; // LBA mode
+        *fis = FisRegH2D::trusted(
+            ATA_CMD_TRUSTED_RECEIVE,
+            encode_trusted_fis(protocol_id, sp_specific, transfer_blocks as u16),
+        );
 
         // Setup PRDT
         table.prdt[0].set_address(dma_addr);
@@ -2134,24 +2135,11 @@ impl AhciController {
         };
         *table = CommandTable::default();
 
-        // Setup FIS for TRUSTED SEND DMA
-        // The ATA TRUSTED SEND DMA command layout:
-        // - Command: 0x5E
-        // - Features (7:0): Security Protocol
-        // - LBA (15:0): Transfer Length in 512-byte blocks
-        // - LBA (31:24): Security Protocol Specific (high byte)
-        // - Device (7:0): Security Protocol Specific (low byte) | 0x40 (LBA mode)
         let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
-        *fis = FisRegH2D::new();
-        fis.set_command(ATA_CMD_TRUSTED_SEND_DMA);
-        fis.feature_l = protocol_id;
-
-        // Transfer length in 512-byte blocks
-        fis.lba0 = (transfer_blocks & 0xFF) as u8;
-        fis.lba1 = ((transfer_blocks >> 8) & 0xFF) as u8;
-        fis.lba2 = 0;
-        fis.lba3 = (sp_specific >> 8) as u8;
-        fis.device = ((sp_specific & 0xFF) as u8) | 0x40; // LBA mode
+        *fis = FisRegH2D::trusted(
+            ATA_CMD_TRUSTED_SEND,
+            encode_trusted_fis(protocol_id, sp_specific, transfer_blocks as u16),
+        );
 
         // Setup PRDT
         table.prdt[0].set_address(dma_addr);
