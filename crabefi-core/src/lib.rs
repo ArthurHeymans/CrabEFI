@@ -228,23 +228,16 @@ fn lock_firmware(backend: Option<&mut dyn CapsuleBackend>) {
 /// [`init_platform()`] ends here, once the EFI environment, PCI and platform
 /// block devices are up. Native and staged boots have their own tails.
 fn init_persistence_and_boot(
-    variable_storage: platform::VariableStorage<'_>,
+    variable_storage: platform::VariableStorage<'static>,
     capsule_backend: Option<&mut dyn platform::CapsuleBackend>,
     retained_staging: bool,
     mm_variables: bool,
     delivery: CapsuleDelivery<'_>,
 ) -> ! {
     // ---- Variable persistence ----
-    // SAFETY: init_platform and this tail never return, so the caller's borrowed
-    // backend stays live throughout boot. The runtime never receives its vtable:
-    // it uses the boot bridge only while BootActive, erases that bridge on seal,
-    // and ExitBootServices then detaches this boot-owned reference.
-    #[cfg(feature = "variable-store")]
-    let variable_storage = unsafe {
-        core::mem::transmute::<platform::VariableStorage<'_>, platform::VariableStorage<'static>>(
-            variable_storage,
-        )
-    };
+    // The runtime never receives a borrowed backend's vtable: it uses the boot
+    // bridge only while BootActive, erases that bridge on seal, and
+    // ExitBootServices then detaches this boot-owned reference.
     // A configured but unusable store (corrupted contents, protected media,
     // I/O errors) never halts the boot: log the failure and continue with
     // volatile variables.
@@ -557,7 +550,7 @@ enum Mode {
 /// public entry point uses one, so a memory boot links no boot manager.
 trait BootTail {
     const MODE: Mode;
-    fn run(self, config: PlatformConfig<'_>) -> !;
+    fn run(self, config: PlatformConfig<'static>) -> !;
 }
 
 /// Discover hardware and boot devices, then run the boot manager: the
@@ -566,14 +559,14 @@ struct BootManager<const NATIVE: bool>;
 
 impl<const NATIVE: bool> BootTail for BootManager<NATIVE> {
     const MODE: Mode = if NATIVE { Mode::Native } else { Mode::Uefi };
-    fn run(self, config: PlatformConfig<'_>) -> ! {
+    fn run(self, config: PlatformConfig<'static>) -> ! {
         finish_platform_boot::<NATIVE>(config)
     }
 }
 
 impl BootTail for StagedImage<'_> {
     const MODE: Mode = Mode::Staged;
-    fn run(self, config: PlatformConfig<'_>) -> ! {
+    fn run(self, config: PlatformConfig<'static>) -> ! {
         lock_firmware(config.capsule_backend);
         memory_boot::run(self)
     }
@@ -624,7 +617,23 @@ fn prepare_native_memory_inner(config: &mut PlatformConfig<'_>) {
     );
 }
 
-fn init_platform_inner<T: BootTail>(mut config: PlatformConfig, tail: T) -> ! {
+/// Extend the borrows in `config` to the rest of the firmware's life, so the
+/// logger, timer, callbacks and storage can keep them in statics.
+///
+/// # Safety
+///
+/// Everything `config` borrows must stay valid and otherwise unused until the
+/// machine leaves the firmware. A caller that never returns guarantees this:
+/// the frames that own the borrowed values are never unwound.
+unsafe fn assume_static(config: PlatformConfig<'_>) -> PlatformConfig<'static> {
+    // SAFETY: only the lifetime changes; the caller upholds it.
+    unsafe { core::mem::transmute::<PlatformConfig<'_>, PlatformConfig<'static>>(config) }
+}
+
+fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
+    // SAFETY: this function never returns, and it owns `config`.
+    let mut config = unsafe { assume_static(config) };
+
     // ---- 1. Install exception / interrupt vectors ----
     //
     // On aarch64: without this, VBAR_ELx defaults to 0x0 and any exception
@@ -646,29 +655,10 @@ fn init_platform_inner<T: BootTail>(mut config: PlatformConfig, tail: T) -> ! {
 
     // ---- 2. Initialize serial output from platform debug_output ----
     //
-    // Store the platform's DebugOutput in CrabEFI's serial subsystem so the
-    // logger (a 'static global) can access it. This requires erasing the 'a
-    // lifetime on the trait object reference.
-    //
-    // SAFETY: init_platform() is -> ! (never returns). The caller's stack
-    // frame — where the DebugOutput lives — is never unwound, so the
-    // reference remains valid for the entire firmware lifetime.
-    //
-    // We need to convert &'a mut dyn DebugOutput → *mut dyn DebugOutput
-    // (erasing lifetime 'a). A plain `as` cast does not compile because
-    // the borrow checker requires 'a: 'static for the coercion. The
-    // transmute preserves the fat pointer (data + vtable) identically
-    // and is sound because 'a is effectively 'static (-> !).
-    if let Some(ref mut debug_out) = config.debug_output {
-        let raw: *mut dyn crate::platform::DebugOutput = unsafe {
-            core::mem::transmute::<
-                &mut dyn crate::platform::DebugOutput,
-                *mut dyn crate::platform::DebugOutput,
-            >(*debug_out)
-        };
-        unsafe {
-            drivers::serial::init_from_platform_raw(raw);
-        }
+    // The logger is a static, so the serial subsystem keeps the reference.
+    if let Some(debug_output) = config.debug_output.take() {
+        // SAFETY: the 'static reference is handed over and not used again.
+        unsafe { drivers::serial::init_from_platform_raw(debug_output) };
     }
 
     // ---- 3. Initialize logging ----
@@ -709,39 +699,10 @@ fn init_platform_inner<T: BootTail>(mut config: PlatformConfig, tail: T) -> ! {
     }
 
     // ---- 6. Store platform-provided firmware metadata ----
-    let hooks: Option<&'static dyn crate::platform::PlatformHooks> = config.hooks.map(|hooks| {
-        // SAFETY: init_platform() is -> !, so platform hook references live for
-        // the entire firmware lifetime.
-        unsafe {
-            core::mem::transmute::<
-                &dyn crate::platform::PlatformHooks,
-                &'static dyn crate::platform::PlatformHooks,
-            >(hooks)
-        }
-    });
-    let timestamp_recorder: Option<&'static dyn crate::platform::TimestampRecorder> =
-        config.timestamp_recorder.map(|recorder| {
-            // SAFETY: init_platform() is -> !, so platform recorder references
-            // live for the entire firmware lifetime.
-            unsafe {
-                core::mem::transmute::<
-                    &dyn crate::platform::TimestampRecorder,
-                    &'static dyn crate::platform::TimestampRecorder,
-                >(recorder)
-            }
-        });
-    let reset: &'static dyn crate::platform::ResetHandler = unsafe {
-        // SAFETY: init_platform() is -> !, so the platform reset handler
-        // reference lives for the entire firmware lifetime.
-        core::mem::transmute::<
-            &dyn crate::platform::ResetHandler,
-            &'static dyn crate::platform::ResetHandler,
-        >(config.reset)
-    };
     handoff::set_callbacks(handoff::Callbacks {
-        hooks,
-        reset: Some(reset),
-        timestamp_recorder,
+        hooks: config.hooks,
+        reset: Some(config.reset),
+        timestamp_recorder: config.timestamp_recorder,
     });
     handoff::with_mut(|h| {
         h.efi_fw_info = config.firmware_info;
@@ -769,10 +730,7 @@ fn init_platform_inner<T: BootTail>(mut config: PlatformConfig, tail: T) -> ! {
     // In library mode the platform-provided Timer is the source of truth.
     // This works on any architecture (x86, aarch64, riscv64) without
     // architecture-specific hardware detection inside the library.
-    // SAFETY: this entry point never returns. The caller keeps the timer
-    // alive throughout boot, just like the reset handler above.
-    let timer = unsafe { core::mem::transmute::<&dyn Timer, &'static dyn Timer>(config.timer) };
-    time::init_from_platform(timer);
+    time::init_from_platform(config.timer);
     timestamp::record(timestamp::TS_CRABEFI_COUNTER_CALIBRATED);
 
     // Print memory summary
@@ -796,14 +754,6 @@ fn init_platform_inner<T: BootTail>(mut config: PlatformConfig, tail: T) -> ! {
         drivers::keyboard_common::init();
     }
     if let Some(input) = config.console_input.take() {
-        // SAFETY: init_platform() is -> !, so the platform's console input
-        // lives for the entire firmware lifetime.
-        let input = unsafe {
-            core::mem::transmute::<
-                &mut dyn crate::platform::ConsoleInput,
-                &'static mut dyn crate::platform::ConsoleInput,
-            >(input)
-        };
         drivers::keyboard_common::register(alloc::boxed::Box::new(
             drivers::keyboard_common::PlatformKeyboard(input),
         ));
@@ -850,7 +800,7 @@ fn init_platform_inner<T: BootTail>(mut config: PlatformConfig, tail: T) -> ! {
     tail.run(config)
 }
 
-fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'_>) -> ! {
+fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'static>) -> ! {
     // ---- 12. Discover PCI ECAM and initialize PCI ----
     //
     // Priority: explicit platform regions, then all ACPI MCFG allocations,
