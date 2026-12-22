@@ -5,6 +5,7 @@
 //! separately allocated runtime image. This module retains only platform table
 //! validation and immediate boot-side registration.
 
+use alloc::vec::Vec;
 use core::ffi::c_void;
 
 use crabefi_efi_types::crc32;
@@ -182,10 +183,8 @@ pub fn install_configuration_table(guid: &Guid, table: *mut c_void) -> efi::Stat
     }
 }
 
-const MAX_ACPI_REGIONS: usize = 32;
-
 /// An ACPI memory region (page-aligned)
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AcpiRegion {
     start: u64,
     end: u64,
@@ -293,47 +292,10 @@ fn mark_acpi_tables_memory(rsdp_addr: u64) {
     use super::allocator::{PAGE_SIZE, mark_as_acpi_reclaim};
 
     log::info!("Marking ACPI table memory regions as AcpiReclaimMemory...");
-    let mut regions = heapless::Vec::<AcpiRegion, MAX_ACPI_REGIONS>::new();
-    visit_acpi_table_ranges(rsdp_addr, |region| {
-        let _ = regions.push(region);
-    });
-    let region_count = regions.len();
-    crate::sort::sort_by_key(&mut regions, |r| r.start);
+    let regions = merge_acpi_regions(|add| visit_acpi_table_ranges(rsdp_addr, add));
 
-    // Merge overlapping/adjacent regions
-    let mut merged: [AcpiRegion; MAX_ACPI_REGIONS] =
-        [AcpiRegion { start: 0, end: 0 }; MAX_ACPI_REGIONS];
-    let mut merged_count = 0;
-
-    for region in regions.iter().take(region_count) {
-        if region.start == 0 && region.end == 0 {
-            continue;
-        }
-
-        if merged_count == 0 {
-            merged[0] = *region;
-            merged_count = 1;
-        } else {
-            let last = &mut merged[merged_count - 1];
-            // Check if this region overlaps or is adjacent to the last merged region
-            if region.start <= last.end {
-                // Merge: extend the end if needed
-                if region.end > last.end {
-                    last.end = region.end;
-                }
-            } else {
-                // No overlap, add as new region
-                if merged_count < MAX_ACPI_REGIONS {
-                    merged[merged_count] = *region;
-                    merged_count += 1;
-                }
-            }
-        }
-    }
-
-    // Now mark each merged region once
-    log::info!("Marking {} merged ACPI memory regions:", merged_count);
-    for region in merged.iter().take(merged_count) {
+    log::info!("Marking {} merged ACPI memory regions:", regions.len());
+    for region in &regions {
         let num_pages = (region.end - region.start) / PAGE_SIZE;
 
         match mark_as_acpi_reclaim(region.start, num_pages) {
@@ -357,6 +319,30 @@ fn mark_acpi_tables_memory(rsdp_addr: u64) {
     }
 
     log::info!("ACPI table memory marking complete");
+}
+
+/// Sort the visited ranges and join those that overlap or touch.
+///
+/// Tables share pages, and the allocator rejects a range that only partly
+/// lies in a descriptor it already retyped.
+fn merge_acpi_regions(visit: impl FnOnce(&mut dyn FnMut(AcpiRegion))) -> Vec<AcpiRegion> {
+    let mut regions = Vec::new();
+    visit(&mut |region| {
+        if regions.try_reserve(1).is_err() {
+            log::error!("Out of heap collecting ACPI range {:#x}", region.start);
+            return;
+        }
+        regions.push(region);
+    });
+    crate::sort::sort_by_key(&mut regions, |region| region.start);
+    regions.dedup_by(|next, last| {
+        let joined = next.start <= last.end;
+        if joined {
+            last.end = last.end.max(next.end);
+        }
+        joined
+    });
+    regions
 }
 
 /// Install ACPI tables from coreboot
@@ -861,5 +847,41 @@ pub fn dump_configuration_tables() {
             entry.vendor_guid,
             entry.vendor_table
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn merge(ranges: impl IntoIterator<Item = (u64, u64)>) -> Vec<(u64, u64)> {
+        merge_acpi_regions(|add| {
+            for (start, end) in ranges {
+                add(AcpiRegion { start, end });
+            }
+        })
+        .iter()
+        .map(|region| (region.start, region.end))
+        .collect()
+    }
+
+    #[test]
+    fn acpi_ranges_are_sorted_and_joined_when_they_touch() {
+        assert_eq!(
+            merge([
+                (0x9000, 0xa000),
+                (0x1000, 0x5000),
+                (0x2000, 0x3000),
+                (0x5000, 0x6000),
+            ]),
+            [(0x1000, 0x6000), (0x9000, 0xa000)]
+        );
+    }
+
+    #[test]
+    fn every_acpi_table_is_marked_on_firmware_with_many_ssdts() {
+        let scattered = |index: u64| (index * 0x2000, index * 0x2000 + 0x1000);
+        let tables: Vec<_> = (1..=100).map(scattered).collect();
+        assert_eq!(merge(tables.iter().rev().copied()), tables);
     }
 }
