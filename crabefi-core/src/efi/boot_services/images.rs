@@ -12,13 +12,16 @@ use super::super::runtime_image::RuntimeImageClient;
 use super::super::system_table;
 #[cfg(feature = "tpm")]
 use super::super::tables::DeferredImageMeasurement;
-use super::super::tables::{ImageTrust, LoadedImageEntry, Tables, tables, with_tables_mut};
+use super::super::tables::{
+    ImagePhase, ImageTrust, LoadedImageEntry, Tables, tables, with_tables_mut,
+};
 use super::events::signal_event_group;
 use super::events::{
     measure_efi_application_return, measure_efi_application_start, signal_exit_events,
 };
 use super::protocol_open_blocks_removal;
 use crate::pe;
+#[cfg(feature = "tpm")]
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use r_efi::efi::{self, Boolean, Guid, Handle, Status};
@@ -27,7 +30,6 @@ use r_efi::efi::{self, Boolean, Guid, Handle, Status};
 mod execution;
 pub(super) use execution::exit;
 
-static STARTED: crate::cell::Local<Vec<(Handle, bool)>> = crate::cell::Local::new(Vec::new());
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 
 /// EFI_EVENT_GROUP_BEFORE_EXIT_BOOT_SERVICES GUID (UEFI 2.8+)
@@ -471,6 +473,34 @@ pub(super) extern "efiapi" fn load_image(
     Status::SUCCESS
 }
 
+/// The phase of a loaded image, or `None` when `image_handle` is not one.
+fn image_phase(image_handle: Handle) -> Option<ImagePhase> {
+    tables()
+        .loaded_images
+        .iter()
+        .find(|entry| entry.handle == image_handle)
+        .map(|entry| entry.phase)
+}
+
+fn is_started(image_handle: Handle) -> bool {
+    matches!(
+        image_phase(image_handle),
+        Some(ImagePhase::Running | ImagePhase::Resident)
+    )
+}
+
+fn set_image_phase(image_handle: Handle, phase: ImagePhase) {
+    with_tables_mut(|state| {
+        if let Some(entry) = state
+            .loaded_images
+            .iter_mut()
+            .find(|entry| entry.handle == image_handle)
+        {
+            entry.phase = phase;
+        }
+    });
+}
+
 pub(super) extern "efiapi" fn start_image(
     image_handle: Handle,
     exit_data_size: *mut usize,
@@ -521,19 +551,17 @@ pub(super) extern "efiapi" fn start_image(
         return Status::SECURITY_VIOLATION;
     }
 
-    let mark_status = STARTED.with_mut(|started| {
-        if started.iter().any(|(handle, _)| *handle == image_handle) {
-            return Status::INVALID_PARAMETER;
-        }
-        if started.try_reserve(1).is_err() {
-            return Status::OUT_OF_RESOURCES;
-        }
-        // Mark running before ReadyToBoot can reenter UnloadImage.
-        started.push((image_handle, true));
-        Status::SUCCESS
+    // An image starts only once. Mark it running before ReadyToBoot can
+    // reenter UnloadImage.
+    let started = with_tables_mut(|state| {
+        state
+            .loaded_images
+            .iter_mut()
+            .find(|entry| entry.handle == image_handle && entry.phase == ImagePhase::Loaded)
+            .map(|entry| entry.phase = ImagePhase::Running)
     });
-    if mark_status != Status::SUCCESS {
-        return mark_status;
+    if started.is_none() {
+        return Status::INVALID_PARAMETER;
     }
 
     log::info!(
@@ -602,14 +630,7 @@ pub(super) extern "efiapi" fn start_image(
         )
     };
     execution::CURRENT.set(context.previous);
-    STARTED.with_mut(|started| {
-        if let Some((_, running)) = started
-            .iter_mut()
-            .find(|(handle, _)| *handle == image_handle)
-        {
-            *running = false;
-        }
-    });
+    set_image_phase(image_handle, ImagePhase::Resident);
     let status = if context.exited {
         context.status
     } else {
@@ -648,9 +669,7 @@ extern "efiapi" fn prepare_exit(
     let current = execution::CURRENT.get();
     if current.is_null() || unsafe { (*current).handle != image_handle } {
         // UEFI also permits Exit on an image that has not been started.
-        return if STARTED
-            .with_mut(|started| started.iter().any(|(handle, _)| *handle == image_handle))
-        {
+        return if is_started(image_handle) {
             Status::INVALID_PARAMETER.as_usize()
         } else {
             // Return success through the assembly wrapper, not as a context.
@@ -749,10 +768,28 @@ mod tests {
             .unwrap();
         let image = 0xf000usize as Handle;
         assert!(execution::CURRENT.get().is_null());
-        STARTED.with_mut(|started| started.push((image, true)));
+        with_tables_mut(|state| {
+            state.loaded_images.push(LoadedImageEntry {
+                handle: image,
+                phase: ImagePhase::Running,
+                ..LoadedImageEntry::empty()
+            });
+        });
         let status = unload_image(image);
-        STARTED.with_mut(|started| started.retain(|(handle, _)| *handle != image));
+        // A started image that is not current can be neither exited nor
+        // restarted.
+        let exit = prepare_exit(image, Status::SUCCESS, 0, core::ptr::null_mut());
+        // An enforced build refuses every start here: this test has no runtime
+        // image to confirm enforcement with.
+        #[cfg(not(feature = "secure-boot-enforced"))]
+        let restart = start_image(image, core::ptr::null_mut(), core::ptr::null_mut());
+        let phase = image_phase(image);
+        with_tables_mut(|state| state.loaded_images.retain(|entry| entry.handle != image));
         assert_eq!(status, Status::ACCESS_DENIED);
+        assert_eq!(exit, Status::INVALID_PARAMETER.as_usize());
+        #[cfg(not(feature = "secure-boot-enforced"))]
+        assert_eq!(restart, Status::INVALID_PARAMETER);
+        assert_eq!(phase, Some(ImagePhase::Running));
     }
 
     #[test]
@@ -987,11 +1024,7 @@ mod tests {
 pub(super) extern "efiapi" fn unload_image(image_handle: Handle) -> Status {
     // This includes starts pending ReadyToBoot/measurement callbacks, before
     // an initialized assembly context exists.
-    if STARTED.with_mut(|started| {
-        started
-            .iter()
-            .any(|(handle, running)| *handle == image_handle && *running)
-    }) {
+    if image_phase(image_handle) == Some(ImagePhase::Running) {
         return Status::ACCESS_DENIED;
     }
     // Active images cannot be freed while their instruction pointer is live.
@@ -1005,7 +1038,7 @@ pub(super) extern "efiapi" fn unload_image(image_handle: Handle) -> Status {
             current = (*current).previous;
         }
     }
-    if STARTED.with_mut(|started| started.iter().any(|(handle, _)| *handle == image_handle)) {
+    if is_started(image_handle) {
         let protocol = super::get_protocol_on_handle(image_handle, &LOADED_IMAGE_PROTOCOL_GUID)
             .cast::<r_efi::protocols::loaded_image::Protocol>();
         if protocol.is_null() {
@@ -1074,7 +1107,6 @@ fn release_image(image_handle: Handle) -> Status {
     // Remove every interface before freeing code/data: image-installed interfaces
     // can point inside those pages too. Only LoadedImage is allocated by us.
     reclaim_image_handle(image_handle);
-    STARTED.with_mut(|started| started.retain(|(handle, _)| *handle != image_handle));
     if !protocol.is_null() {
         let _ = allocator::free_pool(protocol.cast());
     }

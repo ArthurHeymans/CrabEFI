@@ -269,6 +269,19 @@ pub struct DeferredImageMeasurement {
     pub event_data_size: usize,
 }
 
+/// How far StartImage got with a loaded image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImagePhase {
+    /// Loaded, never started
+    Loaded,
+    /// Started and not returned yet, including the ReadyToBoot and
+    /// measurement callbacks before its entry point runs
+    Running,
+    /// Its entry point finished, but the image is not released: a driver that
+    /// stays resident, or any image just before its release or when that failed
+    Resident,
+}
+
 /// Loaded image entry - tracks PE images loaded via LoadImage
 #[derive(Clone, Copy)]
 pub struct LoadedImageEntry {
@@ -290,6 +303,8 @@ pub struct LoadedImageEntry {
     pub subsystem: u16,
     /// Secure Boot verification outcome for this loaded image.
     pub trust: ImageTrust,
+    /// Whether the image was started and still runs.
+    pub phase: ImagePhase,
     /// Pending deferred TPM measurement for application images.
     #[cfg(feature = "tpm")]
     pub deferred_measurement: Option<DeferredImageMeasurement>,
@@ -310,6 +325,7 @@ impl LoadedImageEntry {
             parent_handle: core::ptr::null_mut(),
             subsystem: 0,
             trust: ImageTrust::Allowed,
+            phase: ImagePhase::Loaded,
             #[cfg(feature = "tpm")]
             deferred_measurement: None,
             load_options: core::ptr::null_mut(),
