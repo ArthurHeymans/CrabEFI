@@ -475,11 +475,7 @@ pub(super) extern "efiapi" fn load_image(
 
 /// The phase of a loaded image, or `None` when `image_handle` is not one.
 fn image_phase(image_handle: Handle) -> Option<ImagePhase> {
-    tables()
-        .loaded_images
-        .iter()
-        .find(|entry| entry.handle == image_handle)
-        .map(|entry| entry.phase)
+    tables().image(image_handle).map(|entry| entry.phase)
 }
 
 fn is_started(image_handle: Handle) -> bool {
@@ -491,11 +487,7 @@ fn is_started(image_handle: Handle) -> bool {
 
 fn set_image_phase(image_handle: Handle, phase: ImagePhase) {
     with_tables_mut(|state| {
-        if let Some(entry) = state
-            .loaded_images
-            .iter_mut()
-            .find(|entry| entry.handle == image_handle)
-        {
+        if let Some(entry) = state.image_mut(image_handle) {
             entry.phase = phase;
         }
     });
@@ -516,18 +508,14 @@ pub(super) extern "efiapi" fn start_image(
     // Find the loaded image entry
     let (entry_point, image_base, image_subsystem, trust) = {
         let efi_state = tables();
-        match efi_state
-            .loaded_images
-            .iter()
-            .find(|entry| entry.handle == image_handle)
-            .map(|entry| {
-                (
-                    entry.entry_point,
-                    entry.image_base,
-                    entry.subsystem,
-                    entry.trust,
-                )
-            }) {
+        match efi_state.image(image_handle).map(|entry| {
+            (
+                entry.entry_point,
+                entry.image_base,
+                entry.subsystem,
+                entry.trust,
+            )
+        }) {
             Some(info) => info,
             None => {
                 log::error!(
@@ -577,9 +565,7 @@ pub(super) extern "efiapi" fn start_image(
     #[cfg(feature = "tpm")]
     let deferred_measurement = with_tables_mut(|efi_state| {
         efi_state
-            .loaded_images
-            .iter_mut()
-            .find(|entry| entry.handle == image_handle)
+            .image_mut(image_handle)
             .and_then(|entry| entry.deferred_measurement.take())
     });
 
@@ -734,11 +720,7 @@ fn detach_loaded_image(
     }) {
         return Err(Status::ACCESS_DENIED);
     }
-    let Some(entry) = state
-        .loaded_images
-        .iter_mut()
-        .find(|entry| entry.handle == image_handle)
-    else {
+    let Some(entry) = state.image_mut(image_handle) else {
         return Ok(None);
     };
     let image = core::mem::replace(entry, LoadedImageEntry::empty());
@@ -1062,9 +1044,7 @@ pub(crate) fn set_image_load_options(image_handle: Handle, options: &[u8]) -> Re
     unsafe { core::ptr::copy_nonoverlapping(options.as_ptr(), buffer, options.len()) };
     let previous = with_tables_mut(|state| {
         state
-            .loaded_images
-            .iter_mut()
-            .find(|entry| entry.handle == image_handle)
+            .image_mut(image_handle)
             .map(|entry| core::mem::replace(&mut entry.load_options, buffer))
     });
     let Some(previous) = previous else {

@@ -407,6 +407,25 @@ impl Tables {
             ready_to_boot_signaled: false,
         }
     }
+
+    /// The record of `handle`.
+    pub fn handle(&self, handle: Handle) -> Option<&HandleEntry> {
+        self.handles.iter().find(|entry| entry.handle == handle)
+    }
+
+    /// The loaded image with this handle.
+    pub fn image(&self, handle: Handle) -> Option<&LoadedImageEntry> {
+        self.loaded_images
+            .iter()
+            .find(|entry| entry.handle == handle)
+    }
+
+    /// The loaded image with this handle, to change it.
+    pub fn image_mut(&mut self, handle: Handle) -> Option<&mut LoadedImageEntry> {
+        self.loaded_images
+            .iter_mut()
+            .find(|entry| entry.handle == handle)
+    }
 }
 
 impl Default for Tables {
