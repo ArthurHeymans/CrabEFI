@@ -1,10 +1,12 @@
 //! Request protocol between ring 0 (boot code and the runtime image proxy)
 //! and the runtime image's payload MM build, through a buffer in normal RAM.
 
+use zerocopy::{FromBytes, Immutable, IntoBytes};
+
 /// Request header at the start of the communication buffer. The name area
 /// follows at [`NAME_OFFSET`], the data area at [`DATA_OFFSET`].
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, FromBytes, Immutable, IntoBytes)]
 pub struct Request {
     pub magic: u64,
     pub version: u32,
@@ -78,17 +80,12 @@ pub mod command {
 /// Carry a 16-byte EFI timestamp in the `maximum_storage` and
 /// `remaining_storage` reply fields of [`command::AUTH_TIMESTAMP`].
 pub fn pack_timestamp(bytes: [u8; 16], reply: &mut Request) {
-    let (low, high) = bytes.split_at(8);
-    reply.maximum_storage = u64::from_le_bytes(low.try_into().unwrap_or_default());
-    reply.remaining_storage = u64::from_le_bytes(high.try_into().unwrap_or_default());
+    [reply.maximum_storage, reply.remaining_storage] = zerocopy::transmute!(bytes);
 }
 
 /// The timestamp [`pack_timestamp`] stored in `reply`.
 pub fn unpack_timestamp(reply: &Request) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&reply.maximum_storage.to_le_bytes());
-    bytes[8..].copy_from_slice(&reply.remaining_storage.to_le_bytes());
-    bytes
+    zerocopy::transmute!([reply.maximum_storage, reply.remaining_storage])
 }
 
 /// Smallest variable store region (coreboot's SMMSTORE) the MM build serves.
@@ -120,48 +117,13 @@ pub const SMI_ATTEMPTS: u32 = 3;
 pub const POLLS_PER_SMI: u32 = 5_000;
 
 impl Request {
-    /// The little-endian layout MM reads from the buffer.
+    /// The bytes MM reads from the buffer.
     pub fn to_bytes(&self) -> [u8; REQUEST_SIZE] {
-        let mut out = [0u8; REQUEST_SIZE];
-        let mut at = 0;
-        let mut put = |bytes: &[u8]| {
-            out[at..at + bytes.len()].copy_from_slice(bytes);
-            at += bytes.len();
-        };
-        put(&self.magic.to_le_bytes());
-        put(&self.version.to_le_bytes());
-        put(&self.command.to_le_bytes());
-        put(&self.status.to_le_bytes());
-        put(&self.guid);
-        put(&self.attributes.to_le_bytes());
-        put(&self.name_size.to_le_bytes());
-        put(&self.data_size.to_le_bytes());
-        put(&self.maximum_storage.to_le_bytes());
-        put(&self.remaining_storage.to_le_bytes());
-        put(&self.maximum_variable.to_le_bytes());
-        put(&self.offset.to_le_bytes());
-        out
+        zerocopy::transmute!(*self)
     }
 
     pub fn from_bytes(bytes: &[u8; REQUEST_SIZE]) -> Self {
-        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]));
-        let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
-        let mut guid = [0u8; 16];
-        guid.copy_from_slice(&bytes[24..40]);
-        Self {
-            magic: u64_at(0),
-            version: u32_at(8),
-            command: u32_at(12),
-            status: u64_at(16),
-            guid,
-            attributes: u32_at(40),
-            name_size: u32_at(44),
-            data_size: u64_at(48),
-            maximum_storage: u64_at(56),
-            remaining_storage: u64_at(64),
-            maximum_variable: u64_at(72),
-            offset: u64_at(80),
-        }
+        zerocopy::transmute!(*bytes)
     }
 }
 
