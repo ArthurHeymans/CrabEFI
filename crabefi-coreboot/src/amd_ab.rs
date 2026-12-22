@@ -9,15 +9,68 @@
 
 use alloc::vec::Vec;
 
+use zerocopy::{
+    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+    little_endian::{U32, U64},
+};
+
 /// EFS location in flash of 16 MiB and more.
 const EFS_OFFSET: u32 = 0x2_0000;
 const EFS_SIGNATURE: u32 = 0x55AA_55AA;
-/// EFS field with the PSP L1 directory location.
-const EFS_PSP_DIR: u32 = 0x14;
 const ISH_TYPE_A: u8 = 0x48;
 const ISH_TYPE_B: u8 = 0x4A;
-const ISH_SIZE: usize = 32;
+const ISH_SIZE: usize = size_of::<SlotHeader>();
 const MAX_L1_ENTRIES: u32 = 32;
+
+/// Embedded Firmware Structure up to the PSP L1 directory location.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct EmbeddedFirmware {
+    signature: U32,
+    other_firmware: [U32; 4],
+    psp_directory: U32,
+}
+
+/// Header of a PSP directory; its entries follow.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct DirectoryHeader {
+    cookie: [u8; 4],
+    checksum: U32,
+    entry_count: U32,
+    info: U32,
+}
+
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct DirectoryEntry {
+    kind: u8,
+    attributes: [u8; 3],
+    size: U32,
+    location: U64,
+}
+
+/// An Image Slot Header as it is in flash.
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+struct SlotHeader {
+    /// Fletcher-32 of the rest.
+    checksum: U32,
+    priority: U32,
+    retries: [U32; 2],
+    pl2_location: U32,
+    psp_id: U32,
+    slot_max_size: U32,
+    reserved: U32,
+}
+
+impl SlotHeader {
+    fn computed_checksum(&self) -> u32 {
+        fletcher32(&self.as_bytes()[size_of_val(&self.checksum)..])
+    }
+}
 
 /// One Image Slot Header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +82,7 @@ pub struct Ish {
     pub pl2: u32,
     /// Checksum matches and priority is not 0 (unbootable).
     pub bootable: bool,
-    raw: [u8; ISH_SIZE],
+    raw: SlotHeader,
 }
 
 /// Fletcher-32 over 16-bit words, as amdfwtool computes the ISH checksum.
@@ -48,10 +101,6 @@ pub fn fletcher32(data: &[u8]) -> u32 {
     (c1 << 16) | c0
 }
 
-fn u32_at(buf: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]])
-}
-
 /// Flash offset of an L1 directory location (address modes 0 and 1).
 fn flash_offset(location: u64) -> Option<u32> {
     match location >> 62 {
@@ -63,46 +112,48 @@ fn flash_offset(location: u64) -> Option<u32> {
     }
 }
 
-fn parse_ish(offset: u32, raw: [u8; ISH_SIZE]) -> Ish {
-    let priority = u32_at(&raw, 4);
+fn parse_ish(offset: u32, raw: SlotHeader) -> Ish {
+    let priority = raw.priority.get();
     Ish {
         offset,
         priority,
-        pl2: u32_at(&raw, 16),
-        bootable: priority != 0 && fletcher32(&raw[4..]) == u32_at(&raw, 0),
+        pl2: raw.pl2_location.get(),
+        bootable: priority != 0 && raw.computed_checksum() == raw.checksum.get(),
         raw,
     }
 }
 
+fn read_struct<T: FromBytes + IntoBytes>(
+    read: &mut impl FnMut(u32, &mut [u8]) -> bool,
+    offset: u32,
+) -> Option<T> {
+    let mut value = T::new_zeroed();
+    read(offset, value.as_mut_bytes()).then_some(value)
+}
+
 /// ISH of slot A and B, read with `read(flash offset, buffer)`.
 pub fn read_ishes(read: &mut impl FnMut(u32, &mut [u8]) -> bool) -> Option<[Ish; 2]> {
-    let mut efs = [0u8; 0x18];
-    if !read(EFS_OFFSET, &mut efs) || u32_at(&efs, 0) != EFS_SIGNATURE {
+    let efs: EmbeddedFirmware = read_struct(read, EFS_OFFSET)?;
+    if efs.signature.get() != EFS_SIGNATURE {
         return None;
     }
-    let l1 = u32_at(&efs, EFS_PSP_DIR as usize);
-    let mut header = [0u8; 16];
-    if !read(l1, &mut header) || &header[..4] != b"$PSP" {
+    let l1 = efs.psp_directory.get();
+    let header: DirectoryHeader = read_struct(read, l1)?;
+    if header.cookie != *b"$PSP" {
         return None;
     }
+    let entries = l1 + size_of::<DirectoryHeader>() as u32;
     let (mut a, mut b) = (None, None);
-    for i in 0..u32_at(&header, 8).min(MAX_L1_ENTRIES) {
-        let mut entry = [0u8; 16];
-        if !read(l1 + 16 + 16 * i, &mut entry) {
-            return None;
-        }
-        let location = u64::from_le_bytes(entry[8..16].try_into().ok()?);
-        let slot = match entry[0] {
+    for i in 0..header.entry_count.get().min(MAX_L1_ENTRIES) {
+        let entry: DirectoryEntry =
+            read_struct(read, entries + size_of::<DirectoryEntry>() as u32 * i)?;
+        let slot = match entry.kind {
             ISH_TYPE_A => &mut a,
             ISH_TYPE_B => &mut b,
             _ => continue,
         };
-        let offset = flash_offset(location)?;
-        let mut raw = [0u8; ISH_SIZE];
-        if !read(offset, &mut raw) {
-            return None;
-        }
-        *slot = Some(parse_ish(offset, raw));
+        let offset = flash_offset(entry.location.get())?;
+        *slot = Some(parse_ish(offset, read_struct(read, offset)?));
     }
     Some([a?, b?])
 }
@@ -110,10 +161,9 @@ pub fn read_ishes(read: &mut impl FnMut(u32, &mut [u8]) -> bool) -> Option<[Ish;
 /// The header with a new priority and checksum.
 pub fn with_priority(ish: &Ish, priority: u32) -> [u8; ISH_SIZE] {
     let mut raw = ish.raw;
-    raw[4..8].copy_from_slice(&priority.to_le_bytes());
-    let checksum = fletcher32(&raw[4..]);
-    raw[..4].copy_from_slice(&checksum.to_le_bytes());
-    raw
+    raw.priority.set(priority);
+    raw.checksum.set(raw.computed_checksum());
+    zerocopy::transmute!(raw)
 }
 
 /// Header writes, in order, that make `target` boot instead of `other`. Each
