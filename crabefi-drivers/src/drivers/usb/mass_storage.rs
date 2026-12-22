@@ -113,6 +113,16 @@ pub struct ReadCapacity10Response {
     pub block_length: u32,
 }
 
+/// Start of a Read Capacity 16 Response
+#[repr(C, packed)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct ReadCapacity16Response {
+    /// Last Logical Block Address (big-endian)
+    last_lba: u64,
+    /// Block Length (big-endian)
+    block_length: u32,
+}
+
 /// USB Mass Storage Device
 pub struct UsbMassStorage {
     /// Device address (slot ID for xHCI, device address for EHCI/OHCI/UHCI)
@@ -931,21 +941,10 @@ impl UsbMassStorage {
         self.scsi_command_with(transport, &cdb, Some(&mut response), true)
             .await?;
 
-        // Response: bytes 0-7 = last LBA (big-endian), bytes 8-11 = block length (big-endian)
-        let last_lba = u64::from_be_bytes([
-            response[0],
-            response[1],
-            response[2],
-            response[3],
-            response[4],
-            response[5],
-            response[6],
-            response[7],
-        ]);
-        let block_len = u32::from_be_bytes([response[8], response[9], response[10], response[11]]);
-
-        self.num_blocks = last_lba + 1;
-        self.block_size = block_len;
+        let (capacity, _) = ReadCapacity16Response::ref_from_prefix(&response)
+            .map_err(|_| MassStorageError::InvalidParameter)?;
+        self.num_blocks = u64::from_be(capacity.last_lba) + 1;
+        self.block_size = u32::from_be(capacity.block_length);
 
         Ok(())
     }

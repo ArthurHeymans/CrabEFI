@@ -214,8 +214,8 @@ fn read_image_file(
     }
 
     // Get file size using GetInfo
-    let mut info_buffer = [0u8; 256];
-    let mut info_size = info_buffer.len();
+    let mut info_buffer = [0u64; 32];
+    let mut info_size = size_of_val(&info_buffer);
 
     let status = foreign(|| unsafe {
         ((*file).get_info)(
@@ -236,8 +236,8 @@ fn read_image_file(
         return Err(Status::DEVICE_ERROR);
     }
 
-    // EFI_FILE_INFO starts with Size (8 bytes) then FileSize (8 bytes)
-    let file_size = u64::from_le_bytes(info_buffer[8..16].try_into().unwrap_or([0; 8]));
+    // EFI_FILE_INFO starts with Size and FileSize.
+    let [_, file_size, ..] = info_buffer;
     log::debug!("BS.LoadImage: File size = {} bytes", file_size);
 
     if file_size == 0 || file_size > 256 * 1024 * 1024 {

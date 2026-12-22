@@ -235,6 +235,13 @@ pub struct ConfigurationDescriptor {
     pub max_power: u8,
 }
 
+impl ConfigurationDescriptor {
+    fn is_valid(&self) -> bool {
+        usize::from(self.length) == size_of::<Self>()
+            && self.descriptor_type == desc_type::CONFIGURATION
+    }
+}
+
 /// USB Interface Descriptor (9 bytes)
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Default, Debug)]
@@ -292,6 +299,21 @@ impl EndpointDescriptor {
     pub fn transfer_type(&self) -> EndpointType {
         EndpointType::from_attributes(self.attributes)
     }
+}
+
+/// SuperSpeed Endpoint Companion Descriptor (6 bytes)
+#[repr(C, packed)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct SuperSpeedCompanion {
+    length: u8,
+    descriptor_type: u8,
+    max_burst: u8,
+    attributes: u8,
+    bytes_per_interval: u16,
+}
+
+impl SuperSpeedCompanion {
+    const DESCRIPTOR_TYPE: u8 = 48;
 }
 
 /// HID Descriptor
@@ -1074,10 +1096,11 @@ const MAX_CONFIGURATION_INTERFACES: usize = 8;
 const MAX_INTERFACE_ENDPOINTS: usize = 4;
 
 pub(super) fn configuration_length(header: &[u8; 9], actual: usize) -> Result<usize, UsbError> {
-    if actual != header.len() || header[0] != 9 || header[1] != desc_type::CONFIGURATION {
-        return Err(UsbError::InvalidParameter);
-    }
-    let length = u16::from_le_bytes([header[2], header[3]]) as usize;
+    let config = ConfigurationDescriptor::ref_from_bytes(header)
+        .ok()
+        .filter(|config| actual == header.len() && config.is_valid())
+        .ok_or(UsbError::InvalidParameter)?;
+    let length = usize::from(config.total_length);
     if length < header.len() {
         return Err(UsbError::InvalidParameter);
     }
@@ -1088,11 +1111,11 @@ pub(super) fn configuration_length(header: &[u8; 9], actual: usize) -> Result<us
 }
 
 pub fn parse_configuration_checked(config_data: &[u8]) -> Result<ConfigurationInfo, UsbError> {
-    if config_data.len() < 9
-        || config_data[0] != 9
-        || config_data[1] != desc_type::CONFIGURATION
-        || u16::from_le_bytes([config_data[2], config_data[3]]) as usize != config_data.len()
-        || config_data[5] == 0
+    let (config, _) = ConfigurationDescriptor::ref_from_prefix(config_data)
+        .map_err(|_| UsbError::InvalidParameter)?;
+    if !config.is_valid()
+        || usize::from(config.total_length) != config_data.len()
+        || config.configuration_value == 0
     {
         return Err(UsbError::InvalidParameter);
     }
@@ -1111,20 +1134,24 @@ pub fn parse_configuration_checked(config_data: &[u8]) -> Result<ConfigurationIn
         bytes += data.len();
         match kind {
             desc_type::INTERFACE => {
-                if (active && endpoints != expected_endpoints) || data.len() < 9 {
+                if active && endpoints != expected_endpoints {
                     return Err(UsbError::InvalidParameter);
                 }
+                let (interface, _) = InterfaceDescriptor::ref_from_prefix(data)
+                    .map_err(|_| UsbError::InvalidParameter)?;
                 // SET_CONFIGURATION activates alternate setting zero only.
-                active = data[3] == 0;
-                hid = data[5] == class::HID && data[6] == 1 && matches!(data[7], 1 | 2);
+                active = interface.alternate_setting == 0;
+                hid = interface.interface_class == class::HID
+                    && interface.interface_subclass == 1
+                    && matches!(interface.interface_protocol, 1 | 2);
                 endpoints = 0;
-                expected_endpoints = data[4] as usize;
+                expected_endpoints = usize::from(interface.num_endpoints);
                 interrupt_packet = None;
                 if active {
-                    if seen[data[2] as usize] {
+                    let seen = &mut seen[usize::from(interface.interface_number)];
+                    if core::mem::replace(seen, true) {
                         return Err(UsbError::InvalidParameter);
                     }
-                    seen[data[2] as usize] = true;
                     interfaces += 1;
                     if interfaces > MAX_CONFIGURATION_INTERFACES
                         || expected_endpoints > MAX_INTERFACE_ENDPOINTS
@@ -1134,29 +1161,30 @@ pub fn parse_configuration_checked(config_data: &[u8]) -> Result<ConfigurationIn
                 }
             }
             desc_type::ENDPOINT => {
-                if data.len() < 7 {
-                    return Err(UsbError::InvalidParameter);
-                }
+                let (endpoint, _) = EndpointDescriptor::ref_from_prefix(data)
+                    .map_err(|_| UsbError::InvalidParameter)?;
                 interrupt_packet = None;
                 if active {
                     endpoints += 1;
                     if endpoints > expected_endpoints {
                         return Err(UsbError::InvalidParameter);
                     }
-                    if hid && data[2] & 0x80 != 0 && data[3] & 3 == 3 {
-                        interrupt_packet = Some(u16::from_le_bytes([data[4], data[5]]) & 0x7ff);
+                    if hid
+                        && endpoint.is_in()
+                        && endpoint.transfer_type() == EndpointType::Interrupt
+                    {
+                        interrupt_packet = Some(endpoint.max_packet_size & 0x7ff);
                     }
                 }
             }
-            48 if interrupt_packet.is_some() => {
-                // SuperSpeed Endpoint Companion. The current HID context
-                // supports one packet per interval, not bursts or SS extensions.
-                if data.len() < 6 {
-                    return Err(UsbError::InvalidParameter);
-                }
-                if data[2] != 0
-                    || data[3] != 0
-                    || Some(u16::from_le_bytes([data[4], data[5]])) != interrupt_packet
+            SuperSpeedCompanion::DESCRIPTOR_TYPE if interrupt_packet.is_some() => {
+                // The current HID context supports one packet per interval,
+                // not bursts or SS extensions.
+                let (companion, _) = SuperSpeedCompanion::ref_from_prefix(data)
+                    .map_err(|_| UsbError::InvalidParameter)?;
+                if companion.max_burst != 0
+                    || companion.attributes != 0
+                    || Some(companion.bytes_per_interval) != interrupt_packet
                 {
                     return Err(UsbError::NotSupported);
                 }
@@ -1168,12 +1196,12 @@ pub fn parse_configuration_checked(config_data: &[u8]) -> Result<ConfigurationIn
     if bytes != config_data.len() || (active && endpoints != expected_endpoints) {
         return Err(UsbError::InvalidParameter);
     }
-    if interfaces != config_data[4] as usize {
+    if interfaces != usize::from(config.num_interfaces) {
         // SET_CONFIGURATION uses bConfigurationValue, and the parsed interfaces
         // are already bounded, so a stale interface count is not fatal.
         log::warn!(
             "USB: bNumInterfaces {} does not match {} active interfaces",
-            config_data[4],
+            config.num_interfaces,
             interfaces
         );
     }

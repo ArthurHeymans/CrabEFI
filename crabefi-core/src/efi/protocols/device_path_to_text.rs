@@ -212,24 +212,15 @@ fn fmt_nvme(node: Node, buf: &mut AsciiBuffer) -> Option<()> {
 
 /// Write a mixed-endian EFI GUID stored at `offset`.
 fn write_guid(buf: &mut AsciiBuffer, guid: [u8; 16]) {
-    let data1 = u32::from_le_bytes([guid[0], guid[1], guid[2], guid[3]]);
-    let data2 = u16::from_le_bytes([guid[4], guid[5]]);
-    let data3 = u16::from_le_bytes([guid[6], guid[7]]);
+    let guid = Guid::from_bytes(&guid);
+    let (data1, data2, data3, clock_high, clock_low, node) = guid.as_fields();
     let _ = write!(
         buf,
-        "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-        data1,
-        data2,
-        data3,
-        guid[8],
-        guid[9],
-        guid[10],
-        guid[11],
-        guid[12],
-        guid[13],
-        guid[14],
-        guid[15],
+        "{data1:08X}-{data2:04X}-{data3:04X}-{clock_high:02X}{clock_low:02X}-"
     );
+    for byte in node {
+        let _ = write!(buf, "{byte:02X}");
+    }
 }
 
 /// Display-only: `HD(PartNo,Type,Sig)`; full: `HD(PartNo,Type,Sig,Start,Size)`.
@@ -250,8 +241,7 @@ fn fmt_hard_drive(node: Node, display_only: bool, buf: &mut AsciiBuffer) -> Opti
             write_guid(buf, signature);
         }
         SIGNATURE_TYPE_MBR => {
-            let mbr_sig =
-                u32::from_le_bytes([signature[0], signature[1], signature[2], signature[3]]);
+            let mbr_sig = node.u32_at(24)?;
             let _ = write!(buf, "MBR,0x{:08X}", mbr_sig);
         }
         _ => buf.push_str("0"),

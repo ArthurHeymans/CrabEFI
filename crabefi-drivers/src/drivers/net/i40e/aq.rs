@@ -2,7 +2,7 @@
 
 use core::ptr;
 
-use zerocopy::{FromBytes, Immutable, IntoBytes};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U16};
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDomain, DmaMask};
@@ -60,6 +60,30 @@ const VSI_PVLAN_EMOD_NOTHING: u8 = 0x18;
 const PROMISC_UNICAST: u16 = 0x0001;
 const PROMISC_MULTICAST: u16 = 0x0002;
 const PROMISC_BROADCAST: u16 = 0x0004;
+
+/// `struct i40e_aqc_get_switch_config_header_resp`; the elements follow.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct SwitchConfigHeader {
+    reported: U16,
+    total: U16,
+    reserved: [u8; 12],
+}
+
+/// `struct i40e_aqc_switch_config_element_resp`
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct SwitchElement {
+    kind: u8,
+    revision: u8,
+    seid: U16,
+    uplink_seid: U16,
+    downlink_seid: U16,
+    reserved: [u8; 3],
+    connection_type: u8,
+    scheduler_id: U16,
+    element_info: U16,
+}
 
 /// 32-byte Intel Admin Queue descriptor (`struct libie_aq_desc`).
 #[repr(C, align(16))]
@@ -284,15 +308,14 @@ impl AdminQueue {
         )?;
         let mut buf = [0u8; RESP_LEN];
         self.read_cmd_buf(&mut buf);
-        let num_reported = u16::from_le_bytes([buf[0], buf[1]]) as usize;
-        let max_elems = (RESP_LEN - 16) / 16;
-        let count = num_reported.min(max_elems);
-        for i in 0..count {
-            let off = 16 + i * 16;
-            let elem_type = buf[off];
-            if elem_type == SWITCH_ELEMENT_TYPE_VSI {
-                let seid = u16::from_le_bytes([buf[off + 2], buf[off + 3]]);
-                return Ok(seid);
+        let (header, elements) =
+            SwitchConfigHeader::ref_from_prefix(&buf).map_err(|_| NetError::DeviceError)?;
+        let count = elements.len() / size_of::<SwitchElement>();
+        let (elements, _) = <[SwitchElement]>::ref_from_prefix_with_elems(elements, count)
+            .map_err(|_| NetError::DeviceError)?;
+        for element in elements.iter().take(header.reported.get().into()) {
+            if element.kind == SWITCH_ELEMENT_TYPE_VSI {
+                return Ok(element.seid.get());
             }
         }
         Err(NetError::DeviceError)

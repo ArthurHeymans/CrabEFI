@@ -14,29 +14,12 @@ impl core::fmt::Display for GuidFmt {
         if name != "UNKNOWN" {
             write!(f, "{}", name)
         } else {
-            // Format as standard GUID: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
-            let bytes =
-                unsafe { core::slice::from_raw_parts(&self.0 as *const Guid as *const u8, 16) };
+            let (data1, data2, data3, clock_high, clock_low, node) = self.0.as_fields();
             write!(
                 f,
-                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                bytes[3],
-                bytes[2],
-                bytes[1],
-                bytes[0], // Data1 (LE)
-                bytes[5],
-                bytes[4], // Data2 (LE)
-                bytes[7],
-                bytes[6], // Data3 (LE)
-                bytes[8],
-                bytes[9], // Data4[0-1]
-                bytes[10],
-                bytes[11],
-                bytes[12],
-                bytes[13],
-                bytes[14],
-                bytes[15]
-            )
+                "{data1:08x}-{data2:04x}-{data3:04x}-{clock_high:02x}{clock_low:02x}-"
+            )?;
+            node.iter().try_for_each(|byte| write!(f, "{byte:02x}"))
         }
     }
 }

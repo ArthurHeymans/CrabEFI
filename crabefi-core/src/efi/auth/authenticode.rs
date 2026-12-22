@@ -28,6 +28,10 @@ use crate::efi::digest::{
 };
 use crate::pe::{DATA_DIRECTORY_ENTRY_SIZE, IMAGE_DIRECTORY_ENTRY_SECURITY, parse_headers};
 use alloc::vec::Vec;
+#[cfg(feature = "secure-boot")]
+use crabefi_efi_types::authentication::WinCertificate;
+#[cfg(feature = "secure-boot")]
+use zerocopy::FromBytes;
 
 #[cfg(feature = "secure-boot")]
 use crabefi_efi_types::{constant_time_eq, secure_boot::EFI_CERT_TYPE_PKCS7_GUID};
@@ -315,10 +319,6 @@ fn parse_pe_for_hash(pe_data: &[u8]) -> Result<PeInfo, AuthError> {
 #[cfg(feature = "secure-boot")]
 const WIN_CERT_TYPE_EFI_GUID: u16 = 0x0EF1;
 
-/// Size of the WIN_CERTIFICATE header
-#[cfg(feature = "secure-boot")]
-const WIN_CERTIFICATE_HEADER_SIZE: usize = 8;
-
 /// PKCS#7 SignedData of every Authenticode signature in the attribute
 /// certificate table, in table order.
 ///
@@ -344,14 +344,12 @@ fn authenticode_signatures(pe_data: &[u8]) -> Result<Vec<&[u8]>, AuthError> {
     let mut signatures = Vec::new();
     let mut offset = 0usize;
     while let Some(entry) = table.get(offset..).filter(|entry| !entry.is_empty()) {
-        let header = entry
-            .get(..WIN_CERTIFICATE_HEADER_SIZE)
-            .filter(|_| entry.len() > WIN_CERTIFICATE_HEADER_SIZE)
-            .ok_or(AuthError::InvalidHeader)?;
-        let length = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
-        let certificate_type = u16::from_le_bytes([header[6], header[7]]);
+        let (header, _) =
+            WinCertificate::ref_from_prefix(entry).map_err(|_| AuthError::InvalidHeader)?;
+        let length = header.dw_length as usize;
+        let certificate_type = header.w_certificate_type;
         let body = entry
-            .get(WIN_CERTIFICATE_HEADER_SIZE..length)
+            .get(size_of::<WinCertificate>()..length)
             .filter(|body| !body.is_empty())
             .ok_or(AuthError::InvalidHeader)?;
         match certificate_type {
