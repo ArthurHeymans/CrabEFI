@@ -41,6 +41,44 @@ fn full_existing_logs_are_rejected() {
     ));
 }
 
+/// A log whose Spec ID event declares `size` for SHA-256 digests. Like any
+/// Spec ID event it is wrapped in a legacy event.
+fn log_declaring_sha256_size(size: u16) -> Vec<u8> {
+    let mut spec_id = SpecIdEvent::sha256_only();
+    spec_id.digest_sizes[0].1 = size;
+    let mut event = [0; 64];
+    let len = spec_id.serialize(&mut event).unwrap();
+    let mut log = Sha1EventLog::new(buffer(128));
+    let digest = [TaggedDigest::zeroed(TPM_ALG_SHA1)];
+    log.log_event(0, EV_NO_ACTION, &digest, &event[..len])
+        .unwrap();
+    log.log_data().to_vec()
+}
+
+/// The OS skips digests by the declared sizes, so events added to such a log
+/// would be unreadable.
+#[test]
+fn logs_declaring_a_wrong_digest_size_are_not_continued() {
+    let banks = [TPM_ALG_SHA256];
+    let good = log_declaring_sha256_size(SHA256_DIGEST_SIZE as u16);
+    let selected = hardware_log_selection(Some(&good), &banks).unwrap();
+    assert_eq!(selected.2, Some(&good[..]));
+    assert_eq!(
+        software_log_selection(Some(&good), false).2,
+        Some(&good[..])
+    );
+
+    for size in [0, SHA1_DIGEST_SIZE as u16, SHA384_DIGEST_SIZE as u16] {
+        let bad = log_declaring_sha256_size(size);
+        assert_eq!(
+            hardware_log_selection(Some(&bad), &banks),
+            Err(TcgError::InternalError),
+            "{size}"
+        );
+        assert_eq!(software_log_selection(Some(&bad), false).2, None, "{size}");
+    }
+}
+
 #[test]
 fn sha1_preflight_accounts_for_the_header_and_preserves_bytes() {
     let digests = [TaggedDigest::zeroed(TPM_ALG_SHA1)];

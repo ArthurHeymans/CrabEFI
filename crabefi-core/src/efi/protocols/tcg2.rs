@@ -433,6 +433,8 @@ fn unsupported_active_algorithm(algorithms: &[u16]) -> Option<u16> {
         .find(|alg| !is_supported_hash_algorithm(*alg))
 }
 
+/// The algorithms an existing log declares in its Spec ID event, or `None`
+/// without a valid one.
 fn parse_spec_id_algorithms(existing_log: &[u8]) -> Option<(usize, [u16; 5])> {
     let legacy_header_size = core::mem::size_of::<TcgPcrEventHdr>();
     if existing_log.len() < legacy_header_size {
@@ -470,6 +472,17 @@ fn parse_spec_id_algorithms(existing_log: &[u8]) -> Option<(usize, [u16; 5])> {
     for (i, out) in algorithms.iter_mut().take(count).enumerate() {
         let off = algorithms_offset + i * 4;
         *out = u16::from_le_bytes(event_data.get(off..off + 2)?.try_into().ok()?);
+        let declared = u16::from_le_bytes(event_data.get(off + 2..off + 4)?.try_into().ok()?);
+        // Readers skip digests by the declared sizes. Callers reject algorithms
+        // without a known size.
+        if digest_size_for_algorithm(*out).is_some_and(|size| size != usize::from(declared)) {
+            log::error!(
+                "Existing TCG2 log declares {} byte digests for algorithm {:#06x}",
+                declared,
+                *out
+            );
+            return None;
+        }
     }
 
     Some((count, algorithms))
