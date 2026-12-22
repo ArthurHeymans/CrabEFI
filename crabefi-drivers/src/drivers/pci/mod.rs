@@ -7,8 +7,7 @@
 //!
 //! - **access**: PCI config space access abstraction (`PciAccess` trait)
 //!   with I/O CAM and PCIe ECAM implementations
-//! - **driver**: PCI driver lifecycle trait (`PciDriver`) with table-driven
-//!   binding during enumeration
+//! - **driver**: table of PCI drivers, bound during enumeration
 //!
 //! # PCI Access
 //!
