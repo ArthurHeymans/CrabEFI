@@ -104,6 +104,28 @@ pub(super) fn open_section(
     }
 }
 
+/// Run a button's action, from the keyboard or the pointer.
+async fn run_action(
+    action: FwAction,
+    cfr_info: &CfrInfo<'_>,
+    items: &mut [MenuItem],
+    state: &mut GraphicalState,
+    fb: &FramebufferInfo,
+) {
+    match action {
+        FwAction::Edit => edit_graphical_item(cfr_info, items, state, fb).await,
+        FwAction::Default => restore_graphical_default(cfr_info, items, state),
+        FwAction::Save => save_graphical_changes(cfr_info, items, state),
+        FwAction::Discard => discard_graphical(cfr_info, items, state, fb).await,
+        FwAction::Restart => {
+            let backdrop = || {
+                draw_graphical_menu(cfr_info, items, state, fb);
+            };
+            ui::confirm_reset(fb, &backdrop).await;
+        }
+    }
+}
+
 pub async fn show_cfr_menu_graphical(
     cfr_info: &CfrInfo<'_>,
     fb: &FramebufferInfo,
@@ -219,24 +241,7 @@ pub async fn show_cfr_menu_graphical(
             let mut activated = action;
             if let Some(action) = action {
                 cursor.hide(fb);
-                match action {
-                    FwAction::Edit => {
-                        edit_graphical_item(cfr_info, &mut items, &mut state, fb).await
-                    }
-                    FwAction::Default => {
-                        restore_graphical_default(cfr_info, &mut items, &mut state)
-                    }
-                    FwAction::Save => save_graphical_changes(cfr_info, &mut items, &mut state),
-                    FwAction::Discard => {
-                        discard_graphical(cfr_info, &mut items, &mut state, fb).await
-                    }
-                    FwAction::Restart => {
-                        let backdrop = || {
-                            draw_graphical_menu(cfr_info, &items, &state, fb);
-                        };
-                        ui::confirm_reset(fb, &backdrop).await;
-                    }
-                }
+                run_action(action, cfr_info, &mut items, &mut state, fb).await;
                 key = KeyPress::Char('\0');
             }
             let content = state.focus.group == Group::Content;
@@ -308,10 +313,7 @@ pub async fn show_cfr_menu_graphical(
                     if leave_graphical(cfr_info, &mut items, &mut state, fb, Destination::Restart)
                         .await
                     {
-                        let backdrop = || {
-                            draw_graphical_menu(cfr_info, &items, &state, fb);
-                        };
-                        ui::confirm_reset(fb, &backdrop).await;
+                        run_action(FwAction::Restart, cfr_info, &mut items, &mut state, fb).await;
                     }
                 }
                 KeyPress::Escape | KeyPress::Char('b' | 'B' | 'q' | 'Q') => {
@@ -366,26 +368,7 @@ pub async fn show_cfr_menu_graphical(
                             state.focus.group = Group::Actions;
                             state.focus.action = i;
                         }
-                        match action {
-                            FwAction::Edit => {
-                                edit_graphical_item(cfr_info, &mut items, &mut state, fb).await
-                            }
-                            FwAction::Default => {
-                                restore_graphical_default(cfr_info, &mut items, &mut state)
-                            }
-                            FwAction::Save => {
-                                save_graphical_changes(cfr_info, &mut items, &mut state)
-                            }
-                            FwAction::Discard => {
-                                discard_graphical(cfr_info, &mut items, &mut state, fb).await
-                            }
-                            FwAction::Restart => {
-                                let backdrop = || {
-                                    draw_graphical_menu(cfr_info, &items, &state, fb);
-                                };
-                                ui::confirm_reset(fb, &backdrop).await;
-                            }
-                        }
+                        run_action(action, cfr_info, &mut items, &mut state, fb).await;
                     } else if controls::scroll_track(
                         &mut state.section_offset,
                         sections_area(fb, &l),
