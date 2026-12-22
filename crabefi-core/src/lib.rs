@@ -237,8 +237,9 @@ enum StoreAccess {
 /// Open the configured variable store.
 ///
 /// The runtime never receives a borrowed backend's vtable: it uses the boot
-/// bridge only while BootActive, erases that bridge on seal, and
-/// ExitBootServices then detaches this boot-owned reference.
+/// bridge only until it is sealed, including for the deferred replay, erases
+/// that bridge on seal, and ExitBootServices then detaches this boot-owned
+/// reference.
 ///
 /// A configured but unusable store (corrupted contents, protected media, I/O
 /// errors) never halts the boot: log the failure and continue with volatile
