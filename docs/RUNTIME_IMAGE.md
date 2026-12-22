@@ -95,7 +95,7 @@ Both sides verify certificates with the shared allocation-free
 `crabefi-pkcs7` crate (DER/X.509/CMS views and stack-backed schoolbook
 Montgomery RSA). The runtime image applies its authenticated-variable policy in
 `crabefi-runtime-image/src/auth/crypto.rs`; boot applies chain building,
-revocation and Authenticode policy in `crabefi-core/src/efi/auth/`.
+dbx and Authenticode policy in `crabefi-core/src/efi/auth/`.
 Both deliberately skip certificate `notBefore`/`notAfter` checks. This
 preserves the pre-split `check_validity_period = false` behavior and matches
 EDK2 and U-Boot Secure Boot handling, where firmware time does not gate trust

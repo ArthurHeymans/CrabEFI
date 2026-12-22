@@ -4,10 +4,8 @@
 //! - SHA-256 hashing
 //! - PKCS#7/CMS signature verification over the shared `crabefi-pkcs7` views
 //! - Full certificate chain building and validation
-//! - Certificate revocation checking (CRL)
 
 use super::AuthError;
-use super::revocation::{RevocationCheckResult, RevocationConfig, check_certificate_revocation};
 use super::time;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -40,10 +38,6 @@ const DEFAULT_MAX_CHAIN_DEPTH: usize = 5;
 pub struct ChainBuildingConfig {
     /// Maximum chain depth allowed (default: 5)
     pub max_depth: usize,
-    /// Whether to check certificate revocation status
-    pub check_revocation: bool,
-    /// Revocation checking configuration
-    pub revocation_config: RevocationConfig,
     /// Current time as Unix timestamp, when the platform can provide one
     pub current_time: Option<i64>,
     /// Whether to require CA certificates to have basicConstraints
@@ -60,8 +54,6 @@ impl Default for ChainBuildingConfig {
     fn default() -> Self {
         ChainBuildingConfig {
             max_depth: DEFAULT_MAX_CHAIN_DEPTH,
-            check_revocation: true,
-            revocation_config: RevocationConfig::default(),
             current_time: time::current_unix_timestamp().ok(),
             require_basic_constraints: true,
             require_key_usage: true,
@@ -355,8 +347,8 @@ fn subject_key_identifier<'a>(cert: &Certificate<'a>) -> Option<&'a [u8]> {
 /// Build and verify a complete certificate chain from end-entity to trust anchor
 ///
 /// This function implements full certificate chain building that supports
-/// arbitrary chain depths (up to the configured maximum), proper path validation,
-/// and optional revocation checking.
+/// arbitrary chain depths (up to the configured maximum), and proper path
+/// validation.
 ///
 /// # Arguments
 ///
@@ -502,49 +494,6 @@ fn build_chain_recursive(
                 continue;
             }
 
-            // Check revocation status of intermediate if enabled
-            if config.check_revocation {
-                // Find the issuer of this intermediate for revocation checking
-                let issuer_der = if intermediate.issuer == trust_anchor.subject {
-                    Some(trust_anchor_der)
-                } else {
-                    intermediates
-                        .iter()
-                        .find(|c| {
-                            parse_cert_view(c)
-                                .map(|p| p.subject == intermediate.issuer)
-                                .unwrap_or(false)
-                        })
-                        .copied()
-                };
-
-                if let Some(issuer) = issuer_der {
-                    match check_certificate_revocation(
-                        intermediate_der,
-                        issuer,
-                        &config.revocation_config,
-                        config.current_time,
-                    ) {
-                        RevocationCheckResult::Revoked { reason, .. } => {
-                            log::warn!("Intermediate certificate is revoked: {:?}", reason);
-                            return Err(AuthError::CertificateRevoked);
-                        }
-                        RevocationCheckResult::Good => {
-                            log::debug!("Intermediate certificate revocation check: good");
-                        }
-                        RevocationCheckResult::Unknown => {
-                            if !config.revocation_config.allow_soft_fail {
-                                log::warn!("Could not determine intermediate revocation status");
-                                return Err(AuthError::CryptoError);
-                            }
-                        }
-                        RevocationCheckResult::Skipped => {
-                            // Soft-fail mode
-                        }
-                    }
-                }
-            }
-
             // Add intermediate to chain and continue building
             chain.push(intermediate_der.to_vec());
             visited.push(intermediate_subject_der);
@@ -646,8 +595,6 @@ fn verify_single_cert(
     // The db entry is an explicit trust anchor — its extensions are irrelevant.
     let relaxed_config = ChainBuildingConfig {
         max_depth: config.max_depth,
-        check_revocation: config.check_revocation,
-        revocation_config: Default::default(),
         current_time: config.current_time,
         require_basic_constraints: false,
         require_key_usage: false,
@@ -655,93 +602,6 @@ fn verify_single_cert(
     };
 
     verify_chain_link(cert_der, trust_anchor_der, &relaxed_config)
-}
-
-/// Verify a certificate chain with full revocation checking
-///
-/// This function verifies an already-built certificate chain, checking:
-/// - Each certificate's validity period
-/// - Each certificate's signature
-/// - CA constraints (basicConstraints, keyUsage)
-/// - Path length constraints
-/// - Revocation status (if enabled)
-///
-/// # Arguments
-///
-/// * `chain` - The certificate chain to verify
-/// * `config` - Verification configuration
-///
-/// # Returns
-///
-/// `Ok(())` if the chain is valid, otherwise an appropriate error.
-pub fn verify_certificate_chain(
-    chain: &CertificateChain,
-    config: &ChainBuildingConfig,
-) -> Result<(), AuthError> {
-    if chain.is_empty() {
-        return Err(AuthError::ChainBuildingFailed);
-    }
-
-    // Verify each link in the chain
-    for (i, pair) in chain.certificates.windows(2).enumerate() {
-        let cert_der = &pair[0];
-        let issuer_der = &pair[1];
-
-        // Verify the chain link
-        if !verify_chain_link(cert_der, issuer_der, config)? {
-            log::warn!("Chain link verification failed at index {}", i);
-            return Err(AuthError::SignatureVerificationFailed);
-        }
-
-        // Check path length constraints
-        if let Ok(Some(bc)) = extract_basic_constraints(issuer_der)
-            && let Some(path_len) = bc.path_len
-        {
-            // Path length constraint limits how many certificates can follow
-            // the CA in the path (not including the CA itself)
-            let remaining = chain.certificates.len() - i - 2;
-            if remaining > path_len as usize {
-                log::warn!(
-                    "Path length constraint violated: {} > {} at index {}",
-                    remaining,
-                    path_len,
-                    i + 1
-                );
-                return Err(AuthError::ChainTooDeep);
-            }
-        }
-
-        // Check revocation if enabled
-        if config.check_revocation {
-            match check_certificate_revocation(
-                cert_der,
-                issuer_der,
-                &config.revocation_config,
-                config.current_time,
-            ) {
-                RevocationCheckResult::Revoked { reason, .. } => {
-                    log::warn!("Certificate at index {} is revoked: {:?}", i, reason);
-                    return Err(AuthError::CertificateRevoked);
-                }
-                RevocationCheckResult::Good => {
-                    log::debug!("Certificate at index {} revocation check: good", i);
-                }
-                RevocationCheckResult::Unknown => {
-                    if !config.revocation_config.allow_soft_fail {
-                        log::warn!("Could not determine revocation status for index {}", i);
-                        return Err(AuthError::CryptoError);
-                    }
-                    log::debug!("Revocation status unknown for index {} (soft-fail)", i);
-                }
-                RevocationCheckResult::Skipped => {
-                    log::debug!("Revocation check skipped for index {}", i);
-                }
-            }
-        }
-    }
-
-    log::info!("Certificate chain verification successful");
-    Ok(())
 }
 
 /// Validate a certificate's validity period (notBefore/notAfter)
@@ -938,7 +798,6 @@ fn verify_rsa_signature(
 #[cfg(test)]
 mod fixture_tests {
     use super::*;
-    use crate::efi::auth::revocation;
 
     const CA: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/ca.der");
     const LEAF: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/leaf.der");
@@ -946,8 +805,6 @@ mod fixture_tests {
     const CMS_ATTRS: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/cms_attrs.der");
     const CMS_NOATTR: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/cms_noattr.der");
     const CMS_KEYID: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/cms_keyid.der");
-    const CRL_EMPTY: &[u8] = include_bytes!("testdata/crl_empty.der");
-    const CRL_ONE: &[u8] = include_bytes!("testdata/crl_one.der");
     /// Self-signed under a different key, but with CA's exact subject and
     /// serial: must never be accepted when CA is the trust anchor.
     const FORGED_CA: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/forged_ca.der");
@@ -1041,7 +898,6 @@ mod fixture_tests {
     fn chain_validity_check_fails_closed_without_time() {
         let mut config = ChainBuildingConfig {
             check_validity_period: true,
-            check_revocation: false,
             current_time: None,
             ..ChainBuildingConfig::default()
         };
@@ -1093,62 +949,5 @@ mod fixture_tests {
         );
         assert!(validate_key_usage_for_ca(CA).is_ok());
         assert!(validate_key_usage_for_code_signing(LEAF).is_ok());
-    }
-
-    #[test]
-    fn crl_accept_and_reject_paths() {
-        let empty = revocation::parse_crl(CRL_EMPTY).unwrap();
-        let one = revocation::parse_crl(CRL_ONE).unwrap();
-        assert!(empty.revoked_certificates.is_empty());
-        assert_eq!(one.revoked_certificates.len(), 1);
-        // openssl ca -revoke records no reason extension, so the entry
-        // carries None (the reason lookup runs and finds nothing).
-        assert_eq!(
-            revocation::check_crl_revocation(LEAF, &one),
-            revocation::RevocationCheckResult::Revoked {
-                reason: None,
-                revocation_time: one.revoked_certificates[0].revocation_date,
-            }
-        );
-        // CA serial is not listed.
-        assert_eq!(
-            revocation::check_crl_revocation(CA, &one),
-            revocation::RevocationCheckResult::Good
-        );
-        assert_eq!(
-            revocation::check_crl_revocation(LEAF, &empty),
-            revocation::RevocationCheckResult::Good
-        );
-    }
-
-    #[test]
-    fn cached_crl_proves_revocation_but_not_good_without_time() {
-        let crl = revocation::parse_crl(CRL_ONE).unwrap();
-        let cached_at = crl.this_update;
-        revocation::cache_crl(crl, cached_at);
-        // Exercise the default policy through real revocation decisions,
-        // rather than separately asserting its boolean configuration fields.
-        let config = RevocationConfig::default();
-        // LEAF is listed in CRL_ONE; CA (same issuer name) is not.
-        assert!(matches!(
-            check_certificate_revocation(LEAF, CA, &config, None),
-            RevocationCheckResult::Revoked { .. }
-        ));
-        assert_eq!(
-            check_certificate_revocation(CA, CA, &config, None),
-            RevocationCheckResult::Skipped
-        );
-        let strict = RevocationConfig {
-            allow_soft_fail: false,
-            ..config.clone()
-        };
-        assert_eq!(
-            check_certificate_revocation(CA, CA, &strict, None),
-            RevocationCheckResult::Unknown
-        );
-        assert_eq!(
-            check_certificate_revocation(CA, CA, &config, Some(cached_at)),
-            RevocationCheckResult::Good
-        );
     }
 }

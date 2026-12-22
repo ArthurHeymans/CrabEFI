@@ -5,9 +5,8 @@
 use crabefi_pkcs7::time::DateTime;
 
 /// Deterministic stand-in for host unit tests: the certificate fixtures in
-/// crabefi-pkcs7/testdata/ and the CRLs in auth/testdata/ are valid across
-/// this date (certs 2026-09-09 +825d, CRLs +30d), so time-dependent checks
-/// behave deterministically.
+/// crabefi-pkcs7/testdata/ are valid across this date (2026-09-09 +825d), so
+/// time-dependent checks behave deterministically.
 #[cfg(test)]
 pub(crate) fn read_rtc_time() -> Result<DateTime, &'static str> {
     Ok(DateTime {

@@ -20,7 +20,7 @@ error. The runtime image can read PL031 and Goldfish RTCs, but the payload
 does not describe one yet.
 
 Secure Boot has no QEMU CI coverage on any platform. Signature and
-certificate-chain verification, revocation and firmware key-write timestamps
+certificate-chain verification, dbx checks and firmware key-write timestamps
 are covered only by host unit tests of `crabefi-core` with the `secure-boot`
 feature.
 
@@ -38,10 +38,8 @@ feature.
   signed updates.
 - The RTC is not authenticated. Anything that can set it can move the clock
   used for certificate validity checks.
-- Revocation is checked only against CRLs already in the in-memory cache.
-  The boot path does not load any, so revocation checks currently soft-fail.
-  CRL distribution points are logged for diagnostics only, as there is no
-  network stack.
+- Revocation goes through dbx only. Certificate revocation lists and OCSP are
+  not supported: the firmware has no trusted source for them.
 
 ## USB hotplug
 
