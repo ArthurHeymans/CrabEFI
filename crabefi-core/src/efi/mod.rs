@@ -124,8 +124,15 @@ pub fn init_from_platform(config: &mut crate::platform::PlatformConfig) {
         // Store globally so menus and boot_manager can access it via
         // handoff::framebuffer() — works for both coreboot and platform paths.
         crate::handoff::store_framebuffer(fb);
+        // GRUB looks for GOP on the ConOut handle.
         if let Some(handle) = console_handle {
-            init_graphics_output_on_handle(&fb, handle);
+            use protocols::graphics_output::{GRAPHICS_OUTPUT_GUID, create_gop};
+            install(
+                "Graphics Output",
+                handle,
+                &GRAPHICS_OUTPUT_GUID,
+                create_gop(&fb).cast(),
+            );
         }
         protocols::console::init_framebuffer(fb);
     }
@@ -495,6 +502,35 @@ fn init_tcg1_protocol(
     Ok(())
 }
 
+/// Install `interface` on `handle`. A failure is logged and never fatal.
+fn install(
+    name: &str,
+    handle: efi::Handle,
+    guid: &efi::Guid,
+    interface: *mut core::ffi::c_void,
+) -> bool {
+    if interface.is_null() {
+        log::error!("Failed to create {name} protocol");
+        return false;
+    }
+    let status = boot_services::install_protocol(handle, guid, interface);
+    if status != Status::SUCCESS {
+        log::error!("Failed to install {name} protocol: {status:?}");
+        return false;
+    }
+    log::debug!("{name} protocol installed on handle {handle:?}");
+    true
+}
+
+/// A new handle for protocols that belong to no device.
+fn new_handle(name: &str) -> Option<efi::Handle> {
+    let handle = boot_services::create_handle();
+    if handle.is_none() {
+        log::error!("Failed to create {name} handle");
+    }
+    handle
+}
+
 /// Initialize console I/O
 /// Returns the console handle so GOP can be installed on it
 fn init_console() -> Option<efi::Handle> {
@@ -503,379 +539,172 @@ fn init_console() -> Option<efi::Handle> {
         get_text_output_protocol,
     };
     use protocols::device_path::{DEVICE_PATH_PROTOCOL_GUID, create_video_device_path};
+    use protocols::simple_text_input_ex::{SIMPLE_TEXT_INPUT_EX_PROTOCOL_GUID, create_protocol};
 
-    // Create console handle
-    let console_handle = match boot_services::create_handle() {
-        Some(h) => h,
-        None => {
-            log::error!("Failed to create console handle");
-            return None;
-        }
-    };
+    let handle = new_handle("console")?;
 
-    // Install device path on console handle - GRUB needs this for GOP
-    let device_path = create_video_device_path();
-    if !device_path.is_null() {
-        let status = boot_services::install_protocol(
-            console_handle,
-            &DEVICE_PATH_PROTOCOL_GUID,
-            device_path as *mut core::ffi::c_void,
-        );
-        if status != Status::SUCCESS {
-            log::error!("Failed to install device path on console: {:?}", status);
-        }
-    }
-
-    // Install text input protocol
-    let input_protocol = get_text_input_protocol();
-    let status = boot_services::install_protocol(
-        console_handle,
+    // GRUB needs a device path on the console handle for GOP.
+    install(
+        "console device path",
+        handle,
+        &DEVICE_PATH_PROTOCOL_GUID,
+        create_video_device_path().cast(),
+    );
+    let input = get_text_input_protocol();
+    install(
+        "SimpleTextInput",
+        handle,
         &SIMPLE_TEXT_INPUT_PROTOCOL_GUID,
-        input_protocol as *mut core::ffi::c_void,
+        input.cast(),
     );
-    if status != Status::SUCCESS {
-        log::error!("Failed to install text input protocol: {:?}", status);
-    }
-
-    // Install text input ex protocol on the same console handle
-    {
-        use protocols::simple_text_input_ex::{
-            SIMPLE_TEXT_INPUT_EX_PROTOCOL_GUID, create_protocol as create_text_input_ex,
-        };
-        let input_ex = create_text_input_ex();
-        if input_ex.is_null() {
-            log::error!("Failed to create SimpleTextInputEx protocol");
-        } else {
-            let status = boot_services::install_protocol(
-                console_handle,
-                &SIMPLE_TEXT_INPUT_EX_PROTOCOL_GUID,
-                input_ex,
-            );
-            if status != Status::SUCCESS {
-                log::error!("Failed to install SimpleTextInputEx protocol: {:?}", status);
-            } else {
-                log::debug!("SimpleTextInputEx protocol installed on console handle");
-            }
-        }
-    }
-
-    // Install text output protocol
-    let output_protocol = get_text_output_protocol();
-    let status = boot_services::install_protocol(
-        console_handle,
+    install(
+        "SimpleTextInputEx",
+        handle,
+        &SIMPLE_TEXT_INPUT_EX_PROTOCOL_GUID,
+        create_protocol(),
+    );
+    let output = get_text_output_protocol();
+    install(
+        "SimpleTextOutput",
+        handle,
         &SIMPLE_TEXT_OUTPUT_PROTOCOL_GUID,
-        output_protocol as *mut core::ffi::c_void,
+        output.cast(),
     );
-    if status != Status::SUCCESS {
-        log::error!("Failed to install text output protocol: {:?}", status);
-    }
 
     // Set up boot-only console fields in the image-owned System Table.
-    system_table::set_console_in(console_handle, input_protocol);
-    system_table::set_console_out(console_handle, output_protocol);
-    system_table::set_std_err(console_handle, output_protocol);
+    system_table::set_console_in(handle, input);
+    system_table::set_console_out(handle, output);
+    system_table::set_std_err(handle, output);
 
-    log::debug!("Console protocols installed on handle {:?}", console_handle);
-    Some(console_handle)
+    Some(handle)
 }
 
 /// Initialize the HII Database and String protocols required by UEFI applications.
 fn init_hii() {
     use r_efi::protocols::{hii_database, hii_string};
 
-    let Some(handle) = boot_services::create_handle() else {
-        log::error!("Failed to create HII protocol handle");
+    let Some(handle) = new_handle("HII") else {
         return;
     };
-
-    let status = boot_services::install_protocol(
+    let database = protocols::hii::database_protocol();
+    if install(
+        "HII Database",
         handle,
         &hii_database::PROTOCOL_GUID,
-        protocols::hii::database_protocol(),
-    );
-    if status != Status::SUCCESS {
-        log::error!("Failed to install HII Database protocol: {:?}", status);
-        return;
+        database,
+    ) {
+        install(
+            "HII String",
+            handle,
+            &hii_string::PROTOCOL_GUID,
+            protocols::hii::string_protocol(),
+        );
     }
-
-    let status = boot_services::install_protocol(
-        handle,
-        &hii_string::PROTOCOL_GUID,
-        protocols::hii::string_protocol(),
-    );
-    if status != Status::SUCCESS {
-        log::error!("Failed to install HII String protocol: {:?}", status);
-        return;
-    }
-
-    log::debug!("HII Database and String protocols installed");
 }
 
-/// Initialize Unicode Collation protocol
+/// Initialize both versions of the Unicode Collation protocol.
 fn init_unicode_collation() {
     use protocols::unicode_collation::{
         UNICODE_COLLATION_PROTOCOL_GUID, UNICODE_COLLATION_PROTOCOL2_GUID, get_protocol_void,
         get_protocol2_void,
     };
 
-    // Create a handle for Unicode Collation
-    let handle = match boot_services::create_handle() {
-        Some(h) => h,
-        None => {
-            log::error!("Failed to create Unicode Collation handle");
-            return;
-        }
-    };
-
-    // Install version 1 (legacy) protocol
-    let protocol = get_protocol_void();
-    let status =
-        boot_services::install_protocol(handle, &UNICODE_COLLATION_PROTOCOL_GUID, protocol);
-    if status != Status::SUCCESS {
-        log::error!(
-            "Failed to install Unicode Collation v1 protocol: {:?}",
-            status
+    if let Some(handle) = new_handle("Unicode Collation") {
+        install(
+            "Unicode Collation v1",
+            handle,
+            &UNICODE_COLLATION_PROTOCOL_GUID,
+            get_protocol_void(),
+        );
+        install(
+            "Unicode Collation v2",
+            handle,
+            &UNICODE_COLLATION_PROTOCOL2_GUID,
+            get_protocol2_void(),
         );
     }
-
-    // Install version 2 protocol
-    let status = boot_services::install_protocol(
-        handle,
-        &UNICODE_COLLATION_PROTOCOL2_GUID,
-        get_protocol2_void(),
-    );
-    if status != Status::SUCCESS {
-        log::error!(
-            "Failed to install Unicode Collation v2 protocol: {:?}",
-            status
-        );
-    }
-
-    log::debug!("Unicode Collation protocols installed");
 }
 
 /// Initialize Memory Attribute protocol
 fn init_memory_attribute() {
     use protocols::memory_attribute::{MEMORY_ATTRIBUTE_PROTOCOL_GUID, create_protocol};
 
-    // Create a handle for Memory Attribute protocol
-    let handle = match boot_services::create_handle() {
-        Some(h) => h,
-        None => {
-            log::error!("Failed to create Memory Attribute handle");
-            return;
-        }
-    };
-
-    // Create and install the protocol
-    let protocol = create_protocol();
-    if protocol.is_null() {
-        log::error!("Failed to create Memory Attribute protocol");
-        return;
+    if let Some(handle) = new_handle("Memory Attribute") {
+        install(
+            "Memory Attribute",
+            handle,
+            &MEMORY_ATTRIBUTE_PROTOCOL_GUID,
+            create_protocol().cast(),
+        );
     }
-
-    let status = boot_services::install_protocol(
-        handle,
-        &MEMORY_ATTRIBUTE_PROTOCOL_GUID,
-        protocol as *mut core::ffi::c_void,
-    );
-    if status != Status::SUCCESS {
-        log::error!("Failed to install Memory Attribute protocol: {:?}", status);
-        return;
-    }
-
-    log::debug!("Memory Attribute protocol installed on handle {:?}", handle);
 }
 
 /// Initialize Serial IO protocol
 fn init_serial_io() {
     use protocols::serial_io::{SERIAL_IO_PROTOCOL_GUID, create_protocol};
 
-    // Create a handle for Serial IO protocol
-    let handle = match boot_services::create_handle() {
-        Some(h) => h,
-        None => {
-            log::error!("Failed to create Serial IO handle");
-            return;
-        }
-    };
-
-    // Create and install the protocol
-    let protocol = create_protocol();
-    if protocol.is_null() {
-        log::error!("Failed to create Serial IO protocol");
-        return;
+    if let Some(handle) = new_handle("Serial IO") {
+        install(
+            "Serial IO",
+            handle,
+            &SERIAL_IO_PROTOCOL_GUID,
+            create_protocol().cast(),
+        );
     }
-
-    let status = boot_services::install_protocol(
-        handle,
-        &SERIAL_IO_PROTOCOL_GUID,
-        protocol as *mut core::ffi::c_void,
-    );
-    if status != Status::SUCCESS {
-        log::error!("Failed to install Serial IO protocol: {:?}", status);
-        return;
-    }
-
-    log::debug!("Serial IO protocol installed on handle {:?}", handle);
 }
 
-/// Initialize RNG protocol
+/// Initialize RNG protocol, if the CPU has a working generator.
 fn init_rng() {
     use protocols::rng::{RNG_PROTOCOL_GUID, create_protocol, init, is_supported};
 
     // Initialize RDRAND support (CPUID check + broken RDRAND test)
     init();
-
-    if !is_supported() {
-        return;
+    if is_supported()
+        && let Some(handle) = new_handle("RNG")
+    {
+        install("RNG", handle, &RNG_PROTOCOL_GUID, create_protocol().cast());
     }
-
-    // Create a handle for RNG protocol
-    let handle = match boot_services::create_handle() {
-        Some(h) => h,
-        None => {
-            log::error!("Failed to create RNG handle");
-            return;
-        }
-    };
-
-    // Create and install the protocol
-    let protocol = create_protocol();
-    if protocol.is_null() {
-        log::error!("Failed to create RNG protocol");
-        return;
-    }
-
-    let status = boot_services::install_protocol(
-        handle,
-        &RNG_PROTOCOL_GUID,
-        protocol as *mut core::ffi::c_void,
-    );
-    if status != Status::SUCCESS {
-        log::error!("Failed to install RNG protocol: {:?}", status);
-        return;
-    }
-
-    log::debug!("RNG protocol installed on handle {:?}", handle);
 }
 
 /// Initialize Console Control protocol (legacy Intel EFI protocol)
 fn init_console_control() {
     use protocols::console_control::{CONSOLE_CONTROL_PROTOCOL_GUID, create_protocol};
 
-    // Create a handle for Console Control protocol
-    let handle = match boot_services::create_handle() {
-        Some(h) => h,
-        None => {
-            log::error!("Failed to create Console Control handle");
-            return;
-        }
-    };
-
-    // Create and install the protocol
-    let protocol = create_protocol();
-    if protocol.is_null() {
-        log::error!("Failed to create Console Control protocol");
-        return;
+    if let Some(handle) = new_handle("Console Control") {
+        install(
+            "Console Control",
+            handle,
+            &CONSOLE_CONTROL_PROTOCOL_GUID,
+            create_protocol(),
+        );
     }
-
-    let status = boot_services::install_protocol(handle, &CONSOLE_CONTROL_PROTOCOL_GUID, protocol);
-    if status != Status::SUCCESS {
-        log::error!("Failed to install Console Control protocol: {:?}", status);
-        return;
-    }
-
-    log::debug!("Console Control protocol installed on handle {:?}", handle);
 }
 
 /// Initialize Device Path utility protocols (Utilities, ToText, FromText)
 ///
 /// All three are installed on a single shared handle, matching EDK2 behavior.
 fn init_device_path_protocols() {
-    use protocols::device_path_from_text::{
-        DEVICE_PATH_FROM_TEXT_GUID, create_protocol as create_from_text,
+    use protocols::{device_path_from_text, device_path_to_text, device_path_utilities};
+
+    let Some(handle) = new_handle("Device Path Utilities") else {
+        return;
     };
-    use protocols::device_path_to_text::{
-        DEVICE_PATH_TO_TEXT_GUID, create_protocol as create_to_text,
-    };
-    use protocols::device_path_utilities::{
-        DEVICE_PATH_UTILITIES_GUID, create_protocol as create_utilities,
-    };
-
-    let handle = match boot_services::create_handle() {
-        Some(h) => h,
-        None => {
-            log::error!("Failed to create Device Path Utilities handle");
-            return;
-        }
-    };
-
-    // Device Path Utilities
-    let proto = create_utilities();
-    if proto.is_null() {
-        log::error!("Failed to create Device Path Utilities protocol");
-        return;
-    }
-    let status = boot_services::install_protocol(handle, &DEVICE_PATH_UTILITIES_GUID, proto);
-    if status != Status::SUCCESS {
-        log::error!("Failed to install Device Path Utilities: {:?}", status);
-        return;
-    }
-
-    // Device Path To Text
-    let proto = create_to_text();
-    if proto.is_null() {
-        log::error!("Failed to create Device Path To Text protocol");
-        return;
-    }
-    let status = boot_services::install_protocol(handle, &DEVICE_PATH_TO_TEXT_GUID, proto);
-    if status != Status::SUCCESS {
-        log::error!("Failed to install Device Path To Text: {:?}", status);
-        return;
-    }
-
-    // Device Path From Text
-    let proto = create_from_text();
-    if proto.is_null() {
-        log::error!("Failed to create Device Path From Text protocol");
-        return;
-    }
-    let status = boot_services::install_protocol(handle, &DEVICE_PATH_FROM_TEXT_GUID, proto);
-    if status != Status::SUCCESS {
-        log::error!("Failed to install Device Path From Text: {:?}", status);
-        return;
-    }
-
-    log::info!("Device Path protocols installed on handle {:?}", handle);
-}
-
-/// Initialize Graphics Output Protocol (GOP) on a specific handle
-/// Installing GOP on the same handle as ConOut is important for GRUB compatibility
-fn init_graphics_output_on_handle(
-    framebuffer: &crate::platform::FramebufferConfig,
-    handle: efi::Handle,
-) {
-    use protocols::graphics_output::{GRAPHICS_OUTPUT_GUID, create_gop};
-
-    // Create and install the protocol on the provided handle
-    let protocol = create_gop(framebuffer);
-    if protocol.is_null() {
-        log::error!("Failed to create GOP protocol");
-        return;
-    }
-
-    let status = boot_services::install_protocol(
+    let _ = install(
+        "Device Path Utilities",
         handle,
-        &GRAPHICS_OUTPUT_GUID,
-        protocol as *mut core::ffi::c_void,
+        &device_path_utilities::DEVICE_PATH_UTILITIES_GUID,
+        device_path_utilities::create_protocol(),
+    ) && install(
+        "Device Path To Text",
+        handle,
+        &device_path_to_text::DEVICE_PATH_TO_TEXT_GUID,
+        device_path_to_text::create_protocol(),
+    ) && install(
+        "Device Path From Text",
+        handle,
+        &device_path_from_text::DEVICE_PATH_FROM_TEXT_GUID,
+        device_path_from_text::create_protocol(),
     );
-    if status != Status::SUCCESS {
-        log::error!("Failed to install GOP protocol: {:?}", status);
-        return;
-    }
-
-    log::debug!("GOP protocol installed on console handle {:?}", handle);
 }
 
 // ============================================================================
@@ -952,28 +781,20 @@ static RISCV_BOOT_PROTOCOL: RiscvEfiBootProtocol = RiscvEfiBootProtocol {
 /// Linux's EFI stub uses this to discover the boot hart ID.
 #[cfg(target_arch = "riscv64")]
 fn init_riscv_boot_protocol() {
-    let handle = match boot_services::create_handle() {
-        Some(h) => h,
-        None => {
-            log::error!("Failed to create RISC-V boot protocol handle");
-            return;
-        }
-    };
-
-    let protocol_ptr = &RISCV_BOOT_PROTOCOL as *const RiscvEfiBootProtocol;
-    let status = boot_services::install_protocol(
-        handle,
-        &RISCV_EFI_BOOT_PROTOCOL_GUID,
-        protocol_ptr as *mut core::ffi::c_void,
-    );
-    if status != Status::SUCCESS {
-        log::error!("Failed to install RISC-V boot protocol: {:?}", status);
-        return;
+    let protocol = core::ptr::from_ref(&RISCV_BOOT_PROTOCOL).cast_mut().cast();
+    if let Some(handle) = new_handle("RISC-V EFI Boot")
+        && install(
+            "RISC-V EFI Boot",
+            handle,
+            &RISCV_EFI_BOOT_PROTOCOL_GUID,
+            protocol,
+        )
+    {
+        log::info!(
+            "RISC-V boot hart: {}",
+            RISCV_BOOT_HARTID.load(core::sync::atomic::Ordering::Relaxed)
+        );
     }
-    log::info!(
-        "RISC-V EFI Boot Protocol installed (hart_id={})",
-        RISCV_BOOT_HARTID.load(core::sync::atomic::Ordering::Relaxed)
-    );
 }
 
 /// Get the EFI system table pointer
