@@ -25,159 +25,50 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crabefi_efi_types::authentication::EfiTime;
 use crabefi_efi_types::varstore::{
-    self, EFI_AUTH_VARIABLE_GUID, EFI_SYSTEM_NV_DATA_FV_GUID, FV_REVISION, FV_SIGNATURE,
-    HEADER_ALIGNMENT, VAR_DELETED, VAR_HEADER_VALID_ONLY, VARIABLE_DATA, VARIABLE_STORE_FORMATTED,
-    VARIABLE_STORE_HEALTHY, align_up, checked_align_up,
+    self, AuthenticatedVariableHeader, FvStoreHeaders, HEADER_ALIGNMENT, StandardVariableHeader,
+    VAR_DELETED, VAR_HEADER_VALID_ONLY, VARIABLE_DATA, align_up, checked_align_up,
 };
 pub use crabefi_efi_types::varstore::{
     AUTH_VAR_HEADER_SIZE, FV_HEADER_LENGTH, FvValidation, VAR_ADDED, VAR_HEADER_SIZE,
     VARIABLE_DATA_OFFSET, VS_HEADER_LENGTH, read_variable_data_from_region,
 };
 use crabefi_runtime_abi::VariableTimestamp;
-use zerocopy::byteorder::{I16, LittleEndian, U16, U32, U64};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+use zerocopy::little_endian::{U16, U32, U64};
+use zerocopy::{FromBytes, IntoBytes};
 
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-struct FirmwareVolumeBlockMapEntry {
-    num_blocks: U32<LittleEndian>,
-    length: U32<LittleEndian>,
-}
-
-/// On-wire `EFI_FIRMWARE_VOLUME_HEADER` with 2-entry block map (72 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-struct FirmwareVolumeHeader {
-    zero_vector: [u8; 16],
-    file_system_guid: [u8; 16],
-    fv_length: U64<LittleEndian>,
-    signature: U32<LittleEndian>,
-    attributes: U32<LittleEndian>,
-    header_length: U16<LittleEndian>,
-    checksum: U16<LittleEndian>,
-    ext_header_offset: U16<LittleEndian>,
-    reserved: u8,
-    revision: u8,
-    block_map: [FirmwareVolumeBlockMapEntry; 2],
-}
-
-/// On-wire `VARIABLE_STORE_HEADER` (28 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-struct VariableStoreHeader {
-    signature: [u8; 16],
-    size: U32<LittleEndian>,
-    format: u8,
-    state: u8,
-    reserved: [u8; 2],
-    reserved1: U32<LittleEndian>,
-}
-
-/// Combined FV + variable store header prefix (100 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-struct FvStoreHeaders {
-    fv: FirmwareVolumeHeader,
-    vs: VariableStoreHeader,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-struct EfiTimeLe {
-    year: U16<LittleEndian>,
-    month: u8,
-    day: u8,
-    hour: u8,
-    minute: u8,
-    second: u8,
-    pad1: u8,
-    nanosecond: U32<LittleEndian>,
-    timezone: I16<LittleEndian>,
-    daylight: u8,
-    pad2: u8,
-}
-
-impl From<EfiTimeLe> for VariableTimestamp {
-    fn from(raw: EfiTimeLe) -> Self {
-        Self {
-            year: raw.year.get(),
-            month: raw.month,
-            day: raw.day,
-            hour: raw.hour,
-            minute: raw.minute,
-            second: raw.second,
-            pad1: raw.pad1,
-            nanosecond: raw.nanosecond.get(),
-            timezone: raw.timezone.get(),
-            daylight: raw.daylight,
-            pad2: raw.pad2,
-        }
+fn timestamp_from_wire(raw: EfiTime) -> VariableTimestamp {
+    VariableTimestamp {
+        year: raw.year,
+        month: raw.month,
+        day: raw.day,
+        hour: raw.hour,
+        minute: raw.minute,
+        second: raw.second,
+        pad1: raw.pad1,
+        nanosecond: raw.nanosecond,
+        timezone: raw.timezone,
+        daylight: raw.daylight,
+        pad2: raw.pad2,
     }
 }
 
-impl From<VariableTimestamp> for EfiTimeLe {
-    fn from(ts: VariableTimestamp) -> Self {
-        Self {
-            year: U16::new(ts.year),
-            month: ts.month,
-            day: ts.day,
-            hour: ts.hour,
-            minute: ts.minute,
-            second: ts.second,
-            pad1: 0,
-            nanosecond: U32::new(ts.nanosecond),
-            timezone: I16::new(ts.timezone),
-            daylight: ts.daylight,
-            pad2: 0,
-        }
+fn timestamp_to_wire(ts: VariableTimestamp) -> EfiTime {
+    EfiTime {
+        year: ts.year,
+        month: ts.month,
+        day: ts.day,
+        hour: ts.hour,
+        minute: ts.minute,
+        second: ts.second,
+        pad1: 0,
+        nanosecond: ts.nanosecond,
+        timezone: ts.timezone,
+        daylight: ts.daylight,
+        pad2: 0,
     }
 }
-
-/// Fixed-width EDK2 standard (non-authenticated) variable record header.
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-struct StandardVariableHeader {
-    start_id: U16<LittleEndian>,
-    state: u8,
-    reserved: u8,
-    attributes: U32<LittleEndian>,
-    name_size: U32<LittleEndian>,
-    data_size: U32<LittleEndian>,
-    vendor_guid: [u8; 16],
-}
-
-/// Fixed-width EDK2 authenticated-variable record header.
-#[repr(C)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-struct AuthenticatedVariableHeader {
-    start_id: U16<LittleEndian>,
-    state: u8,
-    reserved: u8,
-    attributes: U32<LittleEndian>,
-    monotonic_count: U64<LittleEndian>,
-    timestamp: EfiTimeLe,
-    pub_key_index: U32<LittleEndian>,
-    name_size: U32<LittleEndian>,
-    data_size: U32<LittleEndian>,
-    vendor_guid: [u8; 16],
-}
-
-const _: () = assert!(core::mem::size_of::<FirmwareVolumeHeader>() == FV_HEADER_LENGTH);
-const _: () = assert!(core::mem::size_of::<VariableStoreHeader>() == VS_HEADER_LENGTH);
-const _: () =
-    assert!(core::mem::size_of::<FvStoreHeaders>() == FV_HEADER_LENGTH + VS_HEADER_LENGTH);
-const _: () = assert!(core::mem::offset_of!(FirmwareVolumeHeader, checksum) == 0x32);
-const _: () = assert!(core::mem::size_of::<EfiTimeLe>() == 16);
-const _: () = assert!(core::mem::size_of::<StandardVariableHeader>() == VAR_HEADER_SIZE);
-const _: () = assert!(core::mem::offset_of!(StandardVariableHeader, vendor_guid) == 0x10);
-const _: () = assert!(core::mem::size_of::<AuthenticatedVariableHeader>() == AUTH_VAR_HEADER_SIZE);
-const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, start_id) == 0x00);
-const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, attributes) == 0x04);
-const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, timestamp) == 0x10);
-const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, name_size) == 0x24);
-const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, data_size) == 0x28);
-const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, vendor_guid) == 0x2c);
 
 // ============================================================================
 // FV header construction / validation
@@ -188,65 +79,7 @@ const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, vendor_
 /// `region_size` is the total SMMSTORE region size in bytes.
 /// Returns the header bytes (FV_HEADER_LENGTH + VS_HEADER_LENGTH).
 pub fn build_fv_headers(region_size: u32) -> [u8; FV_HEADER_LENGTH + VS_HEADER_LENGTH] {
-    let mut fv = FirmwareVolumeHeader {
-        zero_vector: [0; 16],
-        file_system_guid: EFI_SYSTEM_NV_DATA_FV_GUID,
-        fv_length: U64::new(region_size as u64),
-        signature: U32::new(FV_SIGNATURE),
-        // Standard NV variable store attributes.
-        attributes: U32::new(0x0004_FEFF),
-        header_length: U16::new(FV_HEADER_LENGTH as u16),
-        checksum: U16::new(0),
-        ext_header_offset: U16::new(0),
-        reserved: 0,
-        revision: FV_REVISION,
-        block_map: [
-            FirmwareVolumeBlockMapEntry {
-                num_blocks: U32::new(1),
-                length: U32::new(region_size),
-            },
-            FirmwareVolumeBlockMapEntry {
-                num_blocks: U32::new(0),
-                length: U32::new(0),
-            },
-        ],
-    };
-
-    // Compute FV header checksum (sum of all u16 words over HeaderLength must be 0).
-    fv.checksum = U16::new(compute_fv_checksum(fv.as_bytes()));
-
-    // Coreboot's efivars.c:199 does:
-    //   rdev_chain(rdev, rdev, HeaderLength + sizeof(VS_HEADER), hdr.Size)
-    // For this to fit within the region: HeaderLength + sizeof(VS_HEADER) + Size <= region_size
-    // Therefore Size must be region_size - FV_HEADER - VS_HEADER.
-    let vs_size = region_size - FV_HEADER_LENGTH as u32 - VS_HEADER_LENGTH as u32;
-    let vs = VariableStoreHeader {
-        signature: EFI_AUTH_VARIABLE_GUID,
-        size: U32::new(vs_size),
-        format: VARIABLE_STORE_FORMATTED,
-        state: VARIABLE_STORE_HEALTHY,
-        reserved: [0; 2],
-        reserved1: U32::new(0),
-    };
-
-    let headers = FvStoreHeaders { fv, vs };
-    headers.as_bytes().try_into().unwrap()
-}
-
-/// Compute the 16-bit checksum for the FV header.
-///
-/// Returns the value to store at the Checksum field such that the sum of
-/// all u16 words across the header equals 0.
-fn compute_fv_checksum(header: &[u8]) -> u16 {
-    let checksum_word_index = core::mem::offset_of!(FirmwareVolumeHeader, checksum) / 2;
-    let words = <[U16<LittleEndian>]>::ref_from_bytes(header)
-        .expect("FV header length is an even number of bytes");
-    let sum = words
-        .iter()
-        .enumerate()
-        .filter(|&(index, _)| index != checksum_word_index)
-        .fold(0u16, |acc, (_, word)| acc.wrapping_add(word.get()));
-    0u16.wrapping_sub(sum)
+    zerocopy::transmute!(FvStoreHeaders::new(region_size))
 }
 
 /// Validate an existing Firmware Volume in a flash region.
@@ -341,7 +174,7 @@ fn parse_var_header(hdr_buf: &[u8], auth_format: bool) -> Option<ParsedVarHeader
             name_size: raw.name_size.get(),
             data_size: raw.data_size.get(),
             guid: raw.vendor_guid,
-            timestamp: Some(raw.timestamp.into()),
+            timestamp: Some(timestamp_from_wire(raw.timestamp)),
         })
     } else {
         let raw = StandardVariableHeader::ref_from_bytes(hdr_buf).ok()?;
@@ -443,7 +276,7 @@ where
         }
         // Convert to Vec<u16>
         let (name_units, _) =
-            <[U16<LittleEndian>]>::ref_from_prefix_with_elems(&name_bytes, name_bytes.len() / 2)
+            <[U16]>::ref_from_prefix_with_elems(&name_bytes, name_bytes.len() / 2)
                 .expect("prefix length is within name_bytes");
         let name: Vec<u16> = name_units.iter().copied().map(U16::get).collect();
 
@@ -525,7 +358,7 @@ where
         if !read_fn(offset, &mut start_id_buf) {
             break;
         }
-        let start_id = U16::<LittleEndian>::from_bytes(start_id_buf).get();
+        let start_id = U16::from_bytes(start_id_buf).get();
         if start_id != VARIABLE_DATA {
             break;
         }
@@ -606,7 +439,7 @@ pub fn build_variable_record(
         reserved: 0,
         attributes: U32::new(attributes),
         monotonic_count: U64::new(0),
-        timestamp: timestamp.into(),
+        timestamp: timestamp_to_wire(timestamp),
         pub_key_index: U32::new(0),
         name_size: U32::new(u32::try_from(name_bytes_len).ok()?),
         data_size: U32::new(u32::try_from(data.len()).ok()?),
@@ -615,9 +448,8 @@ pub fn build_variable_record(
     buf[..AUTH_VAR_HEADER_SIZE].copy_from_slice(header.as_bytes());
 
     let name_offset = AUTH_VAR_HEADER_SIZE;
-    let name_dest =
-        <[U16<LittleEndian>]>::mut_from_bytes(&mut buf[name_offset..name_offset + name_bytes_len])
-            .expect("name slice has exact u16 length");
+    let name_dest = <[U16]>::mut_from_bytes(&mut buf[name_offset..name_offset + name_bytes_len])
+        .expect("name slice has exact u16 length");
     for (dest, &unit) in name_dest.iter_mut().zip(name) {
         *dest = U16::new(unit);
     }

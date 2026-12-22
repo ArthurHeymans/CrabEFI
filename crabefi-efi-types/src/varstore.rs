@@ -15,6 +15,11 @@
 //! +--------------------------------------------+
 //! ```
 
+use zerocopy::little_endian::{U16, U32, U64};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
+use crate::authentication::EfiTime;
+
 /// CFR options: coreboot's `EficorebootNvDataGuid`
 /// {ceae4c1d-335b-4685-a4a0-fc4a94eea085}, mixed-endian.
 pub const COREBOOT_CFR_GUID: [u8; 16] = [
@@ -81,6 +86,150 @@ pub const EFI_VARIABLE_GUID: [u8; 16] = [
 pub const EFI_AUTH_VARIABLE_GUID: [u8; 16] = [
     0x78, 0x2c, 0xf3, 0xaa, 0x7b, 0x94, 0x9a, 0x43, 0xa1, 0x80, 0x2e, 0x14, 0x4e, 0xc3, 0x77, 0x92,
 ];
+
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+pub struct FirmwareVolumeBlockMapEntry {
+    pub num_blocks: U32,
+    pub length: U32,
+}
+
+/// On-wire `EFI_FIRMWARE_VOLUME_HEADER` with 2-entry block map (72 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+pub struct FirmwareVolumeHeader {
+    pub zero_vector: [u8; 16],
+    pub file_system_guid: [u8; 16],
+    pub fv_length: U64,
+    pub signature: U32,
+    pub attributes: U32,
+    pub header_length: U16,
+    pub checksum: U16,
+    pub ext_header_offset: U16,
+    pub reserved: u8,
+    pub revision: u8,
+    pub block_map: [FirmwareVolumeBlockMapEntry; 2],
+}
+
+/// On-wire `VARIABLE_STORE_HEADER` (28 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+pub struct VariableStoreHeader {
+    pub signature: [u8; 16],
+    pub size: U32,
+    pub format: u8,
+    pub state: u8,
+    pub reserved: [u8; 2],
+    pub reserved1: U32,
+}
+
+/// Combined FV + variable store header prefix (100 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+pub struct FvStoreHeaders {
+    pub fv: FirmwareVolumeHeader,
+    pub vs: VariableStoreHeader,
+}
+
+/// Fixed-width EDK2 standard (non-authenticated) variable record header.
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+pub struct StandardVariableHeader {
+    pub start_id: U16,
+    pub state: u8,
+    pub reserved: u8,
+    pub attributes: U32,
+    pub name_size: U32,
+    pub data_size: U32,
+    pub vendor_guid: [u8; 16],
+}
+
+/// Fixed-width EDK2 authenticated-variable record header.
+#[repr(C)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+pub struct AuthenticatedVariableHeader {
+    pub start_id: U16,
+    pub state: u8,
+    pub reserved: u8,
+    pub attributes: U32,
+    pub monotonic_count: U64,
+    pub timestamp: EfiTime,
+    pub pub_key_index: U32,
+    pub name_size: U32,
+    pub data_size: U32,
+    pub vendor_guid: [u8; 16],
+}
+
+const _: () = assert!(size_of::<FirmwareVolumeHeader>() == FV_HEADER_LENGTH);
+const _: () = assert!(size_of::<VariableStoreHeader>() == VS_HEADER_LENGTH);
+const _: () = assert!(size_of::<FvStoreHeaders>() == FV_HEADER_LENGTH + VS_HEADER_LENGTH);
+const _: () = assert!(core::mem::offset_of!(FirmwareVolumeHeader, checksum) == 0x32);
+const _: () = assert!(size_of::<StandardVariableHeader>() == VAR_HEADER_SIZE);
+const _: () = assert!(core::mem::offset_of!(StandardVariableHeader, vendor_guid) == 0x10);
+const _: () = assert!(size_of::<AuthenticatedVariableHeader>() == AUTH_VAR_HEADER_SIZE);
+const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, start_id) == 0x00);
+const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, attributes) == 0x04);
+const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, timestamp) == 0x10);
+const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, name_size) == 0x24);
+const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, data_size) == 0x28);
+const _: () = assert!(core::mem::offset_of!(AuthenticatedVariableHeader, vendor_guid) == 0x2c);
+
+impl FirmwareVolumeHeader {
+    /// Sum of the header's 16-bit words, zero in a valid header.
+    fn checksum_total(&self) -> u16 {
+        self.as_bytes()
+            .as_chunks()
+            .0
+            .iter()
+            .fold(0, |sum: u16, word| {
+                sum.wrapping_add(u16::from_le_bytes(*word))
+            })
+    }
+}
+
+impl FvStoreHeaders {
+    /// Headers of an empty authenticated store that fills `region_size` bytes.
+    pub fn new(region_size: u32) -> Self {
+        let mut fv = FirmwareVolumeHeader {
+            zero_vector: [0; 16],
+            file_system_guid: EFI_SYSTEM_NV_DATA_FV_GUID,
+            fv_length: U64::new(region_size.into()),
+            signature: U32::new(FV_SIGNATURE),
+            // Standard NV variable store attributes.
+            attributes: U32::new(0x0004_FEFF),
+            header_length: U16::new(FV_HEADER_LENGTH as u16),
+            checksum: U16::new(0),
+            ext_header_offset: U16::new(0),
+            reserved: 0,
+            revision: FV_REVISION,
+            block_map: [
+                FirmwareVolumeBlockMapEntry {
+                    num_blocks: U32::new(1),
+                    length: U32::new(region_size),
+                },
+                FirmwareVolumeBlockMapEntry {
+                    num_blocks: U32::new(0),
+                    length: U32::new(0),
+                },
+            ],
+        };
+        fv.checksum.set(0u16.wrapping_sub(fv.checksum_total()));
+
+        // Coreboot's efivars.c:199 does:
+        //   rdev_chain(rdev, rdev, HeaderLength + sizeof(VS_HEADER), hdr.Size)
+        // For this to fit within the region: HeaderLength + sizeof(VS_HEADER) + Size <= region_size
+        // Therefore Size must be region_size - FV_HEADER - VS_HEADER.
+        let vs = VariableStoreHeader {
+            signature: EFI_AUTH_VARIABLE_GUID,
+            size: U32::new(region_size - VARIABLE_DATA_OFFSET),
+            format: VARIABLE_STORE_FORMATTED,
+            state: VARIABLE_STORE_HEALTHY,
+            reserved: [0; 2],
+            reserved1: U32::new(0),
+        };
+        Self { fv, vs }
+    }
+}
 
 /// Validation result for an existing FV region
 pub struct FvValidation {
@@ -165,62 +314,34 @@ pub fn read_variable_data_from_region(
 /// Validate the FV and variable-store headers at the start of a region of
 /// `region_size` bytes; `None` if they are not a healthy store.
 pub fn validate(header_bytes: &[u8], region_size: u32) -> Option<FvValidation> {
-    if header_bytes.len() < FV_HEADER_LENGTH + VS_HEADER_LENGTH {
+    let (FvStoreHeaders { fv, vs }, _) = FvStoreHeaders::ref_from_prefix(header_bytes).ok()?;
+    if fv.signature.get() != FV_SIGNATURE
+        || fv.revision != FV_REVISION
+        || fv.file_system_guid != EFI_SYSTEM_NV_DATA_FV_GUID
+    {
         return None;
     }
 
-    let sig = u32::from_le_bytes([
-        header_bytes[0x28],
-        header_bytes[0x29],
-        header_bytes[0x2A],
-        header_bytes[0x2B],
-    ]);
-    if sig != FV_SIGNATURE || header_bytes[0x37] != FV_REVISION {
+    // The record reader below expects this 72-byte FV layout. Do not accept
+    // another HeaderLength and then read its VS at offset 72.
+    if usize::from(fv.header_length.get()) != FV_HEADER_LENGTH || fv.checksum_total() != 0 {
         return None;
     }
 
-    if header_bytes[0x10..0x20] != EFI_SYSTEM_NV_DATA_FV_GUID {
-        return None;
-    }
-
-    let header_length = u16::from_le_bytes([header_bytes[0x30], header_bytes[0x31]]) as usize;
-    // The record reader below uses fixed offsets for this 72-byte FV layout.
-    // Do not accept another HeaderLength and then read its VS at offset 72.
-    if header_length != FV_HEADER_LENGTH {
-        return None;
-    }
-
-    let fv_length = u64::from_le_bytes(header_bytes[0x20..0x28].try_into().ok()?);
-    let fv_length = u32::try_from(fv_length).ok()?;
+    let fv_length = u32::try_from(fv.fv_length.get()).ok()?;
     if fv_length > region_size || fv_length < VARIABLE_DATA_OFFSET {
         return None;
     }
 
-    let mut checksum: u16 = 0;
-    for i in (0..header_length).step_by(2) {
-        let lo = header_bytes[i] as u16;
-        let hi = header_bytes[i + 1] as u16;
-        checksum = checksum.wrapping_add(lo | (hi << 8));
-    }
-    if checksum != 0 {
-        return None;
-    }
-
-    let vs = &header_bytes[FV_HEADER_LENGTH..];
-    let auth_format = if vs[..16] == EFI_VARIABLE_GUID {
-        false
-    } else if vs[..16] == EFI_AUTH_VARIABLE_GUID {
-        true
-    } else {
-        return None;
+    let auth_format = match vs.signature {
+        EFI_VARIABLE_GUID => false,
+        EFI_AUTH_VARIABLE_GUID => true,
+        _ => return None,
     };
-
-    if vs[0x14] != VARIABLE_STORE_FORMATTED || vs[0x15] != VARIABLE_STORE_HEALTHY {
+    if vs.format != VARIABLE_STORE_FORMATTED || vs.state != VARIABLE_STORE_HEALTHY {
         return None;
     }
-
-    let vs_size = u32::from_le_bytes([vs[0x10], vs[0x11], vs[0x12], vs[0x13]]);
-    let data_size = variable_data_size(vs_size, fv_length)?;
+    let data_size = variable_data_size(vs.size.get(), fv_length)?;
 
     Some(FvValidation {
         valid: true,
@@ -272,29 +393,36 @@ where
             break;
         }
 
-        let start_id = u16::from_le_bytes([hdr[0], hdr[1]]);
-        let state = hdr[2];
-        if start_id != VARIABLE_DATA || state == 0xFF {
+        let (start_id, state, attributes, name_size, data_size, vendor_guid) = if auth_format {
+            let hdr = AuthenticatedVariableHeader::ref_from_bytes(hdr).ok()?;
+            (
+                hdr.start_id,
+                hdr.state,
+                hdr.attributes,
+                hdr.name_size,
+                hdr.data_size,
+                hdr.vendor_guid,
+            )
+        } else {
+            let hdr = StandardVariableHeader::ref_from_bytes(hdr).ok()?;
+            (
+                hdr.start_id,
+                hdr.state,
+                hdr.attributes,
+                hdr.name_size,
+                hdr.data_size,
+                hdr.vendor_guid,
+            )
+        };
+        let (name_size, data_size) = (name_size.get(), data_size.get());
+        if start_id.get() != VARIABLE_DATA
+            || state == 0xFF
+            || attributes.get() == 0xFFFF_FFFF
+            || name_size == 0xFFFF_FFFF
+            || data_size == 0xFFFF_FFFF
+        {
             break;
         }
-
-        let (name_size, data_size, guid_offset) = if auth_format {
-            let attributes = u32::from_le_bytes([hdr[0x04], hdr[0x05], hdr[0x06], hdr[0x07]]);
-            let name_size = u32::from_le_bytes([hdr[0x24], hdr[0x25], hdr[0x26], hdr[0x27]]);
-            let data_size = u32::from_le_bytes([hdr[0x28], hdr[0x29], hdr[0x2A], hdr[0x2B]]);
-            if attributes == 0xFFFF_FFFF || name_size == 0xFFFF_FFFF || data_size == 0xFFFF_FFFF {
-                break;
-            }
-            (name_size, data_size, 0x2Cusize)
-        } else {
-            let attributes = u32::from_le_bytes([hdr[0x04], hdr[0x05], hdr[0x06], hdr[0x07]]);
-            let name_size = u32::from_le_bytes([hdr[0x08], hdr[0x09], hdr[0x0A], hdr[0x0B]]);
-            let data_size = u32::from_le_bytes([hdr[0x0C], hdr[0x0D], hdr[0x0E], hdr[0x0F]]);
-            if attributes == 0xFFFF_FFFF || name_size == 0xFFFF_FFFF || data_size == 0xFFFF_FFFF {
-                break;
-            }
-            (name_size, data_size, 0x10usize)
-        };
 
         let name_offset = offset.checked_add(hdr_size)?;
         let data_offset = name_offset.checked_add(name_size)?;
@@ -305,7 +433,7 @@ where
         }
 
         if state == VAR_ADDED
-            && hdr[guid_offset..guid_offset + 16] == *guid_bytes
+            && vendor_guid == *guid_bytes
             && name_size == stored_name_size
             && variable_name_matches(read_fn, name_offset, name, target_name_chars)
         {
