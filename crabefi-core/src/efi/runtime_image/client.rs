@@ -299,10 +299,7 @@ pub mod variables {
     }
 
     fn nul_terminated(name: &[u16]) -> Option<Vec<u16>> {
-        let len = name
-            .iter()
-            .position(|unit| *unit == 0)
-            .unwrap_or(name.len());
+        let len = crate::efi::utils::ucs2_len(name);
         if len == 0 || len > crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN {
             return None;
         }
