@@ -119,6 +119,16 @@ fn parse_sha1_last_entry_offset(data: &[u8]) -> Result<Option<usize>, ()> {
     Ok(last_entry)
 }
 
+fn after_crypto_agile_event(data: &[u8]) -> Option<&[u8]> {
+    let (header, mut tail) = CryptoAgileEventPrefix::ref_from_prefix(data).ok()?;
+    for _ in 0..header.digest_count.get() {
+        let (algorithm, digest) = U16::ref_from_prefix(tail).ok()?;
+        tail = digest.get(digest_size_for_algorithm(algorithm.get())?..)?;
+    }
+    let (event_size, event) = U32::ref_from_prefix(tail).ok()?;
+    event.get(event_size.get() as usize..)
+}
+
 fn parse_crypto_agile_last_entry_offset(data: &[u8]) -> Result<Option<usize>, ()> {
     if data.is_empty() {
         return Ok(None);
@@ -128,21 +138,47 @@ fn parse_crypto_agile_last_entry_offset(data: &[u8]) -> Result<Option<usize>, ()
     let mut remaining = after_legacy_event(data).ok_or(())?;
     let mut last_entry = None;
     while !remaining.is_empty() {
-        let event_start = data.len() - remaining.len();
-        let (header, mut tail) =
-            CryptoAgileEventPrefix::ref_from_prefix(remaining).map_err(|_| ())?;
-        for _ in 0..header.digest_count.get() {
-            let (algorithm, digest) = U16::read_from_prefix(tail).map_err(|_| ())?;
-            let digest_size = digest_size_for_algorithm(algorithm.get()).ok_or(())?;
-            tail = digest.get(digest_size..).ok_or(())?;
-        }
-
-        let (event_size, body) = U32::read_from_prefix(tail).map_err(|_| ())?;
-        remaining = body.get(event_size.get() as usize..).ok_or(())?;
-        last_entry = Some(event_start);
+        last_entry = Some(data.len() - remaining.len());
+        remaining = after_crypto_agile_event(remaining).ok_or(())?;
     }
 
     Ok(last_entry)
+}
+
+/// Whether `bytes` were never written, in a zeroed or erased log area.
+fn is_blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(|byte| *byte == 0) || bytes.iter().all(|byte| *byte == 0xff)
+}
+
+/// Skip events with `next` until the rest is blank or shorter than an event
+/// header. Returns that rest, or `None` when an event does not fit.
+fn after_events<Header>(mut remaining: &[u8], next: fn(&[u8]) -> Option<&[u8]>) -> Option<&[u8]> {
+    while let Some(header) = remaining.get(..core::mem::size_of::<Header>()) {
+        if is_blank(header) {
+            break;
+        }
+        remaining = next(remaining)?;
+    }
+    Some(remaining)
+}
+
+/// Bytes used in a log area with a SHA1-only (TPM 1.2) log, or `None` if it
+/// has no valid log.
+pub fn sha1_log_used_length(area: &[u8]) -> Option<usize> {
+    let rest = after_events::<LegacyEventHeader>(area, after_legacy_event)?;
+    Some(area.len() - rest.len()).filter(|used| *used != 0)
+}
+
+/// Bytes used in a log area with a crypto-agile (TPM 2.0) log, or `None` if it
+/// has no valid log.
+pub fn crypto_agile_log_used_length(area: &[u8]) -> Option<usize> {
+    let spec_id = area.get(..core::mem::size_of::<LegacyEventHeader>())?;
+    if is_blank(spec_id) {
+        return None;
+    }
+    let events = after_legacy_event(area)?;
+    let rest = after_events::<CryptoAgileEventPrefix>(events, after_crypto_agile_event)?;
+    Some(area.len() - rest.len())
 }
 
 // ============================================================================

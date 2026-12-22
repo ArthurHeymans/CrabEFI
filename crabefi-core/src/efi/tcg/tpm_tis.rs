@@ -23,6 +23,10 @@ use super::types::{
 };
 use crate::drivers::mmio::MmioRegion;
 use crate::platform::{Tpm2Device, TpmDigest, TpmError, TpmPcrBanks};
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned,
+    big_endian::{U16, U32},
+};
 
 // ============================================================================
 // TIS Register Offsets (within a locality page)
@@ -105,6 +109,43 @@ const TPM_TIMEOUT_D_US: u64 = 750_000;
 // Some TPM2 commands are legitimately long-running. EDK2 uses 90 seconds for
 // the command-execution/data-available wait.
 const TPM_TIMEOUT_MAX_US: u64 = 90_000_000;
+
+/// Start of every TPM command and response.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+pub(super) struct MessageHeader {
+    tag: U16,
+    /// Length of the whole message.
+    pub(super) size: U32,
+    /// Command or response code.
+    code: U32,
+}
+
+/// Start of a TPM2_GetCapability response, up to its list.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct CapabilityHeader {
+    message: MessageHeader,
+    more_data: u8,
+    capability: U32,
+    count: U32,
+}
+
+/// `TPMS_PCR_SELECTION` up to its bitmap.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct PcrSelectionHeader {
+    algorithm: U16,
+    bitmap_size: u8,
+}
+
+/// `TPMS_TAGGED_PROPERTY`
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct TaggedProperty {
+    property: U32,
+    value: U32,
+}
 
 fn tpm_wait_expired(start_us: u64, timeout_us: u64) -> bool {
     crate::logger::get_us_since_boot().saturating_sub(start_us) >= timeout_us
@@ -387,9 +428,7 @@ impl TisMmio {
             }
         }
 
-        // Parse response size from header (bytes 2..6, big-endian u32)
-        let resp_size =
-            u32::from_be_bytes([response[2], response[3], response[4], response[5]]) as usize;
+        let resp_size = message_header(response)?.size.get() as usize;
         if resp_size < 10 {
             self.finish_command();
             log::error!("TPM TIS: malformed response size {}", resp_size);
@@ -508,11 +547,7 @@ impl<T: TpmTransport> Tpm2<T> {
 
         let mut resp = [0u8; 64];
         let n = self.send_command(&cmd, &mut resp)?;
-        if n < 10 {
-            return Err(TcgError::InternalError);
-        }
-
-        let rc = u32::from_be_bytes([resp[6], resp[7], resp[8], resp[9]]);
+        let rc = response_code(&resp[..n])?;
         // TPM_RC_INITIALIZE (0x100) means already started — that's OK.
         // Some firmware/TPM combinations return a non-success code after a
         // previous firmware phase has already started the TPM. Treat Startup
@@ -540,11 +575,7 @@ impl<T: TpmTransport> Tpm2<T> {
 
         let mut resp = [0u8; 64];
         let n = self.send_command(&cmd, &mut resp)?;
-        if n < 10 {
-            return Err(TcgError::InternalError);
-        }
-
-        let rc = u32::from_be_bytes([resp[6], resp[7], resp[8], resp[9]]);
+        let rc = response_code(&resp[..n])?;
         // Per PTP v1.07 §4.9, TPM2_RC_TESTING means background self-test started.
         if rc != TPM_RC_SUCCESS && rc != TPM2_RC_TESTING {
             log::warn!(
@@ -583,11 +614,7 @@ impl<T: TpmTransport> Tpm2<T> {
         let mut resp = [0u8; 256];
         let n = self.send_command(&cmd, &mut resp)?;
 
-        if n < 10 {
-            return Err(TcgError::InternalError);
-        }
-
-        let rc = u32::from_be_bytes([resp[6], resp[7], resp[8], resp[9]]);
+        let rc = response_code(&resp[..n])?;
         if rc != TPM_RC_SUCCESS {
             log::error!(
                 "TPM2_GetCapability(PCRS) failed: rc={:#x}, resp={:02x?}",
@@ -597,37 +624,21 @@ impl<T: TpmTransport> Tpm2<T> {
             return Err(TcgError::InternalError);
         }
 
-        // Parse TPML_PCR_SELECTION from response
-        // Response: header(10) + moreData(1) + capabilityData
-        //   capabilityData = capability(4) + TPML_PCR_SELECTION
-        //   TPML_PCR_SELECTION = count(4) + pcr_selections[]
-        //   each selection = hash(2) + sizeOfSelect(1) + pcrSelect[]
-        if n < 19 {
-            return Err(TcgError::InternalError);
-        }
-
-        let count = u32::from_be_bytes([resp[15], resp[16], resp[17], resp[18]]) as usize;
-        let mut offset = 19;
+        let (header, mut selections) =
+            CapabilityHeader::ref_from_prefix(&resp[..n]).map_err(|_| TcgError::InternalError)?;
         let mut num_algs = 0usize;
 
-        for _ in 0..count {
-            if offset + 3 > n {
-                return Err(TcgError::InternalError);
-            }
-            let alg_id = u16::from_be_bytes([resp[offset], resp[offset + 1]]);
-            let select_size = resp[offset + 2] as usize;
-            offset += 3;
-
-            let selection_end = offset
-                .checked_add(select_size)
-                .filter(|end| *end <= n)
+        for _ in 0..header.count.get() {
+            let (selection, tail) = PcrSelectionHeader::ref_from_prefix(selections)
+                .map_err(|_| TcgError::InternalError)?;
+            let (bitmap, tail) = tail
+                .split_at_checked(usize::from(selection.bitmap_size))
                 .ok_or(TcgError::InternalError)?;
+            selections = tail;
 
-            // Check if any PCR is selected (at least one bit set)
-            let any_selected = resp[offset..selection_end].iter().any(|byte| *byte != 0);
-            offset = selection_end;
-
-            if any_selected {
+            // A bank without any selected PCR is not active.
+            if bitmap.iter().any(|byte| *byte != 0) {
+                let alg_id = selection.algorithm.get();
                 if !matches!(
                     alg_id,
                     TPM_ALG_SHA1 | TPM_ALG_SHA256 | TPM_ALG_SHA384 | TPM_ALG_SHA512
@@ -678,44 +689,23 @@ impl<T: TpmTransport> Tpm2<T> {
         let mut resp = [0u8; 512];
         let n = self.send_command(&cmd, &mut resp)?;
 
-        if n < 10 {
-            return Err(TcgError::InternalError);
-        }
-
-        let rc = u32::from_be_bytes([resp[6], resp[7], resp[8], resp[9]]);
+        let rc = response_code(&resp[..n])?;
         if rc != TPM_RC_SUCCESS {
             log::warn!("TPM2_GetCapability(PROPERTIES) failed: rc={:#x}", rc);
             return Ok(()); // Non-fatal
         }
 
-        // Parse TPML_TAGGED_TPM_PROPERTY
-        // Response: header(10) + moreData(1) + capability(4) + count(4) + props[]
-        //   each prop = property(4) + value(4)
-        if n < 19 {
+        let Ok((header, mut properties)) = CapabilityHeader::ref_from_prefix(&resp[..n]) else {
             return Ok(());
-        }
-        let count = u32::from_be_bytes([resp[15], resp[16], resp[17], resp[18]]) as usize;
-        let mut offset = 19;
-
-        for _ in 0..count {
-            if offset + 8 > n {
+        };
+        for _ in 0..header.count.get() {
+            let Ok((property, tail)) = TaggedProperty::ref_from_prefix(properties) else {
                 break;
-            }
-            let prop = u32::from_be_bytes([
-                resp[offset],
-                resp[offset + 1],
-                resp[offset + 2],
-                resp[offset + 3],
-            ]);
-            let val = u32::from_be_bytes([
-                resp[offset + 4],
-                resp[offset + 5],
-                resp[offset + 6],
-                resp[offset + 7],
-            ]);
-            offset += 8;
+            };
+            properties = tail;
 
-            match prop {
+            let val = property.value.get();
+            match property.property.get() {
                 TPM2_PT_MANUFACTURER => {
                     self.manufacturer_id = val;
                     log::info!(
@@ -808,11 +798,7 @@ impl<T: TpmTransport> Tpm2<T> {
         let mut resp = [0u8; 64];
         let n = self.send_command(&cmd[..offset], &mut resp)?;
 
-        if n < 10 {
-            return Err(TcgError::InternalError);
-        }
-
-        let rc = u32::from_be_bytes([resp[6], resp[7], resp[8], resp[9]]);
+        let rc = response_code(&resp[..n])?;
         if rc != TPM_RC_SUCCESS {
             log::error!("TPM2_PCR_Extend(pcr={}) failed: rc={:#x}", pcr_index, rc);
             return Err(TcgError::InternalError);
@@ -869,9 +855,7 @@ impl Tpm12Tis {
         cmd[10..12].copy_from_slice(&TPM12_ST_CLEAR.to_be_bytes());
         let mut resp = [0u8; 64];
         let n = transport.send_command(&cmd, &mut resp)?;
-        if n < 10
-            || classify_response_tag(u16::from_be_bytes([resp[0], resp[1]]))? != TpmFamily::Tpm12
-        {
+        if response_family(&resp[..n])? != TpmFamily::Tpm12 {
             log::error!("TIS device at {:#x} is not a TPM 1.2 device", base);
             return Err(TcgError::InternalError);
         }
@@ -932,15 +916,18 @@ fn detect_family(transport: &mut impl TpmTransport) -> Result<TpmFamily, TcgErro
 
     let mut resp = [0u8; 64];
     let n = send_command_with_retry(transport, &cmd, &mut resp)?;
-    if n < 10 {
-        return Err(TcgError::InternalError);
-    }
-    classify_response_tag(u16::from_be_bytes([resp[0], resp[1]]))
+    response_family(&resp[..n])
+}
+
+/// The header of a command or response.
+pub(super) fn message_header(message: &[u8]) -> Result<&MessageHeader, TcgError> {
+    MessageHeader::ref_from_prefix(message)
+        .map(|(header, _)| header)
+        .map_err(|_| TcgError::InternalError)
 }
 
 fn command_code(cmd: &[u8]) -> Option<u32> {
-    let bytes: [u8; 4] = cmd.get(6..10)?.try_into().ok()?;
-    Some(u32::from_be_bytes(bytes))
+    message_header(cmd).ok().map(|header| header.code.get())
 }
 
 fn is_retryable_rc(cmd_code: Option<u32>, rc: u32) -> bool {
@@ -983,15 +970,11 @@ fn send_command_with_retry(
 }
 
 fn response_code(response: &[u8]) -> Result<u32, TcgError> {
-    if response.len() < 10 {
-        return Err(TcgError::InternalError);
-    }
-    Ok(u32::from_be_bytes([
-        response[6],
-        response[7],
-        response[8],
-        response[9],
-    ]))
+    message_header(response).map(|header| header.code.get())
+}
+
+fn response_family(response: &[u8]) -> Result<TpmFamily, TcgError> {
+    classify_response_tag(message_header(response)?.tag.get())
 }
 
 fn classify_response_tag(tag: u16) -> Result<TpmFamily, TcgError> {
