@@ -25,9 +25,7 @@ pub extern "C" fn riscv_main(hart_id: u64, fdt_ptr: u64) -> ! {
     // table pointer from /chosen/coreboot-table.
     let (coreboot_table_ptr, fdt_size) = extract_coreboot_table_from_fdt(fdt_ptr);
 
-    // Save hart ID and FDT pointer for later use by protocol/timer code.
-    RISCV_BOOT_HARTID.store(hart_id, Ordering::Relaxed);
-    // Also publish to the library so riscv_get_boot_hartid returns the real value.
+    // The EFI boot protocol reports this to the OS.
     crabefi::efi::set_boot_hartid(hart_id);
 
     if coreboot_table_ptr != 0 {
@@ -42,8 +40,6 @@ pub extern "C" fn riscv_main(hart_id: u64, fdt_ptr: u64) -> ! {
     }
 }
 
-/// Boot hart ID saved at entry (from OpenSBI a0 register).
-static RISCV_BOOT_HARTID: AtomicU64 = AtomicU64::new(0);
 /// Saved FDT pointer from RISC-V entry (used after state init).
 static RISCV_FDT_PTR: AtomicU64 = AtomicU64::new(0);
 /// Saved FDT size from RISC-V entry.

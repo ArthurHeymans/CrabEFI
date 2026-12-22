@@ -172,9 +172,8 @@ pub fn init_from_platform(config: &mut crate::platform::PlatformConfig) {
 
 /// Install standard EFI protocols and finalize table checksums.
 ///
-/// Shared by both [`init()`] and [`init_from_platform()`] — contains the
-/// protocol installations and table finalization that are identical in both
-/// paths.
+/// None of these depend on discovered devices. The RNG protocol is left out when
+/// the architecture code finds no working random number source.
 fn install_standard_protocols_and_finalize() {
     init_hii();
     init_unicode_collation();
@@ -1001,32 +1000,6 @@ pub fn allocate_pages(num_pages: u64) -> Option<&'static mut [u8]> {
     let mut addr = 0u64;
     let status = allocator::allocate_pages(
         allocator::AllocateType::AllocateAnyPages,
-        allocator::MemoryType::BootServicesData,
-        num_pages,
-        &mut addr,
-    );
-    if status == Status::SUCCESS {
-        let size = (num_pages as usize) * allocator::PAGE_SIZE_USIZE;
-        // Safety: allocate_pages returns a valid, aligned address for the requested
-        // number of pages. The memory is exclusively owned until freed.
-        Some(unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, size) })
-    } else {
-        None
-    }
-}
-
-/// Allocate pages of memory below 4GB (for 32-bit DMA controllers like EHCI)
-///
-/// EHCI and other legacy controllers use 32-bit physical addresses for DMA.
-/// This function ensures the allocated memory is accessible by such controllers.
-///
-/// Returns a mutable byte slice covering the allocated pages, or None if allocation failed.
-/// The slice has a `'static` lifetime since the memory remains valid until explicitly freed.
-pub fn allocate_pages_below_4g(num_pages: u64) -> Option<&'static mut [u8]> {
-    // Use AllocateMaxAddress with max address of 0xFFFFFFFF (4GB - 1)
-    let mut addr = 0xFFFF_FFFFu64;
-    let status = allocator::allocate_pages(
-        allocator::AllocateType::AllocateMaxAddress,
         allocator::MemoryType::BootServicesData,
         num_pages,
         &mut addr,

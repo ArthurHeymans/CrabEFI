@@ -43,7 +43,6 @@ pub use params::{BootParams, E820Entry, E820MapError};
 use core::ops::RangeInclusive;
 
 use crabefi_drivers::dma::PAGE_SIZE;
-use crabefi_drivers::drivers::block::BlockDevice;
 
 /// Firmware memory & E820 backend for direct Linux `bzImage` loading.
 ///
@@ -429,10 +428,9 @@ impl LoadedLinux<'_> {
 ///
 /// # Arguments
 ///
-/// * `disk` - Block device to read from
-/// * `partition_start` - Starting LBA of the partition containing the kernel
+/// * `fs` - Filesystem holding the kernel and initrds
 /// * `memory` - Firmware memory and E820 backend for page reservations
-/// * `kernel_path` - Path to the kernel file (FAT path format)
+/// * `kernel_path` - Path to the kernel file
 /// * `initrd_paths` - The initrd files, loaded back to back in order
 /// * `cmdline` - Kernel command line
 /// * `acpi_rsdp` - ACPI RSDP address (optional)
@@ -444,37 +442,6 @@ impl LoadedLinux<'_> {
 /// `LoadedLinux` ready to boot.
 // Boot inputs span disk, kernel, and platform concerns; callers pass them
 // straight through from handoff data, so a parameter struct adds no clarity.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "existing signature; bundle into a struct if touched further"
-)]
-pub fn load_linux_from_disk<'a>(
-    disk: &mut dyn BlockDevice,
-    partition_start: u64,
-    memory: &'a dyn LinuxMemoryBackend,
-    kernel_path: &str,
-    initrd_paths: &[&str],
-    cmdline: &str,
-    acpi_rsdp: Option<u64>,
-    framebuffer: Option<&crabefi_ui::FramebufferConfig>,
-    use_efi_handover: bool,
-) -> Result<LoadedLinux<'a>, LinuxBootError> {
-    let mut fs = crate::fs::fat::FatFilesystem::new(disk, partition_start).map_err(|e| {
-        log::error!("Failed to mount FAT filesystem: {:?}", e);
-        LinuxBootError::FileRead
-    })?;
-    load_linux_from_fs::<false>(
-        &mut fs,
-        memory,
-        kernel_path,
-        initrd_paths,
-        cmdline,
-        acpi_rsdp,
-        framebuffer,
-        use_efi_handover,
-    )
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "existing signature; bundle into a struct if touched further"
