@@ -64,8 +64,8 @@ fn measure_gpt_once(_disk: &mut dyn BlockDevice, _header: &fs::gpt::GptHeader, _
 /// * `boot_partition` - Partition about to be booted
 ///
 /// # Returns
-/// The new handle of `boot_partition`, or `None` when it is not in the
-/// partition table, as for an El Torito image.
+/// The new handle of `boot_partition`. `None` when it is not in the partition
+/// table, as for an El Torito image, or could not be published.
 pub fn install_block_io_protocols(
     storage: StorageId,
     info: BlockDeviceInfo,
@@ -116,7 +116,8 @@ pub fn install_block_io_protocols(
                 )
             },
         );
-        // The same extent and signature give the same device path.
+        // The device path holds the number, extent and signature, so another
+        // handle for this partition would repeat it.
         if partition.number == boot_partition.number
             && partition.first_lba == boot_partition.first_lba
             && partition.last_lba == boot_partition.last_lba
@@ -130,8 +131,9 @@ pub fn install_block_io_protocols(
 
 /// Give a disk or partition a handle with BlockIO, DiskIO and its device path.
 ///
-/// Returns `None` without a BlockIO instance or handle. DiskIO forwards to
-/// BlockIO on the same handle, so it goes second.
+/// Returns `None` without a BlockIO instance or handle. Protocols that cannot
+/// be installed are logged and left out. DiskIO forwards to BlockIO on the same
+/// handle, so it goes second.
 fn publish_block_device(
     what: &str,
     block_io: *mut block_io::BlockIoProtocol,
@@ -182,11 +184,9 @@ fn scan_partitions(
 /// `published` is the partition's handle from [`install_block_io_protocols`].
 /// `load_options` become the image's `LoadedImage.LoadOptions`, for example a
 /// Boot#### option's OptionalData; empty means none.
-#[expect(clippy::too_many_arguments, reason = "one caller names every value")]
 pub(crate) fn try_boot_path_from_esp(
     published: Option<r_efi::efi::Handle>,
     esp: &fs::gpt::Partition,
-    partition_num: u32,
     path_info: &DevicePathInfo,
     storage: StorageId,
     block_size: u32,
@@ -202,16 +202,16 @@ pub(crate) fn try_boot_path_from_esp(
     }
     log::info!("FAT filesystem mounted on ESP");
 
-    // One handle carries all of the partition's protocols. Only partitions
-    // missing from the partition table, such as an El Torito image, still need
-    // one: a second handle would repeat the first one's device path.
+    // One handle carries all of the partition's protocols: a second one would
+    // repeat its device path. Partitions without a handle yet, such as an
+    // El Torito image, get theirs here.
     let Some(device_handle) = published.or_else(|| {
         let blocks = esp.size_sectors();
         publish_block_device(
             "boot partition",
             block_io::create_partition_block_io(
                 storage,
-                partition_num,
+                esp.number,
                 esp.first_lba,
                 blocks,
                 block_size,
@@ -219,7 +219,7 @@ pub(crate) fn try_boot_path_from_esp(
             || {
                 device_path::create_partition_device_path(
                     path_info,
-                    partition_num,
+                    esp.number,
                     esp.first_lba,
                     blocks,
                     esp.signature(),

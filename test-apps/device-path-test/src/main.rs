@@ -872,11 +872,29 @@ fn test_device_path_from_text(
     (passed, failed)
 }
 
-/// A device path names one disk or partition handle: LocateDevicePath and boot
-/// loaders that match on a path would otherwise find the wrong one.
+/// The device path on a handle, or `None` if it has none or an empty one.
+fn handle_path(dpu: &device_path_utilities::Protocol, handle: Handle) -> Option<&'static [u8]> {
+    let bs = unsafe { &*BOOT_SERVICES };
+    let mut guid = device_path::PROTOCOL_GUID;
+    let mut path: *mut c_void = core::ptr::null_mut();
+    let status = unsafe { (bs.handle_protocol)(handle, &mut guid, &mut path) };
+    if status != Status::SUCCESS || path.is_null() {
+        return None;
+    }
+    // SAFETY: a device path interface is a complete path. The firmware keeps
+    // it, and nothing changes it while this application runs.
+    let bytes = unsafe {
+        let size = (dpu.get_device_path_size)(path.cast());
+        core::slice::from_raw_parts(path.cast::<u8>(), size)
+    };
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// A device path names one disk or partition handle: boot loaders that match
+/// on a path could otherwise find the wrong one.
 ///
-/// Checks block devices only. The storage security handles of NVMe namespaces
-/// still repeat the path of their disk.
+/// Checks block devices only. Storage security handles may still repeat the
+/// path of their disk.
 fn test_block_device_paths_are_unique(
     dpu: &device_path_utilities::Protocol,
     dpt: &device_path_to_text::Protocol,
@@ -884,51 +902,48 @@ fn test_block_device_paths_are_unique(
     let bs = unsafe { &*BOOT_SERVICES };
     let mut guid = block_io::PROTOCOL_GUID;
     let mut count = 0usize;
-    let mut handles: *mut Handle = core::ptr::null_mut();
+    let mut buffer: *mut Handle = core::ptr::null_mut();
     let status = unsafe {
         (bs.locate_handle_buffer)(
             efi::BY_PROTOCOL,
             &mut guid,
             core::ptr::null_mut(),
             &mut count,
-            &mut handles,
+            &mut buffer,
         )
     };
-    if status != Status::SUCCESS {
+    if status != Status::SUCCESS || buffer.is_null() {
+        println("  no block devices found");
         return false;
     }
-    let guid = device_path::PROTOCOL_GUID;
-    let bytes = |index: usize| -> &[u8] {
-        let mut path: *mut c_void = core::ptr::null_mut();
-        // SAFETY: LocateHandleBuffer returned `count` handles, and a device
-        // path interface is a complete path.
-        unsafe {
-            let handle = *handles.add(index);
-            if (bs.handle_protocol)(handle, &mut guid.clone(), &mut path) != Status::SUCCESS {
-                return &[];
-            }
-            let size = (dpu.get_device_path_size)(path.cast());
-            core::slice::from_raw_parts(path.cast(), size)
-        }
-    };
+    // SAFETY: LocateHandleBuffer returned `count` handles.
+    let handles = unsafe { core::slice::from_raw_parts(buffer, count) };
     let mut unique = true;
-    for a in 0..count {
-        for b in a + 1..count {
-            if bytes(a) == bytes(b) {
-                print("  duplicate: ");
-                let text = unsafe {
-                    (dpt.convert_device_path_to_text)(
-                        bytes(a).as_ptr() as *mut _,
-                        Boolean::FALSE,
-                        Boolean::FALSE,
-                    )
-                };
-                ucs2_to_ascii_print(text);
-                println("");
-                unique = false;
-            }
+    for (index, &handle) in handles.iter().enumerate() {
+        let Some(path) = handle_path(dpu, handle) else {
+            println("  a block device has no device path");
+            unique = false;
+            continue;
+        };
+        if handles[..index]
+            .iter()
+            .any(|&other| handle_path(dpu, other) == Some(path))
+        {
+            let text = unsafe {
+                (dpt.convert_device_path_to_text)(
+                    path.as_ptr() as *mut _,
+                    Boolean::FALSE,
+                    Boolean::FALSE,
+                )
+            };
+            print("  shared path: ");
+            ucs2_to_ascii_print(text);
+            println("");
+            free_pool(text.cast());
+            unique = false;
         }
     }
+    free_pool(buffer.cast());
     unique
 }
 
@@ -986,7 +1001,7 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
                 println("[PASS] unique_paths: every block device has its own path");
                 total_passed += 1;
             } else {
-                println("[FAIL] unique_paths: two block devices share a path");
+                println("[FAIL] unique_paths: a block device has no path of its own");
                 total_failed += 1;
             }
 

@@ -852,7 +852,6 @@ fn boot_uefi_path(entry: &menu::BootEntry, path: &str, load_options: &[u8]) -> b
     if boot::try_boot_path_from_esp(
         published,
         &entry.partition,
-        entry.partition_num,
         &path_info,
         entry.storage,
         info.block_size,
