@@ -12,6 +12,7 @@
 
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
+use super::fat::BiosParameterBlock;
 use crabefi_drivers::drivers::block::{BlockDevice, BlockError};
 
 /// ISO9660 sector size (always 2048 bytes)
@@ -24,10 +25,22 @@ const BOOT_RECORD_SECTOR: u64 = 17;
 const EL_TORITO_SIGNATURE: &[u8] = b"EL TORITO SPECIFICATION";
 
 /// CD001 signature for volume descriptors
-const CD001_SIGNATURE: &[u8] = b"CD001";
+const CD001_SIGNATURE: &[u8; 5] = b"CD001";
 
 /// EFI platform ID in El Torito
 const PLATFORM_EFI: u8 = 0xEF;
+
+/// ISO9660 boot record volume descriptor, as El Torito fills it in
+#[repr(C, packed)]
+#[derive(Clone, Copy, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
+struct BootRecord {
+    descriptor_type: u8, // Must be 0
+    identifier: [u8; 5], // Must be "CD001"
+    version: u8,
+    system_id: [u8; 32], // Starts with the El Torito signature
+    unused: [u8; 32],
+    catalog_sector: u32, // Boot catalog (in 2048-byte sectors)
+}
 
 /// El Torito boot catalog entry - Validation Entry
 #[repr(C, packed)]
@@ -190,20 +203,18 @@ fn probe_fat_image_size(
         buf.copy_from_slice(&big_buf[..ISO_SECTOR_SIZE]);
     }
 
-    // Parse BPB fields directly (bytes_per_sector at offset 11, total_sectors_16 at 19, total_sectors_32 at 32)
-    let bytes_per_sector = u16::from_le_bytes([buf[11], buf[12]]) as u64;
-    let total_sectors_16 = u16::from_le_bytes([buf[19], buf[20]]) as u64;
-    let total_sectors_32 = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]) as u64;
+    let (bpb, _) = BiosParameterBlock::read_from_prefix(&buf).ok()?;
+    let bytes_per_sector = u64::from(bpb.bytes_per_sector);
 
     // Sanity check
     if bytes_per_sector == 0 || (bytes_per_sector & (bytes_per_sector - 1)) != 0 {
         return None;
     }
 
-    let total_sectors = if total_sectors_16 != 0 {
-        total_sectors_16
+    let total_sectors = if bpb.total_sectors_16 != 0 {
+        u64::from(bpb.total_sectors_16)
     } else {
-        total_sectors_32
+        u64::from(bpb.total_sectors_32)
     };
 
     if total_sectors == 0 {
@@ -232,26 +243,24 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
     // Read the Boot Record Volume Descriptor (sector 17 in ISO terms)
     read_iso_sector(device, BOOT_RECORD_SECTOR, block_size, &mut buffer)?;
 
-    // Check for CD001 signature at offset 1
-    if &buffer[1..6] != CD001_SIGNATURE {
+    let (record, _) = BootRecord::read_from_prefix(&buffer).map_err(|_| IsoError::NotIso9660)?;
+    if record.identifier != *CD001_SIGNATURE {
         log::debug!("ISO9660: No CD001 signature at sector 17");
         return Err(IsoError::NotIso9660);
     }
 
     // Check boot record type (0) and El Torito signature
-    if buffer[0] != 0 {
+    if record.descriptor_type != 0 {
         log::debug!("ISO9660: Not a boot record volume descriptor");
         return Err(IsoError::NoElTorito);
     }
 
-    if &buffer[7..7 + EL_TORITO_SIGNATURE.len()] != EL_TORITO_SIGNATURE {
+    if !record.system_id.starts_with(EL_TORITO_SIGNATURE) {
         log::debug!("ISO9660: No El Torito signature");
         return Err(IsoError::NoElTorito);
     }
 
-    // Get boot catalog sector (little-endian 32-bit at offset 0x47)
-    let catalog_sector =
-        u32::from_le_bytes([buffer[0x47], buffer[0x48], buffer[0x49], buffer[0x4A]]);
+    let catalog_sector = record.catalog_sector;
     log::debug!("El Torito: Boot catalog at ISO sector {}", catalog_sector);
 
     // Read the boot catalog

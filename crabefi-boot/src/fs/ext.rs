@@ -3,6 +3,10 @@
 use alloc::boxed::Box;
 use ext4_view::{Ext4, Ext4Read};
 use heapless::String;
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned,
+    little_endian::{U16, U32},
+};
 
 use super::boot::{BootFilesystem, Names, ReadError, check_path};
 use super::gpt::Partition;
@@ -28,24 +32,50 @@ fn same_fixed_media(expected: BlockDeviceInfo, live: BlockDeviceInfo) -> bool {
         && expected.num_blocks == live.num_blocks
 }
 
+/// The ext2/3/4 superblock fields this adapter checks itself.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct Superblock {
+    inodes: U32,
+    blocks_low: U32,
+    reserved_blocks: U32,
+    free_blocks: U32,
+    free_inodes: U32,
+    first_data_block: U32,
+    /// Block size as a power of two, less ten.
+    log_block_size: U32,
+    log_cluster_size: U32,
+    blocks_per_group: U32,
+    _unused_24: [u8; 0x14],
+    magic: U16,
+    _unused_3a: [u8; 0x26],
+    incompatible: U32,
+    read_only_compatible: U32,
+    uuid: [u8; 16],
+    label: [u8; 16],
+    _unused_88: [u8; 0xc8],
+    blocks_high: U32,
+    _unused_154: [u8; 0x2ac],
+}
+const _: () = assert!(size_of::<Superblock>() == 1024);
+
 // ext4-view allocates its cache and group descriptors from these fields before
 // it visits any files. Refuse oversized layouts and journal replay up front.
 // This isn't a hard allocator limit for the rest of the parser.
-fn supported_superblock(bytes: &[u8; 1024], partition_bytes: u64) -> bool {
+fn supported_superblock(superblock: &Superblock, partition_bytes: u64) -> bool {
     const NEEDS_RECOVERY: u32 = 0x0004;
-    let read_u32 =
-        |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-    if bytes[0x38..0x3a] != [0x53, 0xef] || read_u32(0x60) & NEEDS_RECOVERY != 0 {
+    if superblock.magic.get() != 0xef53 || superblock.incompatible.get() & NEEDS_RECOVERY != 0 {
         return false;
     }
-    let block_shift = read_u32(0x18);
+    let block_shift = superblock.log_block_size.get();
     if block_shift > 2 {
         return false;
     }
     let block_size = 1024u64 << block_shift;
-    let blocks = u64::from(read_u32(0x04)) | (u64::from(read_u32(0x150)) << 32);
-    let first = u64::from(read_u32(0x14));
-    let per_group = u64::from(read_u32(0x20));
+    let blocks =
+        u64::from(superblock.blocks_low.get()) | (u64::from(superblock.blocks_high.get()) << 32);
+    let first = u64::from(superblock.first_data_block.get());
+    let per_group = u64::from(superblock.blocks_per_group.get());
     blocks > first
         && per_group != 0
         && blocks <= partition_bytes / block_size
@@ -103,16 +133,13 @@ impl ExtFilesystem {
             }
             let range =
                 BlockRange::new(disk, partition.first_lba, partition.size_sectors()).ok()?;
-            let mut superblock = [0; 1024];
-            range.read(disk, SUPERBLOCK_OFFSET, &mut superblock).ok()?;
-            if !supported_superblock(&superblock, range.byte_len(disk).ok()?) {
+            let mut bytes = [0; size_of::<Superblock>()];
+            range.read(disk, SUPERBLOCK_OFFSET, &mut bytes).ok()?;
+            let superblock = Superblock::ref_from_bytes(&bytes).ok()?;
+            if !supported_superblock(superblock, range.byte_len(disk).ok()?) {
                 return None;
             }
-            let mut uuid = [0u8; 16];
-            uuid.copy_from_slice(&superblock[0x68..0x78]);
-            let uuid = (uuid != [0u8; 16]).then_some(uuid);
-            let mut label = [0u8; 16];
-            label.copy_from_slice(&superblock[0x78..0x88]);
+            let uuid = Some(superblock.uuid).filter(|uuid| *uuid != [0; 16]);
             Some((
                 PartitionReader {
                     storage,
@@ -121,7 +148,7 @@ impl ExtFilesystem {
                     reads_left: discovery.then_some(MAX_DISCOVERY_READS),
                 },
                 uuid,
-                label,
+                superblock.label,
             ))
         })
         .ok()??;

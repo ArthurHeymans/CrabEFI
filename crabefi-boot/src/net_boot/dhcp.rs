@@ -11,6 +11,10 @@ use core::net::Ipv4Addr;
 use smoltcp::iface::{Interface, SocketSet};
 use smoltcp::socket::udp::{self, PacketBuffer, PacketMetadata};
 use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+use zerocopy::{
+    FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned,
+    big_endian::{U16, U32},
+};
 
 use crabefi_drivers::drivers::net::MacAddress;
 use crabefi_drivers::time;
@@ -23,7 +27,6 @@ const DHCP_SERVER_PORT: u16 = 67;
 const PROXY_DHCP_PORT: u16 = 4011;
 const PROXY_DHCP_LOCAL_PORT: u16 = 4012;
 const DHCP_MAGIC_COOKIE: [u8; 4] = [99, 130, 83, 99];
-const BOOTP_FIXED_LEN: usize = 236;
 
 const MSG_DISCOVER: u8 = 1;
 const MSG_OFFER: u8 = 2;
@@ -45,6 +48,33 @@ const OPT_BOOTFILE: u8 = 67;
 const OPT_CLIENT_ARCH: u8 = 93;
 const OPT_CLIENT_NDI: u8 = 94;
 const OPT_END: u8 = 255;
+
+/// DHCPv4 message up to its options (RFC 2131).
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct DhcpHeader {
+    /// 1 = BOOTREQUEST, 2 = BOOTREPLY
+    op: u8,
+    /// 1 = Ethernet
+    hardware_type: u8,
+    hardware_address_len: u8,
+    hops: u8,
+    transaction_id: U32,
+    seconds: U16,
+    flags: U16,
+    client_ip: [u8; 4],
+    your_ip: [u8; 4],
+    server_ip: [u8; 4],
+    gateway_ip: [u8; 4],
+    client_hardware_address: [u8; 6],
+    client_hardware_address_padding: [u8; 10],
+    server_name: [u8; 64],
+    boot_file: [u8; 128],
+    magic_cookie: [u8; 4],
+}
+
+/// Ask servers to reply by broadcast.
+const FLAG_BROADCAST: u16 = 0x8000;
 
 /// PXE / network-boot client architecture advertised in DHCP options 93, 94, and 60.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,20 +220,23 @@ pub(crate) fn build_dhcp_packet(
     server_id: Option<Ipv4Addr>,
     client_ip: Option<Ipv4Addr>,
 ) -> Vec<u8> {
-    let mut pkt = alloc::vec![0u8; BOOTP_FIXED_LEN + 4];
-    pkt[0] = 1; // BOOTREQUEST
-    pkt[1] = 1; // HTYPE = Ethernet
-    pkt[2] = 6; // HLEN = 6
-    pkt[4..8].copy_from_slice(&xid.to_be_bytes());
+    let mut header = DhcpHeader::new_zeroed();
+    header.op = 1;
+    header.hardware_type = 1;
+    header.hardware_address_len = 6;
+    header.transaction_id.set(xid);
     if let Some(ciaddr) = client_ip {
         // Unicast ProxyDHCP REQUEST: set ciaddr, leave broadcast flag 0.
-        pkt[12..16].copy_from_slice(&ciaddr.octets());
+        header.client_ip = ciaddr.octets();
     } else {
-        // FLAGS = Broadcast (0x8000) so servers reply to 255.255.255.255 before IP is bound.
-        pkt[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
+        // Servers must reply to 255.255.255.255 before an IP is bound.
+        header.flags.set(FLAG_BROADCAST);
     }
-    pkt[28..34].copy_from_slice(mac.as_bytes());
-    pkt[BOOTP_FIXED_LEN..BOOTP_FIXED_LEN + 4].copy_from_slice(&DHCP_MAGIC_COOKIE);
+    header
+        .client_hardware_address
+        .copy_from_slice(mac.as_bytes());
+    header.magic_cookie = DHCP_MAGIC_COOKIE;
+    let mut pkt = header.as_bytes().to_vec();
 
     // Option 53: DHCP Message Type
     pkt.extend_from_slice(&[OPT_MSG_TYPE, 1, msg_type]);
@@ -250,21 +283,14 @@ pub(crate) fn build_dhcp_packet(
 
 /// Parse an incoming DHCPv4 reply packet (`BOOTREPLY`).
 pub(crate) fn parse_dhcp_reply(data: &[u8]) -> Option<ParsedDhcpReply> {
-    if data.len() < BOOTP_FIXED_LEN + 4 {
-        return None;
-    }
-    if data[0] != 2
-        || data[1] != 1
-        || data[2] != 6
-        || data[BOOTP_FIXED_LEN..BOOTP_FIXED_LEN + 4] != DHCP_MAGIC_COOKIE
+    let (header, options) = DhcpHeader::ref_from_prefix(data).ok()?;
+    if header.op != 2
+        || header.hardware_type != 1
+        || header.hardware_address_len != 6
+        || header.magic_cookie != DHCP_MAGIC_COOKIE
     {
         return None;
     }
-
-    let xid = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-    let chaddr: [u8; 6] = data[28..34].try_into().ok()?;
-    let yiaddr = Ipv4Addr::new(data[16], data[17], data[18], data[19]);
-    let siaddr = Ipv4Addr::new(data[20], data[21], data[22], data[23]);
 
     let mut msg_type = None;
     let mut subnet_mask = None;
@@ -330,24 +356,24 @@ pub(crate) fn parse_dhcp_reply(data: &[u8]) -> Option<ParsedDhcpReply> {
         overload_val
     };
 
-    let overload = parse_opts(&data[BOOTP_FIXED_LEN + 4..], true);
+    let overload = parse_opts(options, true);
     if (overload & 1) != 0 {
-        let _ = parse_opts(&data[108..236], false);
+        let _ = parse_opts(&header.boot_file, false);
     }
     if (overload & 2) != 0 {
-        let _ = parse_opts(&data[44..108], false);
+        let _ = parse_opts(&header.server_name, false);
     }
 
     let bootfile = opt_bootfile.or_else(|| {
         if (overload & 1) == 0 {
-            cstr_trim(&data[108..236])
+            cstr_trim(&header.boot_file)
         } else {
             None
         }
     });
     let tftp_server_name = opt_tftp_server_name.or_else(|| {
         if (overload & 2) == 0 {
-            cstr_trim(&data[44..108])
+            cstr_trim(&header.server_name)
         } else {
             None
         }
@@ -355,10 +381,10 @@ pub(crate) fn parse_dhcp_reply(data: &[u8]) -> Option<ParsedDhcpReply> {
 
     Some(ParsedDhcpReply {
         msg_type: msg_type?,
-        xid,
-        chaddr,
-        yiaddr,
-        siaddr,
+        xid: header.transaction_id.get(),
+        chaddr: header.client_hardware_address,
+        yiaddr: header.your_ip.into(),
+        siaddr: header.server_ip.into(),
         subnet_mask,
         router,
         server_id,

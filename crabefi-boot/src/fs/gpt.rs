@@ -273,6 +273,19 @@ struct MbrPartitionEntry {
     sector_count: u32,
 }
 
+/// Master boot record
+#[repr(C, packed)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct MasterBootRecord {
+    boot_code: [u8; 440],
+    /// Disk signature, little-endian
+    disk_signature: u32,
+    reserved: u16,
+    partitions: [MbrPartitionEntry; MBR_PRIMARY_ENTRIES],
+    /// Must be 0x55, 0xaa
+    boot_signature: [u8; 2],
+}
+
 impl MbrPartitionEntry {
     /// Check whether this entry describes an allocated partition.
     fn is_used(&self) -> bool {
@@ -636,23 +649,15 @@ pub fn read_mbr_partitions(device: &mut dyn BlockDevice) -> Result<Vec<Partition
 
     device.read_block(0, &mut buffer[..block_size])?;
 
-    if buffer[510] != 0x55 || buffer[511] != 0xaa {
-        log::debug!(
-            "Invalid MBR signature: {:#04x}{:02x}",
-            buffer[511],
-            buffer[510]
-        );
+    let (mbr, _) = MasterBootRecord::ref_from_prefix(&buffer).map_err(|_| GptError::InvalidMbr)?;
+    if mbr.boot_signature != [0x55, 0xaa] {
+        log::debug!("Invalid MBR signature: {:02x?}", mbr.boot_signature);
         return Err(GptError::InvalidMbr);
     }
-    let disk_signature = u32::from_le_bytes([buffer[440], buffer[441], buffer[442], buffer[443]]);
+    let disk_signature = u32::from_le(mbr.disk_signature);
 
     let mut partitions = Vec::new();
-    for index in 0..MBR_PRIMARY_ENTRIES {
-        let offset = 446 + index * core::mem::size_of::<MbrPartitionEntry>();
-        let entry = MbrPartitionEntry::read_from_prefix(&buffer[offset..])
-            .map_err(|_| GptError::InvalidMbr)?
-            .0;
-
+    for (index, entry) in mbr.partitions.iter().enumerate() {
         if !entry.is_used() || entry.partition_type == 0xee {
             continue;
         }
