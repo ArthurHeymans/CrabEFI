@@ -223,6 +223,61 @@ fn lock_firmware(backend: Option<&mut dyn CapsuleBackend>) {
     }
 }
 
+/// What this boot can do with persistent variables.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoreAccess {
+    /// No usable store: variables last until reset
+    Volatile,
+    /// Stored variables were loaded, but the store takes no writes
+    ReadOnly,
+    /// Stored variables were loaded and changes persist
+    Writable,
+}
+
+/// Open the configured variable store.
+///
+/// The runtime never receives a borrowed backend's vtable: it uses the boot
+/// bridge only while BootActive, erases that bridge on seal, and
+/// ExitBootServices then detaches this boot-owned reference.
+///
+/// A configured but unusable store (corrupted contents, protected media, I/O
+/// errors) never halts the boot: log the failure and continue with volatile
+/// variables. With `mm_variables` the local store does not matter, so its
+/// absence is not reported.
+fn open_variable_store(
+    variable_storage: platform::VariableStorage<'static>,
+    mm_variables: bool,
+) -> StoreAccess {
+    match variable_storage {
+        platform::VariableStorage::None => {
+            if !mm_variables {
+                log::info!("No persistent variable store configured; variables will be volatile");
+            }
+            StoreAccess::Volatile
+        }
+        #[cfg(feature = "variable-store")]
+        storage => match efi::varstore::init_persistence(storage) {
+            Ok(()) => {
+                log::info!("Variable store persistence initialized");
+                if efi::varstore::is_varstore_writable() {
+                    StoreAccess::Writable
+                } else {
+                    StoreAccess::ReadOnly
+                }
+            }
+            Err(e) => {
+                if !mm_variables {
+                    log::error!(
+                        "Variable persistence unavailable ({:?}); variables will be volatile",
+                        e
+                    );
+                }
+                StoreAccess::Volatile
+            }
+        },
+    }
+}
+
 /// Common boot tail: variable persistence, Secure Boot, and boot manager.
 ///
 /// [`init_platform()`] ends here, once the EFI environment, PCI and platform
@@ -235,51 +290,20 @@ fn init_persistence_and_boot(
     delivery: CapsuleDelivery<'_>,
 ) -> ! {
     // ---- Variable persistence ----
-    // The runtime never receives a borrowed backend's vtable: it uses the boot
-    // bridge only while BootActive, erases that bridge on seal, and
-    // ExitBootServices then detaches this boot-owned reference.
-    // A configured but unusable store (corrupted contents, protected media,
-    // I/O errors) never halts the boot: log the failure and continue with
-    // volatile variables.
-    let persistence_available = match variable_storage {
-        platform::VariableStorage::None if mm_variables => false,
-        platform::VariableStorage::None => {
-            log::info!("No persistent variable store configured; variables will be volatile");
-            false
-        }
-        #[cfg(feature = "variable-store")]
-        storage => match efi::varstore::init_persistence(storage) {
-            Err(_) if mm_variables => false,
-            Ok(()) => {
-                log::info!("Variable store persistence initialized");
-                true
-            }
-            Err(e) => {
-                log::error!(
-                    "Variable persistence unavailable ({:?}); variables will be volatile",
-                    e
-                );
-                false
-            }
-        },
-    };
-
-    let persistence_writable = persistence_available && efi::varstore::is_varstore_writable();
-    // Payload MM owns a writable store: everything below (retained capsule
-    // staging, Secure Boot, capsules) persists through it.
-    let (persistence_available, persistence_writable) = if mm_variables {
-        (true, true)
-    } else {
-        (persistence_available, persistence_writable)
-    };
-    if persistence_available && !persistence_writable {
+    let mut store = open_variable_store(variable_storage, mm_variables);
+    if mm_variables {
+        // Payload MM owns a writable store: everything below (retained capsule
+        // staging, Secure Boot, capsules) persists through it.
+        store = StoreAccess::Writable;
+    }
+    if store == StoreAccess::ReadOnly {
         log::warn!("Variable store is preserved read-only; capsule updates are disabled");
     }
 
     let runtime = crate::efi::runtime_image::installed()
         .expect("runtime image missing before deferred replay");
     let capsule_backend_available = cfg!(feature = "capsule-update") && capsule_backend.is_some();
-    let journal = if persistence_writable && retained_staging {
+    let journal = if store == StoreAccess::Writable && retained_staging {
         // Disk-only platforms retain the variable journal themselves. Only a
         // platform that coalesces capsules needs the reservation descriptor.
         let prepared = match delivery {
@@ -313,18 +337,18 @@ fn init_persistence_and_boot(
     };
     let advertised = match delivery {
         CapsuleDelivery::DiskOnly => {
-            if persistence_writable {
+            if store == StoreAccess::Writable {
                 efi::capsule::delete_capsule_update_data();
             }
             // Boot services can also request delivery before a reset.
-            let files = persistence_writable
+            let files = store == StoreAccess::Writable
                 && journal != Journal::ReplayFailed
                 && capsule_backend_available;
             files.then_some(delivery)
         }
         CapsuleDelivery::RuntimeAndDisk(_)
             if supports_capsule_delivery(
-                persistence_writable,
+                store == StoreAccess::Writable,
                 journal == Journal::Ready,
                 capsule_backend_available,
             ) =>
@@ -340,11 +364,11 @@ fn init_persistence_and_boot(
         CapsuleDelivery::RuntimeAndDisk(_) => None,
     };
 
-    if persistence_available {
+    if store != StoreAccess::Volatile {
         logger::apply_persisted_level();
     }
     // Also record boots that apply a capsule and reset below.
-    if cfg!(feature = "boot-event-log") && persistence_writable {
+    if cfg!(feature = "boot-event-log") && store == StoreAccess::Writable {
         boot_event_log::record_boot();
     }
 
@@ -354,7 +378,7 @@ fn init_persistence_and_boot(
     let usb_init = boot_policy::get().usb_init;
     boot_manager::init_storage_subsystem::<false>(usb_init == boot_policy::UsbInit::Always);
 
-    if persistence_available {
+    if store != StoreAccess::Volatile {
         #[cfg(feature = "secure-boot")]
         match efi::auth::boot::init_secure_boot_default() {
             Ok(status) => log::info!(
@@ -374,7 +398,7 @@ fn init_persistence_and_boot(
     #[cfg(feature = "capsule-update")]
     if journal == Journal::ReplayFailed {
         log::error!("Skipping pending capsules: the runtime variable journal was not replayed");
-    } else if persistence_writable {
+    } else if store == StoreAccess::Writable {
         if let Some(backend) = capsule_backend.as_deref_mut() {
             efi::capsule::latch_update_boot();
             // Before any capsule: a rollback boot must not re-apply one.
@@ -445,7 +469,7 @@ fn init_persistence_and_boot(
         drivers::keyboard_common::wait_until_settled();
     }
     let firmware_ui_supported = os_indications::firmware_ui_supported(
-        persistence_writable,
+        store == StoreAccess::Writable,
         // Payload MM persists OS runtime writes without the retained journal.
         journal == Journal::Ready || mm_variables,
         handoff::framebuffer().is_some(),
