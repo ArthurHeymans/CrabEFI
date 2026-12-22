@@ -4,12 +4,12 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use femu_bus::Clock;
-use femu_pci::Bdf;
+use femu_pc::test_board::TestBoard;
+use femu_pci::{Bdf, StrictFunctionConfig};
 use femu_usb::{
     EhciConfig, EhciController, FaultEvent, HidKeyboard, HidMouse, Hub, HubKind, KeyboardProfile,
     KeyboardReportMode, MassStorage, MouseProfile, MouseReportMode, OhciController, PortOwner,
-    PortPath, SharedBus, UhciController, UsbBus, UsbSpeed, UsbTestChipset, XhciConfig,
-    XhciController,
+    PortPath, SharedBus, UhciController, UsbBus, UsbSpeed, XhciConfig, XhciController,
 };
 
 use crate::femu::{
@@ -43,8 +43,19 @@ fn non_zero_disk() -> Vec<u8> {
     disk
 }
 
+fn add_bridge(board: &mut TestBoard, bdf: Bdf, secondary_bus: u8, subordinate_bus: u8) {
+    board.pci.add_bridge(
+        bdf,
+        secondary_bus,
+        subordinate_bus,
+        0xe000_0000,
+        0xefff_ffff,
+        StrictFunctionConfig::default(),
+    );
+}
+
 fn finish_boot_menu(
-    chipset: UsbTestChipset,
+    board: TestBoard,
     msc_reads: Option<Rc<Cell<u64>>>,
     kbd_delivered: Option<Rc<Cell<u64>>>,
 ) -> BuiltProfile {
@@ -60,22 +71,18 @@ fn finish_boot_menu(
         check: Some(Box::new(move |_| {
             usb_outcome(msc_reads, kbd_delivered, None)
         })),
-        ..BuiltProfile::new(chipset.board)
+        ..BuiltProfile::new(board)
     }
 }
 
-fn finish_handoff(chipset: UsbTestChipset, msc_reads: Rc<Cell<u64>>) -> BuiltProfile {
+fn finish_handoff(board: TestBoard, msc_reads: Rc<Cell<u64>>) -> BuiltProfile {
     BuiltProfile {
         check: Some(Box::new(move |_| usb_outcome(Some(msc_reads), None, None))),
-        ..BuiltProfile::new(chipset.board)
+        ..BuiltProfile::new(board)
     }
 }
 
-fn finish_input(
-    chipset: UsbTestChipset,
-    kbd_delivered: Rc<Cell<u64>>,
-    input: InputCheck,
-) -> BuiltProfile {
+fn finish_input(board: TestBoard, kbd_delivered: Rc<Cell<u64>>, input: InputCheck) -> BuiltProfile {
     let led_reports_hook = Rc::clone(&input.led_reports);
     let bus = input.bus.clone();
     let kbd_path = input.kbd_path.clone();
@@ -128,7 +135,7 @@ fn finish_input(
         check: Some(Box::new(move |_| {
             usb_outcome(None, Some(kbd_delivered), Some(&input))
         })),
-        ..BuiltProfile::new(chipset.board)
+        ..BuiltProfile::new(board)
     }
 }
 
@@ -170,7 +177,7 @@ fn usb_outcome(
 
 /// Intel 6/7-series PCH EHCI with PPC=1 and integrated HS Multi-TT RMH hub.
 fn build_ehci_intel_rmh(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let ehci = EhciController::new(EhciConfig::intel_pch(4), clock);
     let mut rmh = Hub::new(HubKind::HighSpeedMultiTt, 4);
     let mut kbd = HidKeyboard::new(KeyboardProfile::default());
@@ -184,13 +191,13 @@ fn build_ehci_intel_rmh(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         .borrow_mut()
         .attach(&PortPath::root(1), Box::new(rmh))
         .unwrap();
-    chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
-    finish_boot_menu(chipset, Some(msc_reads), Some(kbd_delivered))
+    board.pci.add_endpoint(Bdf::new(0, 0x1d, 0), Box::new(ehci));
+    finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
 /// Intel 7/8-series PCH: xHCI + EHCI sharing one physical port bank (initially owned by EHCI).
 fn build_xhci_intel_pch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let shared = UsbBus::new_shared(8, true, PortOwner::Ehci);
     let mut hub = Hub::new(HubKind::HighSpeedMultiTt, 4);
     let mut kbd = HidKeyboard::new(KeyboardProfile::default());
@@ -208,14 +215,14 @@ fn build_xhci_intel_pch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let xhci =
         XhciController::with_shared_bus(XhciConfig::intel_pch(4, 4), clock.clone(), shared.clone());
     let ehci = EhciController::with_shared_bus(EhciConfig::intel_pch(4), clock, shared);
-    chipset.add_usb_host(Bdf::new(0, 0x14, 0), Box::new(xhci));
-    chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
-    finish_boot_menu(chipset, Some(msc_reads), Some(kbd_delivered))
+    board.pci.add_endpoint(Bdf::new(0, 0x14, 0), Box::new(xhci));
+    board.pci.add_endpoint(Bdf::new(0, 0x1d, 0), Box::new(ehci));
+    finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
 /// AMD Phoenix/Zen FCH xHCI (CSZ=1 64-byte contexts) + composite HID + SuperSpeed MSC w/ UA.
 fn build_xhci_amd_fch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
     let mut kbd = HidKeyboard::new(KeyboardProfile {
         speed: UsbSpeed::Full,
@@ -232,14 +239,14 @@ fn build_xhci_amd_fch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         bus.attach(&PortPath::root(1), Box::new(kbd)).unwrap();
         bus.attach(&PortPath::root(5), Box::new(msc)).unwrap();
     }
-    chipset.add_usb_host(Bdf::new(0, 0x10, 0), Box::new(xhci));
-    finish_boot_menu(chipset, Some(msc_reads), Some(kbd_delivered))
+    board.pci.add_endpoint(Bdf::new(0, 0x10, 0), Box::new(xhci));
+    finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
 /// External PCIe Renesas uPD720201 behind a Type-1 PCIe bridge on bus 1.
 fn build_xhci_pcie_external(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
-    chipset.add_pcie_bridge(Bdf::new(0, 0x1c, 0), 1, 1);
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
+    add_bridge(&mut board, Bdf::new(0, 0x1c, 0), 1, 1);
     let xhci = XhciController::new(XhciConfig::renesas_upd720201(2, 2), clock);
     let mut kbd = HidKeyboard::new(KeyboardProfile::default());
     kbd.push_key(0, 0x0b);
@@ -251,15 +258,15 @@ fn build_xhci_pcie_external(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         bus.attach(&PortPath::root(1), Box::new(kbd)).unwrap();
         bus.attach(&PortPath::root(3), Box::new(msc)).unwrap();
     }
-    chipset.add_usb_host(Bdf::new(1, 0x00, 0), Box::new(xhci));
-    finish_boot_menu(chipset, Some(msc_reads), Some(kbd_delivered))
+    board.pci.add_endpoint(Bdf::new(1, 0x00, 0), Box::new(xhci));
+    finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
 /// External PCIe ASMedia ASM2142 + VIA VL805 behind a bridge: late hotplug + report-protocol fallback.
 fn build_xhci_asmedia_via_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
-    chipset.add_pcie_bridge(Bdf::new(0, 0x1c, 0), 1, 1);
-    chipset.add_pcie_bridge(Bdf::new(0, 0x1c, 1), 2, 2);
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
+    add_bridge(&mut board, Bdf::new(0, 0x1c, 0), 1, 1);
+    add_bridge(&mut board, Bdf::new(0, 0x1c, 1), 2, 2);
     let asm = XhciController::new(XhciConfig::asmedia_asm2142(2, 2), clock.clone());
     let mut kbd = HidKeyboard::new(KeyboardProfile {
         speed: UsbSpeed::Full,
@@ -283,14 +290,14 @@ fn build_xhci_asmedia_via_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile
         .borrow_mut()
         .attach(&PortPath::root(3), Box::new(msc))
         .unwrap();
-    chipset.add_usb_host(Bdf::new(1, 0x00, 0), Box::new(asm));
-    chipset.add_usb_host(Bdf::new(2, 0x00, 0), Box::new(via));
-    finish_boot_menu(chipset, Some(msc_reads), Some(kbd_delivered))
+    board.pci.add_endpoint(Bdf::new(1, 0x00, 0), Box::new(asm));
+    board.pci.add_endpoint(Bdf::new(2, 0x00, 0), Box::new(via));
+    finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
 /// AMD FCH EHCI + OHCI companion sharing one physical port bank.
 fn build_amd_ehci_ohci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let shared = UsbBus::new_shared(4, false, PortOwner::Companion(0));
     let mut kbd = HidKeyboard::new(KeyboardProfile {
         speed: UsbSpeed::Full,
@@ -308,14 +315,14 @@ fn build_amd_ehci_ohci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile
     let ehci =
         EhciController::with_shared_bus(EhciConfig::amd_fch(4, 1), clock.clone(), shared.clone());
     let ohci = OhciController::amd_fch_companion(4, clock, shared, 0, 0);
-    chipset.add_usb_host(Bdf::new(0, 0x12, 2), Box::new(ehci));
-    chipset.add_usb_host(Bdf::new(0, 0x12, 0), Box::new(ohci));
-    finish_boot_menu(chipset, Some(msc_reads), Some(kbd_delivered))
+    board.pci.add_endpoint(Bdf::new(0, 0x12, 2), Box::new(ehci));
+    board.pci.add_endpoint(Bdf::new(0, 0x12, 0), Box::new(ohci));
+    finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
 /// Intel ICH9 EHCI + UHCI companion sharing one physical port bank.
 fn build_ich9_ehci_uhci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let shared = UsbBus::new_shared(2, false, PortOwner::Companion(0));
     let mut kbd = HidKeyboard::new(KeyboardProfile {
         speed: UsbSpeed::Full,
@@ -336,15 +343,15 @@ fn build_ich9_ehci_uhci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfil
         shared.clone(),
     );
     let uhci = UhciController::intel_ich9_companion(clock, shared, 0, 0);
-    chipset.add_usb_host(Bdf::new(0, 0x1d, 7), Box::new(ehci));
-    chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(uhci));
-    finish_boot_menu(chipset, Some(msc_reads), Some(kbd_delivered))
+    board.pci.add_endpoint(Bdf::new(0, 0x1d, 7), Box::new(ehci));
+    board.pci.add_endpoint(Bdf::new(0, 0x1d, 0), Box::new(uhci));
+    finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
 /// Active-fault xHCI profile: BOT STALL + BABBLE + UNIT_ATTENTION recovery,
 /// failing hub port-control requests (hub parking), and USB2->USB3 port migration.
 fn build_xhci_active_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
     let mut msc = MassStorage::new(UsbSpeed::Super, non_zero_disk());
     msc.faults.unit_attention_count = 1;
@@ -374,13 +381,13 @@ fn build_xhci_active_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
             },
         );
     }
-    chipset.add_usb_host(Bdf::new(0, 0x10, 0), Box::new(xhci));
-    finish_boot_menu(chipset, Some(msc_reads), Some(kbd_delivered))
+    board.pci.add_endpoint(Bdf::new(0, 0x10, 0), Box::new(xhci));
+    finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
 /// End-to-end xHCI + EHCI boot of `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
 fn build_xhci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let shared = UsbBus::new_shared(8, true, PortOwner::Ehci);
     let msc = MassStorage::new(UsbSpeed::Super, esp_disk.to_vec());
     let msc_reads = msc.reads_counter();
@@ -391,14 +398,14 @@ fn build_xhci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     let xhci =
         XhciController::with_shared_bus(XhciConfig::intel_pch(4, 4), clock.clone(), shared.clone());
     let ehci = EhciController::with_shared_bus(EhciConfig::intel_pch(4), clock, shared);
-    chipset.add_usb_host(Bdf::new(0, 0x14, 0), Box::new(xhci));
-    chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
-    finish_handoff(chipset, msc_reads)
+    board.pci.add_endpoint(Bdf::new(0, 0x14, 0), Box::new(xhci));
+    board.pci.add_endpoint(Bdf::new(0, 0x1d, 0), Box::new(ehci));
+    finish_handoff(board, msc_reads)
 }
 
 /// End-to-end EHCI + RMH hub + UHCI boot of `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
 fn build_ehci_rmh_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let ehci = EhciController::new(EhciConfig::intel_pch(4), clock.clone());
     let mut rmh = Hub::new(HubKind::HighSpeedMultiTt, 4);
     let msc = MassStorage::new(UsbSpeed::High, esp_disk.to_vec());
@@ -412,14 +419,14 @@ fn build_ehci_rmh_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile
         .attach(&PortPath::root(1), Box::new(rmh))
         .unwrap();
     let uhci = UhciController::intel_ich9(clock);
-    chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
-    chipset.add_usb_host(Bdf::new(0, 0x1a, 0), Box::new(uhci));
-    finish_handoff(chipset, msc_reads)
+    board.pci.add_endpoint(Bdf::new(0, 0x1d, 0), Box::new(ehci));
+    board.pci.add_endpoint(Bdf::new(0, 0x1a, 0), Box::new(uhci));
+    finish_handoff(board, msc_reads)
 }
 
 /// End-to-end AMD FCH EHCI + OHCI companion boot of `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
 fn build_amd_ehci_ohci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let shared = UsbBus::new_shared(4, false, PortOwner::Companion(0));
     let kbd = HidKeyboard::new(KeyboardProfile {
         speed: UsbSpeed::Full,
@@ -435,9 +442,9 @@ fn build_amd_ehci_ohci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltPr
     let ehci =
         EhciController::with_shared_bus(EhciConfig::amd_fch(4, 1), clock.clone(), shared.clone());
     let ohci = OhciController::amd_fch_companion(4, clock, shared, 0, 0);
-    chipset.add_usb_host(Bdf::new(0, 0x12, 2), Box::new(ehci));
-    chipset.add_usb_host(Bdf::new(0, 0x12, 0), Box::new(ohci));
-    finish_handoff(chipset, msc_reads)
+    board.pci.add_endpoint(Bdf::new(0, 0x12, 2), Box::new(ehci));
+    board.pci.add_endpoint(Bdf::new(0, 0x12, 0), Box::new(ohci));
+    finish_handoff(board, msc_reads)
 }
 
 /// Linux xHCI + USB core + usb-storage quirk gauntlet:
@@ -446,7 +453,7 @@ fn build_amd_ehci_ohci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltPr
 /// - MSC: non-zero interface (if=1, ep 0x83/0x04), GET_MAX_LUN STALL, US_FL_NO_WP_DETECT
 ///   (MODE SENSE fail), delayed NOT_READY (2x 0x02), READ(10) PHASE_ERROR, and short-read cap (2 sectors)
 fn build_xhci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut cfg = XhciConfig::amd_fch(4, 4);
     cfg.max_scratchpad = 4;
     cfg.short_tx_reports_success = true;
@@ -498,14 +505,14 @@ fn build_xhci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         );
         bus.attach(&PortPath::root(5), Box::new(msc)).unwrap();
     }
-    chipset.add_usb_host(Bdf::new(0, 0x10, 0), Box::new(xhci));
-    finish_boot_menu(chipset, Some(msc_reads), Some(kbd_delivered))
+    board.pci.add_endpoint(Bdf::new(0, 0x10, 0), Box::new(xhci));
+    finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
 /// Linux EHCI + RMH + usb-storage quirk gauntlet:
 /// Full-Speed bMaxPacketSize0=8 + SET_IDLE STALL keyboard and unusual_devs MSC behind an RMH hub.
 fn build_ehci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let ehci = EhciController::new(EhciConfig::intel_pch(4), clock);
     let mut rmh = Hub::new(HubKind::HighSpeedMultiTt, 4);
 
@@ -533,8 +540,8 @@ fn build_ehci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         .borrow_mut()
         .attach(&PortPath::root(1), Box::new(rmh))
         .unwrap();
-    chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
-    finish_boot_menu(chipset, Some(msc_reads), Some(kbd_delivered))
+    board.pci.add_endpoint(Bdf::new(0, 0x1d, 0), Box::new(ehci));
+    finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
 /// Rigorous xHCI HID input profile:
@@ -543,7 +550,7 @@ fn build_ehci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
 /// - Report-ID wheel mouse (non-zero interface 1 / EP 0x82, SET_IDLE STALL)
 /// - Absolute pointer tablet (16-bit X/Y)
 fn build_xhci_hid_report_id_mouse(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
     let bus = xhci.bus.clone();
 
@@ -584,9 +591,9 @@ fn build_xhci_hid_report_id_mouse(clock: Clock, _esp_disk: &[u8]) -> BuiltProfil
         b.attach(&PortPath::root(2), Box::new(wheel_mouse)).unwrap();
         b.attach(&PortPath::root(3), Box::new(abs_mouse)).unwrap();
     }
-    chipset.add_usb_host(Bdf::new(0, 0x10, 0), Box::new(xhci));
+    board.pci.add_endpoint(Bdf::new(0, 0x10, 0), Box::new(xhci));
     finish_input(
-        chipset,
+        board,
         kbd_delivered,
         InputCheck {
             bus,
@@ -600,7 +607,7 @@ fn build_xhci_hid_report_id_mouse(clock: Clock, _esp_disk: &[u8]) -> BuiltProfil
 
 /// Rigorous xHCI NKRO bitmap keyboard (QMK/gaming style) + Boot mouse + hot-unplug during polling.
 fn build_xhci_hid_nkro_hotplug(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
     let bus = xhci.bus.clone();
 
@@ -638,9 +645,9 @@ fn build_xhci_hid_nkro_hotplug(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
             },
         );
     }
-    chipset.add_usb_host(Bdf::new(0, 0x10, 0), Box::new(xhci));
+    board.pci.add_endpoint(Bdf::new(0, 0x10, 0), Box::new(xhci));
     finish_input(
-        chipset,
+        board,
         kbd_delivered,
         InputCheck {
             bus,
@@ -656,7 +663,7 @@ fn build_xhci_hid_nkro_hotplug(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
 /// Report-ID keyboard (Boot STALL + interrupt-IN STALL + Caps Lock LED + `'s'` menu transition)
 /// + Boot mouse behind an RMH hub.
 fn build_ehci_hid_rmh_input(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
-    let mut chipset = UsbTestChipset::new(RAM_BYTES, clock.clone());
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let ehci = EhciController::new(EhciConfig::intel_pch(4), clock);
     let bus = ehci.bus.clone();
     let mut rmh = Hub::new(HubKind::HighSpeedMultiTt, 4);
@@ -680,9 +687,9 @@ fn build_ehci_hid_rmh_input(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     bus.borrow_mut()
         .attach(&PortPath::root(1), Box::new(rmh))
         .unwrap();
-    chipset.add_usb_host(Bdf::new(0, 0x1d, 0), Box::new(ehci));
+    board.pci.add_endpoint(Bdf::new(0, 0x1d, 0), Box::new(ehci));
     finish_input(
-        chipset,
+        board,
         kbd_delivered,
         InputCheck {
             bus,

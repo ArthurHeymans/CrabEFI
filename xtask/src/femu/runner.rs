@@ -387,6 +387,13 @@ fn run_profile(
         .into_iter()
         .map(|v| v.to_string())
         .collect();
+    if let Some(expected) = built.expected_violation {
+        let before = violations.len();
+        violations.retain(|violation| !violation.contains(expected));
+        if violations.len() == before {
+            check_errors.push(format!("expected the violation {expected:?}"));
+        }
+    }
     let mut quiesce_issues = Vec::new();
     if profile.expect.post_handoff_audit && reached_milestone {
         let handoff = machine

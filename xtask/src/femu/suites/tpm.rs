@@ -7,7 +7,6 @@ use femu_amd::gpio::{AMD_GPIO_MMIO_LEN, AmdGpio, PinConfig};
 use femu_bus::{Clock, Device, Width};
 use femu_i2c::{DESIGNWARE_MMIO_LEN, DesignWareConfig, DesignWareI2c, I2cBus, I2cSpeed};
 use femu_pc::acpi::aml;
-use femu_pc::acpi::builder::{AcpiTables, Tpm2Config as AcpiTpm2Config};
 use femu_pc::coreboot::{CbmemEntry, CorebootConfig};
 use femu_pc::test_board::TestBoard;
 use femu_pc::tpm::{
@@ -16,6 +15,7 @@ use femu_pc::tpm::{
     parse_tpm2_log_area, replay_tcg2_event_log, sha256,
 };
 
+use crate::femu::acpi::{AcpiTables, Tpm2Config as AcpiTpm2Config};
 use crate::femu::{Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;

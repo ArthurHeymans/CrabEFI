@@ -5,12 +5,12 @@ use std::rc::Rc;
 
 use femu_bus::Clock;
 use femu_pc::acpi::aml;
-use femu_pc::acpi::builder::{AcpiTables, DEFAULT_ACPI_BASE};
 use femu_pc::coreboot::CorebootConfig;
 use femu_pc::test_board::TestBoard;
 use femu_pci::{Bdf, StrictFunctionConfig};
 use femu_sdhci::{Card, EmmcCard, SDHCI_MMIO_LEN, SdCard, SdhciConfig, SdhciController};
 
+use crate::femu::acpi::{AcpiTables, DEFAULT_ACPI_BASE};
 use crate::femu::{Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;

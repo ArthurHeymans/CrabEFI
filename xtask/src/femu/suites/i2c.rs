@@ -11,10 +11,10 @@ use femu_i2c::{
     HidI2cConfig, HidI2cDevice, HidI2cFaults, I2cBus, I2cSlave, I2cSpeed, SharedI2cBus,
 };
 use femu_pc::acpi::aml;
-use femu_pc::acpi::builder::{AcpiTables, DEFAULT_ACPI_BASE};
 use femu_pc::coreboot::{CbFramebuffer, CorebootConfig};
 use femu_pc::test_board::TestBoard;
 
+use crate::femu::acpi::{AcpiTables, DEFAULT_ACPI_BASE};
 use crate::femu::{
     Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, SharedMmio, StepAction,
     StepContext, Suite,

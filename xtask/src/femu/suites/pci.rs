@@ -1,7 +1,6 @@
 //! Strict PCI / PCIe fabric and config-space validation suite running CrabEFI in `femu`.
 
 use femu_bus::Clock;
-use femu_pc::acpi::builder::{AcpiTables, DEFAULT_ACPI_BASE, McfgEntry};
 use femu_pc::coreboot::CorebootConfig;
 use femu_pc::test_board::TestBoard;
 use femu_pci::{
@@ -10,6 +9,7 @@ use femu_pci::{
 };
 use femu_usb::{MassStorage, PortPath, UsbSpeed, XhciConfig, XhciController};
 
+use crate::femu::acpi::{AcpiTables, DEFAULT_ACPI_BASE};
 use crate::femu::{Build, BuiltProfile, Expect, Milestone, Profile, ProfileOutcome, Suite};
 
 const RAM_BYTES: usize = 128 * 1024 * 1024;
@@ -351,12 +351,7 @@ fn install_ecam_acpi(board: &mut TestBoard) -> CorebootConfig {
     let ecam = EcamWindow::new(ECAM_BASE, 0, 0, 3);
     board.pci.set_ecam(ecam);
     let installed = AcpiTables::new()
-        .with_mcfg(vec![McfgEntry {
-            base_address: ECAM_BASE,
-            segment_group: 0,
-            start_bus: 0,
-            end_bus: 3,
-        }])
+        .with_ecam(ECAM_BASE, 3)
         .install(&mut board.ram, DEFAULT_ACPI_BASE);
     CorebootConfig {
         acpi_rsdp: Some(installed.rsdp_addr),
