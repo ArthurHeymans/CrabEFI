@@ -305,7 +305,8 @@ extern "efiapi" fn ata_pass_thru(
         let sp_specific = u16::from_le_bytes([acb.ata_cylinder_low, acb.ata_cylinder_high]);
         let result = match command {
             ATA_CMD_TRUSTED_NON_DATA => {
-                controller.trusted_non_data(port_index, security_protocol, sp_specific)
+                let receive = acb.ata_device_head & 1 != 0;
+                controller.trusted_non_data(port_index, receive, security_protocol, sp_specific)
             }
             ATA_CMD_TRUSTED_RECEIVE | ATA_CMD_TRUSTED_RECEIVE_DMA => {
                 if packet.in_data_buffer.is_null() || packet.in_transfer_length == 0 {

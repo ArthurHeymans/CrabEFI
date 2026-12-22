@@ -160,6 +160,35 @@ pub struct UsbMassStorage {
     pub product: [u8; 16],
 }
 
+/// Length of a SECURITY PROTOCOL IN or OUT command.
+#[derive(Debug, PartialEq, Eq)]
+struct SecurityLength {
+    /// CDB byte 4: whether `field` counts 512-byte blocks.
+    inc_512: u8,
+    field: u32,
+    /// Bytes that go over the bus.
+    bytes: usize,
+}
+
+impl SecurityLength {
+    /// Drives refuse the TCG protocols 1 and 2 unless the length is in blocks
+    /// (TCG SIIS 1.07, tables 7 and 8). The others take bytes.
+    fn new(protocol_id: u8, len: usize) -> Result<Self, MassStorageError> {
+        let in_blocks = matches!(protocol_id, 1 | 2);
+        let (inc_512, unit) = if in_blocks { (0x80, 512) } else { (0, 1) };
+        let units = len.div_ceil(unit);
+        let field = u32::try_from(units).map_err(|_| MassStorageError::InvalidParameter)?;
+        if in_blocks && field == 0 {
+            return Err(MassStorageError::InvalidParameter);
+        }
+        Ok(Self {
+            inc_512,
+            field,
+            bytes: units * unit,
+        })
+    }
+}
+
 /// Mass Storage Error
 #[derive(Debug)]
 pub enum MassStorageError {
@@ -1344,17 +1373,17 @@ impl UsbMassStorage {
         sp_specific: u16,
         buffer: &mut [u8],
     ) -> Result<usize, MassStorageError> {
-        let alloc_len = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-        let alloc_bytes = alloc_len.to_be_bytes();
+        let length = SecurityLength::new(protocol_id, buffer.len())?;
+        let alloc_bytes = length.field.to_be_bytes();
         let sp_bytes = sp_specific.to_be_bytes();
 
         // Build SECURITY PROTOCOL IN CDB (12 bytes)
         let cdb = [
-            0xA2,           // Opcode: SECURITY PROTOCOL IN
-            protocol_id,    // Security Protocol
-            sp_bytes[0],    // Security Protocol Specific (MSB)
-            sp_bytes[1],    // Security Protocol Specific (LSB)
-            0,              // INC_512 = 0 (allocation length in bytes)
+            0xA2,        // Opcode: SECURITY PROTOCOL IN
+            protocol_id, // Security Protocol
+            sp_bytes[0], // Security Protocol Specific (MSB)
+            sp_bytes[1], // Security Protocol Specific (LSB)
+            length.inc_512,
             0,              // Reserved
             alloc_bytes[0], // Allocation Length (MSB)
             alloc_bytes[1],
@@ -1368,11 +1397,21 @@ impl UsbMassStorage {
             "USB SECURITY PROTOCOL IN: protocol={:#x}, sp_specific={:#x}, len={}",
             protocol_id,
             sp_specific,
-            alloc_len
+            buffer.len()
         );
 
-        self.scsi_command(controller, &cdb, Some(buffer), true)
-            .map(|result| result.transferred)
+        if length.bytes == buffer.len() {
+            return self
+                .scsi_command(controller, &cdb, Some(buffer), true)
+                .map(|result| result.transferred);
+        }
+        let mut blocks = alloc::vec![0; length.bytes];
+        let received = self
+            .scsi_command(controller, &cdb, Some(&mut blocks), true)?
+            .transferred
+            .min(buffer.len());
+        buffer[..received].copy_from_slice(&blocks[..received]);
+        Ok(received)
     }
 
     /// SCSI SECURITY PROTOCOL OUT command (opcode 0xB5)
@@ -1395,24 +1434,25 @@ impl UsbMassStorage {
         sp_specific: u16,
         data: &[u8],
     ) -> Result<(), MassStorageError> {
-        // scsi_command() takes a mutable buffer, so send a copy.
+        // Send a copy, padded with zeros to whole blocks. scsi_command() takes a
+        // mutable buffer.
+        let length = SecurityLength::new(protocol_id, data.len())?;
         let mut buf = [0u8; 4096];
         let buf = buf
-            .get_mut(..data.len())
+            .get_mut(..length.bytes)
             .ok_or(MassStorageError::InvalidParameter)?;
-        buf.copy_from_slice(data);
+        buf[..data.len()].copy_from_slice(data);
 
-        let transfer_len = data.len() as u32;
-        let len_bytes = transfer_len.to_be_bytes();
+        let len_bytes = length.field.to_be_bytes();
         let sp_bytes = sp_specific.to_be_bytes();
 
         // Build SECURITY PROTOCOL OUT CDB (12 bytes)
         let cdb = [
-            0xB5,         // Opcode: SECURITY PROTOCOL OUT
-            protocol_id,  // Security Protocol
-            sp_bytes[0],  // Security Protocol Specific (MSB)
-            sp_bytes[1],  // Security Protocol Specific (LSB)
-            0,            // INC_512 = 0 (transfer length in bytes)
+            0xB5,        // Opcode: SECURITY PROTOCOL OUT
+            protocol_id, // Security Protocol
+            sp_bytes[0], // Security Protocol Specific (MSB)
+            sp_bytes[1], // Security Protocol Specific (LSB)
+            length.inc_512,
             0,            // Reserved
             len_bytes[0], // Transfer Length (MSB)
             len_bytes[1],
@@ -1426,7 +1466,7 @@ impl UsbMassStorage {
             "USB SECURITY PROTOCOL OUT: protocol={:#x}, sp_specific={:#x}, len={}",
             protocol_id,
             sp_specific,
-            transfer_len
+            data.len()
         );
 
         self.scsi_command(controller, &cdb, Some(buf), false)?;
@@ -1608,4 +1648,22 @@ pub fn with_device<R>(
         Some(f(&mut registered.device, controller))
     })
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcg_lengths_count_blocks_and_others_bytes() {
+        let length = |protocol, len| {
+            SecurityLength::new(protocol, len)
+                .ok()
+                .map(|length| (length.inc_512, length.field, length.bytes))
+        };
+        assert_eq!(length(1, 512), Some((0x80, 1, 512)));
+        assert_eq!(length(2, 513), Some((0x80, 2, 1024)));
+        assert_eq!(length(1, 0), None);
+        assert_eq!(length(0, 100), Some((0, 100, 100)));
+    }
 }
