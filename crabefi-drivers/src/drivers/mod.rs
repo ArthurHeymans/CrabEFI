@@ -2,9 +2,9 @@
 //!
 //! # Driver Model
 //!
-//! PCI-based drivers implement the `pci::driver::PciDriver` trait with lifecycle
-//! methods (`probe`, `init`, `shutdown`). During PCI enumeration, the driver
-//! registry automatically binds matching drivers to discovered devices.
+//! `pci::driver` lists every PCI driver in one table with its match criteria
+//! and its `probe`, `init` and `shutdown` functions, and binds them to the
+//! devices PCI enumeration found.
 //!
 //! Platform drivers (serial, keyboard) are initialized directly from
 //! platform-provided hardware information.
@@ -230,7 +230,7 @@ pub fn quiesce_dma_for_os_handoff() {
     if usb::controller_count() > 0 {
         usb::shutdown();
     }
-    // PCI-bound SDHCI controllers are quiesced by SdhciPciDriver::shutdown();
+    // PCI-bound SDHCI controllers are quiesced by the PCI driver table;
     // quiesce platform MMIO-bound eMMC controllers here. Unlike PCI devices,
     // platform MMIO controllers have no PCI bus-mastering safety net.
     if let Err(error) = sdhci::shutdown_mmio() {

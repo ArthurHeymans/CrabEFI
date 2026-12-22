@@ -11,8 +11,6 @@
 //! - The core layer handles enumeration and device management
 
 use super::port::{self, Control};
-use crate::dma;
-use core::ptr;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 // ============================================================================
@@ -764,39 +762,6 @@ pub trait UsbController {
         Err(UsbError::NotSupported)
     }
 
-    /// Create an interrupt transfer queue
-    ///
-    /// # Arguments
-    /// * `device` - Device address/slot ID
-    /// * `endpoint` - Endpoint number
-    /// * `is_in` - True for IN endpoint
-    /// * `max_packet` - Maximum packet size
-    /// * `interval` - Polling interval
-    ///
-    /// # Returns
-    /// Queue handle on success
-    fn create_interrupt_queue(
-        &mut self,
-        device: u8,
-        endpoint: u8,
-        is_in: bool,
-        max_packet: u16,
-        interval: u8,
-    ) -> Result<u32, UsbError>;
-
-    /// Poll an interrupt queue for data
-    ///
-    /// # Arguments
-    /// * `queue` - Queue handle from create_interrupt_queue
-    /// * `data` - Buffer to receive data
-    ///
-    /// # Returns
-    /// Number of bytes received, or None if no data available
-    fn poll_interrupt_queue(&mut self, queue: u32, data: &mut [u8]) -> Option<usize>;
-
-    /// Destroy an interrupt queue
-    fn destroy_interrupt_queue(&mut self, queue: u32);
-
     /// Return the device table (legacy controllers only).
     ///
     /// EHCI/OHCI/UHCI override this to return their `devices` array.
@@ -1057,104 +1022,6 @@ impl UsbDevice {
             is_mouse: self.mouse_interrupt_in.is_some(),
             is_hub: self.is_hub,
         }
-    }
-}
-
-// ============================================================================
-// Interrupt Queue Management
-// ============================================================================
-
-/// Interrupt transfer queue entry
-pub struct InterruptQueue {
-    /// Device address
-    pub device: u8,
-    /// Endpoint number
-    pub endpoint: u8,
-    /// Is IN endpoint
-    pub is_in: bool,
-    /// Max packet size
-    pub max_packet: u16,
-    /// Buffer for received data
-    pub buffer: *mut u8,
-    /// Buffer size
-    pub buffer_size: usize,
-    /// Number of buffers
-    pub num_buffers: usize,
-    /// Current read index
-    pub read_index: usize,
-    /// Current write index
-    pub write_index: usize,
-    /// Controller-specific data
-    pub controller_data: u64,
-}
-
-// SAFETY: InterruptQueue contains a raw pointer to a DMA-accessible buffer allocated
-// via the EFI page allocator. This buffer:
-// 1. Remains valid until the queue is explicitly destroyed
-// 2. Is only accessed through the owning USB controller which serializes access
-// 3. Contains data that may be written by hardware DMA, but firmware only reads
-//    after checking completion status
-// The firmware is single-threaded and interrupt queues are accessed serially.
-unsafe impl Send for InterruptQueue {}
-
-impl InterruptQueue {
-    /// Allocate a new interrupt queue
-    pub fn new(
-        device: u8,
-        endpoint: u8,
-        is_in: bool,
-        max_packet: u16,
-        num_buffers: usize,
-    ) -> Option<Self> {
-        let buffer_size = max_packet as usize * num_buffers;
-        let pages = buffer_size.div_ceil(4096);
-        let buffer_mem = dma::allocate_pages(pages as u64)?;
-        buffer_mem.fill(0);
-        let buffer = buffer_mem.as_mut_ptr();
-
-        Some(Self {
-            device,
-            endpoint,
-            is_in,
-            max_packet,
-            buffer,
-            buffer_size: max_packet as usize,
-            num_buffers,
-            read_index: 0,
-            write_index: 0,
-            controller_data: 0,
-        })
-    }
-
-    /// Get current buffer for writing
-    pub fn write_buffer(&mut self) -> &mut [u8] {
-        let offset = self.write_index * self.buffer_size;
-        unsafe { core::slice::from_raw_parts_mut(self.buffer.add(offset), self.buffer_size) }
-    }
-
-    /// Advance write pointer
-    pub fn advance_write(&mut self) {
-        self.write_index = (self.write_index + 1) % self.num_buffers;
-    }
-
-    /// Check if data is available
-    pub fn has_data(&self) -> bool {
-        self.read_index != self.write_index
-    }
-
-    /// Read data from queue
-    pub fn read(&mut self, dest: &mut [u8]) -> Option<usize> {
-        if !self.has_data() {
-            return None;
-        }
-
-        let offset = self.read_index * self.buffer_size;
-        let len = dest.len().min(self.buffer_size);
-        unsafe {
-            ptr::copy_nonoverlapping(self.buffer.add(offset), dest.as_mut_ptr(), len);
-        }
-        self.read_index = (self.read_index + 1) % self.num_buffers;
-        Some(len)
     }
 }
 

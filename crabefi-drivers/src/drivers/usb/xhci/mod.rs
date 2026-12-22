@@ -257,7 +257,7 @@ impl XhciError {
 // The MMIO accessors and DMA buffers are:
 // 1. Backed by addresses that remain valid for the controller's lifetime
 // 2. Properly aligned and DMA-accessible
-// 3. Accessed only through the UsbControllerHandle abstraction which serializes access
+// 3. Accessed only through the USB controller registry, which serializes access
 // The firmware is single-threaded and interrupts are disabled during USB operations.
 unsafe impl Send for XhciController {}
 

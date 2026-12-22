@@ -2005,24 +2005,6 @@ impl UsbController for EhciController {
         self.interrupt_transfer_internal(device, endpoint, data)
     }
 
-    fn create_interrupt_queue(
-        &mut self,
-        _device: u8,
-        _endpoint: u8,
-        _is_in: bool,
-        _max_packet: u16,
-        _interval: u8,
-    ) -> Result<u32, UsbError> {
-        // TODO: Implement interrupt queue support
-        Err(UsbError::NotReady)
-    }
-
-    fn poll_interrupt_queue(&mut self, _queue: u32, _data: &mut [u8]) -> Option<usize> {
-        None
-    }
-
-    fn destroy_interrupt_queue(&mut self, _queue: u32) {}
-
     fn devices(&self) -> &[Option<UsbDevice>] {
         &self.devices
     }
@@ -2108,7 +2090,7 @@ pub fn bind_mmio(device: crate::platform::MmioPeripheral) {
         Ok(controller) => {
             let _ = super::register_controller(
                 PciAddress::new(0, 0, 0, 0),
-                super::InitializedController::Ehci(alloc::boxed::Box::new(controller)),
+                super::HostController::Ehci(alloc::boxed::Box::new(controller)),
             );
         }
         Err(e) => {
