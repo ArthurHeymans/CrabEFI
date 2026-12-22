@@ -36,7 +36,7 @@ use crabefi_runtime_abi::VariableTimestamp;
 
 use crate::cell::Local;
 #[cfg(feature = "spi-flash")]
-use crate::drivers::spi::{self, SpiController};
+use crate::drivers::spi;
 use crate::efi::utils::{TerminatedName, ucs2_len};
 #[cfg(feature = "spi-flash")]
 use crate::platform::{
@@ -302,7 +302,7 @@ fn probe_spi(locator: &dyn VariableStoreLocator) -> Result<SpiStorageBackend, Va
         }
     };
 
-    log::info!("Storage backend: {}", SpiController::name(&controller));
+    log::info!("Storage backend: {}", controller.name());
 
     // Create storage backend with default values (will be updated after config detection)
     let mut backend =
