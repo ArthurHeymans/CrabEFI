@@ -277,7 +277,8 @@ pub enum ImagePhase {
     /// Started and not returned yet, including the ReadyToBoot and
     /// measurement callbacks before its entry point runs
     Running,
-    /// Returned from its entry point and stayed resident, as drivers do
+    /// Its entry point finished, but the image is not released: a driver that
+    /// stays resident, or any image just before its release or when that failed
     Resident,
 }
 
