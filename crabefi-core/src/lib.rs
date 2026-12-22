@@ -90,14 +90,16 @@ pub use crabefi_runtime_abi::{
     MmProxyConfig, RuntimeExternalRange, RuntimeResetConfig, RuntimeTimeConfig, reset_mechanism,
     time_mechanism,
 };
+#[expect(deprecated, reason = "existing integrations still use the builder")]
+pub use platform::PlatformConfigBuilder;
 pub use platform::{
     BlockDevice, BlockDeviceInfo, BlockError, CapsuleBackend, CapsuleDelivery, CapsuleRegion,
     ConsoleInput, CrbStart, DebugOutput, DeferredBufferConfig, FirmwareInfo, FirmwareSlots,
     FmapRegion, FramebufferConfig, Key, KeyState, MemoryRegion, MemoryType, PciEcamRegion,
-    PlatformConfig, PlatformConfigBuilder, PlatformEventLog, PlatformHooks, ResetHandler,
-    ResetType, Rng, RngError, RuntimeImageSource, RuntimePlatformConfig, StorageBackend,
-    StorageError, Timer, TimestampRecorder, Tpm2Device, Tpm2DeviceConfig, TpmDigest, TpmError,
-    TpmEventLogConfig, TpmLogFormat, TpmPcrBanks, VariableStorage,
+    PlatformConfig, PlatformEventLog, PlatformHooks, ResetHandler, ResetType, Rng, RngError,
+    RuntimeImageSource, RuntimePlatformConfig, StorageBackend, StorageError, Timer,
+    TimestampRecorder, Tpm2Device, Tpm2DeviceConfig, TpmDigest, TpmError, TpmEventLogConfig,
+    TpmLogFormat, TpmPcrBanks, VariableStorage,
 };
 #[cfg(feature = "spi-flash")]
 pub use platform::{
@@ -518,15 +520,15 @@ mod linker_range_tests {
 /// # Example
 ///
 /// ```ignore
-/// let config = crabefi::PlatformConfig {
-///     memory_map: &memory_regions,
-///     timer: &my_timer,
-///     timestamp_recorder: None,
-///     reset: &my_reset,
-///     block_devices: &mut [],
-///     debug_output: Some(&mut my_uart),
-///     // ...remaining fields..
-/// };
+/// let mut config = crabefi::PlatformConfig::new(
+///     &memory_regions,
+///     &my_timer,
+///     &my_reset,
+///     &mut [],
+///     crabefi::BUNDLED_RUNTIME_IMAGE,
+///     runtime,
+/// );
+/// config.debug_output = Some(&mut my_uart);
 /// crabefi::init_platform(config); // never returns
 /// ```
 pub fn init_platform(config: PlatformConfig) -> ! {

@@ -6,8 +6,8 @@
 use core::panic::PanicInfo;
 
 use crabefi::{
-    BlockDevice, DeferredBufferConfig, MemoryRegion, MemoryType, PlatformConfigBuilder,
-    ResetHandler, ResetType, RuntimePlatformConfig, RuntimeResetConfig, RuntimeTimeConfig, Timer,
+    BlockDevice, DeferredBufferConfig, MemoryRegion, MemoryType, PlatformConfig, ResetHandler,
+    ResetType, RuntimePlatformConfig, RuntimeResetConfig, RuntimeTimeConfig, Timer,
 };
 
 // A platform can construct menu entries without depending on crabefi-ui.
@@ -76,26 +76,23 @@ pub extern "C" fn _start() -> ! {
     ];
     let mut block_devices: [&mut dyn BlockDevice; 0] = [];
 
-    crabefi::init_platform(
-        PlatformConfigBuilder::new(
-            &memory_map,
-            &TIMER,
-            &RESET,
-            &mut block_devices,
-            crabefi::BUNDLED_RUNTIME_IMAGE,
-            RuntimePlatformConfig {
-                time: runtime_time_config(),
-                reset: runtime_reset_config(),
-                external_ranges: &[],
-                deferred_buffer: DeferredBufferConfig {
-                    base: deferred_base,
-                    size: core::mem::size_of::<DeferredBuffer>(),
-                },
-                mm_proxy: Default::default(),
+    crabefi::init_platform(PlatformConfig::new(
+        &memory_map,
+        &TIMER,
+        &RESET,
+        &mut block_devices,
+        crabefi::BUNDLED_RUNTIME_IMAGE,
+        RuntimePlatformConfig {
+            time: runtime_time_config(),
+            reset: runtime_reset_config(),
+            external_ranges: &[],
+            deferred_buffer: DeferredBufferConfig {
+                base: deferred_base,
+                size: core::mem::size_of::<DeferredBuffer>(),
             },
-        )
-        .build(),
-    )
+            mm_proxy: Default::default(),
+        },
+    ))
 }
 
 const fn runtime_time_config() -> RuntimeTimeConfig {

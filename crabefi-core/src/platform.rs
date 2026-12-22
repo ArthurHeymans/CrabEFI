@@ -33,17 +33,15 @@
 //! This function never returns (`-> !`).
 //!
 //! ```ignore
-//! let config = crabefi::PlatformConfig {
-//!     memory_map: &my_memory_map,
-//!     timer: &my_timer,
-//!     timestamp_recorder: None,
-//!     reset: &my_reset_handler,
-//!     block_devices: &mut [&mut my_emmc],
-//!     runtime_image: runtime_image_source,
-//!     runtime: runtime_platform_config,
-//!     variable_storage: VariableStorage::None,
-//!     // ...
-//! };
+//! let mut config = crabefi::PlatformConfig::new(
+//!     &my_memory_map,
+//!     &my_timer,
+//!     &my_reset_handler,
+//!     &mut [&mut my_emmc],
+//!     runtime_image_source,
+//!     runtime_platform_config,
+//! );
+//! config.framebuffer = Some(my_framebuffer);
 //! crabefi::init_platform(config); // never returns
 //! ```
 
@@ -1215,60 +1213,25 @@ pub enum HeapInit {
     PreInitialized,
 }
 
-/// Builder for [`PlatformConfig`].
-///
-/// The struct-literal form requires spelling all ~20 fields even when most
-/// are `None`/empty. The builder takes the six always-required inputs in
-/// [`PlatformConfigBuilder::new`] and defaults everything else to disabled,
-/// so external firmware only names what it provides:
-///
-/// ```ignore
-/// let config = crabefi::PlatformConfigBuilder::new(
-///     &memory_map,
-///     &timer,
-///     &reset,
-///     &mut block_devices,
-///     crabefi::BUNDLED_RUNTIME_IMAGE,
-///     runtime,
-/// )
-/// .framebuffer(fb)
-/// .acpi_rsdp(rsdp)
-/// .build();
-/// crabefi::init_platform(config); // never returns
-/// ```
-pub struct PlatformConfigBuilder<'a> {
-    memory_map: &'a [MemoryRegion],
-    timer: &'a dyn Timer,
-    reset: &'a dyn ResetHandler,
-    block_devices: &'a mut [&'a mut dyn BlockDevice],
-    runtime_image: RuntimeImageSource<'a>,
-    runtime: RuntimePlatformConfig<'a>,
-    timestamp_recorder: Option<&'a dyn TimestampRecorder>,
-    variable_storage: VariableStorage<'a>,
-    debug_output: Option<&'a mut dyn DebugOutput>,
-    console_input: Option<&'a mut dyn ConsoleInput>,
-    peripherals: alloc::vec::Vec<crate::peripheral::Peripheral>,
-    framebuffer: Option<FramebufferConfig>,
-    acpi_rsdp: Option<u64>,
-    smbios: Option<u64>,
-    fdt: Option<&'a [u8]>,
-    acpi_info: Option<crate::fdt::PlatformInfo>,
-    discover_mmio: bool,
-    firmware_info: Option<FirmwareInfo>,
-    capsule_delivery: CapsuleDelivery<'a>,
-    capsule_backend: Option<&'a mut dyn CapsuleBackend>,
-    boot_events: Option<&'a [u8]>,
-    hooks: Option<&'a dyn PlatformHooks>,
-    rng: Option<&'a dyn Rng>,
-    ecam_regions: &'a [PciEcamRegion],
-    #[cfg(feature = "tpm")]
-    tpm_event_log: Option<TpmEventLogConfig<'a>>,
-    boot_policy: crate::boot_policy::BootPolicy,
-    heap_init: HeapInit,
-}
-
-impl<'a> PlatformConfigBuilder<'a> {
-    /// Start a config with the inputs every platform must provide.
+impl<'a> PlatformConfig<'a> {
+    /// A config with the inputs every platform must provide.
+    ///
+    /// Everything else starts out absent or disabled. Set the fields the
+    /// platform supports before calling [`crate::init_platform()`]:
+    ///
+    /// ```ignore
+    /// let mut config = crabefi::PlatformConfig::new(
+    ///     &memory_map,
+    ///     &timer,
+    ///     &reset,
+    ///     &mut block_devices,
+    ///     crabefi::BUNDLED_RUNTIME_IMAGE,
+    ///     runtime,
+    /// );
+    /// config.framebuffer = Some(fb);
+    /// config.acpi_rsdp = Some(rsdp);
+    /// crabefi::init_platform(config); // never returns
+    /// ```
     pub fn new(
         memory_map: &'a [MemoryRegion],
         timer: &'a dyn Timer,
@@ -1280,11 +1243,9 @@ impl<'a> PlatformConfigBuilder<'a> {
         Self {
             memory_map,
             timer,
+            timestamp_recorder: None,
             reset,
             block_devices,
-            runtime_image,
-            runtime,
-            timestamp_recorder: None,
             variable_storage: VariableStorage::None,
             debug_output: None,
             console_input: None,
@@ -1296,12 +1257,15 @@ impl<'a> PlatformConfigBuilder<'a> {
             acpi_info: None,
             discover_mmio: false,
             firmware_info: None,
+            // Runtime delivery requires a platform coalescer on the next boot.
             capsule_delivery: CapsuleDelivery::DiskOnly,
             capsule_backend: None,
             boot_events: None,
             hooks: None,
             rng: None,
             ecam_regions: &[],
+            runtime_image,
+            runtime,
             #[cfg(feature = "tpm")]
             tpm_event_log: None,
             boot_policy: crate::boot_policy::BootPolicy::default(),
@@ -1309,7 +1273,7 @@ impl<'a> PlatformConfigBuilder<'a> {
         }
     }
 
-    /// Start a native boot config without an EFI Runtime Services image.
+    /// A native boot config, without an EFI Runtime Services image.
     #[cfg(all(
         feature = "native-boot",
         target_arch = "x86_64",
@@ -1339,134 +1303,181 @@ impl<'a> PlatformConfigBuilder<'a> {
             },
         )
     }
+}
+
+/// Method-chaining form of [`PlatformConfig::new`], kept for existing
+/// integrations.
+#[deprecated(note = "use PlatformConfig::new and set its fields")]
+pub struct PlatformConfigBuilder<'a>(PlatformConfig<'a>);
+
+#[expect(deprecated, reason = "implements the deprecated builder")]
+impl<'a> PlatformConfigBuilder<'a> {
+    /// See [`PlatformConfig::new`].
+    pub fn new(
+        memory_map: &'a [MemoryRegion],
+        timer: &'a dyn Timer,
+        reset: &'a dyn ResetHandler,
+        block_devices: &'a mut [&'a mut dyn BlockDevice],
+        runtime_image: RuntimeImageSource<'a>,
+        runtime: RuntimePlatformConfig<'a>,
+    ) -> Self {
+        Self(PlatformConfig::new(
+            memory_map,
+            timer,
+            reset,
+            block_devices,
+            runtime_image,
+            runtime,
+        ))
+    }
+
+    /// See [`PlatformConfig::new_native`].
+    #[cfg(all(
+        feature = "native-boot",
+        target_arch = "x86_64",
+        not(feature = "secure-boot-enforced")
+    ))]
+    pub fn new_native(
+        memory_map: &'a [MemoryRegion],
+        timer: &'a dyn Timer,
+        reset: &'a dyn ResetHandler,
+        block_devices: &'a mut [&'a mut dyn BlockDevice],
+    ) -> Self {
+        Self(PlatformConfig::new_native(
+            memory_map,
+            timer,
+            reset,
+            block_devices,
+        ))
+    }
 
     /// Firmware-visible boot timestamp recorder.
     pub fn timestamp_recorder(mut self, value: &'a dyn TimestampRecorder) -> Self {
-        self.timestamp_recorder = Some(value);
+        self.0.timestamp_recorder = Some(value);
         self
     }
 
     /// Backend that locates persistent variable storage.
     #[cfg(feature = "spi-flash")]
     pub fn variable_store_locator(mut self, value: &'a dyn VariableStoreLocator) -> Self {
-        self.variable_storage = VariableStorage::Spi(value);
+        self.0.variable_storage = VariableStorage::Spi(value);
         self
     }
 
     /// Use an already bounded, platform-owned variable region during boot.
     #[cfg(feature = "variable-store")]
     pub fn variable_storage(mut self, value: &'a mut dyn StorageBackend) -> Self {
-        self.variable_storage = VariableStorage::Platform(value);
+        self.0.variable_storage = VariableStorage::Platform(value);
         self
     }
 
     /// Debug/log output (also backs `EFI_SERIAL_IO_PROTOCOL` if alone).
     pub fn debug_output(mut self, value: &'a mut dyn DebugOutput) -> Self {
-        self.debug_output = Some(value);
+        self.0.debug_output = Some(value);
         self
     }
 
     /// Keyboard/console input for `SimpleTextInput` and the boot menu.
     pub fn console_input(mut self, value: &'a mut dyn ConsoleInput) -> Self {
-        self.console_input = Some(value);
+        self.0.console_input = Some(value);
         self
     }
 
     /// Add a device on a platform-owned bus.
     pub fn peripheral(mut self, value: crate::peripheral::Peripheral) -> Self {
-        self.peripherals.push(value);
+        self.0.peripherals.push(value);
         self
     }
 
     /// Framebuffer for GOP and the boot menu.
     pub fn framebuffer(mut self, value: FramebufferConfig) -> Self {
-        self.framebuffer = Some(value);
+        self.0.framebuffer = Some(value);
         self
     }
 
     /// ACPI RSDP physical address.
     pub fn acpi_rsdp(mut self, value: u64) -> Self {
-        self.acpi_rsdp = Some(value);
+        self.0.acpi_rsdp = Some(value);
         self
     }
 
     /// SMBIOS entry point physical address.
     pub fn smbios(mut self, value: u64) -> Self {
-        self.smbios = Some(value);
+        self.0.smbios = Some(value);
         self
     }
 
     /// Flattened Device Tree blob.
     pub fn fdt(mut self, value: &'a [u8]) -> Self {
-        self.fdt = Some(value);
+        self.0.fdt = Some(value);
         self
     }
 
     /// ACPI topology discovered before entering the boot library.
     pub fn acpi_info(mut self, value: crate::fdt::PlatformInfo) -> Self {
-        self.acpi_info = Some(value);
+        self.0.acpi_info = Some(value);
         self
     }
 
     /// Populate omitted MMIO regions from the FDT on AArch64/RISC-V.
     pub fn discover_mmio(mut self, value: bool) -> Self {
-        self.discover_mmio = value;
+        self.0.discover_mmio = value;
         self
     }
 
     /// Firmware identity for ESRT/capsule updates.
     pub fn firmware_info(mut self, value: FirmwareInfo) -> Self {
-        self.firmware_info = Some(value);
+        self.0.firmware_info = Some(value);
         self
     }
 
     /// Select how the platform delivers capsules. Defaults to disk only:
     /// runtime delivery requires a platform coalescer on the next boot.
     pub fn capsule_delivery(mut self, value: CapsuleDelivery<'a>) -> Self {
-        self.capsule_delivery = value;
+        self.0.capsule_delivery = value;
         self
     }
 
     /// Backend used to validate and apply pending capsules.
     pub fn capsule_backend(mut self, value: &'a mut dyn CapsuleBackend) -> Self {
-        self.capsule_backend = Some(value);
+        self.0.capsule_backend = Some(value);
         self
     }
 
     /// See [`PlatformConfig::boot_events`].
     pub fn boot_events(mut self, value: &'a [u8]) -> Self {
-        self.boot_events = Some(value);
+        self.0.boot_events = Some(value);
         self
     }
 
     /// Platform lifecycle callbacks.
     pub fn hooks(mut self, value: &'a dyn PlatformHooks) -> Self {
-        self.hooks = Some(value);
+        self.0.hooks = Some(value);
         self
     }
 
     /// Hardware RNG for `EFI_RNG_PROTOCOL`.
     pub fn rng(mut self, value: &'a dyn Rng) -> Self {
-        self.rng = Some(value);
+        self.0.rng = Some(value);
         self
     }
 
     /// PCI ECAM allocations (skips ACPI MCFG/FDT discovery when set).
     pub fn ecam_regions(mut self, value: &'a [PciEcamRegion]) -> Self {
-        self.ecam_regions = value;
+        self.0.ecam_regions = value;
         self
     }
 
     /// TPM event log configuration for measured boot.
     #[cfg(feature = "tpm")]
     pub fn tpm_event_log(mut self, value: TpmEventLogConfig<'a>) -> Self {
-        self.tpm_event_log = Some(value);
+        self.0.tpm_event_log = Some(value);
         self
     }
 
     /// Boot device policy.
     pub fn boot_policy(mut self, value: crate::boot_policy::BootPolicy) -> Self {
-        self.boot_policy = value;
+        self.0.boot_policy = value;
         self
     }
 
@@ -1474,41 +1485,12 @@ impl<'a> PlatformConfigBuilder<'a> {
     ///
     /// See [`PlatformConfig::heap_init`] for the contract.
     pub fn heap_init(mut self, value: HeapInit) -> Self {
-        self.heap_init = value;
+        self.0.heap_init = value;
         self
     }
 
     /// Finish the config for [`crate::init_platform()`].
     pub fn build(self) -> PlatformConfig<'a> {
-        PlatformConfig {
-            memory_map: self.memory_map,
-            timer: self.timer,
-            timestamp_recorder: self.timestamp_recorder,
-            reset: self.reset,
-            block_devices: self.block_devices,
-            variable_storage: self.variable_storage,
-            debug_output: self.debug_output,
-            console_input: self.console_input,
-            peripherals: self.peripherals,
-            framebuffer: self.framebuffer,
-            acpi_rsdp: self.acpi_rsdp,
-            smbios: self.smbios,
-            fdt: self.fdt,
-            acpi_info: self.acpi_info,
-            discover_mmio: self.discover_mmio,
-            firmware_info: self.firmware_info,
-            capsule_delivery: self.capsule_delivery,
-            capsule_backend: self.capsule_backend,
-            boot_events: self.boot_events,
-            hooks: self.hooks,
-            rng: self.rng,
-            ecam_regions: self.ecam_regions,
-            runtime_image: self.runtime_image,
-            runtime: self.runtime,
-            #[cfg(feature = "tpm")]
-            tpm_event_log: self.tpm_event_log,
-            boot_policy: self.boot_policy,
-            heap_init: self.heap_init,
-        }
+        self.0
     }
 }

@@ -34,30 +34,35 @@ capability matching, and the bounded `variable-store` backend.
 ## Mandatory runtime fields
 
 ```rust,ignore
-let config = crabefi::PlatformConfig {
-    memory_map: &regions,
-    timer: &boot_timer,
-    reset: &boot_reset,
-    runtime_image: crabefi::BUNDLED_RUNTIME_IMAGE,
-    runtime: crabefi::RuntimePlatformConfig {
-        time: crabefi::RuntimeTimeConfig {
-            mechanism: crabefi::time_mechanism::UNSUPPORTED,
-            reserved: 0,
-            io_or_mmio_base: 0,
-        },
-        reset: crabefi::RuntimeResetConfig {
-            mechanism: crabefi::reset_mechanism::PSCI_SMC,
-            reserved: 0,
-            io_or_mmio_base: 0,
-        },
-        external_ranges: &[],
-        deferred_buffer: crabefi::DeferredBufferConfig {
-            base: retained_buffer_physical,
-            size: retained_buffer_size,
-        },
+let runtime = crabefi::RuntimePlatformConfig {
+    time: crabefi::RuntimeTimeConfig {
+        mechanism: crabefi::time_mechanism::UNSUPPORTED,
+        reserved: 0,
+        io_or_mmio_base: 0,
     },
-    // block devices, tables, console, optional TPM, variable_storage, ...
+    reset: crabefi::RuntimeResetConfig {
+        mechanism: crabefi::reset_mechanism::PSCI_SMC,
+        reserved: 0,
+        io_or_mmio_base: 0,
+    },
+    external_ranges: &[],
+    deferred_buffer: crabefi::DeferredBufferConfig {
+        base: retained_buffer_physical,
+        size: retained_buffer_size,
+    },
+    mm_proxy: Default::default(),
 };
+let mut config = crabefi::PlatformConfig::new(
+    &regions,
+    &boot_timer,
+    &boot_reset,
+    &mut block_devices,
+    crabefi::BUNDLED_RUNTIME_IMAGE,
+    runtime,
+);
+// Set the fields the platform supports: tables, console, optional TPM,
+// variable_storage, ...
+config.acpi_rsdp = Some(rsdp);
 crabefi::init_platform(config)
 ```
 
@@ -68,12 +73,11 @@ error; there is no monolithic fallback.
 ## Platform discovery
 
 Platform code can pass discovered ACPI topology through
-`PlatformConfig::acpi_info` (or the builder's `.acpi_info(info)`). The core
-copies the finalized platform memory map into its direct-Linux handoff and
-parses the supplied FDT before EFI initialization. The caller's memory map is
-authoritative by default; platforms whose map omits FDT-described MMIO can set
-`discover_mmio` (or `.discover_mmio(true)`) on AArch64/RISC-V. Do not enable
-that option when the map already describes those windows.
+`PlatformConfig::acpi_info`. The core copies the finalized platform memory map
+into its direct-Linux handoff and parses the supplied FDT before EFI
+initialization. The caller's memory map is authoritative by default; platforms
+whose map omits FDT-described MMIO can set `discover_mmio` on AArch64/RISC-V. Do
+not enable that option when the map already describes those windows.
 
 ## Platform mechanisms
 
@@ -92,7 +96,7 @@ its descriptor must retain `EFI_MEMORY_RUNTIME` plus the declared attributes.
 Enable `cfr` (also included in `full`) to use the shared settings menu. After
 heap initialization, parse the platform's CFR record with `cfr::parse_cfr` and
 publish it with `cfr::store_cfr`. Pass a `PlatformHooks` implementation through
-`PlatformConfig::hooks` (or the builder's `.hooks(&hooks)`):
+`PlatformConfig::hooks`:
 
 ```rust,ignore
 impl crabefi::PlatformHooks for Hooks {
@@ -179,8 +183,8 @@ separate so the boot manager can still write variables.
 
 ## Variables
 
-Enable `variable-store` and pass `VariableStorage::Platform(&mut backend)` (or
-`.variable_storage(&mut backend)` on the builder) for an exclusively bounded,
+Enable `variable-store` and set `PlatformConfig::variable_storage` to
+`VariableStorage::Platform(&mut backend)` for an exclusively bounded,
 platform-owned region. `StorageBackend` reports exact capacity and program/erase
 granularity and offers region-relative read/program/erase, never whole-chip
 unlock authority. The optional `spi-flash` capability keeps the standalone
