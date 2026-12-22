@@ -27,7 +27,7 @@
 
 use spin::Mutex;
 
-use super::{Result, SpiController, SpiError, SpiMode};
+use super::{Result, SpiError};
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci;
 
@@ -389,7 +389,7 @@ impl QemuPflashController {
     }
 
     /// Read data from pflash at a flash offset
-    fn pflash_read(&self, flash_offset: u32, buf: &mut [u8]) -> Result<()> {
+    pub fn read(&self, flash_offset: u32, buf: &mut [u8]) -> Result<()> {
         // Bounds check
         if flash_offset as u64 + buf.len() as u64 > self.flash_size as u64 {
             log::error!(
@@ -419,7 +419,7 @@ impl QemuPflashController {
     }
 
     /// Write data to pflash at a flash offset
-    fn pflash_write(&mut self, flash_offset: u32, data: &[u8]) -> Result<()> {
+    pub fn write(&mut self, flash_offset: u32, data: &[u8]) -> Result<()> {
         // Bounds check
         if flash_offset as u64 + data.len() as u64 > self.flash_size as u64 {
             log::error!(
@@ -488,7 +488,7 @@ impl QemuPflashController {
     }
 
     /// Erase a region of pflash
-    fn pflash_erase(&mut self, flash_offset: u32, len: u32) -> Result<()> {
+    pub fn erase(&mut self, flash_offset: u32, len: u32) -> Result<()> {
         let end = flash_offset
             .checked_add(len)
             .ok_or(SpiError::AddressOutOfRange)?;
@@ -589,44 +589,6 @@ impl QemuPflashController {
 
         log::info!("pflash erase complete");
         Ok(())
-    }
-}
-
-impl SpiController for QemuPflashController {
-    fn name(&self) -> &'static str {
-        "QEMU pflash"
-    }
-
-    fn is_locked(&self) -> bool {
-        false
-    }
-
-    fn writes_enabled(&self) -> bool {
-        true
-    }
-
-    fn enable_writes(&mut self) -> Result<()> {
-        Ok(())
-    }
-
-    fn read(&mut self, addr: u32, buf: &mut [u8]) -> Result<()> {
-        self.pflash_read(addr, buf)
-    }
-
-    fn write(&mut self, addr: u32, data: &[u8]) -> Result<()> {
-        self.pflash_write(addr, data)
-    }
-
-    fn erase(&mut self, addr: u32, len: u32) -> Result<()> {
-        self.pflash_erase(addr, len)
-    }
-
-    fn mode(&self) -> SpiMode {
-        SpiMode::HardwareSequencing
-    }
-
-    fn get_bios_region(&self) -> Option<(u32, u32)> {
-        self.flash_size.checked_sub(1).map(|limit| (0, limit))
     }
 }
 
