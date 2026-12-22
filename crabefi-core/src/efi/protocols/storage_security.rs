@@ -13,6 +13,7 @@ use core::ffi::c_void;
 
 use r_efi::efi::{Guid, Status};
 
+use crate::drivers::nvme::logic::security_cdw10;
 use crate::drivers::storage::StorageId;
 use crate::drivers::{ahci, nvme, usb};
 
@@ -320,7 +321,7 @@ fn nvme_security_receive(
 ) -> Result<usize, &'static str> {
     nvme::with_controller(controller_index, |controller| {
         controller
-            .security_receive(nsid, protocol_id, sp_specific, buffer)
+            .security_receive(nsid, security_cdw10(protocol_id, sp_specific), buffer)
             .map_err(|_| "NVMe security receive failed")
     })
     .ok_or("NVMe controller not found")?
@@ -336,7 +337,7 @@ fn nvme_security_send(
 ) -> Result<(), &'static str> {
     nvme::with_controller(controller_index, |controller| {
         controller
-            .security_send(nsid, protocol_id, sp_specific, buffer)
+            .security_send(nsid, security_cdw10(protocol_id, sp_specific), buffer)
             .map_err(|_| "NVMe security send failed")
     })
     .ok_or("NVMe controller not found")?

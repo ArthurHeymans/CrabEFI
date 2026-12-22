@@ -277,6 +277,13 @@ pub const fn ready_timeout_ms(cap_to: u64, crto: Option<u64>) -> u64 {
     }
 }
 
+/// CDW10 of Security Send and Security Receive: the Security Protocol in bits
+/// 31:24 and the SP Specific field in bits 23:8. Bits 7:0 (NVMe Security
+/// Specific Field) stay zero.
+pub const fn security_cdw10(protocol_id: u8, sp_specific: u16) -> u32 {
+    ((protocol_id as u32) << 24) | ((sp_specific as u32) << 8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,6 +353,13 @@ mod tests {
         assert!(build_prps(u64::MAX - 4095, 8192, 4096, list_base, &mut list).is_none());
         assert!(build_prps(base, 12288, 4096, list_base, &mut list[..1]).is_none());
         assert_eq!(sectors_per_chunk(8192, 8192), Some(1));
+    }
+
+    #[test]
+    fn security_command_carries_the_com_id_in_bits_23_to_8() {
+        assert_eq!(security_cdw10(0x01, 0x07fe), 0x0107_fe00);
+        assert_eq!(security_cdw10(0x00, 0x0000), 0);
+        assert_eq!(security_cdw10(0xff, 0xffff), 0xffff_ff00);
     }
 
     #[test]

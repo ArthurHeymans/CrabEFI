@@ -1715,8 +1715,7 @@ impl NvmeController {
     ///
     /// # Arguments
     /// * `nsid` - Namespace ID (use 0 for controller-level operations)
-    /// * `protocol_id` - Security Protocol ID (0x00=enumerate, 0x01=TCG, 0xEE=IEEE 1667)
-    /// * `sp_specific` - Protocol-specific value (e.g., ComID for TCG)
+    /// * `cdw10` - Security protocol fields, see [`logic::security_cdw10`]
     /// * `buffer` - Buffer to receive data
     ///
     /// # Returns
@@ -1724,8 +1723,7 @@ impl NvmeController {
     pub fn security_receive(
         &mut self,
         nsid: u32,
-        protocol_id: u8,
-        sp_specific: u16,
+        cdw10: u32,
         buffer: &mut [u8],
     ) -> Result<usize, NvmeError> {
         if buffer.is_empty() || buffer.len() > 4096 {
@@ -1733,16 +1731,13 @@ impl NvmeController {
         }
 
         log::debug!(
-            "NVMe Security Receive: nsid={}, protocol={:#x}, sp_specific={:#x}, len={}",
+            "NVMe Security Receive: nsid={}, cdw10={:#010x}, len={}",
             nsid,
-            protocol_id,
-            sp_specific,
+            cdw10,
             buffer.len()
         );
 
         // Build security receive command
-        // CDW10: Security Protocol ID (bits 31:24), reserved (bits 23:16), SP Specific (bits 15:0)
-        // CDW11: Allocation Length (transfer length in dwords)
         self.ensure_dma_available()?;
         let mut cmd = SubmissionQueueEntry::new();
         cmd.set_opcode(admin_cmd::SECURITY_RECEIVE);
@@ -1758,7 +1753,7 @@ impl NvmeController {
             .map_err(|_| NvmeError::DmaError)?;
         cmd.nsid = nsid;
         cmd.prp1 = staging.dma_address();
-        cmd.cdw10 = ((protocol_id as u32) << 24) | (sp_specific as u32);
+        cmd.cdw10 = cdw10;
         cmd.cdw11 = buffer.len() as u32; // Allocation length in bytes per NVMe spec
 
         let cid = self.submit_admin_command(cmd)?;
@@ -1793,28 +1788,20 @@ impl NvmeController {
     ///
     /// # Arguments
     /// * `nsid` - Namespace ID (use 0 for controller-level operations)
-    /// * `protocol_id` - Security Protocol ID (0x00=enumerate, 0x01=TCG, 0xEE=IEEE 1667)
-    /// * `sp_specific` - Protocol-specific value (e.g., ComID for TCG)
+    /// * `cdw10` - Security protocol fields, see [`logic::security_cdw10`]
     /// * `buffer` - Buffer containing data to send
     ///
     /// # Returns
     /// Ok(()) on success
-    pub fn security_send(
-        &mut self,
-        nsid: u32,
-        protocol_id: u8,
-        sp_specific: u16,
-        buffer: &[u8],
-    ) -> Result<(), NvmeError> {
+    pub fn security_send(&mut self, nsid: u32, cdw10: u32, buffer: &[u8]) -> Result<(), NvmeError> {
         if buffer.is_empty() || buffer.len() > 4096 {
             return Err(NvmeError::InvalidParameter);
         }
 
         log::debug!(
-            "NVMe Security Send: nsid={}, protocol={:#x}, sp_specific={:#x}, len={}",
+            "NVMe Security Send: nsid={}, cdw10={:#010x}, len={}",
             nsid,
-            protocol_id,
-            sp_specific,
+            cdw10,
             buffer.len()
         );
         self.ensure_dma_available()?;
@@ -1833,13 +1820,11 @@ impl NvmeController {
         let staging_address = staging.dma_address();
 
         // Build security send command
-        // CDW10: Security Protocol ID (bits 31:24), reserved (bits 23:16), SP Specific (bits 15:0)
-        // CDW11: Transfer Length (in dwords)
         let mut cmd = SubmissionQueueEntry::new();
         cmd.set_opcode(admin_cmd::SECURITY_SEND);
         cmd.nsid = nsid;
         cmd.prp1 = staging_address;
-        cmd.cdw10 = ((protocol_id as u32) << 24) | (sp_specific as u32);
+        cmd.cdw10 = cdw10;
         cmd.cdw11 = buffer.len() as u32; // Transfer length in bytes per NVMe spec
 
         let cid = self.submit_admin_command(cmd)?;
