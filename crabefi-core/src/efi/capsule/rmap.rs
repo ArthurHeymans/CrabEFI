@@ -37,6 +37,17 @@ pub struct ApprovedRegion {
     pub size: u32,
 }
 
+/// Split a firmware image into its data and the manifest after it, whose
+/// length is in the last four bytes.
+fn split_manifest(image_data: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (rest, length) = image_data.split_last_chunk()?;
+    let length = u32::from_le_bytes(*length) as usize;
+    if length == 0 {
+        return None;
+    }
+    rest.split_at_checked(rest.len().checked_sub(length)?)
+}
+
 /// Parse the RMAP manifest from a firmware image and validate against FMAP.
 ///
 /// # Arguments
@@ -52,31 +63,13 @@ pub fn parse_and_validate_rmap(
     image_data: &[u8],
     fmap_regions: &[FmapRegion],
 ) -> Result<Vec<ApprovedRegion>, CapsuleError> {
-    // The manifest length is in the last 4 bytes of the image
-    if image_data.len() < 4 {
-        log::warn!("Image too small to contain RMAP manifest");
-        return Err(CapsuleError::InvalidRmap);
-    }
-
-    let len_offset = image_data.len() - 4;
-    let manifest_len = u32::from_le_bytes([
-        image_data[len_offset],
-        image_data[len_offset + 1],
-        image_data[len_offset + 2],
-        image_data[len_offset + 3],
-    ]) as usize;
-
-    if manifest_len == 0 || manifest_len + 4 > image_data.len() {
+    let Some((_, manifest_bytes)) = split_manifest(image_data) else {
         log::warn!(
-            "Invalid RMAP manifest length: {} (image size: {})",
-            manifest_len,
+            "No valid RMAP manifest at the end of the {} byte image",
             image_data.len()
         );
         return Err(CapsuleError::InvalidRmap);
-    }
-
-    let manifest_start = len_offset - manifest_len;
-    let manifest_bytes = &image_data[manifest_start..len_offset];
+    };
 
     // Parse the manifest as UTF-8 lines of region names
     let manifest_str = core::str::from_utf8(manifest_bytes).map_err(|_| {
@@ -136,21 +129,5 @@ pub fn parse_and_validate_rmap(
 /// Returns the image bytes up to (but not including) the manifest,
 /// or the full image if no valid manifest is found.
 pub fn strip_rmap_manifest(image_data: &[u8]) -> &[u8] {
-    if image_data.len() < 4 {
-        return image_data;
-    }
-
-    let len_offset = image_data.len() - 4;
-    let manifest_len = u32::from_le_bytes([
-        image_data[len_offset],
-        image_data[len_offset + 1],
-        image_data[len_offset + 2],
-        image_data[len_offset + 3],
-    ]) as usize;
-
-    if manifest_len == 0 || manifest_len + 4 > image_data.len() {
-        return image_data;
-    }
-
-    &image_data[..len_offset - manifest_len]
+    split_manifest(image_data).map_or(image_data, |(image, _)| image)
 }

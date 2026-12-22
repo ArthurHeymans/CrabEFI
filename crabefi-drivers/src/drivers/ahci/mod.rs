@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::mem::offset_of;
 use tock_registers::LocalRegisterCopy;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::{FromBytes, IntoBytes, big_endian};
 
 use logic::{
     AtaAddressing, AtapiSense, AtapiSenseDisposition, SignatureKind, TrustedFis,
@@ -1330,9 +1330,10 @@ impl AhciController {
         buffer
             .sync_for_cpu(0..buffer.len(), DmaDirection::FromDevice)
             .map_err(|_| AhciError::DmaError)?;
-        let data = &buffer.as_slice()[..8];
-        let last_lba = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-        let block_size = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+        let ([last_lba, block_size], _) =
+            <[big_endian::U32; 2]>::ref_from_prefix(buffer.as_slice())
+                .map_err(|_| AhciError::DmaError)?;
+        let (last_lba, block_size) = (last_lba.get(), block_size.get());
         if block_size == 0 {
             log::warn!(
                 "AHCI Port {}: ATAPI reported zero block size",

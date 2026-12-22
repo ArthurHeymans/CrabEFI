@@ -787,18 +787,8 @@ fn parse_dep_values_into(data: &[u8], dep_values: &mut Vec<u32>) {
 
     let payload = &data[header_size..header_size + data_length];
     // Dependency values are stored as an array of u32 (little-endian)
-    let num_values = data_length / 4;
-    for i in 0..num_values {
-        let offset = i * 4;
-        if offset + 4 <= payload.len() {
-            let value = u32::from_le_bytes([
-                payload[offset],
-                payload[offset + 1],
-                payload[offset + 2],
-                payload[offset + 3],
-            ]);
-            dep_values.push(value);
-        }
+    for value in payload.as_chunks().0 {
+        dep_values.push(u32::from_le_bytes(*value));
     }
 }
 

@@ -472,21 +472,7 @@ fn next_firmware_timestamp(
     // Payload MM holds the store: its floor, tombstones included, is the
     // one a new record has to exceed.
     let persisted = if let Some(floor) = mm_floor {
-        floor?.map(|bytes| {
-            utc_seconds(&EfiTime {
-                year: u16::from_le_bytes([bytes[0], bytes[1]]),
-                month: bytes[2],
-                day: bytes[3],
-                hour: bytes[4],
-                minute: bytes[5],
-                second: bytes[6],
-                nanosecond: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-                timezone: i16::from_le_bytes([bytes[12], bytes[13]]),
-                daylight: bytes[14],
-                pad1: 0,
-                pad2: 0,
-            })
-        })
+        floor?.map(|bytes| utc_seconds(&zerocopy::transmute!(bytes)))
     } else {
         match crate::efi::varstore::persistence::try_get_variable_timestamp(guid, name) {
             Ok(timestamp) => timestamp.map(|t| utc_seconds(&efi_time_from_timestamp(t))),

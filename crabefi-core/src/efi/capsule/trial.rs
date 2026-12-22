@@ -9,6 +9,7 @@
 
 use alloc::vec::Vec;
 use r_efi::efi::Status;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U32};
 
 use super::disk;
 use super::result::{self, CapsuleResultStatus};
@@ -41,29 +42,40 @@ fn name(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
+/// The stored form of a [`Trial`] up to its slot name.
+#[repr(C)]
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+struct TrialHeader {
+    format: u8,
+    attempts: u8,
+    rollback: u8,
+    slot_len: u8,
+    version: U32,
+}
+
 fn encode(trial: &Trial) -> Vec<u8> {
-    let mut data = alloc::vec![
-        FORMAT,
-        trial.attempts,
-        u8::from(trial.rollback),
-        trial.slot.len() as u8,
-    ];
-    data.extend_from_slice(&trial.version.to_le_bytes());
-    data.extend_from_slice(trial.slot.as_bytes());
-    data
+    let header = TrialHeader {
+        format: FORMAT,
+        attempts: trial.attempts,
+        rollback: u8::from(trial.rollback),
+        slot_len: trial.slot.len() as u8,
+        version: U32::new(trial.version),
+    };
+    [header.as_bytes(), trial.slot.as_bytes()].concat()
 }
 
 fn decode(data: &[u8]) -> Option<Trial> {
-    if data.len() < 8 || data[0] != FORMAT {
+    let (header, slot) = TrialHeader::ref_from_prefix(data).ok()?;
+    if header.format != FORMAT {
         return None;
     }
-    let slot = core::str::from_utf8(data.get(8..8 + usize::from(data[3]))?).ok()?;
+    let slot = core::str::from_utf8(slot.get(..usize::from(header.slot_len))?).ok()?;
     let mut name = heapless::String::new();
     name.push_str(slot).ok()?;
     Some(Trial {
-        attempts: data[1],
-        rollback: data[2] != 0,
-        version: u32::from_le_bytes(data[4..8].try_into().ok()?),
+        attempts: header.attempts,
+        rollback: header.rollback != 0,
+        version: header.version.get(),
         slot: name,
     })
 }

@@ -15,7 +15,10 @@ use r_efi::protocols::simple_text_input::Protocol as SimpleTextInputProtocol;
 use r_efi::protocols::simple_text_output::Protocol as SimpleTextOutputProtocol;
 #[cfg(feature = "tpm")]
 use spin::Mutex;
-use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
+use zerocopy::{
+    FromBytes, Immutable, KnownLayout, Unaligned,
+    little_endian::{U32, U64},
+};
 
 #[cfg(feature = "tpm")]
 use crate::efi::tcg::types::{CryptoAgileEvent, TaggedDigest, TcgError};
@@ -190,6 +193,49 @@ struct AcpiRegion {
     end: u64,
 }
 
+/// The FADT up to the last field that locates another table.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct Fadt {
+    v1: FadtV1,
+    _unused: [u8; 88],
+    x_facs: U64,
+    x_dsdt: U64,
+}
+
+/// The part of the FADT every ACPI version has.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct FadtV1 {
+    header: crate::acpi::SdtHeader,
+    facs: U32,
+    dsdt: U32,
+}
+
+/// Start of the FACS, which has no common table header.
+#[repr(C)]
+struct Facs {
+    signature: [u8; 4],
+    length: U32,
+}
+
+/// DSDT and FACS addresses in a FADT. Its 64-bit fields, which older tables
+/// lack, take precedence when set.
+fn dsdt_and_facs(fadt: &[u8]) -> Option<(u64, u64)> {
+    let (v1, _) = FadtV1::ref_from_prefix(fadt).ok()?;
+    let address = |long_offset: usize, short: U32| {
+        fadt.get(long_offset..)
+            .and_then(|field| U64::ref_from_prefix(field).ok())
+            .map(|(long, _)| long.get())
+            .filter(|long| *long != 0)
+            .unwrap_or(short.get().into())
+    };
+    Some((
+        address(core::mem::offset_of!(Fadt, x_dsdt), v1.dsdt),
+        address(core::mem::offset_of!(Fadt, x_facs), v1.facs),
+    ))
+}
+
 /// Visit the page-aligned ranges in the platform-provided ACPI table chain.
 /// The platform supplies identity-mapped ACPI tables, as for EFI publication.
 fn visit_acpi_table_ranges(rsdp_addr: u64, mut visit: impl FnMut(AcpiRegion)) {
@@ -228,40 +274,21 @@ fn visit_acpi_table_ranges(rsdp_addr: u64, mut visit: impl FnMut(AcpiRegion)) {
         let table_length = table.length;
         add_region(table_addr, table_length as u64);
         // If this is FADT, also add DSDT and FACS
-        if table.signature == *b"FACP" && table_length >= 44 {
-            let fadt_ptr = table_addr as *const u8;
-
-            // Get DSDT address (use read_unaligned: FADT field offsets are not naturally aligned)
-            let dsdt_addr = if table_length >= 148 {
-                let x_dsdt = unsafe { (fadt_ptr.add(140) as *const u64).read_unaligned() };
-                if x_dsdt != 0 {
-                    x_dsdt
-                } else {
-                    unsafe { (fadt_ptr.add(40) as *const u32).read_unaligned() as u64 }
-                }
-            } else {
-                unsafe { (fadt_ptr.add(40) as *const u32).read_unaligned() as u64 }
+        if table.signature == *b"FACP" {
+            // SAFETY: the platform keeps the ACPI tables mapped through boot.
+            let fadt =
+                unsafe { core::slice::from_raw_parts(table_addr as *const u8, table_length) };
+            let Some((dsdt_addr, facs_addr)) = dsdt_and_facs(fadt) else {
+                continue;
             };
 
             if let Some(dsdt) = unsafe { crate::acpi::Table::at(dsdt_addr) } {
                 add_region(dsdt_addr, dsdt.length as u64);
             }
 
-            // Get FACS address (use read_unaligned: FADT field offsets are not naturally aligned)
-            let facs_addr = if table_length >= 140 {
-                let x_facs = unsafe { (fadt_ptr.add(132) as *const u64).read_unaligned() };
-                if x_facs != 0 {
-                    x_facs
-                } else {
-                    unsafe { (fadt_ptr.add(36) as *const u32).read_unaligned() as u64 }
-                }
-            } else {
-                unsafe { (fadt_ptr.add(36) as *const u32).read_unaligned() as u64 }
-            };
-
             if facs_addr != 0 {
-                // FACS has length at offset 4
-                let facs_len = unsafe { ((facs_addr + 4) as *const u32).read_unaligned() };
+                // SAFETY: as above.
+                let facs_len = unsafe { (*(facs_addr as *const Facs)).length.get() };
                 log::debug!("    FACS at {:#x}, length {} bytes", facs_addr, facs_len);
                 add_region(facs_addr, facs_len as u64);
             }
