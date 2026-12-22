@@ -14,13 +14,14 @@
 
 use core::ptr::addr_of_mut;
 
+use crabefi_efi_types::authentication::EfiTime;
 use crabefi_efi_types::varstore::{
-    self, AUTH_VAR_HEADER_SIZE, EFI_AUTH_VARIABLE_GUID, EFI_SYSTEM_NV_DATA_FV_GUID,
-    FV_HEADER_LENGTH, FV_REVISION, FV_SIGNATURE, HEADER_ALIGNMENT, VAR_ADDED, VAR_DELETED,
-    VAR_HEADER_VALID_ONLY, VARIABLE_DATA, VARIABLE_DATA_OFFSET, VARIABLE_STORE_FORMATTED,
-    VARIABLE_STORE_HEALTHY, VS_HEADER_LENGTH, checked_align_up,
+    self, AUTH_VAR_HEADER_SIZE, AuthenticatedVariableHeader, FV_HEADER_LENGTH, FvStoreHeaders,
+    HEADER_ALIGNMENT, VAR_ADDED, VAR_DELETED, VAR_HEADER_VALID_ONLY, VARIABLE_DATA,
+    VARIABLE_DATA_OFFSET, VS_HEADER_LENGTH, checked_align_up,
 };
 use crabefi_runtime_abi::{MAX_VARIABLE_DATA_SIZE, MAX_VARIABLE_NAME_LEN, VariableTimestamp};
+use zerocopy::little_endian::{U16, U32, U64};
 
 use super::flash::{ERASE_BLOCK, Flash};
 
@@ -84,62 +85,41 @@ const _: () = assert!(
 
 static mut RECORD: [u8; RECORD_MAX] = [0; RECORD_MAX];
 
-fn timestamp_bytes(t: &VariableTimestamp) -> [u8; 16] {
-    let mut b = [0u8; 16];
-    b[0..2].copy_from_slice(&t.year.to_le_bytes());
-    b[2] = t.month;
-    b[3] = t.day;
-    b[4] = t.hour;
-    b[5] = t.minute;
-    b[6] = t.second;
-    b[8..12].copy_from_slice(&t.nanosecond.to_le_bytes());
-    b[12..14].copy_from_slice(&t.timezone.to_le_bytes());
-    b[14] = t.daylight;
-    b
-}
-
-fn timestamp_from(h: &[u8]) -> VariableTimestamp {
-    VariableTimestamp {
-        year: u16::from_le_bytes([h[0x10], h[0x11]]),
-        month: h[0x12],
-        day: h[0x13],
-        hour: h[0x14],
-        minute: h[0x15],
-        second: h[0x16],
-        pad1: h[0x17],
-        nanosecond: u32::from_le_bytes([h[0x18], h[0x19], h[0x1a], h[0x1b]]),
-        timezone: i16::from_le_bytes([h[0x1c], h[0x1d]]),
-        daylight: h[0x1e],
-        pad2: h[0x1f],
+fn timestamp_to_wire(t: VariableTimestamp) -> EfiTime {
+    EfiTime {
+        year: t.year,
+        month: t.month,
+        day: t.day,
+        hour: t.hour,
+        minute: t.minute,
+        second: t.second,
+        pad1: 0,
+        nanosecond: t.nanosecond,
+        timezone: t.timezone,
+        daylight: t.daylight,
+        pad2: 0,
     }
 }
 
-fn u32_at(h: &[u8], o: usize) -> u32 {
-    u32::from_le_bytes([h[o], h[o + 1], h[o + 2], h[o + 3]])
+fn timestamp_from_wire(raw: EfiTime) -> VariableTimestamp {
+    VariableTimestamp {
+        year: raw.year,
+        month: raw.month,
+        day: raw.day,
+        hour: raw.hour,
+        minute: raw.minute,
+        second: raw.second,
+        pad1: raw.pad1,
+        nanosecond: raw.nanosecond,
+        timezone: raw.timezone,
+        daylight: raw.daylight,
+        pad2: raw.pad2,
+    }
 }
 
 /// FV header + variable store header for a region of `size` bytes.
 fn fv_headers(size: u32) -> [u8; HEADERS] {
-    let mut b = [0u8; HEADERS];
-    b[0x10..0x20].copy_from_slice(&EFI_SYSTEM_NV_DATA_FV_GUID);
-    b[0x20..0x28].copy_from_slice(&(size as u64).to_le_bytes());
-    b[0x28..0x2c].copy_from_slice(&FV_SIGNATURE.to_le_bytes());
-    b[0x2c..0x30].copy_from_slice(&0x0004_feffu32.to_le_bytes());
-    b[0x30..0x32].copy_from_slice(&(FV_HEADER_LENGTH as u16).to_le_bytes());
-    b[0x37] = FV_REVISION;
-    b[0x38..0x3c].copy_from_slice(&1u32.to_le_bytes());
-    b[0x3c..0x40].copy_from_slice(&size.to_le_bytes());
-    let mut sum = 0u16;
-    for i in (0..FV_HEADER_LENGTH).step_by(2) {
-        sum = sum.wrapping_add(u16::from_le_bytes([b[i], b[i + 1]]));
-    }
-    b[0x32..0x34].copy_from_slice(&0u16.wrapping_sub(sum).to_le_bytes());
-    let vs = FV_HEADER_LENGTH;
-    b[vs..vs + 16].copy_from_slice(&EFI_AUTH_VARIABLE_GUID);
-    b[vs + 0x10..vs + 0x14].copy_from_slice(&(size - HEADERS as u32).to_le_bytes());
-    b[vs + 0x14] = VARIABLE_STORE_FORMATTED;
-    b[vs + 0x15] = VARIABLE_STORE_HEALTHY;
-    b
+    zerocopy::transmute!(FvStoreHeaders::new(size))
 }
 
 /// Walk the records; returns the offset where it stopped: the append point
@@ -160,15 +140,15 @@ fn walk(read: Reader<'_>, data_end: u32, f: &mut dyn FnMut(&Record) -> bool) -> 
         // A record's state is only programmed after the whole record, so
         // 0xFF there means an append that never committed (possibly torn
         // inside its header, magic included): the end of the store.
-        let magic = u16::from_le_bytes([h[0], h[1]]);
-        if magic == 0xffff || h[2] == 0xff {
+        let header: &AuthenticatedVariableHeader = zerocopy::transmute_ref!(&h);
+        let magic = header.start_id.get();
+        if magic == 0xffff || header.state == 0xff {
             return Ok(offset);
         }
         if magic != VARIABLE_DATA {
             return Err(Error::Corrupt);
         }
-        let (attributes, name_size, data_size) =
-            (u32_at(&h, 4), u32_at(&h, 0x24), u32_at(&h, 0x28));
+        let (name_size, data_size) = (header.name_size.get(), header.data_size.get());
         let next = offset.checked_add(header_size).and_then(|name_offset| {
             let data_offset = name_offset.checked_add(name_size)?;
             let end = data_offset.checked_add(data_size)?;
@@ -179,14 +159,12 @@ fn walk(read: Reader<'_>, data_end: u32, f: &mut dyn FnMut(&Record) -> bool) -> 
         let Some((name_offset, data_offset, next)) = next else {
             return Err(Error::Corrupt);
         };
-        let mut guid = [0u8; 16];
-        guid.copy_from_slice(&h[0x2c..0x3c]);
         let record = Record {
             offset,
-            state: h[2],
-            attributes,
-            timestamp: timestamp_from(&h),
-            guid,
+            state: header.state,
+            attributes: header.attributes.get(),
+            timestamp: timestamp_from_wire(header.timestamp),
+            guid: header.vendor_guid,
             name_offset,
             name_size,
             data_offset,
@@ -503,15 +481,18 @@ impl NvStore {
         let (header, body) = record
             .split_first_chunk_mut::<AUTH_VAR_HEADER_SIZE>()
             .ok_or(Error::Invalid)?;
-        header[0..2].copy_from_slice(&VARIABLE_DATA.to_le_bytes());
-        header[3] = 0;
-        header[4..8].copy_from_slice(&attributes.to_le_bytes());
-        header[8..0x10].fill(0);
-        header[0x10..0x20].copy_from_slice(&timestamp_bytes(&timestamp.unwrap_or_default()));
-        header[0x20..0x24].fill(0);
-        header[0x24..0x28].copy_from_slice(&(name_bytes as u32).to_le_bytes());
-        header[0x28..0x2c].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        header[0x2c..0x3c].copy_from_slice(guid);
+        *header = zerocopy::transmute!(AuthenticatedVariableHeader {
+            start_id: U16::new(VARIABLE_DATA),
+            state: 0xff,
+            reserved: 0,
+            attributes: U32::new(attributes),
+            monotonic_count: U64::new(0),
+            timestamp: timestamp_to_wire(timestamp.unwrap_or_default()),
+            pub_key_index: U32::new(0),
+            name_size: U32::new(name_bytes as u32),
+            data_size: U32::new(data.len() as u32),
+            vendor_guid: *guid,
+        });
         let (name_area, data_area) = body
             .split_at_mut_checked(name_bytes)
             .ok_or(Error::Invalid)?;
