@@ -54,6 +54,8 @@ pub(crate) struct Suite {
 pub(crate) enum Build {
     /// `target/x86_64-unknown-none/release/crabefi` as `./crabefi build` makes it.
     Default,
+    /// The default payload, with an application that needs a special build.
+    Opal,
     /// Built with `--features net-boot`.
     NetBoot,
     /// Built with `--features ui`: pointer drivers and the graphical menu.
@@ -289,6 +291,7 @@ pub(crate) const SUITES: &[Suite] = &[
     suites::pci::SUITE,
     suites::ahci::SUITE,
     suites::nvme::SUITE,
+    suites::opal::SUITE,
     suites::sdhci::SUITE,
     suites::i2c::SUITE,
     suites::tpm::SUITE,

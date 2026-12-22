@@ -390,6 +390,24 @@ The i40e profiles exercise a common polled PF with one VSI and queue pair.
 A passing PCI identity does not validate its physical media, board firmware,
 interrupt delivery or multi-function behavior.
 
+### Drive security commands in femu
+
+The `opal` suite sends TCG security commands to emulated NVMe, SATA and USB
+drives and checks what each drive received. The test application goes into a
+build directory of its own, because a real drive could act on these commands:
+
+```sh
+./crabefi build --arch x86-64
+cargo build --locked --release --target x86_64-unknown-uefi \
+  --manifest-path test-apps/storage-security-test/Cargo.toml \
+  --features emulated-opal --target-dir test-apps/storage-security-test/target/opal
+cargo run --locked --release --manifest-path xtask/Cargo.toml --features femu \
+  -- verify femu --suite opal
+```
+
+The drives follow the TCG and ATA specifications, but have no Opal sessions.
+This does not replace a test on a real drive.
+
 ### Firmware UI reset regression
 
 `fwui-test` is an x86-64 Q35 regression using an EFI application equivalent to
