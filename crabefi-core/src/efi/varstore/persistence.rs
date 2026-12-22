@@ -52,9 +52,9 @@ use super::storage::{StorageBackend, validate_range};
 
 /// An open variable store: its medium and what its headers and records say.
 struct VarStore {
-    /// Never dropped, not even when opening the store fails: SPI controller
-    /// destructors write chipset registers, and after ExitBootServices the
-    /// boot allocator is sealed.
+    /// Dropped only when [`init`] replaces it, not when opening the store
+    /// fails: SPI controller destructors write chipset registers, and after
+    /// ExitBootServices the boot allocator is sealed.
     storage: ManuallyDrop<Storage>,
     /// Next free location for appending records (relative to store start)
     write_offset: u32,
@@ -277,8 +277,11 @@ pub fn init(source: VariableStorage<'static>) -> Result<(), VarStoreError> {
         #[cfg(feature = "spi-flash")]
         VariableStorage::Spi(locator) => Storage::Spi(probe_spi(locator)?),
     };
-    // A store that cannot be opened leaves none, not an earlier one.
-    detach_backend();
+    // The new backend replaces an earlier one, even if it cannot be opened.
+    // Only here may a controller restore its registers.
+    if let Some(replaced) = STORE.borrow_mut().take() {
+        drop(ManuallyDrop::into_inner(replaced.storage));
+    }
     let mut store = VarStore::open(storage)?;
     let variables = store.records();
     // The store is in place before the runtime image learns of its variables.
@@ -658,7 +661,7 @@ impl VarStore {
 
     /// Compact live EDK2 records when the append area is full.
     ///
-    /// The runtime-image bridge calls this only during BootActive. The current
+    /// The runtime-image bridge calls this only before it is sealed. The current
     /// SMMSTORE integration has one erasable region, so compaction is necessarily
     /// a platform power-failure boundary; records are nevertheless rebuilt with
     /// the normal header-valid then VAR_ADDED protocol rather than becoming
