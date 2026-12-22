@@ -5,7 +5,9 @@
 use core::ffi::c_void;
 use r_efi::efi::{Handle, Status};
 
-use crate::storage_security::{StorageSecurityCommandProtocol, STORAGE_SECURITY_COMMAND_GUID};
+use crate::storage_security::{
+    StorageSecurityCommandProtocol, DISCOVERY_COM_ID, STORAGE_SECURITY_COMMAND_GUID,
+};
 use crate::{console, efi_helpers};
 
 /// TCG Feature Codes
@@ -60,9 +62,9 @@ pub fn test_tcg_discovery() -> Result<bool, Status> {
             ((*protocol).receive_data)(
                 protocol,
                 media_id,
-                0,      // timeout - wait forever
-                0x01,   // Security Protocol 0x01 - TCG
-                0x0001, // ComID for Discovery (0x0001)
+                0,    // timeout - wait forever
+                0x01, // Security Protocol 0x01 - TCG
+                DISCOVERY_COM_ID.swap_bytes(),
                 buffer.len(),
                 buffer.as_mut_ptr() as *mut c_void,
                 &mut transfer_size,

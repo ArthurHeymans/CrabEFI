@@ -13,6 +13,7 @@ use core::ffi::c_void;
 
 use r_efi::efi::{Guid, Status};
 
+use crate::drivers::nvme::logic::security_cdw10;
 use crate::drivers::storage::StorageId;
 use crate::drivers::{ahci, nvme, usb};
 
@@ -76,6 +77,16 @@ fn get_context(protocol: *mut StorageSecurityCommandProtocol) -> Option<StorageS
     INSTANCES.get(protocol)
 }
 
+/// Decode the `SecurityProtocolSpecificData` argument.
+///
+/// EDK2's Opal library and memory-overwrite driver pass this field
+/// byte-swapped (ComID 0x0001 as 0x0100), and its NVMe and ATA drivers swap it
+/// back. Its SCSI driver does not, so there the drive gets the wrong ComID.
+/// Every kind of drive gets the real ComID here.
+fn decode_sp_specific(raw: u16) -> u16 {
+    raw.swap_bytes()
+}
+
 /// Receive data from security subsystem
 ///
 /// # Arguments
@@ -83,7 +94,8 @@ fn get_context(protocol: *mut StorageSecurityCommandProtocol) -> Option<StorageS
 /// * `media_id` - Media ID (must match the device)
 /// * `timeout` - Timeout in 100ns units (0 = wait forever)
 /// * `security_protocol_id` - Security Protocol ID (0x00=enumerate, 0x01=TCG, 0xEE=IEEE 1667)
-/// * `security_protocol_specific` - Protocol-specific value (e.g., ComID for TCG)
+/// * `security_protocol_specific` - Protocol-specific value (e.g., ComID for TCG),
+///   byte-swapped; see [`decode_sp_specific`]
 /// * `payload_buffer_size` - Size of the payload buffer
 /// * `payload_buffer` - Buffer to receive data
 /// * `payload_transfer_size` - Actual bytes transferred (output)
@@ -103,6 +115,8 @@ extern "efiapi" fn storage_security_receive_data(
         security_protocol_specific,
         payload_buffer_size
     );
+
+    let sp_specific = decode_sp_specific(security_protocol_specific);
 
     if this.is_null() || payload_buffer.is_null() || payload_transfer_size.is_null() {
         return Status::INVALID_PARAMETER;
@@ -139,7 +153,7 @@ extern "efiapi" fn storage_security_receive_data(
             controller_id,
             nsid,
             security_protocol_id,
-            security_protocol_specific,
+            sp_specific,
             buffer,
         ),
         StorageId::Ahci {
@@ -149,7 +163,7 @@ extern "efiapi" fn storage_security_receive_data(
             controller_id,
             port,
             security_protocol_id,
-            security_protocol_specific,
+            sp_specific,
             buffer,
         ),
         StorageId::Usb {
@@ -161,7 +175,7 @@ extern "efiapi" fn storage_security_receive_data(
             device_addr,
             attachment_id,
             security_protocol_id,
-            security_protocol_specific,
+            sp_specific,
             buffer,
         ),
         StorageId::Sdhci { .. } => {
@@ -201,7 +215,8 @@ extern "efiapi" fn storage_security_receive_data(
 /// * `media_id` - Media ID (must match the device)
 /// * `timeout` - Timeout in 100ns units (0 = wait forever)
 /// * `security_protocol_id` - Security Protocol ID (0x00=enumerate, 0x01=TCG, 0xEE=IEEE 1667)
-/// * `security_protocol_specific` - Protocol-specific value (e.g., ComID for TCG)
+/// * `security_protocol_specific` - Protocol-specific value (e.g., ComID for TCG),
+///   byte-swapped; see [`decode_sp_specific`]
 /// * `payload_buffer_size` - Size of the payload buffer
 /// * `payload_buffer` - Buffer containing data to send
 extern "efiapi" fn storage_security_send_data(
@@ -219,6 +234,8 @@ extern "efiapi" fn storage_security_send_data(
         security_protocol_specific,
         payload_buffer_size
     );
+
+    let sp_specific = decode_sp_specific(security_protocol_specific);
 
     if this.is_null() || payload_buffer.is_null() {
         return Status::INVALID_PARAMETER;
@@ -255,7 +272,7 @@ extern "efiapi" fn storage_security_send_data(
             controller_id,
             nsid,
             security_protocol_id,
-            security_protocol_specific,
+            sp_specific,
             buffer,
         ),
         StorageId::Ahci {
@@ -265,7 +282,7 @@ extern "efiapi" fn storage_security_send_data(
             controller_id,
             port,
             security_protocol_id,
-            security_protocol_specific,
+            sp_specific,
             buffer,
         ),
         StorageId::Usb {
@@ -277,7 +294,7 @@ extern "efiapi" fn storage_security_send_data(
             device_addr,
             attachment_id,
             security_protocol_id,
-            security_protocol_specific,
+            sp_specific,
             buffer,
         ),
         StorageId::Sdhci { .. } => {
@@ -320,7 +337,7 @@ fn nvme_security_receive(
 ) -> Result<usize, &'static str> {
     nvme::with_controller(controller_index, |controller| {
         controller
-            .security_receive(nsid, protocol_id, sp_specific, buffer)
+            .security_receive(nsid, security_cdw10(protocol_id, sp_specific), buffer)
             .map_err(|_| "NVMe security receive failed")
     })
     .ok_or("NVMe controller not found")?
@@ -336,7 +353,7 @@ fn nvme_security_send(
 ) -> Result<(), &'static str> {
     nvme::with_controller(controller_index, |controller| {
         controller
-            .security_send(nsid, protocol_id, sp_specific, buffer)
+            .security_send(nsid, security_cdw10(protocol_id, sp_specific), buffer)
             .map_err(|_| "NVMe security send failed")
     })
     .ok_or("NVMe controller not found")?

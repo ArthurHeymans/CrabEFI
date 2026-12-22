@@ -237,15 +237,8 @@ extern "efiapi" fn nvme_pass_thru(
                                 packet.transfer_length as usize,
                             )
                         };
-                        let protocol_id = ((cmd.cdw10 >> 24) & 0xFF) as u8;
-                        let sp_specific = (cmd.cdw10 & 0xFFFF) as u16;
 
-                        match controller.security_receive(
-                            namespace_id,
-                            protocol_id,
-                            sp_specific,
-                            buffer,
-                        ) {
+                        match controller.security_receive(namespace_id, cmd.cdw10, buffer) {
                             Ok(bytes) => {
                                 if !packet.nvme_completion.is_null() {
                                     let completion = unsafe { &mut *packet.nvme_completion };
@@ -269,15 +262,8 @@ extern "efiapi" fn nvme_pass_thru(
                                 packet.transfer_length as usize,
                             )
                         };
-                        let protocol_id = ((cmd.cdw10 >> 24) & 0xFF) as u8;
-                        let sp_specific = (cmd.cdw10 & 0xFFFF) as u16;
 
-                        match controller.security_send(
-                            namespace_id,
-                            protocol_id,
-                            sp_specific,
-                            buffer,
-                        ) {
+                        match controller.security_send(namespace_id, cmd.cdw10, buffer) {
                             Ok(()) => {
                                 if !packet.nvme_completion.is_null() {
                                     let completion = unsafe { &mut *packet.nvme_completion };

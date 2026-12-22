@@ -164,6 +164,10 @@ pub fn test_storage_security_protocol() -> Result<bool, Status> {
     Ok(success)
 }
 
+/// ComID of TCG Level 0 Discovery. Like EDK2, the protocol takes ComIDs
+/// byte-swapped.
+pub const DISCOVERY_COM_ID: u16 = 0x0001;
+
 /// Send a TCG Discovery0 command using Storage Security Protocol
 pub fn send_discovery0(
     protocol: *mut StorageSecurityCommandProtocol,
@@ -180,9 +184,9 @@ pub fn send_discovery0(
         ((*protocol).receive_data)(
             protocol,
             media_id,
-            0,      // timeout - wait forever
-            0x01,   // Security Protocol 0x01 - TCG
-            0x0001, // ComID for Discovery
+            0,    // timeout - wait forever
+            0x01, // Security Protocol 0x01 - TCG
+            DISCOVERY_COM_ID.swap_bytes(),
             buffer.len(),
             buffer.as_mut_ptr() as *mut c_void,
             &mut transfer_size,

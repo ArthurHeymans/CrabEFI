@@ -1355,7 +1355,7 @@ impl UsbMassStorage {
             protocol_id,    // Security Protocol
             sp_bytes[0],    // Security Protocol Specific (MSB)
             sp_bytes[1],    // Security Protocol Specific (LSB)
-            0x80,           // INC_512 = 1 (transfer length in 512-byte units)
+            0,              // INC_512 = 0 (allocation length in bytes)
             0,              // Reserved
             alloc_bytes[0], // Allocation Length (MSB)
             alloc_bytes[1],
@@ -1396,7 +1396,14 @@ impl UsbMassStorage {
         sp_specific: u16,
         data: &[u8],
     ) -> Result<(), MassStorageError> {
-        let transfer_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        // scsi_command() takes a mutable buffer, so send a copy.
+        let mut buf = [0u8; 4096];
+        let buf = buf
+            .get_mut(..data.len())
+            .ok_or(MassStorageError::InvalidParameter)?;
+        buf.copy_from_slice(data);
+
+        let transfer_len = data.len() as u32;
         let len_bytes = transfer_len.to_be_bytes();
         let sp_bytes = sp_specific.to_be_bytes();
 
@@ -1406,7 +1413,7 @@ impl UsbMassStorage {
             protocol_id,  // Security Protocol
             sp_bytes[0],  // Security Protocol Specific (MSB)
             sp_bytes[1],  // Security Protocol Specific (LSB)
-            0x80,         // INC_512 = 1 (transfer length in 512-byte units)
+            0,            // INC_512 = 0 (transfer length in bytes)
             0,            // Reserved
             len_bytes[0], // Transfer Length (MSB)
             len_bytes[1],
@@ -1423,13 +1430,7 @@ impl UsbMassStorage {
             transfer_len
         );
 
-        // For write operations, we need to copy data to a mutable buffer
-        // since scsi_command takes Option<&mut [u8]>
-        let mut buf = [0u8; 4096];
-        let len = data.len().min(buf.len());
-        buf[..len].copy_from_slice(&data[..len]);
-
-        self.scsi_command(controller, &cdb, Some(&mut buf[..len]), false)?;
+        self.scsi_command(controller, &cdb, Some(buf), false)?;
         Ok(())
     }
 

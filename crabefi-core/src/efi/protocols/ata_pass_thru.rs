@@ -301,7 +301,7 @@ extern "efiapi" fn ata_pass_thru(
         // Handle specific commands
         match command {
             0x5C => {
-                // TRUSTED RECEIVE DMA
+                // TRUSTED RECEIVE
                 if !packet.in_data_buffer.is_null() && packet.in_transfer_length > 0 {
                     let buffer = unsafe {
                         core::slice::from_raw_parts_mut(
@@ -310,8 +310,8 @@ extern "efiapi" fn ata_pass_thru(
                         )
                     };
                     let protocol_id = acb.ata_features;
-                    let sp_specific = ((acb.ata_device_head & 0x0F) as u16)
-                        | ((acb.ata_cylinder_high as u16) << 8);
+                    let sp_specific =
+                        u16::from_le_bytes([acb.ata_cylinder_low, acb.ata_cylinder_high]);
 
                     match controller.trusted_receive(port_index, protocol_id, sp_specific, buffer) {
                         Ok(bytes) => {
@@ -336,7 +336,7 @@ extern "efiapi" fn ata_pass_thru(
                 }
             }
             0x5E => {
-                // TRUSTED SEND DMA
+                // TRUSTED SEND
                 if !packet.out_data_buffer.is_null() && packet.out_transfer_length > 0 {
                     let buffer = unsafe {
                         core::slice::from_raw_parts(
@@ -345,8 +345,8 @@ extern "efiapi" fn ata_pass_thru(
                         )
                     };
                     let protocol_id = acb.ata_features;
-                    let sp_specific = ((acb.ata_device_head & 0x0F) as u16)
-                        | ((acb.ata_cylinder_high as u16) << 8);
+                    let sp_specific =
+                        u16::from_le_bytes([acb.ata_cylinder_low, acb.ata_cylinder_high]);
 
                     match controller.trusted_send(port_index, protocol_id, sp_specific, buffer) {
                         Ok(()) => {
