@@ -21,6 +21,7 @@ use crate::drivers::net::{
     self, ETHERNET_HEADER_LEN, ETHERNET_MAX_FRAME_LEN, ETHERNET_MTU, MacAddress, NetError,
     ReceiveFilters,
 };
+use crate::drivers::pci::PciAddress;
 use crate::efi::allocator;
 use crate::efi::boot_services;
 use crate::efi::protocols::device_path;
@@ -878,10 +879,10 @@ pub fn init() {
             continue;
         }
 
-        let (pci_dev, pci_func) = location
+        let pci = location
             .pci_address()
-            .map_or((0, 0), |addr| (addr.device(), addr.function()));
-        let dp = device_path::create_mac_device_path(pci_dev, pci_func, *mac.as_bytes());
+            .unwrap_or(PciAddress::new(0, 0, 0, 0));
+        let dp = device_path::create_mac_device_path(pci, *mac.as_bytes());
         if !dp.is_null() {
             let _ = boot_services::install_protocol(
                 handle,
