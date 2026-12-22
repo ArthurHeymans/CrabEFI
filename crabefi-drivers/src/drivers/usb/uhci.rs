@@ -964,23 +964,6 @@ impl UsbController for UhciController {
         Ok(total_transferred)
     }
 
-    fn create_interrupt_queue(
-        &mut self,
-        _device: u8,
-        _endpoint: u8,
-        _is_in: bool,
-        _max_packet: u16,
-        _interval: u8,
-    ) -> Result<u32, UsbError> {
-        Err(UsbError::NotReady)
-    }
-
-    fn poll_interrupt_queue(&mut self, _queue: u32, _data: &mut [u8]) -> Option<usize> {
-        None
-    }
-
-    fn destroy_interrupt_queue(&mut self, _queue: u32) {}
-
     fn devices(&self) -> &[Option<UsbDevice>] {
         &self.devices
     }

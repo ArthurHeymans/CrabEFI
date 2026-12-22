@@ -542,24 +542,6 @@ impl UsbController for XhciController {
         })
     }
 
-    fn create_interrupt_queue(
-        &mut self,
-        _device: u8,
-        _endpoint: u8,
-        _is_in: bool,
-        _max_packet: u16,
-        _interval: u8,
-    ) -> Result<u32, self::controller::UsbError> {
-        // TODO: Implement interrupt queue support for xHCI
-        Err(self::controller::UsbError::NotReady)
-    }
-
-    fn poll_interrupt_queue(&mut self, _queue: u32, _data: &mut [u8]) -> Option<usize> {
-        None
-    }
-
-    fn destroy_interrupt_queue(&mut self, _queue: u32) {}
-
     fn get_mouse_interrupt_endpoint(&self, device: u8) -> Option<self::controller::EndpointInfo> {
         let slot = self.get_slot(device)?;
         if !slot.is_hid_mouse || slot.mouse_interrupt_in_ep == 0 {
