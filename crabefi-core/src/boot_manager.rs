@@ -89,7 +89,7 @@ pub(crate) fn ensure_usb(reason: &str) {
     log::info!("USB: initializing on demand ({})", reason);
     drivers::pci::bind_drivers(PciDevice::is_usb_controller);
     init_usb_devices();
-    efi::protocols::pass_thru_init::init_usb_pass_thru();
+    efi::protocols::pass_thru_init::update_usb_pass_thru();
 }
 
 /// Variables that make shim start MokManager, which needs a keyboard.
@@ -849,6 +849,8 @@ fn boot_uefi_path(entry: &menu::BootEntry, path: &str, load_options: &[u8]) -> b
             return false;
         }
     };
+    boot::retire_block_devices();
+    efi::protocols::pass_thru_init::update_usb_pass_thru();
     let published =
         boot::install_block_io_protocols(entry.storage, info, &path_info, &entry.partition);
 

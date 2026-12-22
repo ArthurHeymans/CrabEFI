@@ -49,6 +49,7 @@ const EXT_SCSI_PASS_THRU: Guid = Guid::from_fields(
     0xd3,
     &[0xb6, 0x25, 0xa5, 0xb9, 0xbf, 0xfe],
 );
+const BS: u32 = 2;
 const NV_BS: u32 = 3;
 const NV_BS_RT: u32 = 7;
 
@@ -239,6 +240,50 @@ fn usb_storage_initialized(bs: &BootServices) -> bool {
     status == Status::SUCCESS && count != 0
 }
 
+/// The device path on a handle, without its end node.
+fn path_of(bs: &BootServices, handle: Handle) -> &'static [u8] {
+    let mut interface = ptr::null_mut();
+    let mut guid = device_path::PROTOCOL_GUID;
+    if unsafe { (bs.handle_protocol)(handle, &mut guid, &mut interface) } != Status::SUCCESS {
+        return &[];
+    }
+    let path = interface.cast::<u8>().cast_const();
+    let mut len = 0;
+    unsafe {
+        while *path.add(len) != 0x7f {
+            len += usize::from(u16::from_le_bytes([*path.add(len + 2), *path.add(len + 3)]));
+        }
+        core::slice::from_raw_parts(path, len)
+    }
+}
+
+/// Whether every handle with a device path has its own.
+fn paths_are_unique(bs: &BootServices) -> bool {
+    let mut count = 0;
+    let mut handles = ptr::null_mut();
+    let mut guid = device_path::PROTOCOL_GUID;
+    let status = unsafe {
+        (bs.locate_handle_buffer)(
+            efi::BY_PROTOCOL,
+            &mut guid,
+            ptr::null_mut(),
+            &mut count,
+            &mut handles,
+        )
+    };
+    if status != Status::SUCCESS {
+        return false;
+    }
+    let all = unsafe { core::slice::from_raw_parts(handles, count) };
+    let unique = all.iter().enumerate().all(|(index, &handle)| {
+        all[..index]
+            .iter()
+            .all(|&other| path_of(bs, other) != path_of(bs, handle))
+    });
+    unsafe { (bs.free_pool)(handles.cast()) };
+    unique
+}
+
 /// Report an assertion failure to the host and terminate the guest.
 fn check(ok: bool, message: &str) {
     if !ok {
@@ -408,7 +453,28 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                 media == Media::Nvme,
                 "malformed policy booted external media",
             );
-            serial("BPOL MALFORMED PASSED\r\nBPOL TEST PASSED\r\n");
+            set(rt, &SETTINGS, "CrabEFIExternalBoot", NV_BS, &[0]);
+            set_boot_order(rt, &[1, 1]);
+            set(rt, &TEST, "BootPolicyTestPhase", NV_BS_RT, &[7]);
+            serial("BPOL MALFORMED PASSED\r\n");
+            reset(rt);
+        }
+        // Boot0001 starts from NVMe, fails, is retried on USB, fails, and
+        // starts from NVMe again.
+        7 => {
+            let attempt = get(rt, &TEST, "BootPolicyTestAttempt").map_or(0, |data| data[0]);
+            let expected = if attempt == 1 {
+                Media::Usb
+            } else {
+                Media::Nvme
+            };
+            check(media == expected, "a retry started from the wrong disk");
+            check(paths_are_unique(bs), "two handles share a device path");
+            if attempt < 2 {
+                set(rt, &TEST, "BootPolicyTestAttempt", BS, &[attempt + 1]);
+                return Status::DEVICE_ERROR;
+            }
+            serial("BPOL RETRIES PASSED\r\nBPOL TEST PASSED\r\n");
             exit();
         }
         _ => check(false, "unexpected phase"),

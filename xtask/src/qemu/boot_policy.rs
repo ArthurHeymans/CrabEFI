@@ -199,9 +199,16 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
             "Malformed CrabEFIExternalBoot: denying external boot",
             "external boot Deny",
             "BPOL MALFORMED PASSED",
-            "BPOL TEST PASSED",
         ],
         &["retrying on USB"],
+    )?;
+
+    let log = boot("retries")?;
+    expect(
+        &log,
+        "repeated boot attempts leave one handle per device path",
+        &["BPOL RETRIES PASSED", "BPOL TEST PASSED"],
+        &[],
     )?;
     Ok(())
 }
