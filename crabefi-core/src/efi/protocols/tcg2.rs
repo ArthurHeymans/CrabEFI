@@ -362,13 +362,12 @@ fn software_log_selection(
         return (default.0, default.1, None);
     };
 
-    let Some((count, existing_algorithms)) = parse_spec_id_algorithms(existing) else {
+    let Some(existing_algorithms) = SpecIdEvent::read_algorithms(existing) else {
         log::warn!("Rejecting existing TCG2 log without a valid SpecID event");
         return (default.0, default.1, None);
     };
-    let existing_algorithms = &existing_algorithms[..count];
 
-    if let Some(unsupported) = unsupported_active_algorithm(existing_algorithms) {
+    if let Some(unsupported) = unsupported_active_algorithm(&existing_algorithms) {
         log::warn!(
             "Rejecting existing TCG2 log with unsupported SpecID algorithm {:#06x}",
             unsupported
@@ -376,7 +375,7 @@ fn software_log_selection(
         return (default.0, default.1, None);
     }
 
-    let selected = supported_algorithm_array(existing_algorithms);
+    let selected = supported_algorithm_array(&existing_algorithms);
     if selected.0 == 0 {
         return (default.0, default.1, None);
     }
@@ -393,13 +392,12 @@ fn hardware_log_selection<'a>(
         return Ok((tpm_supported.0, tpm_supported.1, None));
     };
 
-    let Some((count, existing_algorithms)) = parse_spec_id_algorithms(existing) else {
+    let Some(existing_algorithms) = SpecIdEvent::read_algorithms(existing) else {
         log::error!("Existing TCG2 log does not contain a valid SpecID event");
         return Err(TcgError::InternalError);
     };
-    let existing_algorithms = &existing_algorithms[..count];
 
-    if let Some(unsupported) = unsupported_active_algorithm(existing_algorithms) {
+    if let Some(unsupported) = unsupported_active_algorithm(&existing_algorithms) {
         log::error!(
             "Existing TCG2 log contains unsupported SpecID algorithm {:#06x}",
             unsupported
@@ -407,7 +405,7 @@ fn hardware_log_selection<'a>(
         return Err(TcgError::UnsupportedAlgorithm);
     }
 
-    let selected = supported_algorithm_array(existing_algorithms);
+    let selected = supported_algorithm_array(&existing_algorithms);
     let active = &tpm_supported.1[..tpm_supported.0];
     let selected_slice = &selected.1[..selected.0];
     if selected.0 != tpm_supported.0
@@ -431,48 +429,6 @@ fn unsupported_active_algorithm(algorithms: &[u16]) -> Option<u16> {
         .iter()
         .copied()
         .find(|alg| !is_supported_hash_algorithm(*alg))
-}
-
-fn parse_spec_id_algorithms(existing_log: &[u8]) -> Option<(usize, [u16; 5])> {
-    let legacy_header_size = core::mem::size_of::<TcgPcrEventHdr>();
-    if existing_log.len() < legacy_header_size {
-        return None;
-    }
-
-    let event_data_size_offset = 4 + 4 + SHA1_DIGEST_SIZE;
-    let event_data_size = u32::from_le_bytes(
-        existing_log
-            .get(event_data_size_offset..event_data_size_offset + 4)?
-            .try_into()
-            .ok()?,
-    ) as usize;
-    let event_data = existing_log.get(legacy_header_size..legacy_header_size + event_data_size)?;
-
-    // TCG_EfiSpecIDEvent: signature(16), platformClass(4), version bytes(4),
-    // numberOfAlgorithms(4), digestSizes[count], vendorInfoSize(1).
-    let algorithm_count_offset = 16 + 4 + 1 + 1 + 1 + 1;
-    if event_data.get(..16)? != SpecIdEvent::SIGNATURE {
-        return None;
-    }
-    let count = u32::from_le_bytes(
-        event_data
-            .get(algorithm_count_offset..algorithm_count_offset + 4)?
-            .try_into()
-            .ok()?,
-    ) as usize;
-    if count > 5 {
-        return None;
-    }
-    let algorithms_offset = algorithm_count_offset + 4;
-    event_data.get(algorithms_offset..algorithms_offset + count * 4 + 1)?;
-
-    let mut algorithms = [0u16; 5];
-    for (i, out) in algorithms.iter_mut().take(count).enumerate() {
-        let off = algorithms_offset + i * 4;
-        *out = u16::from_le_bytes(event_data.get(off..off + 2)?.try_into().ok()?);
-    }
-
-    Some((count, algorithms))
 }
 
 fn extend_and_maybe_log(

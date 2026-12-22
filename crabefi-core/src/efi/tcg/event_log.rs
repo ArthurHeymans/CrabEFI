@@ -50,6 +50,59 @@ struct CryptoAgileEventPrefix {
     digest_count: U32,
 }
 
+/// A `TCG_EfiSpecIDEvent` up to its list of algorithms.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct SpecIdHeader {
+    signature: [u8; 16],
+    platform_class: U32,
+    spec_version_minor: u8,
+    spec_version_major: u8,
+    spec_errata: u8,
+    uintn_size: u8,
+    algorithm_count: U32,
+}
+
+/// `TCG_EfiSpecIdEventAlgorithmSize`
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct SpecIdAlgorithm {
+    id: U16,
+    digest_size: U16,
+}
+
+impl SpecIdEvent {
+    /// The algorithms of a crypto-agile log, from the Spec ID event it starts with.
+    ///
+    /// Returns `None` without a valid Spec ID event, or if it declares a wrong
+    /// digest size: readers skip digests by the declared sizes. Algorithms without
+    /// a known size are returned for the caller to reject.
+    pub(crate) fn read_algorithms(log: &[u8]) -> Option<heapless::Vec<u16, 5>> {
+        let (event, tail) = LegacyEventHeader::ref_from_prefix(log).ok()?;
+        let spec_id = tail.get(..event.event_data_size.get() as usize)?;
+        let (header, tail) = SpecIdHeader::ref_from_prefix(spec_id).ok()?;
+        if header.signature != *Self::SIGNATURE {
+            return None;
+        }
+        let count = header.algorithm_count.get() as usize;
+        let (algorithms, vendor_info) =
+            <[SpecIdAlgorithm]>::ref_from_prefix_with_elems(tail, count).ok()?;
+        // The size of the vendor info, which may be zero, must be there.
+        vendor_info.first()?;
+
+        let mut ids = heapless::Vec::new();
+        for algorithm in algorithms {
+            let (id, declared) = (algorithm.id.get(), algorithm.digest_size.get());
+            if digest_size_for_algorithm(id).is_some_and(|size| size != usize::from(declared)) {
+                log::error!("TCG2 log declares {declared} byte digests for algorithm {id:#06x}");
+                return None;
+            }
+            ids.push(id).ok()?;
+        }
+        Some(ids)
+    }
+}
+
 fn after_legacy_event(data: &[u8]) -> Option<&[u8]> {
     let (header, tail) = LegacyEventHeader::ref_from_prefix(data).ok()?;
     tail.get(header.event_data_size.get() as usize..)
