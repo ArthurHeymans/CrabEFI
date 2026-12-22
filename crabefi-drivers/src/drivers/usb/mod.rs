@@ -39,96 +39,78 @@ pub use mass_storage::UsbMassStorage;
 #[cfg(feature = "xhci")]
 pub use xhci::{XhciController, XhciError};
 
-use crate::dma;
-use crate::drivers::RegisterError;
 use crate::drivers::pci;
+use crate::drivers::{ControllerRegistry, RegisterError};
 use alloc::boxed::Box;
-use spin::Mutex;
-
-use core::mem;
-use core::ptr;
 
 // ============================================================================
 // Controller Type Abstraction
 // ============================================================================
 
-/// Unified USB controller handle
-pub enum UsbControllerHandle {
+/// An initialized USB host controller.
+///
+/// Controllers differ a lot in size, so each has its own heap allocation.
+pub enum HostController {
     #[cfg(feature = "xhci")]
-    Xhci(*mut XhciController),
-    Ehci(*mut ehci::EhciController),
-    Ohci(*mut ohci::OhciController),
+    Xhci(Box<XhciController>),
+    Ehci(Box<ehci::EhciController>),
+    Ohci(Box<ohci::OhciController>),
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    Uhci(*mut uhci::UhciController),
+    Uhci(Box<uhci::UhciController>),
 }
 
-// SAFETY: UsbControllerHandle wraps raw pointers to USB controller structs (xHCI, EHCI, etc.)
-// allocated via the EFI page allocator. These pointers:
-// 1. Remain valid for the firmware's lifetime
-// 2. Are only accessed through the ALL_CONTROLLERS mutex-protected list
-// 3. Point to structs that themselves have MMIO and DMA buffer pointers, but
-//    all hardware access is serialized through this handle abstraction
-// The firmware is single-threaded; no concurrent USB operations are possible.
-unsafe impl Send for UsbControllerHandle {}
+// SAFETY: the controllers point to MMIO registers and DMA buffers that they own
+// and that stay valid while they exist. Firmware is single-threaded, and the
+// registry's lock serializes all access.
+unsafe impl Send for HostController {}
 
-/// Macro to dispatch to the appropriate controller type
-///
-/// This reduces repetition when implementing functions that need to work
-/// with any USB controller type through the UsbController trait.
-macro_rules! with_usb_controller {
-    // Mutable access version
-    ($handle:expr, mut |$controller:ident| $body:expr) => {
-        match $handle {
+impl HostController {
+    fn name(&self) -> &'static str {
+        match self {
             #[cfg(feature = "xhci")]
-            UsbControllerHandle::Xhci(ptr) => {
-                let $controller = unsafe { &mut **ptr };
-                $body
-            }
-            UsbControllerHandle::Ehci(ptr) => {
-                let $controller = unsafe { &mut **ptr };
-                $body
-            }
-            UsbControllerHandle::Ohci(ptr) => {
-                let $controller = unsafe { &mut **ptr };
-                $body
-            }
+            Self::Xhci(_) => "xHCI",
+            Self::Ehci(_) => "EHCI",
+            Self::Ohci(_) => "OHCI",
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            UsbControllerHandle::Uhci(ptr) => {
-                let $controller = unsafe { &mut **ptr };
-                $body
-            }
+            Self::Uhci(_) => "UHCI",
         }
-    };
-    // Immutable access version
-    ($handle:expr, |$controller:ident| $body:expr) => {
-        match $handle {
+    }
+
+    fn port_controller(&mut self) -> &mut dyn port::PortController {
+        match self {
             #[cfg(feature = "xhci")]
-            UsbControllerHandle::Xhci(ptr) => {
-                let $controller = unsafe { &**ptr };
-                $body
-            }
-            UsbControllerHandle::Ehci(ptr) => {
-                let $controller = unsafe { &**ptr };
-                $body
-            }
-            UsbControllerHandle::Ohci(ptr) => {
-                let $controller = unsafe { &**ptr };
-                $body
-            }
+            Self::Xhci(c) => &mut **c,
+            Self::Ehci(c) => &mut **c,
+            Self::Ohci(c) => &mut **c,
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            UsbControllerHandle::Uhci(ptr) => {
-                let $controller = unsafe { &**ptr };
-                $body
-            }
+            Self::Uhci(c) => &mut **c,
         }
-    };
+    }
+
+    /// Stop the controller for OS handoff.
+    fn cleanup(&mut self) {
+        match self {
+            #[cfg(feature = "xhci")]
+            Self::Xhci(c) => c.cleanup(),
+            Self::Ehci(c) => c.cleanup(),
+            Self::Ohci(c) => c.cleanup(),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            Self::Uhci(c) => c.cleanup(),
+        }
+    }
+
+    /// Stop a controller that could not be registered.
+    fn discard(self) {
+        match self {
+            #[cfg(feature = "xhci")]
+            Self::Xhci(c) => c.discard_unregistered(),
+            mut other => other.cleanup(),
+        }
+    }
 }
 
-/// Global list of all USB controllers, grown from the boot-services heap.
-///
-/// Controllers are never removed, so a controller's index is stable.
-static ALL_CONTROLLERS: Mutex<alloc::vec::Vec<UsbControllerHandle>> =
-    Mutex::new(alloc::vec::Vec::new());
+/// All USB controllers. An index stays valid: controllers are never removed.
+static CONTROLLERS: ControllerRegistry<HostController> = ControllerRegistry::new("USB");
 
 /// Set once [`cleanup()`] has stopped every controller for OS handoff.
 static STOPPED: crate::cell::LocalCell<bool> = crate::cell::LocalCell::new(false);
@@ -139,58 +121,6 @@ static STORAGE_REVISION: crate::cell::LocalCell<u32> = crate::cell::LocalCell::n
 // ============================================================================
 // Initialization
 // ============================================================================
-
-/// Allocate, write, and register a USB controller instance.
-///
-/// Handles the common pattern of allocating pages for a controller struct,
-/// writing it into the allocation, and pushing it into the controller list.
-///
-/// # Arguments
-/// * `controller` - The initialized controller to store
-/// * `wrap` - Closure to wrap the raw pointer into the appropriate `UsbControllerHandle` variant
-/// * `discard` - Stops the controller if publication fails
-/// * `name` - Controller type name for logging
-/// * `address` - PCI address for logging
-fn store_controller<T>(
-    controller: T,
-    wrap: fn(*mut T) -> UsbControllerHandle,
-    discard: impl FnOnce(T),
-    name: &str,
-    address: pci::PciAddress,
-) -> Result<(), RegisterError> {
-    // Grow the list first, so a full heap never strands controller pages.
-    let mut controllers = ALL_CONTROLLERS.lock();
-    if controllers.try_reserve(1).is_err() {
-        drop(controllers);
-        discard(controller);
-        return Err(RegisterError::OutOfHeap);
-    }
-    const { assert!(mem::align_of::<T>() <= 4096) };
-    let pages = mem::size_of::<T>().div_ceil(4096).max(1);
-    let Some(alloc) = dma::allocate_pages(pages as u64) else {
-        drop(controllers);
-        discard(controller);
-        return Err(RegisterError::OutOfPages);
-    };
-    let controller_ptr = alloc.as_mut_ptr() as *mut T;
-    unsafe { ptr::write(controller_ptr, controller) };
-    if controllers.is_empty() {
-        crate::exec::spawn(port::buses());
-    }
-    controllers.push(wrap(controller_ptr));
-    log::info!("  {} controller at {} initialized", name, address);
-    Ok(())
-}
-
-/// A USB host controller that finished bring-up but is not yet registered.
-pub enum InitializedController {
-    #[cfg(feature = "xhci")]
-    Xhci(Box<XhciController>),
-    Ehci(Box<ehci::EhciController>),
-    Ohci(Box<ohci::OhciController>),
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    Uhci(Box<uhci::UhciController>),
-}
 
 /// USB 1.1 companion controllers (UHCI/OHCI) currently initializing, by PCI
 /// segment/bus/device.
@@ -221,7 +151,7 @@ pub enum UsbInitError {
 }
 
 /// Bring up a USB host controller without registering it.
-pub async fn init_controller(dev: &pci::PciDevice) -> Result<InitializedController, UsbInitError> {
+pub async fn init_controller(dev: &pci::PciDevice) -> Result<HostController, UsbInitError> {
     /// Helper macro to reduce per-controller-type boilerplate.
     /// Logs init and calls the constructor.
     macro_rules! init_usb_controller {
@@ -235,7 +165,7 @@ pub async fn init_controller(dev: &pci::PciDevice) -> Result<InitializedControll
             );
             <$ty>::new(dev)
                 .await
-                .map(|c| InitializedController::$variant(Box::new(c)))
+                .map(|c| HostController::$variant(Box::new(c)))
                 .map_err($error)
         }};
     }
@@ -269,7 +199,7 @@ pub async fn init_controller(dev: &pci::PciDevice) -> Result<InitializedControll
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, UsbInitError> {
+async fn init_uhci(dev: &pci::PciDevice) -> Result<HostController, UsbInitError> {
     log::info!(
         "Initializing UHCI controller at {}: {:04x}:{:04x}",
         dev.address,
@@ -278,12 +208,12 @@ async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, UsbIni
     );
     uhci::UhciController::new(dev)
         .await
-        .map(|c| InitializedController::Uhci(Box::new(c)))
+        .map(|c| HostController::Uhci(Box::new(c)))
         .map_err(UsbInitError::Uhci)
 }
 
 #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, UsbInitError> {
+async fn init_uhci(dev: &pci::PciDevice) -> Result<HostController, UsbInitError> {
     Err(UsbInitError::Unsupported {
         prog_if: dev.prog_if,
     })
@@ -292,40 +222,15 @@ async fn init_uhci(dev: &pci::PciDevice) -> Result<InitializedController, UsbIni
 /// Register a controller from [`init_controller`] for device access.
 pub fn register_controller(
     address: pci::PciAddress,
-    controller: InitializedController,
+    controller: HostController,
 ) -> Result<(), RegisterError> {
-    match controller {
-        #[cfg(feature = "xhci")]
-        InitializedController::Xhci(c) => store_controller(
-            *c,
-            UsbControllerHandle::Xhci,
-            XhciController::discard_unregistered,
-            "xHCI",
-            address,
-        ),
-        InitializedController::Ehci(c) => store_controller(
-            *c,
-            UsbControllerHandle::Ehci,
-            |mut controller| controller.cleanup(),
-            "EHCI",
-            address,
-        ),
-        InitializedController::Ohci(c) => store_controller(
-            *c,
-            UsbControllerHandle::Ohci,
-            |mut controller| controller.cleanup(),
-            "OHCI",
-            address,
-        ),
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        InitializedController::Uhci(c) => store_controller(
-            *c,
-            UsbControllerHandle::Uhci,
-            |mut controller| controller.cleanup(),
-            "UHCI",
-            address,
-        ),
+    let name = controller.name();
+    CONTROLLERS.register(controller, HostController::discard)?;
+    if CONTROLLERS.count() == 1 {
+        crate::exec::spawn(port::buses());
     }
+    log::info!("  {} controller at {} initialized", name, address);
+    Ok(())
 }
 
 /// Shutdown all USB controllers
@@ -354,13 +259,7 @@ pub fn cleanup() {
     crate::exec::stop_background();
     log::info!("USB cleanup: stopping all controllers for OS handoff");
 
-    let mut controllers = ALL_CONTROLLERS.lock();
-
-    for handle in controllers.iter_mut() {
-        with_usb_controller!(handle, mut |controller| {
-            controller.cleanup();
-        });
-    }
+    CONTROLLERS.for_each_mut(HostController::cleanup);
 
     STOPPED.set(true);
     log::info!("USB cleanup complete");
@@ -368,7 +267,7 @@ pub fn cleanup() {
 
 /// Get the number of controllers
 pub fn controller_count() -> usize {
-    ALL_CONTROLLERS.lock().len()
+    CONTROLLERS.count()
 }
 
 /// Revision of the set of USB disks, for consumers with cached entries.
@@ -443,31 +342,24 @@ pub fn with_controller<F, R>(index: usize, f: F) -> Option<R>
 where
     F: FnOnce(&mut dyn UsbController) -> R,
 {
-    let controllers = ALL_CONTROLLERS.lock();
-    let handle = controllers.get(index)?;
-
-    let result = with_usb_controller!(handle, mut |controller| f(controller));
-
-    Some(result)
+    with_port_controller(index, |controller| f(controller))
 }
 
 fn with_port_controller<R>(
     index: usize,
     f: impl FnOnce(&mut dyn port::PortController) -> R,
 ) -> Option<R> {
-    let controllers = ALL_CONTROLLERS.lock();
-    let handle = controllers.get(index)?;
-    Some(with_usb_controller!(handle, mut |controller| f(controller)))
+    CONTROLLERS.with_mut(index, |controller| f(controller.port_controller()))
 }
 
 #[cfg(feature = "xhci")]
 fn with_xhci<R>(index: usize, f: impl FnOnce(&mut XhciController) -> R) -> Option<R> {
-    let controllers = ALL_CONTROLLERS.lock();
-    let UsbControllerHandle::Xhci(ptr) = controllers.get(index)? else {
-        return None;
-    };
-    // SAFETY: the controller list owns the pointer and serializes access.
-    Some(f(unsafe { &mut **ptr }))
+    CONTROLLERS
+        .with_mut(index, |controller| match controller {
+            HostController::Xhci(xhci) => Some(f(xhci)),
+            _ => None,
+        })
+        .flatten()
 }
 
 // ============================================================================

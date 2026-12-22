@@ -2090,7 +2090,7 @@ pub fn bind_mmio(device: crate::platform::MmioPeripheral) {
         Ok(controller) => {
             let _ = super::register_controller(
                 PciAddress::new(0, 0, 0, 0),
-                super::InitializedController::Ehci(alloc::boxed::Box::new(controller)),
+                super::HostController::Ehci(alloc::boxed::Box::new(controller)),
             );
         }
         Err(e) => {
