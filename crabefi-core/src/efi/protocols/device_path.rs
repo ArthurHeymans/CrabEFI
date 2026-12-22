@@ -7,9 +7,7 @@
 use core::ptr;
 
 use r_efi::efi::Guid;
-use r_efi::protocols::device_path::{
-    self, End, HardDriveMedia, Media, Protocol, TYPE_END, TYPE_MEDIA,
-};
+use r_efi::protocols::device_path::{self, End, Media, Protocol, TYPE_END, TYPE_MEDIA};
 use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
@@ -41,31 +39,36 @@ pub(crate) struct RawHardDriveMedia {
 const _: () = assert!(core::mem::size_of::<RawDevicePathHeader>() == 4);
 const _: () = assert!(core::mem::size_of::<RawHardDriveMedia>() == 42);
 
-/// Allocate a device path on the EFI heap and write a stack-built value into it.
+/// Allocate a device path from the bytes of its nodes, adding the End node.
 ///
-/// This is the shared helper for all fixed-size device path constructors.
-/// The value is `Copy` so it can be written via `ptr::write` without drop issues.
-///
-/// # Returns
-/// A pointer to the device path protocol, or null on allocation failure.
-fn allocate_device_path<T: Copy>(value: T) -> *mut Protocol {
-    const {
-        assert!(
-            core::mem::align_of::<T>() <= crate::efi::allocator::POOL_ALIGNMENT,
-            "device path alignment exceeds EFI pool alignment"
-        );
+/// Returns null, after logging, when the pool is exhausted.
+fn allocate_path(nodes: &[&[u8]]) -> *mut Protocol {
+    let nodes_size: usize = nodes.iter().map(|node| node.len()).sum();
+    let size = nodes_size + usize::from(MIN_NODE_LENGTH);
+    let path = alloc_pool(size);
+    if path.is_null() {
+        log::error!("Failed to allocate device path ({} bytes)", size);
+        return ptr::null_mut();
     }
-    let size = core::mem::size_of::<T>();
-    let dest = match allocate_pool(MemoryType::BootServicesData, size) {
-        Ok(p) => p as *mut T,
-        Err(_) => {
-            log::error!("Failed to allocate device path ({} bytes)", size);
-            return core::ptr::null_mut();
-        }
-    };
-    // Safety: dest points to valid, properly aligned memory of sufficient size
-    unsafe { ptr::write(dest, value) };
-    dest as *mut Protocol
+    let mut offset = 0;
+    for node in nodes {
+        // SAFETY: the allocation holds all nodes back to back.
+        unsafe { ptr::copy_nonoverlapping(node.as_ptr(), path.add(offset), node.len()) };
+        offset += node.len();
+    }
+    // SAFETY: the End node's bytes follow the last node.
+    unsafe { write_end_node(path.add(offset)) };
+    path.cast()
+}
+
+/// The path of a function on the root PCI bus, then `nodes` below it.
+fn allocate_pci_path(device: u8, function: u8, bus_node: &[u8], media: &[u8]) -> *mut Protocol {
+    allocate_path(&[
+        AcpiDevicePathNode::new(0).as_bytes(),
+        PciDevicePathNode::new(device, function).as_bytes(),
+        bus_node,
+        media,
+    ])
 }
 
 /// Re-export the GUID for external use
@@ -78,26 +81,24 @@ pub(crate) fn create_memory_device_path(start: u64, size: u64) -> *mut Protocol 
     };
     const SUBTYPE_MEMORY_MAPPED: u8 = 0x03;
     #[repr(C, packed)]
-    #[derive(Clone, Copy)]
-    struct MemoryMappedPath {
-        header: Protocol,
+    #[derive(IntoBytes, Immutable)]
+    struct MemoryMappedNode {
+        r#type: u8,
+        sub_type: u8,
+        length: [u8; 2],
         memory_type: u32,
         first: u64,
         last: u64,
-        end: End,
     }
-    let len = (core::mem::size_of::<MemoryMappedPath>() - core::mem::size_of::<End>()) as u16;
-    allocate_device_path(MemoryMappedPath {
-        header: Protocol {
-            r#type: device_path::TYPE_HARDWARE,
-            sub_type: SUBTYPE_MEMORY_MAPPED,
-            length: len.to_le_bytes(),
-        },
+    allocate_path(&[MemoryMappedNode {
+        r#type: TYPE_HARDWARE,
+        sub_type: SUBTYPE_MEMORY_MAPPED,
+        length: (core::mem::size_of::<MemoryMappedNode>() as u16).to_le_bytes(),
         memory_type: MemoryType::ReservedMemoryType as u32,
         first: start,
         last: end,
-        end: create_end_node(),
-    })
+    }
+    .as_bytes()])
 }
 
 /// No partition signature (e.g., El Torito / synthetic partitions)
@@ -118,66 +119,9 @@ const PARTITION_FORMAT_GPT: u8 = 0x02;
 /// HardDrive node partition format: legacy MBR.
 const PARTITION_FORMAT_MBR: u8 = 0x01;
 
-/// Device path for a hard drive partition (ESP)
-///
-/// This is a packed structure containing:
-/// 1. HardDriveMedia node (describes the partition)
-/// 2. End node (terminates the device path)
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct HardDriveDevicePath {
-    pub hard_drive: HardDriveMedia,
-    pub end: End,
-}
-
-/// Create a device path for a GPT hard drive partition (like the ESP)
-///
-/// # Arguments
-/// * `partition_number` - The partition number (1-based)
-/// * `partition_start` - Start LBA of the partition
-/// * `partition_size` - Size of the partition in sectors
-/// * `signature` - What identifies the partition (GPT GUID, MBR disk signature)
-///
-/// # Returns
-/// A pointer to the device path protocol, or null on failure
-pub fn create_hard_drive_device_path(
-    partition_number: u32,
-    partition_start: u64,
-    partition_size: u64,
-    signature: PartitionSignature,
-) -> *mut Protocol {
-    let dp = HardDriveDevicePath {
-        hard_drive: create_hard_drive_node(
-            partition_number,
-            partition_start,
-            partition_size,
-            signature,
-        ),
-        end: create_end_node(),
-    };
-    log::debug!(
-        "Created HardDrive device path: partition={}, start={}, size={}",
-        partition_number,
-        partition_start,
-        partition_size
-    );
-    allocate_device_path(dp)
-}
-
-/// USB device path for a USB mass storage device (whole disk)
-///
-/// Contains a USB Class node followed by an End node.
-#[repr(C, packed)]
-pub struct UsbDevicePath {
-    /// USB device path node (Type 0x03, SubType 0x05)
-    pub usb: UsbDevicePathNode,
-    /// End node
-    pub end: End,
-}
-
 /// USB Device Path Node (UEFI Spec 10.3.4.5)
 #[repr(C, packed)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, IntoBytes, Immutable)]
 pub struct UsbDevicePathNode {
     pub r#type: u8,
     pub sub_type: u8,
@@ -190,7 +134,7 @@ pub struct UsbDevicePathNode {
 
 /// ACPI device path for the PCI root bridge
 #[repr(C, packed)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, IntoBytes, Immutable)]
 pub struct AcpiDevicePathNode {
     pub r#type: u8,
     pub sub_type: u8,
@@ -201,23 +145,13 @@ pub struct AcpiDevicePathNode {
 
 /// PCI device path node
 #[repr(C, packed)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, IntoBytes, Immutable)]
 pub struct PciDevicePathNode {
     pub r#type: u8,
     pub sub_type: u8,
     pub length: [u8; 2],
     pub function: u8,
     pub device: u8,
-}
-
-/// Full USB device path: ACPI + PCI + USB + End
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct FullUsbDevicePath {
-    pub acpi: AcpiDevicePathNode,
-    pub pci: PciDevicePathNode,
-    pub usb: UsbDevicePathNode,
-    pub end: End,
 }
 
 /// Type for Messaging device paths
@@ -288,7 +222,7 @@ impl UsbDevicePathNode {
 
 /// MAC Address Device Path Node (UEFI Spec 10.3.4.11).
 #[repr(C, packed)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, IntoBytes, Immutable)]
 pub struct MacAddressDevicePathNode {
     pub r#type: u8,
     pub sub_type: u8,
@@ -318,37 +252,10 @@ impl MacAddressDevicePathNode {
     }
 }
 
-/// Full PCI Ethernet device path: ACPI + PCI + MAC + End.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct FullMacDevicePath {
-    pub acpi: AcpiDevicePathNode,
-    pub pci: PciDevicePathNode,
-    pub mac: MacAddressDevicePathNode,
-    pub end: End,
-}
-
 /// Create a full device path for a PCI Ethernet controller (ACPI + PCI + MAC + End).
 pub fn create_mac_device_path(pci_device: u8, pci_function: u8, mac: [u8; 6]) -> *mut Protocol {
-    let dp = FullMacDevicePath {
-        acpi: AcpiDevicePathNode::new(0),
-        pci: PciDevicePathNode::new(pci_device, pci_function),
-        mac: MacAddressDevicePathNode::new_ethernet(mac),
-        end: create_end_node(),
-    };
-    allocate_device_path(dp)
-}
-
-/// Create an End device path node (safe)
-#[inline]
-const fn create_end_node() -> End {
-    End {
-        header: Protocol {
-            r#type: TYPE_END,
-            sub_type: End::SUBTYPE_ENTIRE,
-            length: (core::mem::size_of::<End>() as u16).to_le_bytes(),
-        },
-    }
+    let mac = MacAddressDevicePathNode::new_ethernet(mac);
+    allocate_pci_path(pci_device, pci_function, mac.as_bytes(), &[])
 }
 
 /// Create a HardDrive (partition) device path node (safe)
@@ -358,7 +265,7 @@ fn create_hard_drive_node(
     partition_start: u64,
     partition_size: u64,
     signature: PartitionSignature,
-) -> HardDriveMedia {
+) -> RawHardDriveMedia {
     let mut partition_signature = [0u8; 16];
     let (sig_type, fmt) = match signature {
         PartitionSignature::Gpt(guid) => {
@@ -373,15 +280,15 @@ fn create_hard_drive_node(
         PartitionSignature::None => (SIGNATURE_TYPE_NONE, PARTITION_FORMAT_NONE),
     };
 
-    HardDriveMedia {
-        header: Protocol {
+    RawHardDriveMedia {
+        header: RawDevicePathHeader {
             r#type: TYPE_MEDIA,
             sub_type: Media::SUBTYPE_HARDDRIVE,
-            length: (core::mem::size_of::<HardDriveMedia>() as u16).to_le_bytes(),
+            length: U16::new(core::mem::size_of::<RawHardDriveMedia>() as u16),
         },
-        partition_number,
-        partition_start,
-        partition_size,
+        partition_number: U32::new(partition_number),
+        partition_start: U64::new(partition_start),
+        partition_size: U64::new(partition_size),
         partition_signature,
         partition_format: fmt,
         signature_type: sig_type,
@@ -400,100 +307,8 @@ fn create_hard_drive_node(
 /// # Returns
 /// A pointer to the device path protocol, or null on failure
 pub fn create_usb_device_path(pci_device: u8, pci_function: u8, usb_port: u8) -> *mut Protocol {
-    let dp = FullUsbDevicePath {
-        acpi: AcpiDevicePathNode::new(0),
-        pci: PciDevicePathNode::new(pci_device, pci_function),
-        usb: UsbDevicePathNode::new(usb_port, 0),
-        end: create_end_node(),
-    };
-    log::debug!(
-        "Created USB device path: ACPI/PCI({:02x},{:x})/USB({},0)",
-        pci_device,
-        pci_function,
-        usb_port
-    );
-    allocate_device_path(dp)
-}
-
-/// Full USB partition device path: ACPI + PCI + USB + HardDrive + End
-///
-/// This is the proper device path for a partition on a USB disk.
-/// GRUB uses device path prefixes to match partitions to their parent disk.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct FullUsbPartitionDevicePath {
-    pub acpi: AcpiDevicePathNode,
-    pub pci: PciDevicePathNode,
-    pub usb: UsbDevicePathNode,
-    pub hard_drive: HardDriveMedia,
-    pub end: End,
-}
-
-/// Create a device path for a partition on a USB mass storage device
-///
-/// Creates a device path: ACPI(PNP0A03,0)/PCI(dev,func)/USB(port,0)/HD(part,...)/End
-///
-/// This is the proper hierarchical device path that allows GRUB to match
-/// partitions to their parent disk.
-///
-/// # Arguments
-/// * `pci_device` - PCI device number of the xHCI controller
-/// * `pci_function` - PCI function number
-/// * `usb_port` - USB port number
-/// * `partition_number` - The partition number (1-based)
-/// * `partition_start` - Start LBA of the partition
-/// * `partition_size` - Size of the partition in sectors
-/// * `signature` - What identifies the partition (GPT GUID, MBR disk signature)
-///
-/// # Returns
-/// A pointer to the device path protocol, or null on failure
-pub fn create_usb_partition_device_path(
-    pci_device: u8,
-    pci_function: u8,
-    usb_port: u8,
-    partition_number: u32,
-    partition_start: u64,
-    partition_size: u64,
-    signature: PartitionSignature,
-) -> *mut Protocol {
-    let dp = FullUsbPartitionDevicePath {
-        acpi: AcpiDevicePathNode::new(0),
-        pci: PciDevicePathNode::new(pci_device, pci_function),
-        usb: UsbDevicePathNode::new(usb_port, 0),
-        hard_drive: create_hard_drive_node(
-            partition_number,
-            partition_start,
-            partition_size,
-            signature,
-        ),
-        end: create_end_node(),
-    };
-    log::debug!(
-        "Created USB partition device path: ACPI/PCI({:02x},{:x})/USB({},0)/HD({},{},{})",
-        pci_device,
-        pci_function,
-        usb_port,
-        partition_number,
-        partition_start,
-        partition_size
-    );
-    allocate_device_path(dp)
-}
-
-/// Create a minimal "end-only" device path
-///
-/// This is the simplest possible device path, just an end node.
-/// Some bootloaders accept this when they don't need detailed device info.
-pub fn create_end_device_path() -> *mut Protocol {
-    log::debug!("Created minimal end-only device path");
-    allocate_device_path(create_end_node())
-}
-
-/// File path device path node for describing file locations
-#[repr(C, packed)]
-pub struct FilePathDevicePath {
-    pub header: Protocol,
-    // Path name follows (variable length, null-terminated UCS-2)
+    let usb = UsbDevicePathNode::new(usb_port, 0);
+    allocate_pci_path(pci_device, pci_function, usb.as_bytes(), &[])
 }
 
 // ============================================================================
@@ -502,7 +317,7 @@ pub struct FilePathDevicePath {
 
 /// NVMe Namespace Device Path Node (UEFI Spec 10.3.4.17)
 #[repr(C, packed)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, IntoBytes, Immutable)]
 pub struct NvmeDevicePathNode {
     pub r#type: u8,
     pub sub_type: u8,
@@ -530,27 +345,6 @@ impl NvmeDevicePathNode {
     }
 }
 
-/// Full NVMe device path: ACPI + PCI + NVMe + End
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct FullNvmeDevicePath {
-    pub acpi: AcpiDevicePathNode,
-    pub pci: PciDevicePathNode,
-    pub nvme: NvmeDevicePathNode,
-    pub end: End,
-}
-
-/// Full NVMe partition device path: ACPI + PCI + NVMe + HardDrive + End
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct FullNvmePartitionDevicePath {
-    pub acpi: AcpiDevicePathNode,
-    pub pci: PciDevicePathNode,
-    pub nvme: NvmeDevicePathNode,
-    pub hard_drive: HardDriveMedia,
-    pub end: End,
-}
-
 /// Create a device path for an NVMe namespace (whole disk)
 ///
 /// Creates a device path: ACPI(PNP0A03,0)/PCI(dev,func)/NVMe(nsid,eui64)/End
@@ -567,70 +361,8 @@ pub fn create_nvme_device_path(
     pci_function: u8,
     namespace_id: u32,
 ) -> *mut Protocol {
-    let dp = FullNvmeDevicePath {
-        acpi: AcpiDevicePathNode::new(0),
-        pci: PciDevicePathNode::new(pci_device, pci_function),
-        nvme: NvmeDevicePathNode::new(namespace_id),
-        end: create_end_node(),
-    };
-    log::debug!(
-        "Created NVMe device path: ACPI/PCI({:02x},{:x})/NVMe({})",
-        pci_device,
-        pci_function,
-        namespace_id
-    );
-    allocate_device_path(dp)
-}
-
-/// Create a device path for a partition on an NVMe namespace
-///
-/// Creates a device path: ACPI(PNP0A03,0)/PCI(dev,func)/NVMe(nsid,eui64)/HD(part,...)/End
-///
-/// This is the proper hierarchical device path that allows GRUB to match
-/// partitions to their parent disk.
-///
-/// # Arguments
-/// * `pci_device` - PCI device number of the NVMe controller
-/// * `pci_function` - PCI function number
-/// * `namespace_id` - NVMe namespace ID
-/// * `partition_number` - The partition number (1-based)
-/// * `partition_start` - Start LBA of the partition
-/// * `partition_size` - Size of the partition in sectors
-/// * `signature` - What identifies the partition (GPT GUID, MBR disk signature)
-///
-/// # Returns
-/// A pointer to the device path protocol, or null on failure
-pub fn create_nvme_partition_device_path(
-    pci_device: u8,
-    pci_function: u8,
-    namespace_id: u32,
-    partition_number: u32,
-    partition_start: u64,
-    partition_size: u64,
-    signature: PartitionSignature,
-) -> *mut Protocol {
-    let dp = FullNvmePartitionDevicePath {
-        acpi: AcpiDevicePathNode::new(0),
-        pci: PciDevicePathNode::new(pci_device, pci_function),
-        nvme: NvmeDevicePathNode::new(namespace_id),
-        hard_drive: create_hard_drive_node(
-            partition_number,
-            partition_start,
-            partition_size,
-            signature,
-        ),
-        end: create_end_node(),
-    };
-    log::debug!(
-        "Created NVMe partition device path: ACPI/PCI({:02x},{:x})/NVMe({})/HD({},{},{})",
-        pci_device,
-        pci_function,
-        namespace_id,
-        partition_number,
-        partition_start,
-        partition_size
-    );
-    allocate_device_path(dp)
+    let nvme = NvmeDevicePathNode::new(namespace_id);
+    allocate_pci_path(pci_device, pci_function, nvme.as_bytes(), &[])
 }
 
 // ============================================================================
@@ -639,7 +371,7 @@ pub fn create_nvme_partition_device_path(
 
 /// SATA Device Path Node (UEFI Spec 10.3.4.6)
 #[repr(C, packed)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, IntoBytes, Immutable)]
 pub struct SataDevicePathNode {
     pub r#type: u8,
     pub sub_type: u8,
@@ -670,27 +402,6 @@ impl SataDevicePathNode {
     }
 }
 
-/// Full SATA device path: ACPI + PCI + SATA + End
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct FullSataDevicePath {
-    pub acpi: AcpiDevicePathNode,
-    pub pci: PciDevicePathNode,
-    pub sata: SataDevicePathNode,
-    pub end: End,
-}
-
-/// Full SATA partition device path: ACPI + PCI + SATA + HardDrive + End
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct FullSataPartitionDevicePath {
-    pub acpi: AcpiDevicePathNode,
-    pub pci: PciDevicePathNode,
-    pub sata: SataDevicePathNode,
-    pub hard_drive: HardDriveMedia,
-    pub end: End,
-}
-
 /// Create a device path for a SATA device (whole disk)
 ///
 /// Creates a device path: ACPI(PNP0A03,0)/PCI(dev,func)/SATA(port,0xFFFF,0)/End
@@ -703,67 +414,8 @@ pub struct FullSataPartitionDevicePath {
 /// # Returns
 /// A pointer to the device path protocol, or null on failure
 pub fn create_sata_device_path(pci_device: u8, pci_function: u8, port: u16) -> *mut Protocol {
-    let dp = FullSataDevicePath {
-        acpi: AcpiDevicePathNode::new(0),
-        pci: PciDevicePathNode::new(pci_device, pci_function),
-        sata: SataDevicePathNode::new(port),
-        end: create_end_node(),
-    };
-    log::debug!(
-        "Created SATA device path: ACPI/PCI({:02x},{:x})/SATA({})",
-        pci_device,
-        pci_function,
-        port
-    );
-    allocate_device_path(dp)
-}
-
-/// Create a device path for a partition on a SATA device
-///
-/// Creates a device path: ACPI(PNP0A03,0)/PCI(dev,func)/SATA(port,0xFFFF,0)/HD(part,...)/End
-///
-/// # Arguments
-/// * `pci_device` - PCI device number of the AHCI controller
-/// * `pci_function` - PCI function number
-/// * `port` - AHCI port number
-/// * `partition_number` - The partition number (1-based)
-/// * `partition_start` - Start LBA of the partition
-/// * `partition_size` - Size of the partition in sectors
-/// * `signature` - What identifies the partition (GPT GUID, MBR disk signature)
-///
-/// # Returns
-/// A pointer to the device path protocol, or null on failure
-pub fn create_sata_partition_device_path(
-    pci_device: u8,
-    pci_function: u8,
-    port: u16,
-    partition_number: u32,
-    partition_start: u64,
-    partition_size: u64,
-    signature: PartitionSignature,
-) -> *mut Protocol {
-    let dp = FullSataPartitionDevicePath {
-        acpi: AcpiDevicePathNode::new(0),
-        pci: PciDevicePathNode::new(pci_device, pci_function),
-        sata: SataDevicePathNode::new(port),
-        hard_drive: create_hard_drive_node(
-            partition_number,
-            partition_start,
-            partition_size,
-            signature,
-        ),
-        end: create_end_node(),
-    };
-    log::debug!(
-        "Created SATA partition device path: ACPI/PCI({:02x},{:x})/SATA({})/HD({},{},{})",
-        pci_device,
-        pci_function,
-        port,
-        partition_number,
-        partition_start,
-        partition_size
-    );
-    allocate_device_path(dp)
+    let sata = SataDevicePathNode::new(port);
+    allocate_pci_path(pci_device, pci_function, sata.as_bytes(), &[])
 }
 
 // ============================================================================
@@ -772,7 +424,7 @@ pub fn create_sata_partition_device_path(
 
 /// CD-ROM Device Path Node (UEFI Spec 10.3.5.2)
 #[repr(C, packed)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, IntoBytes, Immutable)]
 pub struct CdromDevicePathNode {
     pub r#type: u8,
     pub sub_type: u8,
@@ -801,60 +453,6 @@ impl CdromDevicePathNode {
             partition_size,
         }
     }
-}
-
-/// Full SATA CD-ROM device path: ACPI + PCI + SATA + CDROM + End
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct FullSataCdromDevicePath {
-    pub acpi: AcpiDevicePathNode,
-    pub pci: PciDevicePathNode,
-    pub sata: SataDevicePathNode,
-    pub cdrom: CdromDevicePathNode,
-    pub end: End,
-}
-
-/// Create a device path for a CD-ROM El Torito boot image on SATA
-///
-/// Creates a device path: ACPI(PNP0A03,0)/PCI(dev,func)/SATA(port)/CDROM(entry,start,size)/End
-///
-/// This is used when booting from an ISO image via El Torito boot specification.
-///
-/// # Arguments
-/// * `pci_device` - PCI device number of the AHCI controller
-/// * `pci_function` - PCI function number
-/// * `port` - AHCI port number
-/// * `boot_entry` - El Torito boot catalog entry number
-/// * `partition_start` - Start LBA of the boot image
-/// * `partition_size` - Size of the boot image in blocks
-///
-/// # Returns
-/// A pointer to the device path protocol, or null on failure
-pub fn create_sata_cdrom_device_path(
-    pci_device: u8,
-    pci_function: u8,
-    port: u16,
-    boot_entry: u32,
-    partition_start: u64,
-    partition_size: u64,
-) -> *mut Protocol {
-    let dp = FullSataCdromDevicePath {
-        acpi: AcpiDevicePathNode::new(0),
-        pci: PciDevicePathNode::new(pci_device, pci_function),
-        sata: SataDevicePathNode::new(port),
-        cdrom: CdromDevicePathNode::new(boot_entry, partition_start, partition_size),
-        end: create_end_node(),
-    };
-    log::debug!(
-        "Created SATA CDROM device path: ACPI/PCI({:02x},{:x})/SATA({})/CDROM({},{},{})",
-        pci_device,
-        pci_function,
-        port,
-        boot_entry,
-        partition_start,
-        partition_size
-    );
-    allocate_device_path(dp)
 }
 
 // ============================================================================
@@ -1116,17 +714,6 @@ pub(crate) fn create_loaded_image_device_path(
     ptr as *mut Protocol
 }
 
-/// ACPI device path for video/graphics output
-///
-/// Contains just an ACPI node followed by End node.
-/// This is used for the GOP handle to indicate it's a display device.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct AcpiVideoDevicePath {
-    pub acpi: AcpiDevicePathNode,
-    pub end: End,
-}
-
 /// Create a device path for the video/graphics output device
 ///
 /// Creates a simple ACPI device path: ACPI(PNP0A03,0)/End
@@ -1136,12 +723,7 @@ pub struct AcpiVideoDevicePath {
 /// # Returns
 /// A pointer to the device path protocol, or null on failure
 pub fn create_video_device_path() -> *mut Protocol {
-    let dp = AcpiVideoDevicePath {
-        acpi: AcpiDevicePathNode::new(0),
-        end: create_end_node(),
-    };
-    log::debug!("Created video device path: ACPI(PNP0A03,0)");
-    allocate_device_path(dp)
+    allocate_path(&[AcpiDevicePathNode::new(0).as_bytes()])
 }
 
 // ============================================================================
@@ -1214,7 +796,7 @@ pub const PLATFORM_BLOCK_DEVICE_GUID: Guid = Guid::from_fields(
 /// `VenHw(PLATFORM_BLOCK_DEVICE_GUID, index)`: a platform block device has
 /// no PCI topology CrabEFI knows, so it gets a vendor-defined hardware node.
 #[repr(C, packed)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, IntoBytes, Immutable)]
 pub struct PlatformBlockNode {
     pub r#type: u8,
     pub sub_type: u8,
@@ -1235,42 +817,6 @@ impl PlatformBlockNode {
     }
 }
 
-/// `VenHw(...)/End` for a whole platform block device.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct PlatformBlockDevicePath {
-    pub device: PlatformBlockNode,
-    pub end: End,
-}
-
-/// `VenHw(...)/HD(...)/End` for a partition on a platform block device.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct PlatformBlockPartitionDevicePath {
-    pub device: PlatformBlockNode,
-    pub hard_drive: HardDriveMedia,
-    pub end: End,
-}
-
-/// `ACPI/PCI/End` for a disk that is a whole PCI function.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct PciDiskDevicePath {
-    pub acpi: AcpiDevicePathNode,
-    pub pci: PciDevicePathNode,
-    pub end: End,
-}
-
-/// `ACPI/PCI/HD(...)/End` for a partition on such a disk.
-#[repr(C, packed)]
-#[derive(Clone, Copy)]
-pub struct PciDiskPartitionDevicePath {
-    pub acpi: AcpiDevicePathNode,
-    pub pci: PciDevicePathNode,
-    pub hard_drive: HardDriveMedia,
-    pub end: End,
-}
-
 /// Create a whole-disk device path from a DevicePathInfo
 ///
 /// # Arguments
@@ -1279,48 +825,7 @@ pub struct PciDiskPartitionDevicePath {
 /// # Returns
 /// A pointer to the device path protocol, or null on failure
 pub fn create_disk_device_path(info: &DevicePathInfo) -> *mut Protocol {
-    match *info {
-        DevicePathInfo::Nvme {
-            pci_device,
-            pci_function,
-            namespace_id,
-        } => create_nvme_device_path(pci_device, pci_function, namespace_id),
-        DevicePathInfo::Ahci {
-            pci_device,
-            pci_function,
-            port,
-        } => create_sata_device_path(pci_device, pci_function, port),
-        DevicePathInfo::AhciCdrom {
-            pci_device,
-            pci_function,
-            port,
-            ..
-        } => create_sata_device_path(pci_device, pci_function, port),
-        DevicePathInfo::Usb {
-            pci_device,
-            pci_function,
-            usb_port,
-        } => create_usb_device_path(pci_device, pci_function, usb_port),
-        DevicePathInfo::Sdhci {
-            pci_device,
-            pci_function,
-        } => create_usb_device_path(pci_device, pci_function, 0),
-        DevicePathInfo::Virtio {
-            pci_device,
-            pci_function,
-        } => allocate_device_path(PciDiskDevicePath {
-            acpi: AcpiDevicePathNode::new(0),
-            pci: PciDevicePathNode::new(pci_device, pci_function),
-            end: create_end_node(),
-        }),
-        // Loaders build file paths from their device's path (systemd-boot:
-        // "Error making file device path" without one), so every platform
-        // disk needs one.
-        DevicePathInfo::Platform { index } => allocate_device_path(PlatformBlockDevicePath {
-            device: PlatformBlockNode::new(index),
-            end: create_end_node(),
-        }),
-    }
+    create_device_path(info, &[])
 }
 
 /// Create a partition device path from a DevicePathInfo
@@ -1341,98 +846,123 @@ pub fn create_partition_device_path(
     partition_size: u64,
     signature: PartitionSignature,
 ) -> *mut Protocol {
+    // An El Torito image is named by its boot catalog entry instead.
+    if let DevicePathInfo::AhciCdrom {
+        boot_entry,
+        partition_start,
+        partition_size,
+        ..
+    } = *info
+    {
+        let cdrom = CdromDevicePathNode::new(boot_entry, partition_start, partition_size);
+        return create_device_path(info, cdrom.as_bytes());
+    }
+    let hard_drive =
+        create_hard_drive_node(partition_number, partition_start, partition_size, signature);
+    create_device_path(info, hard_drive.as_bytes())
+}
+
+/// The path of the disk `info` names, then an optional `media` node.
+fn create_device_path(info: &DevicePathInfo, media: &[u8]) -> *mut Protocol {
     match *info {
         DevicePathInfo::Nvme {
             pci_device,
             pci_function,
             namespace_id,
-        } => create_nvme_partition_device_path(
-            pci_device,
-            pci_function,
-            namespace_id,
-            partition_number,
-            partition_start,
-            partition_size,
-            signature,
-        ),
+        } => {
+            let nvme = NvmeDevicePathNode::new(namespace_id);
+            allocate_pci_path(pci_device, pci_function, nvme.as_bytes(), media)
+        }
         DevicePathInfo::Ahci {
             pci_device,
             pci_function,
             port,
-        } => create_sata_partition_device_path(
+        }
+        | DevicePathInfo::AhciCdrom {
             pci_device,
             pci_function,
             port,
-            partition_number,
-            partition_start,
-            partition_size,
-            signature,
-        ),
-        DevicePathInfo::AhciCdrom {
-            pci_device,
-            pci_function,
-            port,
-            boot_entry,
-            partition_start: cdrom_start,
-            partition_size: cdrom_size,
-        } => create_sata_cdrom_device_path(
-            pci_device,
-            pci_function,
-            port,
-            boot_entry,
-            cdrom_start,
-            cdrom_size,
-        ),
+            ..
+        } => {
+            let sata = SataDevicePathNode::new(port);
+            allocate_pci_path(pci_device, pci_function, sata.as_bytes(), media)
+        }
         DevicePathInfo::Usb {
             pci_device,
             pci_function,
             usb_port,
-        } => create_usb_partition_device_path(
-            pci_device,
-            pci_function,
-            usb_port,
-            partition_number,
-            partition_start,
-            partition_size,
-            signature,
-        ),
+        } => {
+            let usb = UsbDevicePathNode::new(usb_port, 0);
+            allocate_pci_path(pci_device, pci_function, usb.as_bytes(), media)
+        }
+        // SD cards are published as USB port 0.
         DevicePathInfo::Sdhci {
             pci_device,
             pci_function,
-        } => create_usb_partition_device_path(
-            pci_device,
-            pci_function,
-            0,
-            partition_number,
-            partition_start,
-            partition_size,
-            signature,
-        ),
+        } => {
+            let usb = UsbDevicePathNode::new(0, 0);
+            allocate_pci_path(pci_device, pci_function, usb.as_bytes(), media)
+        }
         DevicePathInfo::Virtio {
             pci_device,
             pci_function,
-        } => allocate_device_path(PciDiskPartitionDevicePath {
-            acpi: AcpiDevicePathNode::new(0),
-            pci: PciDevicePathNode::new(pci_device, pci_function),
-            hard_drive: create_hard_drive_node(
-                partition_number,
-                partition_start,
-                partition_size,
-                signature,
-            ),
-            end: create_end_node(),
-        }),
+        } => allocate_pci_path(pci_device, pci_function, &[], media),
+        // Loaders build file paths from their device's path (systemd-boot:
+        // "Error making file device path" without one), so every platform
+        // disk needs one.
         DevicePathInfo::Platform { index } => {
-            allocate_device_path(PlatformBlockPartitionDevicePath {
-                device: PlatformBlockNode::new(index),
-                hard_drive: create_hard_drive_node(
-                    partition_number,
-                    partition_start,
-                    partition_size,
-                    signature,
-                ),
-                end: create_end_node(),
-            })
+            allocate_path(&[PlatformBlockNode::new(index).as_bytes(), media])
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::efi::protocols::{device_path_to_text::format_path, device_path_view::DevicePath};
+    use alloc::string::{String, ToString};
+
+    fn text(path: *mut Protocol) -> String {
+        // SAFETY: the constructors return complete paths in live pool memory.
+        let path = unsafe { DevicePath::from_raw(path) }.unwrap();
+        format_path(path, false).as_str().to_string()
+    }
+
+    /// Loaders and Windows match on these, so the odd ones are deliberate:
+    /// SD cards appear as USB port 0, and only the El Torito image itself,
+    /// not its disc, has a CD-ROM node.
+    #[test]
+    fn disks_and_partitions_keep_their_published_paths() {
+        let (pci_device, pci_function) = (0x1f, 2);
+        let paths = |info: DevicePathInfo| {
+            let signature = PartitionSignature::Mbr(0x1234_5678);
+            (
+                text(create_disk_device_path(&info)),
+                text(create_partition_device_path(
+                    &info, 1, 0x800, 0x1000, signature,
+                )),
+            )
+        };
+        crate::efi::allocator::with_host_pages(|| {
+            let (disk, partition) = paths(DevicePathInfo::Sdhci {
+                pci_device,
+                pci_function,
+            });
+            assert_eq!(disk, "PciRoot(0x0)/Pci(0x1F,0x2)/USB(0x0,0x0)");
+            assert_eq!(
+                partition.strip_prefix(&disk),
+                Some("/HD(1,MBR,0x12345678,0x800,0x1000)")
+            );
+            let (disc, image) = paths(DevicePathInfo::AhciCdrom {
+                pci_device,
+                pci_function,
+                port: 3,
+                boot_entry: 0,
+                partition_start: 0x40,
+                partition_size: 0x200,
+            });
+            assert_eq!(disc, "PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x3,0xFFFF,0x0)");
+            assert_eq!(image.strip_prefix(&disc), Some("/CDROM(0x0,0x40,0x200)"));
+        });
     }
 }
