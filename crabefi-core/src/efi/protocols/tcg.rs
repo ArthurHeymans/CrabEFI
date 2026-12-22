@@ -29,7 +29,6 @@ use spin::Mutex;
 
 use crate::efi::auth::authenticode::compute_authenticode_digests;
 use crate::efi::tcg::event_log::{EventLog, Sha1EventLog};
-use crate::efi::tcg::pcr::Sha1PcrBank;
 use crate::efi::tcg::tpm_tis::Tpm12Tis;
 use crate::efi::tcg::types::*;
 use crate::efi::utils::allocate_protocol_value_with_log;
@@ -45,8 +44,6 @@ use crate::efi::utils::allocate_protocol_value_with_log;
 static TCG_STATE: Mutex<Option<Box<TcgState>>> = Mutex::new(None);
 
 struct TcgState {
-    /// SHA-1 PCR bank.
-    pcr_bank: Sha1PcrBank,
     /// SHA-1-only event log.
     event_log: Sha1EventLog,
     /// Physical TPM 1.2 backend used for PCR extension and passthrough.
@@ -66,7 +63,6 @@ pub fn init_state(buffer: &'static mut [u8], existing_log: Option<&[u8]>) -> Res
     };
 
     *TCG_STATE.lock() = Some(Box::new(TcgState {
-        pcr_bank: Sha1PcrBank::new(),
         event_log,
         hardware_tpm: None,
     }));
@@ -91,7 +87,6 @@ pub unsafe fn init_state_with_hardware(
     let tpm = unsafe { Tpm12Tis::probe(tpm_base)? };
 
     *TCG_STATE.lock() = Some(Box::new(TcgState {
-        pcr_bank: Sha1PcrBank::new(),
         event_log,
         hardware_tpm: Some(tpm),
     }));
@@ -130,7 +125,6 @@ fn extend_and_log(
     let tpm = state.hardware_tpm.as_mut().ok_or(TcgError::InternalError)?;
     state.event_log.check_event(&[tagged_digest], event_data)?;
     tpm.pcr_extend(pcr_index, sha1_digest)?;
-    state.pcr_bank.extend(pcr_index as usize, sha1_digest)?;
     state
         .event_log
         .log_event(pcr_index, event_type, &[tagged_digest], event_data)?;
