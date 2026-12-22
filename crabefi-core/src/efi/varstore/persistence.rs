@@ -29,6 +29,7 @@
 //! the library persistence path.
 
 use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
 
 use crabefi_efi_types::authentication::EfiTime;
 use crabefi_runtime_abi::VariableTimestamp;
@@ -51,7 +52,10 @@ use super::storage::{StorageBackend, validate_range};
 
 /// An open variable store: its medium and what its headers and records say.
 struct VarStore {
-    storage: Storage,
+    /// Never dropped, not even when opening the store fails: SPI controller
+    /// destructors write chipset registers, and after ExitBootServices the
+    /// boot allocator is sealed.
+    storage: ManuallyDrop<Storage>,
     /// Next free location for appending records (relative to store start)
     write_offset: u32,
     /// Whether the EDK2 FV uses authenticated variable headers (60 bytes vs 32)
@@ -201,9 +205,16 @@ impl Storage {
     }
 }
 
+// Dropping a store must not run a backend destructor; see `VarStore::storage`.
+const _: () = assert!(!core::mem::needs_drop::<VarStore>());
+
 /// The open store. `None` before [`init`] and after ExitBootServices.
 static STORE: Local<Option<VarStore>> = Local::new(None);
 
+/// Run `f` on the open store.
+///
+/// The store stays borrowed meanwhile, also while it logs and while its
+/// backend runs. None of these may call back into this module.
 fn with_store<R>(f: impl FnOnce(&mut VarStore) -> R) -> Result<R, VarStoreError> {
     STORE
         .borrow_mut()
@@ -215,7 +226,7 @@ fn with_store<R>(f: impl FnOnce(&mut VarStore) -> R) -> Result<R, VarStoreError>
 /// Standalone capsule code may explicitly use its SPI adapter, never a platform backend.
 #[cfg(feature = "spi-flash")]
 pub fn with_spi_storage_mut<R>(f: impl FnOnce(&mut SpiStorageBackend) -> R) -> Option<R> {
-    with_store(|store| match &mut store.storage {
+    with_store(|store| match &mut *store.storage {
         Storage::Spi(backend) => Some(f(backend)),
         Storage::Platform(_) => None,
     })
@@ -225,9 +236,8 @@ pub fn with_spi_storage_mut<R>(f: impl FnOnce(&mut SpiStorageBackend) -> R) -> O
 
 /// Forget the boot-owned reference before its memory can be reclaimed by the OS.
 pub(crate) fn detach_backend() {
-    // After EBS the boot allocator is sealed. Reclaiming the boot memory is
-    // the OS's job; erase access without running backend allocation destructors.
-    let _detached = core::mem::ManuallyDrop::new(STORE.borrow_mut().take());
+    // Reclaiming the boot memory is the OS's job; this only erases access.
+    *STORE.borrow_mut() = None;
 }
 
 fn validate_backend(backend: &dyn StorageBackend) -> Result<(), VarStoreError> {
@@ -267,9 +277,11 @@ pub fn init(source: VariableStorage<'static>) -> Result<(), VarStoreError> {
         #[cfg(feature = "spi-flash")]
         VariableStorage::Spi(locator) => Storage::Spi(probe_spi(locator)?),
     };
+    // A store that cannot be opened leaves none, not an earlier one.
+    detach_backend();
     let mut store = VarStore::open(storage)?;
     let variables = store.records();
-    // The runtime image may call back into the store while it imports.
+    // The store is in place before the runtime image learns of its variables.
     *STORE.borrow_mut() = Some(store);
     import_variables(&variables).inspect_err(|_| detach_backend())
 }
@@ -414,7 +426,8 @@ impl VarStore {
     /// Regions are formatted only when entirely erased; invalid non-erased contents
     /// are preserved, independent of transport. Selecting SPI never authorizes reset.
     /// This uses EDK2 Firmware Volume format compatible with coreboot's SMMSTORE.
-    fn open(mut storage: Storage) -> Result<Self, VarStoreError> {
+    fn open(storage: Storage) -> Result<Self, VarStoreError> {
+        let mut storage = ManuallyDrop::new(storage);
         // Read enough bytes for FV header + VS header
         let header_size = edk2::FV_HEADER_LENGTH + edk2::VS_HEADER_LENGTH;
         let mut header_bytes = [0u8; 128]; // Enough for FV + VS headers (100 bytes needed)
@@ -462,7 +475,9 @@ impl VarStore {
                 store.report_non_auth_migration(storage_size)?;
             }
             store.write_offset = store.find_write_offset();
-            log::info!("Variable store write offset: {:#x}", store.write_offset);
+            if store.auth_format {
+                log::info!("Variable store write offset: {:#x}", store.write_offset);
+            }
             return Ok(store);
         }
 
@@ -565,7 +580,7 @@ impl VarStore {
     /// Write a variable to storage using EDK2 FV format
     ///
     /// The new prepared record is committed and verified before older records are
-    /// retired. The function never performs destructive single-bank compaction.
+    /// retired. A full store is compacted first, which erases its only bank.
     fn write(
         &mut self,
         guid: &r_efi::efi::Guid,
@@ -858,6 +873,7 @@ pub fn get_variable_timestamp(guid: &r_efi::efi::Guid, name: &[u16]) -> Option<V
 
 /// Unlike the compatibility accessor, distinguish absent authentication
 /// history from an unreadable store. Consent preflight must fail closed.
+/// Without an open store, as after ExitBootServices, this is an error.
 pub fn try_get_variable_timestamp(
     guid: &r_efi::efi::Guid,
     name: &[u16],

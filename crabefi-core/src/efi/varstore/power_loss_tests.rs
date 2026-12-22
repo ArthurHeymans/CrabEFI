@@ -400,6 +400,33 @@ fn compaction_refuses_an_incomplete_inventory() {
     detach_backend();
 }
 
+/// A second backend whose contents are not a store must not leave the first
+/// one open.
+#[test]
+fn a_failed_open_leaves_no_store() {
+    let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    boot(vec![0xff; SIZE], None);
+    assert!(is_varstore_writable());
+    let media = Arc::new(Mutex::new(Media {
+        bytes: vec![0; SIZE],
+        operations: 0,
+        erases: 0,
+        cut: None,
+        powered: true,
+        unreadable: None,
+    }));
+    let disk = Box::leak(Box::new(Disk(media.clone())));
+    assert_eq!(
+        init(VariableStorage::Platform(disk)),
+        Err(VarStoreError::InvalidHeader)
+    );
+    assert!(!is_varstore_writable());
+    assert_eq!(set(1, b"new"), Err(VarStoreError::NotInitialized));
+    assert_eq!(media.lock().unwrap().operations, 0);
+}
+
 /// Known gap: a write torn mid-record leaves bytes at the append point that
 /// are not erased, so the retry compacts the store, and losing power during
 /// that compaction loses every variable. A single torn write is safe.
