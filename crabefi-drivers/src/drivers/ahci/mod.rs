@@ -2001,7 +2001,7 @@ impl AhciController {
             DataProtocol::Dma => ATA_CMD_TRUSTED_RECEIVE_DMA,
         };
         let len = buffer.len();
-        let data = Some(Transfer::Read(buffer));
+        let data = Transfer::Read(buffer);
         self.trusted(port_index, command, protocol_id, sp_specific, data)?;
         Ok(len)
     }
@@ -2020,19 +2020,29 @@ impl AhciController {
             DataProtocol::Pio => ATA_CMD_TRUSTED_SEND,
             DataProtocol::Dma => ATA_CMD_TRUSTED_SEND_DMA,
         };
-        let data = Some(Transfer::Write(buffer));
+        let data = Transfer::Write(buffer);
         self.trusted(port_index, command, protocol_id, sp_specific, data)
     }
 
-    /// Send a security command that has no payload.
+    /// Run a security command that has no payload.
     pub fn trusted_non_data(
         &mut self,
         port_index: usize,
+        receive: bool,
         protocol_id: u8,
         sp_specific: u16,
     ) -> Result<(), AhciError> {
-        let command = ATA_CMD_TRUSTED_NON_DATA;
-        self.trusted(port_index, command, protocol_id, sp_specific, None)
+        let port = self
+            .ports
+            .get(port_index)
+            .ok_or(AhciError::InvalidParameter)?;
+        let mut fis = FisRegH2D::trusted(
+            ATA_CMD_TRUSTED_NON_DATA,
+            encode_trusted_fis(protocol_id, sp_specific, 0),
+        );
+        // LBA bit 24 selects the direction. ACS-3, table 139.
+        fis.device |= u8::from(receive);
+        self.issue_sata(port, fis, None)
     }
 
     fn trusted(
@@ -2041,19 +2051,12 @@ impl AhciController {
         command: u8,
         protocol_id: u8,
         sp_specific: u16,
-        data: Option<Transfer<'_>>,
+        data: Transfer<'_>,
     ) -> Result<(), AhciError> {
         let port = self
             .ports
             .get(port_index)
             .ok_or(AhciError::InvalidParameter)?;
-        let fis = |blocks| {
-            let fields = encode_trusted_fis(protocol_id, sp_specific, blocks);
-            FisRegH2D::trusted(command, fields)
-        };
-        let Some(data) = data else {
-            return self.issue_sata(port, fis(0), None);
-        };
         if !(1..=65536).contains(&data.len()) {
             return Err(AhciError::InvalidParameter);
         }
@@ -2065,7 +2068,11 @@ impl AhciController {
             .sync_for_device(0..bounce.len(), DmaDirection::ToDevice)
             .and_then(|()| data.prepare(&mut bounce))
             .map_err(|_| AhciError::DmaError)?;
-        let result = self.issue_sata(port, fis(blocks as u16), Some((&bounce, &data)));
+        let fis = FisRegH2D::trusted(
+            command,
+            encode_trusted_fis(protocol_id, sp_specific, blocks as u16),
+        );
+        let result = self.issue_sata(port, fis, Some((&bounce, &data)));
         let mut bounce = Self::finish_dma_command(bounce, result)?;
         data.complete(&mut bounce).map_err(|_| AhciError::DmaError)
     }
