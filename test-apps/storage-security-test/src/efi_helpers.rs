@@ -73,14 +73,15 @@ pub fn open_protocol<T>(handle: Handle, protocol: &Guid) -> *mut T {
     }
 }
 
-/// Obtain the public media ID for an active device-security transfer.
+/// The media ID for Storage Security calls on `handle`.
+///
+/// Block I/O reports it. Like EDK2, use 0 on a handle without Block I/O.
 #[cfg(feature = "hardware-security-probes")]
 pub fn media_id(handle: Handle) -> Result<u32, Status> {
     use r_efi::protocols::block_io;
     let protocol: *mut block_io::Protocol = open_protocol(handle, &block_io::PROTOCOL_GUID);
     if protocol.is_null() {
-        crate::console().print_line("    Active probe requires Block I/O on the security handle");
-        return Err(Status::DEVICE_ERROR);
+        return Ok(0);
     }
     // SAFETY: OpenProtocol returned the interface; its media record is firmware-owned.
     let media = unsafe { (*protocol).media };

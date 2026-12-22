@@ -222,8 +222,12 @@ pub fn create_disk_block_io(
     num_blocks: u64,
     block_size: u32,
 ) -> *mut BlockIoProtocol {
-    create_block_io_internal(storage, 0, 0, num_blocks, block_size, false)
+    create_block_io_internal(storage, DISK_MEDIA_ID, 0, num_blocks, block_size, false)
 }
+
+/// Media ID of a whole disk, for Block I/O and Storage Security alike. Security
+/// software uses this value too when it finds no Block I/O to ask.
+pub const DISK_MEDIA_ID: u32 = 0;
 
 /// Create a partition view whose LBA zero maps to `start_lba` on `storage`.
 pub fn create_partition_block_io(

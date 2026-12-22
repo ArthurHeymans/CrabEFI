@@ -72,9 +72,12 @@ pub fn install_block_io_protocols(
     path_info: &DevicePathInfo,
     boot_partition: &fs::gpt::Partition,
 ) -> Option<r_efi::efi::Handle> {
+    // Share the Storage Security handle, which has the same device path. Disks
+    // without one, and all partitions, get new handles on each boot attempt.
     publish_block_device(
         "whole disk",
-        block_io::create_disk_block_io(storage, info.num_blocks, info.block_size),
+        efi::protocols::storage_security::disk_handle(storage),
+        || block_io::create_disk_block_io(storage, info.num_blocks, info.block_size),
         || device_path::create_disk_device_path(path_info),
     );
 
@@ -99,13 +102,16 @@ pub fn install_block_io_protocols(
         let blocks = partition.size_sectors();
         let handle = publish_block_device(
             "partition",
-            block_io::create_partition_block_io(
-                storage,
-                partition.number,
-                partition.first_lba,
-                blocks,
-                info.block_size,
-            ),
+            None,
+            || {
+                block_io::create_partition_block_io(
+                    storage,
+                    partition.number,
+                    partition.first_lba,
+                    blocks,
+                    info.block_size,
+                )
+            },
             || {
                 device_path::create_partition_device_path(
                     path_info,
@@ -130,27 +136,39 @@ pub fn install_block_io_protocols(
 }
 
 /// Give a disk or partition a handle with BlockIO, DiskIO and its device path.
+/// An `existing` handle gets those it lacks.
 ///
 /// Returns `None` without a BlockIO instance or handle. Protocols that cannot
 /// be installed are logged and left out. DiskIO forwards to BlockIO on the same
 /// handle, so it goes second.
 fn publish_block_device(
     what: &str,
-    block_io: *mut block_io::BlockIoProtocol,
+    existing: Option<r_efi::efi::Handle>,
+    block_io: impl FnOnce() -> *mut block_io::BlockIoProtocol,
     device_path: impl FnOnce() -> *mut r_efi::protocols::device_path::Protocol,
 ) -> Option<r_efi::efi::Handle> {
-    if block_io.is_null() {
-        return None;
-    }
-    let handle = boot_services::create_handle()?;
-    efi::install("BlockIO", handle, &BLOCK_IO_PROTOCOL_GUID, block_io.cast());
+    let has = |handle, guid| !boot_services::get_protocol_on_handle(handle, guid).is_null();
+    let handle = match existing {
+        Some(handle) if has(handle, &BLOCK_IO_PROTOCOL_GUID) => handle,
+        _ => {
+            let block_io = block_io();
+            if block_io.is_null() {
+                return None;
+            }
+            let handle = existing.or_else(boot_services::create_handle)?;
+            efi::install("BlockIO", handle, &BLOCK_IO_PROTOCOL_GUID, block_io.cast());
+            handle
+        }
+    };
     efi::protocols::disk_io::install_disk_io_on_handle(handle);
-    efi::install(
-        "DevicePath",
-        handle,
-        &DEVICE_PATH_PROTOCOL_GUID,
-        device_path().cast(),
-    );
+    if !has(handle, &DEVICE_PATH_PROTOCOL_GUID) {
+        efi::install(
+            "DevicePath",
+            handle,
+            &DEVICE_PATH_PROTOCOL_GUID,
+            device_path().cast(),
+        );
+    }
     log::info!("Block device handle {handle:?}: {what}");
     Some(handle)
 }
@@ -209,13 +227,16 @@ pub(crate) fn try_boot_path_from_esp(
         let blocks = esp.size_sectors();
         publish_block_device(
             "boot partition",
-            block_io::create_partition_block_io(
-                storage,
-                esp.number,
-                esp.first_lba,
-                blocks,
-                block_size,
-            ),
+            None,
+            || {
+                block_io::create_partition_block_io(
+                    storage,
+                    esp.number,
+                    esp.first_lba,
+                    blocks,
+                    block_size,
+                )
+            },
             || {
                 device_path::create_partition_device_path(
                     path_info,
@@ -456,61 +477,30 @@ impl LoadedBootImage {
     }
 }
 
-/// Create DevicePathInfo from a BootEntry's device type and PCI info
+/// Where the disk of a boot entry is, or `None` when it is gone.
 ///
-/// For El Torito (ISO) boot entries on AHCI, this detects the case where
-/// `partition_num == 0` (no GPT partition) and creates an `AhciCdrom` device
-/// path instead of the normal `Ahci` hard drive path. This is critical for
-/// Windows Boot Manager, which expects a CDROM media device path node
-/// (type=0x04, subtype=0x02) rather than a HardDrive node.
-pub fn device_path_info_from_entry(entry: &menu::BootEntry) -> DevicePathInfo {
-    let (pci_device, pci_function) = entry
-        .pci
-        .map_or((0, 0), |address| (address.device(), address.function()));
-    match entry.storage {
-        StorageId::Nvme { nsid, .. } => DevicePathInfo::Nvme {
+/// An entry without a partition number came from an El Torito catalog. On AHCI
+/// it gets a CD-ROM path, because Windows Boot Manager expects a CD-ROM media
+/// node (type 0x04, subtype 0x02) rather than a hard drive node.
+pub fn device_path_info_from_entry(entry: &menu::BootEntry) -> Option<DevicePathInfo> {
+    let info = DevicePathInfo::for_disk(entry.storage, entry.pci)?;
+    Some(match info {
+        DevicePathInfo::Ahci {
             pci_device,
             pci_function,
-            namespace_id: nsid,
-        },
-        StorageId::Ahci { port, .. } => {
-            // Detect El Torito boot: partition_num == 0 means this came from
-            // ISO9660 El Torito discovery (not GPT). Use CDROM device path.
-            if entry.partition_num == 0 {
-                let partition_size = entry
-                    .partition
-                    .last_lba
-                    .saturating_sub(entry.partition.first_lba)
-                    + 1;
-                DevicePathInfo::AhciCdrom {
-                    pci_device,
-                    pci_function,
-                    port: port as u16,
-                    boot_entry: 0, // Default boot catalog entry
-                    partition_start: entry.partition.first_lba,
-                    partition_size,
-                }
-            } else {
-                DevicePathInfo::Ahci {
-                    pci_device,
-                    pci_function,
-                    port: port as u16,
-                }
-            }
-        }
-        StorageId::Usb { .. } => DevicePathInfo::Usb {
+            port,
+        } if entry.partition_num == 0 => DevicePathInfo::AhciCdrom {
             pci_device,
             pci_function,
-            usb_port: 0,
+            port,
+            boot_entry: 0, // Default boot catalog entry
+            partition_start: entry.partition.first_lba,
+            partition_size: entry
+                .partition
+                .last_lba
+                .saturating_sub(entry.partition.first_lba)
+                + 1,
         },
-        StorageId::Sdhci { .. } => DevicePathInfo::Sdhci {
-            pci_device,
-            pci_function,
-        },
-        StorageId::Virtio { .. } => DevicePathInfo::Virtio {
-            pci_device,
-            pci_function,
-        },
-        StorageId::Platform { index } => DevicePathInfo::Platform { index },
-    }
+        info => info,
+    })
 }

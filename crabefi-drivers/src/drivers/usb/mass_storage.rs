@@ -1467,7 +1467,17 @@ impl UsbMassStorage {
 struct RegisteredDevice {
     controller_id: usize,
     attachment_id: NonZeroU64,
+    ports: alloc::vec::Vec<u8>,
     device: UsbMassStorage,
+}
+
+/// Where a disk is attached below its controller, as UEFI device paths say it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsbLocation {
+    /// The port at the root and then at each hub, counted from zero.
+    pub ports: alloc::vec::Vec<u8>,
+    /// USB interface number of the disk.
+    pub interface: u8,
 }
 
 /// Initialized mass storage devices.
@@ -1507,6 +1517,26 @@ pub fn attachments() -> alloc::vec::Vec<(usize, u8, NonZeroU64)> {
         .collect()
 }
 
+/// Where the disk is attached, or `None` once it is gone.
+pub fn location(
+    controller_id: usize,
+    device_addr: u8,
+    attachment_id: NonZeroU64,
+) -> Option<UsbLocation> {
+    DEVICES
+        .borrow()
+        .iter()
+        .find(|entry| {
+            entry.controller_id == controller_id
+                && entry.device.device_addr == device_addr
+                && entry.attachment_id == attachment_id
+        })
+        .map(|entry| UsbLocation {
+            ports: entry.ports.clone(),
+            interface: entry.device.interface_number,
+        })
+}
+
 /// Remove a disconnected disk and return its attachment ID.
 pub(super) fn remove(controller_id: usize, device_addr: u8) -> Option<NonZeroU64> {
     let mut devices = DEVICES.borrow_mut();
@@ -1520,7 +1550,11 @@ pub(super) fn remove(controller_id: usize, device_addr: u8) -> Option<NonZeroU64
 /// controller `controller_id`, unless it is already registered.
 ///
 /// Returns whether a new disk was published, or why the probe failed.
-pub(super) async fn probe(pipe: Pipe, startup: bool) -> Result<bool, MassStorageError> {
+pub(super) async fn probe(
+    pipe: Pipe,
+    ports: &[u8],
+    startup: bool,
+) -> Result<bool, MassStorageError> {
     let Pipe {
         controller: controller_id,
         address: device_addr,
@@ -1548,6 +1582,7 @@ pub(super) async fn probe(pipe: Pipe, startup: bool) -> Result<bool, MassStorage
     DEVICES.borrow_mut().push(RegisteredDevice {
         controller_id,
         attachment_id: allocate_attachment_id(),
+        ports: ports.to_vec(),
         device,
     });
     Ok(true)

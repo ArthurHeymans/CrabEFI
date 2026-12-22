@@ -11,11 +11,13 @@
 
 use core::ffi::c_void;
 
-use r_efi::efi::{Guid, Status};
+use r_efi::efi::{Guid, Handle, Status};
 
 use crate::drivers::nvme::logic::security_cdw10;
 use crate::drivers::storage::StorageId;
 use crate::drivers::{ahci, nvme, usb};
+use crate::efi::protocols::block_io::DISK_MEDIA_ID;
+use crate::efi::tables::tables;
 
 /// Storage Security Command Protocol GUID
 /// {C88B0B6D-0DFC-49A7-9CB4-49074B4C3A78}
@@ -61,8 +63,6 @@ pub struct StorageSecurityCommandProtocol {
 /// Internal context for Storage Security protocol instance
 #[derive(Clone, Copy)]
 struct StorageSecurityContext {
-    /// Media ID (for validation)
-    media_id: u32,
     /// Storage type and device identifier
     storage_type: StorageId,
 }
@@ -130,12 +130,11 @@ extern "efiapi" fn storage_security_receive_data(
         }
     };
 
-    // Verify media ID
-    if media_id != ctx.media_id {
+    if media_id != DISK_MEDIA_ID {
         log::debug!(
             "StorageSecurity.ReceiveData: media_id mismatch ({} vs {})",
             media_id,
-            ctx.media_id
+            DISK_MEDIA_ID
         );
         return Status::MEDIA_CHANGED;
     }
@@ -249,12 +248,11 @@ extern "efiapi" fn storage_security_send_data(
         }
     };
 
-    // Verify media ID
-    if media_id != ctx.media_id {
+    if media_id != DISK_MEDIA_ID {
         log::debug!(
             "StorageSecurity.SendData: media_id mismatch ({} vs {})",
             media_id,
-            ctx.media_id
+            DISK_MEDIA_ID
         );
         return Status::MEDIA_CHANGED;
     }
@@ -463,18 +461,29 @@ pub(super) fn discard_unpublished(protocol: *mut StorageSecurityCommandProtocol)
     INSTANCES.remove(protocol);
 }
 
+/// The handle that carries this protocol for the disk `storage`.
+pub fn disk_handle(storage: StorageId) -> Option<Handle> {
+    tables()
+        .handles
+        .iter()
+        .find(|entry| {
+            entry.protocols.iter().any(|protocol| {
+                protocol.guid == STORAGE_SECURITY_COMMAND_GUID
+                    && get_context(protocol.interface.cast())
+                        .is_some_and(|ctx| ctx.storage_type == storage)
+            })
+        })
+        .map(|entry| entry.handle)
+}
+
 /// Create a Storage Security Command Protocol instance.
 /// Returns null on failure.
 pub fn create_storage_security_protocol(
-    media_id: u32,
     storage_type: StorageId,
 ) -> *mut StorageSecurityCommandProtocol {
     let protocol_ptr = INSTANCES.allocate(
         "StorageSecurityCommandProtocol",
-        StorageSecurityContext {
-            media_id,
-            storage_type,
-        },
+        StorageSecurityContext { storage_type },
         StorageSecurityCommandProtocol {
             receive_data: storage_security_receive_data,
             send_data: storage_security_send_data,
@@ -485,8 +494,7 @@ pub fn create_storage_security_protocol(
     }
 
     log::info!(
-        "StorageSecurity: created protocol (media={}, type={:?})",
-        media_id,
+        "StorageSecurity: created protocol (type={:?})",
         storage_type
     );
 

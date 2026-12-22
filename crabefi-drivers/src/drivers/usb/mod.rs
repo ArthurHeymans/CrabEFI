@@ -35,7 +35,7 @@ pub mod uhci_regs;
 pub mod xhci;
 
 pub use self::controller::{DeviceInfo, UsbController, UsbError, UsbSpeed};
-pub use mass_storage::UsbMassStorage;
+pub use mass_storage::{UsbLocation, UsbMassStorage};
 #[cfg(feature = "xhci")]
 pub use xhci::{XhciController, XhciError};
 
@@ -309,9 +309,10 @@ async fn bind_input(pipe: port::Pipe) -> Option<DeviceInfo> {
 
 async fn publish_storage(
     pipe: port::Pipe,
+    ports: &[u8],
     startup: bool,
 ) -> Result<(), mass_storage::MassStorageError> {
-    if mass_storage::probe(pipe, startup).await? {
+    if mass_storage::probe(pipe, ports, startup).await? {
         STORAGE_REVISION.update(|revision| *revision = revision.wrapping_add(1));
         log::info!(
             "USB: attached storage on controller {} device {}",

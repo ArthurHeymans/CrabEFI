@@ -13,8 +13,10 @@ use core::num::NonZeroU64;
 use r_efi::efi::{Event, Guid, Status};
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 
+use crate::drivers::pci::PciAddress;
+use crate::drivers::storage::StorageId;
 use crate::drivers::usb;
-use crate::efi::protocols::device_path::{self, UsbDevicePathNode};
+use crate::efi::protocols::device_path::{self, DevicePathInfo, UsbDevicePathNode};
 use crate::efi::utils::allocate_protocol_value_with_log;
 
 /// Extended SCSI Pass Thru Protocol GUID
@@ -185,12 +187,8 @@ struct ScsiPassThruContext {
     /// USB device address (slot ID)
     device_addr: u8,
     attachment_id: NonZeroU64,
-    /// PCI device number
-    pci_device: u8,
-    /// PCI function number
-    pci_function: u8,
-    /// USB port number
-    usb_port: u8,
+    /// PCI address of the USB controller
+    pci_address: PciAddress,
     /// Stable target-ID buffer returned to protocol callers.
     target_id: *mut u8,
 }
@@ -464,8 +462,15 @@ extern "efiapi" fn scsi_build_device_path(
 
     log::debug!("ScsiPassThru.BuildDevicePath: lun={}", lun);
 
-    // Create USB device path
-    let path = device_path::create_usb_device_path(ctx.pci_device, ctx.pci_function, ctx.usb_port);
+    let disk = StorageId::Usb {
+        controller_id: ctx.controller_index,
+        device_addr: ctx.device_addr,
+        attachment_id: ctx.attachment_id,
+    };
+    let Some(info) = DevicePathInfo::for_disk(disk, Some(ctx.pci_address)) else {
+        return Status::NOT_FOUND;
+    };
+    let path = device_path::create_disk_device_path(&info);
 
     if path.is_null() {
         return Status::OUT_OF_RESOURCES;
@@ -629,9 +634,7 @@ pub fn create_scsi_pass_thru_protocol(
     controller_index: usize,
     device_addr: u8,
     attachment_id: NonZeroU64,
-    pci_device: u8,
-    pci_function: u8,
-    usb_port: u8,
+    pci_address: PciAddress,
 ) -> *mut ExtScsiPassThruProtocol {
     // Allocate mode structure
     let mode_ptr = allocate_protocol_value_with_log(
@@ -666,9 +669,7 @@ pub fn create_scsi_pass_thru_protocol(
             controller_index,
             device_addr,
             attachment_id,
-            pci_device,
-            pci_function,
-            usb_port,
+            pci_address,
             target_id,
         },
         ExtScsiPassThruProtocol {
@@ -689,12 +690,10 @@ pub fn create_scsi_pass_thru_protocol(
     }
 
     log::info!(
-        "ScsiPassThru: created protocol for USB device {} on controller {} (PCI {:02x}:{:x}, port {})",
+        "ScsiPassThru: created protocol for USB device {} on controller {} ({})",
         device_addr,
         controller_index,
-        pci_device,
-        pci_function,
-        usb_port
+        pci_address
     );
 
     protocol_ptr
