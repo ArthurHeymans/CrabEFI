@@ -57,7 +57,7 @@ impl MenuOption {
         }
     }
 
-    fn is_enabled(&self, _secure_boot_enabled: bool, setup_mode: bool) -> bool {
+    fn is_enabled(&self, setup_mode: bool) -> bool {
         match self {
             MenuOption::ToggleSecureBoot => true, // Preference is valid in Setup Mode too
             MenuOption::EnrollDefaultKeys => setup_mode, // Can only enroll in Setup Mode
@@ -91,28 +91,13 @@ pub fn show_secure_boot_menu() {
 
     loop {
         // Get current state
-        let setup_mode = auth::is_setup_mode();
-        // Action labels/toggles follow the saved preference. Enforcement is
-        // rendered separately and remains off in Setup Mode.
-        let secure_boot_enabled = auth::is_secure_boot_requested();
-        let (pk_count, kek_count, db_count, dbx_count) = secure_boot::get_enrollment_summary();
-
-        // Clear and draw
-        menu_common::clear_screen(&mut fb_console);
-        draw_menu(
-            &mut fb_console,
+        let view = View {
             selected,
-            setup_mode,
-            secure_boot_enabled,
-            pk_count,
-            kek_count,
-            db_count,
-            dbx_count,
-            status_message,
-        );
-
-        // Clear status message after displaying
-        status_message = None;
+            setup_mode: auth::is_setup_mode(),
+            secure_boot_enabled: auth::is_secure_boot_requested(),
+            key_counts: secure_boot::get_enrollment_summary(),
+        };
+        view.draw(&mut fb_console, status_message.take());
 
         // Wait for input
         loop {
@@ -135,7 +120,7 @@ pub fn show_secure_boot_menu() {
                             return;
                         }
 
-                        if !option.is_enabled(secure_boot_enabled, setup_mode) {
+                        if !option.is_enabled(view.setup_mode) {
                             status_message = Some(("Option not available in current mode", false));
                             break;
                         }
@@ -148,80 +133,31 @@ pub fn show_secure_boot_menu() {
                                 let _ = secure_boot::update_status_variables();
                             }
                             MenuOption::EnrollDefaultKeys => {
-                                status_message = Some(("Enrolling keys...", true));
-                                // Redraw to show "enrolling" message
-                                menu_common::clear_screen(&mut fb_console);
-                                draw_menu(
-                                    &mut fb_console,
-                                    selected,
-                                    setup_mode,
-                                    secure_boot_enabled,
-                                    pk_count,
-                                    kek_count,
-                                    db_count,
-                                    dbx_count,
-                                    status_message,
-                                );
-
-                                match enroll_default_keys() {
-                                    Ok(()) => {
-                                        status_message =
-                                            Some(("Default keys enrolled successfully!", true));
-                                    }
-                                    Err(msg) => {
-                                        status_message = Some((msg, false));
-                                    }
-                                }
+                                view.draw(&mut fb_console, Some(("Enrolling keys...", true)));
+                                status_message = Some(match enroll_default_keys() {
+                                    Ok(()) => ("Default keys enrolled successfully!", true),
+                                    Err(msg) => (msg, false),
+                                });
                             }
                             MenuOption::EnrollCustomPK => {
-                                status_message = Some(("Searching for PK on ESP...", true));
-                                // Redraw to show "searching" message
-                                menu_common::clear_screen(&mut fb_console);
-                                draw_menu(
+                                view.draw(
                                     &mut fb_console,
-                                    selected,
-                                    setup_mode,
-                                    secure_boot_enabled,
-                                    pk_count,
-                                    kek_count,
-                                    db_count,
-                                    dbx_count,
-                                    status_message,
+                                    Some(("Searching for PK on ESP...", true)),
                                 );
-
-                                match enroll_custom_pk() {
-                                    Ok(source) => {
-                                        status_message = Some((source, true));
-                                    }
-                                    Err(msg) => {
-                                        status_message = Some((msg, false));
-                                    }
-                                }
+                                status_message = Some(match enroll_custom_pk() {
+                                    Ok(source) => (source, true),
+                                    Err(msg) => (msg, false),
+                                });
                             }
                             MenuOption::ImportDbxUpdate => {
-                                status_message = Some(("Searching for dbx on ESP...", true));
-                                // Redraw to show "searching" message
-                                menu_common::clear_screen(&mut fb_console);
-                                draw_menu(
+                                view.draw(
                                     &mut fb_console,
-                                    selected,
-                                    setup_mode,
-                                    secure_boot_enabled,
-                                    pk_count,
-                                    kek_count,
-                                    db_count,
-                                    dbx_count,
-                                    status_message,
+                                    Some(("Searching for dbx on ESP...", true)),
                                 );
-
-                                match import_dbx_update() {
-                                    Ok(msg) => {
-                                        status_message = Some((msg, true));
-                                    }
-                                    Err(msg) => {
-                                        status_message = Some((msg, false));
-                                    }
-                                }
+                                status_message = Some(match import_dbx_update() {
+                                    Ok(msg) => (msg, true),
+                                    Err(msg) => (msg, false),
+                                });
                             }
                             MenuOption::ClearAllKeys => {
                                 // Confirm before clearing
@@ -395,58 +331,48 @@ fn confirm_action(fb_console: &mut Option<FramebufferConsole>, message: &str) ->
     menu_common::confirm_dialog(fb_console, message, "Press Y to confirm, N to cancel")
 }
 
-/// Draw the complete menu
-// Menu state is flat counters rendered in one pass; grouping them would
-// scatter the row layout across an extra struct.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "existing signature; bundle into a struct if touched further"
-)]
-fn draw_menu(
-    fb_console: &mut Option<FramebufferConsole>,
+/// What one pass over the menu shows.
+struct View {
     selected: usize,
     setup_mode: bool,
+    /// The saved preference, which action labels and toggles follow.
+    /// Enforcement is rendered separately and remains off in Setup Mode.
     secure_boot_enabled: bool,
-    pk_count: usize,
-    kek_count: usize,
-    db_count: usize,
-    dbx_count: usize,
-    status_message: Option<(&str, bool)>,
-) {
-    let cols = fb_console.as_ref().map(|c| c.cols()).unwrap_or(80) as usize;
+    /// Enrolled PK, KEK, db and dbx entries.
+    key_counts: (usize, usize, usize, usize),
+}
 
-    // Draw header
-    draw_header(fb_console, cols);
+impl View {
+    /// Clear the screen and draw the complete menu.
+    fn draw(&self, fb_console: &mut Option<FramebufferConsole>, status: Option<(&str, bool)>) {
+        menu_common::clear_screen(fb_console);
+        let cols = fb_console.as_ref().map(|c| c.cols()).unwrap_or(80) as usize;
 
-    // Draw status section
-    let status_start_row = 4;
-    draw_status(
-        fb_console,
-        status_start_row,
-        setup_mode,
-        pk_count,
-        kek_count,
-        db_count,
-        dbx_count,
-    );
+        draw_header(fb_console, cols);
 
-    // Draw menu options
-    let options_start_row = status_start_row + 8;
-    draw_options(
-        fb_console,
-        options_start_row,
-        selected,
-        setup_mode,
-        secure_boot_enabled,
-    );
+        let status_start_row = 4;
+        draw_status(
+            fb_console,
+            status_start_row,
+            self.setup_mode,
+            self.key_counts,
+        );
 
-    // Draw help text
-    let help_row = options_start_row + MENU_OPTIONS.len() + 2;
-    draw_help(fb_console, help_row, cols);
+        let options_start_row = status_start_row + 8;
+        draw_options(
+            fb_console,
+            options_start_row,
+            self.selected,
+            self.setup_mode,
+            self.secure_boot_enabled,
+        );
 
-    // Draw status message if any
-    if let Some((msg, is_success)) = status_message {
-        draw_status_message(fb_console, help_row + 2, msg, is_success);
+        let help_row = options_start_row + MENU_OPTIONS.len() + 2;
+        draw_help(fb_console, help_row, cols);
+
+        if let Some((msg, is_success)) = status {
+            draw_status_message(fb_console, help_row + 2, msg, is_success);
+        }
     }
 }
 
@@ -455,15 +381,11 @@ fn draw_header(fb_console: &mut Option<FramebufferConsole>, cols: usize) {
 }
 
 /// Draw the status section
-// Same flat menu-state counters as draw_menu.
 fn draw_status(
     fb_console: &mut Option<FramebufferConsole>,
     start_row: usize,
     setup_mode: bool,
-    pk_count: usize,
-    kek_count: usize,
-    db_count: usize,
-    dbx_count: usize,
+    (pk_count, kek_count, db_count, dbx_count): (usize, usize, usize, usize),
 ) {
     let state = auth::secure_boot_state();
     let mode_str = if setup_mode {
@@ -566,7 +488,7 @@ fn draw_options(
 
     for (i, option) in MENU_OPTIONS.iter().enumerate() {
         let is_selected = i == selected;
-        let is_enabled = option.is_enabled(secure_boot_enabled, setup_mode);
+        let is_enabled = option.is_enabled(setup_mode);
         let label = option.label(secure_boot_enabled, setup_mode);
 
         // Serial output
