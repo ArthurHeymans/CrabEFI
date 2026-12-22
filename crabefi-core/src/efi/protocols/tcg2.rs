@@ -33,8 +33,8 @@ use r_efi::efi::Status;
 use spin::Mutex;
 
 use crate::efi::auth::authenticode::compute_authenticode_digests;
+use crate::efi::tcg::digest::hash_data;
 use crate::efi::tcg::event_log::{CryptoAgileEventLog, EventLog};
-use crate::efi::tcg::pcr::PcrBanks;
 use crate::efi::tcg::tpm_tis::TpmTis;
 use crate::efi::tcg::types::*;
 use crate::efi::utils::allocate_protocol_value_with_log;
@@ -130,10 +130,8 @@ fn checked_slice_len(len: u64) -> Option<usize> {
 
 /// Internal state for the TCG2 protocol.
 struct Tcg2State {
-    /// Software PCR banks (SHA-256 + optional SHA-1).
-    /// Used for hashing data and as a mirror of successful hardware extends.
-    pcr_banks: PcrBanks,
-    /// Crypto-agile event log (TPM 2.0 format).
+    /// Crypto-agile event log (TPM 2.0 format). Its algorithms are the active
+    /// PCR banks.
     event_log: CryptoAgileEventLog,
     /// Optional hardware TPM device.
     /// When present, PCR extends go to hardware and SubmitCommand is forwarded.
@@ -148,7 +146,7 @@ impl Tcg2State {
         if self.hardware_tpm.is_none() {
             0
         } else {
-            bitmap_from_algorithms(self.pcr_banks.algorithms())
+            bitmap_from_algorithms(self.event_log.algorithms())
         }
     }
 }
@@ -190,7 +188,6 @@ fn start_log(
         None => CryptoAgileEventLog::new(buffer, algorithms)?,
     };
     *TCG2_STATE.lock() = Some(Box::new(Tcg2State {
-        pcr_banks: PcrBanks::from_algorithms(algorithms)?,
         event_log,
         hardware_tpm,
         get_event_log_called: false,
@@ -274,8 +271,8 @@ fn algorithm_to_bitmap(algorithm: u16) -> u32 {
     }
 }
 
-fn bitmap_from_algorithms(algorithms: impl Iterator<Item = u16>) -> u32 {
-    algorithms.fold(0, |bitmap, algorithm| {
+fn bitmap_from_algorithms(algorithms: &[u16]) -> u32 {
+    algorithms.iter().fold(0, |bitmap, &algorithm| {
         bitmap | algorithm_to_bitmap(algorithm)
     })
 }
@@ -454,16 +451,17 @@ fn extend_and_maybe_log(
     let Some(ref mut tpm) = state.hardware_tpm else {
         return Err(TcgError::InternalError);
     };
+    // Every active bank must be extended, or the log could not replay it.
+    let has_digest = |algorithm: &u16| digests.iter().any(|d| d.algorithm == *algorithm);
+    if !state.event_log.algorithms().iter().all(has_digest) {
+        return Err(TcgError::UnsupportedAlgorithm);
+    }
     // The state lock keeps this capacity check valid until the append below.
     // EXTEND_ONLY intentionally does not require any event-log space.
     if log_event {
         state.event_log.check_event(digests, event_data)?;
     }
     tpm.pcr_extend(pcr_index, digests)?;
-
-    // Keep a software mirror for log verification, but only after hardware PCR
-    // extension succeeds. Software-only state is not attestable.
-    state.pcr_banks.extend(pcr_index as usize, digests)?;
 
     if log_event {
         state
@@ -492,7 +490,7 @@ pub fn measure_event(
     let mut guard = TCG2_STATE.lock();
     let state = guard.as_mut()?;
     state.hardware_tpm.as_ref()?;
-    let (count, digests) = state.pcr_banks.hash_data(data_to_hash);
+    let (count, digests) = hash_data(state.event_log.algorithms(), data_to_hash);
     Some(extend_and_maybe_log(
         state,
         pcr_index,
@@ -512,9 +510,8 @@ pub fn precompute_pe_image_digests(
     let guard = TCG2_STATE.lock();
     let state = guard.as_ref()?;
     state.hardware_tpm.as_ref()?;
-    let (alg_count, algorithms) = state.pcr_banks.algorithm_array();
     Some(
-        compute_authenticode_digests(pe_data, &algorithms[..alg_count])
+        compute_authenticode_digests(pe_data, state.event_log.algorithms())
             .map_err(|_| TcgError::InternalError),
     )
 }
@@ -531,11 +528,12 @@ pub fn measure_pe_image_digests_event(
     let mut guard = TCG2_STATE.lock();
     let state = guard.as_mut()?;
     state.hardware_tpm.as_ref()?;
-    let (alg_count, algorithms) = state.pcr_banks.algorithm_array();
     Some((|| {
+        let algorithms = state.event_log.algorithms();
+        let alg_count = algorithms.len();
         let mut filtered = [TaggedDigest::zeroed(0); 5];
-        for (i, algorithm) in algorithms[..alg_count].iter().enumerate() {
-            filtered[i] = digests
+        for (out, algorithm) in filtered.iter_mut().zip(algorithms) {
+            *out = digests
                 .iter()
                 .find(|digest| digest.algorithm == *algorithm)
                 .copied()
@@ -595,7 +593,7 @@ extern "efiapi" fn tcg2_get_capability(
         (0, 0, 0)
     } else {
         let active = state.active_hash_bitmap();
-        (active, active, state.pcr_banks.algorithm_array().0 as u32)
+        (active, active, state.event_log.algorithms().len() as u32)
     };
 
     // SAFETY: we checked null above, and the caller owns the buffer.
@@ -798,9 +796,10 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
     // EV_NO_ACTION is log-only by specification. EDK2 records zero digests and
     // deliberately skips TPM PCR extension for this event type.
     if event_type == EV_NO_ACTION {
-        let (alg_count, algorithms) = state.pcr_banks.algorithm_array();
+        let algorithms = state.event_log.algorithms();
+        let alg_count = algorithms.len();
         let mut digests = [TaggedDigest::zeroed(0); 5];
-        for (out, alg) in digests.iter_mut().zip(algorithms.iter()).take(alg_count) {
+        for (out, alg) in digests.iter_mut().zip(algorithms) {
             *out = TaggedDigest::zeroed(*alg);
         }
 
@@ -855,8 +854,7 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
     // When TCG2_PE_COFF_IMAGE is set, use Authenticode hash (excludes
     // checksum, cert table entry, and certificate data) per the TCG PFP spec.
     let (digest_count, digests) = if flags & TCG2_PE_COFF_IMAGE != 0 && !data_slice.is_empty() {
-        let (alg_count, algorithms) = state.pcr_banks.algorithm_array();
-        match compute_authenticode_digests(data_slice, &algorithms[..alg_count]) {
+        match compute_authenticode_digests(data_slice, state.event_log.algorithms()) {
             Ok(result) => result,
             Err(e) => {
                 log::error!("PE/COFF authenticode hash failed: {:?}", e);
@@ -864,7 +862,7 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
             }
         }
     } else {
-        state.pcr_banks.hash_data(data_slice)
+        hash_data(state.event_log.algorithms(), data_slice)
     };
 
     match extend_and_maybe_log(

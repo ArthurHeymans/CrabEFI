@@ -1,7 +1,8 @@
 use super::*;
 use crate::efi::tcg::event_log::Sha1EventLog;
 use crate::efi::tcg::measured_boot::EV_S_CRTM_VERSION;
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 fn buffer(size: usize) -> &'static mut [u8] {
     Box::leak(vec![0xa5; size].into_boxed_slice())
@@ -49,4 +50,45 @@ fn sha1_preflight_accounts_for_the_header_and_preserves_bytes() {
     assert!(log.log_data().is_empty());
     assert_eq!(log.log_event(0, EV_SEPARATOR, &digests, b"fit"), Ok(()));
     assert_eq!(log.log_data().len(), log.capacity());
+}
+
+/// Counts the extends that reach the TPM.
+struct CountingTpm(Arc<AtomicUsize>);
+
+impl Tpm2Device for CountingTpm {
+    fn active_pcr_banks(&self) -> TpmPcrBanks {
+        TpmPcrBanks::new(&[TPM_ALG_SHA256, TPM_ALG_SHA384])
+    }
+
+    fn pcr_extend(&mut self, _pcr: u32, _digests: &[TpmDigest<'_>]) -> Result<(), TpmError> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn submit_command(&mut self, _: &[u8], _: &mut [u8]) -> Result<usize, TpmError> {
+        Err(TpmError::Unsupported)
+    }
+}
+
+#[test]
+fn a_digest_missing_for_an_active_bank_never_extends_the_tpm() {
+    let extends = Arc::new(AtomicUsize::new(0));
+    let tpm = Box::leak(Box::new(CountingTpm(extends.clone())));
+    init_state_with_platform_tpm(buffer(1024), None, tpm).unwrap();
+    let mut guard = TCG2_STATE.lock();
+    let state = guard.as_mut().unwrap();
+
+    let both = [TPM_ALG_SHA384, TPM_ALG_SHA256].map(TaggedDigest::zeroed);
+    let logged = state.event_log.log_data().len();
+    assert_eq!(
+        extend_and_maybe_log(state, 0, EV_SEPARATOR, &both[..1], b"", true),
+        Err(TcgError::UnsupportedAlgorithm)
+    );
+    assert_eq!(state.event_log.log_data().len(), logged);
+    assert_eq!(extends.load(Ordering::Relaxed), 0);
+
+    extend_and_maybe_log(state, 0, EV_SEPARATOR, &both, b"", true).unwrap();
+    assert!(state.event_log.log_data().len() > logged);
+    assert_eq!(extends.load(Ordering::Relaxed), 1);
+    *guard = None;
 }
