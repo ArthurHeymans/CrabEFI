@@ -68,11 +68,18 @@ pub const PROTOCOL_UDMA_DATA_OUT: u8 = 0x0B;
 /// FPDMA (NCQ)
 pub const PROTOCOL_FPDMA: u8 = 0x0C;
 
-/// Length field values
+/// Flag in the length field: the transfer length is in bytes
+pub const ATA_LENGTH_BYTES: u8 = 0x80;
+/// Bits of the length field that name the register with the transfer length
+pub const ATA_LENGTH_MASK: u8 = 0x70;
+/// No data transfer
 pub const ATA_LENGTH_NO_DATA: u8 = 0x00;
-pub const ATA_LENGTH_SECTOR_COUNT: u8 = 0x01;
-pub const ATA_LENGTH_BYTES: u8 = 0x02;
-pub const ATA_LENGTH_MASK: u8 = 0x03;
+/// The features register has the transfer length
+pub const ATA_LENGTH_FEATURES: u8 = 0x10;
+/// The sector count register has the transfer length
+pub const ATA_LENGTH_SECTOR_COUNT: u8 = 0x20;
+/// The transport has the transfer length (TPSIU)
+pub const ATA_LENGTH_TPSIU: u8 = 0x30;
 
 // ============================================================================
 // Protocol Data Structures
