@@ -9,7 +9,9 @@
 use core::ptr::{addr_of, addr_of_mut};
 
 use crabefi::drivers::mmio::MmioRegion;
+use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned, little_endian::U32};
 
+use crate::fmap::{FMAP_AREA_SIZE, FMAP_HEADER_SIZE, FMAP_SIGNATURE, FmapArea, FmapHeader};
 use crate::tables::{BootMediaInfo, PayloadMmInfo, SpiFlashInfo};
 
 static MM_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload_mm.img"));
@@ -178,16 +180,18 @@ static mut INIT_CONFIG: InitConfig = InitConfig {
     store_size: 0,
 };
 
-fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+/// Start of the image `build/payload_mm.rs` makes. The offsets of 64-bit words
+/// to relocate follow, then the file contents.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct ImageHeader {
+    magic: [u8; 8],
+    file_size: U32,
+    memory_size: U32,
+    entry: U32,
+    relocation_count: U32,
 }
 
-/// FMAP header size.
-const FMAP_HEADER_SIZE: usize = 56;
-/// FMAP area entry size.
-const FMAP_AREA_SIZE: usize = 42;
 /// Most FMAP areas `walk_fmap` visits.
 const FMAP_MAX_AREAS: usize = 64;
 
@@ -199,10 +203,11 @@ fn walk_fmap(fmap: u64, mut f: impl FnMut(&[u8], u32, u32)) -> Option<()> {
     let header_region = unsafe { MmioRegion::try_new(fmap, FMAP_HEADER_SIZE) }.ok()?;
     let mut header = [0u8; FMAP_HEADER_SIZE];
     header_region.read_bytes(0, &mut header);
-    if &header[..8] != b"__FMAP__" {
+    let header = FmapHeader::read_from_bytes(&header).ok()?;
+    if header.signature != *FMAP_SIGNATURE {
         return None;
     }
-    let areas = (u16::from_le_bytes([header[54], header[55]]) as usize).min(FMAP_MAX_AREAS);
+    let areas = usize::from(header.nareas).min(FMAP_MAX_AREAS);
     // SAFETY: a valid header is followed by its `areas` entries in the same
     // flash mapping.
     let fmap =
@@ -210,9 +215,9 @@ fn walk_fmap(fmap: u64, mut f: impl FnMut(&[u8], u32, u32)) -> Option<()> {
     for i in 0..areas {
         let mut area = [0u8; FMAP_AREA_SIZE];
         fmap.read_bytes((FMAP_HEADER_SIZE + i * FMAP_AREA_SIZE) as u64, &mut area);
-        let name = &area[8..40];
-        let len = name.iter().position(|&b| b == 0).unwrap_or(32);
-        f(&name[..len], read_u32(&area, 0)?, read_u32(&area, 4)?);
+        let area = FmapArea::read_from_bytes(&area).ok()?;
+        let name = area.name.split(|&b| b == 0).next().unwrap_or_default();
+        f(name, area.offset, area.size);
     }
     Some(())
 }
@@ -305,19 +310,17 @@ pub fn load(
         return Err("SMMSTORE is too small for the payload MM store");
     }
 
-    // Blob: "CRABMMI\0", file size, memory size, entry, relocation count, relocations, image.
-    let image = MM_IMAGE;
-    if image.get(..8) != Some(b"CRABMMI\0") {
-        return Err("bad payload MM blob");
-    }
-    let file_size = read_u32(image, 8).ok_or("bad blob")? as usize;
-    let mem_size = read_u32(image, 12).ok_or("bad blob")? as usize;
-    let entry = read_u32(image, 16).ok_or("bad blob")?;
-    let relocations = read_u32(image, 20).ok_or("bad blob")? as usize;
-    let data_start = 24 + relocations * 4;
-    let bytes = image
-        .get(data_start..data_start + file_size)
-        .ok_or("bad blob")?;
+    let (header, tail) = ImageHeader::ref_from_prefix(MM_IMAGE)
+        .ok()
+        .filter(|(header, _)| header.magic == *b"CRABMMI\0")
+        .ok_or("bad payload MM blob")?;
+    let file_size = header.file_size.get() as usize;
+    let mem_size = header.memory_size.get() as usize;
+    let entry = header.entry.get();
+    let (relocations, tail) =
+        <[U32]>::ref_from_prefix_with_elems(tail, header.relocation_count.get() as usize)
+            .map_err(|_| "bad blob")?;
+    let bytes = tail.get(..file_size).ok_or("bad blob")?;
     if mem_size > STAGING_SIZE || mem_size as u64 > smram_size || smram_base + smram_size > 1 << 32
     {
         return Err("payload MM image does not fit");
@@ -328,13 +331,12 @@ pub fn load(
         let staging = &mut (*addr_of_mut!(STAGING)).0;
         staging[..mem_size].fill(0);
         staging[..file_size].copy_from_slice(bytes);
-        for i in 0..relocations {
-            let offset = read_u32(image, 24 + i * 4).ok_or("bad blob")? as usize;
+        for offset in relocations {
             let slot = staging
-                .get_mut(offset..offset + 8)
+                .get_mut(offset.get() as usize..)
+                .and_then(<[u8]>::first_chunk_mut)
                 .ok_or("bad relocation")?;
-            let addend = u64::from_le_bytes(slot.try_into().unwrap());
-            slot.copy_from_slice(&(addend + smram_base).to_le_bytes());
+            *slot = (u64::from_le_bytes(*slot) + smram_base).to_le_bytes();
         }
 
         let (comm, comm_size) = comm_buffer();

@@ -5,6 +5,7 @@ use crate::runtime::{runtime_image_source, runtime_platform_config};
 use crate::rust_main;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crabefi::handoff::MAX_MEMORY_REGIONS;
+use zerocopy::big_endian::U32;
 
 /// RISC-V entry point called from assembly after BSS zeroing / stack setup.
 ///
@@ -45,6 +46,15 @@ static RISCV_FDT_PTR: AtomicU64 = AtomicU64::new(0);
 /// Saved FDT size from RISC-V entry.
 static RISCV_FDT_SIZE: AtomicU32 = AtomicU32::new(0);
 
+/// The 64-bit or 32-bit integer an FDT property holds.
+fn property_integer(value: &[u8]) -> Option<u64> {
+    if let Some(bytes) = value.first_chunk() {
+        return Some(u64::from_be_bytes(*bytes));
+    }
+    let bytes = value.first_chunk()?;
+    Some(u32::from_be_bytes(*bytes).into())
+}
+
 /// Extract the coreboot table pointer and FDT size from an FDT blob.
 fn extract_coreboot_table_from_fdt(fdt_ptr: u64) -> (u64, u32) {
     if fdt_ptr == 0 {
@@ -54,13 +64,8 @@ fn extract_coreboot_table_from_fdt(fdt_ptr: u64) -> (u64, u32) {
     // Read the FDT total size from the header (offset 4, big-endian u32).
     // SAFETY: The FDT pointer comes from OpenSBI/coreboot and is valid.
     let fdt_size = unsafe {
-        let header = fdt_ptr as *const u8;
-        u32::from_be_bytes([
-            *header.add(4),
-            *header.add(5),
-            *header.add(6),
-            *header.add(7),
-        ])
+        let [_magic, total_size] = *(fdt_ptr as *const [U32; 2]);
+        total_size.get()
     };
 
     if fdt_size < 40 {
@@ -73,19 +78,7 @@ fn extract_coreboot_table_from_fdt(fdt_ptr: u64) -> (u64, u32) {
     let coreboot_table_ptr = if let Ok(dt) = fdt::Fdt::new(fdt_blob) {
         dt.find_node("/chosen")
             .and_then(|n| n.property("coreboot-table"))
-            .and_then(|p| {
-                let v = p.value;
-                if v.len() >= 8 {
-                    Some(u64::from_be_bytes([
-                        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
-                    ]))
-                } else if v.len() >= 4 {
-                    // 32-bit property value
-                    Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as u64)
-                } else {
-                    None
-                }
-            })
+            .and_then(|p| property_integer(p.value))
             .unwrap_or(0)
     } else {
         0
@@ -109,15 +102,7 @@ fn extract_timer_freq_from_fdt(fdt_ptr: u64, fdt_size: u32) {
         && let Some(cpus) = dt.find_node("/cpus")
         && let Some(prop) = cpus.property("timebase-frequency")
     {
-        let v = prop.value;
-        let freq = if v.len() >= 8 {
-            u64::from_be_bytes([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]])
-        } else if v.len() >= 4 {
-            u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as u64
-        } else {
-            0
-        };
-
+        let freq = property_integer(prop.value).unwrap_or(0);
         if freq > 0 {
             crabefi::time::set_counter_frequency(freq);
         }
