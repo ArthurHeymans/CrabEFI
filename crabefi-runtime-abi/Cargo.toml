@@ -9,3 +9,6 @@ description = "Pointer-free file and handoff ABI for the CrabEFI runtime image"
 
 [lib]
 path = "src/lib.rs"
+
+[dependencies]
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }

@@ -2,9 +2,8 @@
 //!
 //! All persistent records use fixed-width integers and byte arrays. Rust
 //! references, slices, enums, trait objects, and function pointers are not part
-//! of the ABI. Parsing copies fields from little-endian bytes, so records have
-//! no alignment requirement and untrusted input is never reinterpreted as a
-//! Rust structure.
+//! of the ABI. Records in the image file are unaligned little-endian structs
+//! that are valid for any bytes, so parsing them only needs range checks.
 
 #![no_std]
 #![deny(unsafe_code)]

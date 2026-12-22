@@ -2,13 +2,13 @@
 //! AuthVariableLib: "certdb" (NV|BS|RT|AT) for non-volatile and "certdbv"
 //! (BS|RT|AT) for volatile variables, under gEfiCertDbGuid.
 //!
-//! Layout: UINT32 total size, then per variable EFI_GUID VendorGuid, UINT32
-//! CertNodeSize, UINT32 NameSize (CHAR16s, no terminator), UINT32
-//! CertDataSize, CHAR16 Name[], UINT8 CertData[]. CertData is the 32-byte
+//! Layout: UINT32 total size, then per variable a [`NodeHeader`], CHAR16
+//! Name[], UINT8 CertData[]. CertData is the 32-byte
 //! [`PrivateSigner`](super::crypto::PrivateSigner) digest; EDK2's older
 //! whole-certificate entries never match one.
 
 use crabefi_efi_types::secure_boot::name_matches;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U32};
 
 use crate::{
     efi::{Status, VariableAttributes},
@@ -36,9 +36,19 @@ const VOLATILE_NAME: &[u16] = &[
     b'b' as u16,
     b'v' as u16,
 ];
-const LIST_HEADER_SIZE: usize = 4;
-const NODE_HEADER_SIZE: usize = 28;
 pub const DIGEST_SIZE: usize = 32;
+
+/// `AUTH_CERT_DB_DATA`
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct NodeHeader {
+    guid: [u8; 16],
+    /// Size of the node with its name and data.
+    size: U32,
+    /// UTF-16 units, without a terminator.
+    name_len: U32,
+    data_size: U32,
+}
 
 /// Whether a variable is one of the binding databases.
 pub fn is_cert_db(guid: &[u8; 16], name: &[u16]) -> bool {
@@ -62,7 +72,7 @@ pub fn attributes(nonvolatile: bool) -> VariableAttributes {
 }
 
 struct Node<'a> {
-    guid: &'a [u8],
+    guid: &'a [u8; 16],
     /// UTF-16LE name bytes.
     name: &'a [u8],
     data: &'a [u8],
@@ -83,36 +93,27 @@ impl Node<'_> {
     }
 }
 
-fn read_u32(bytes: &[u8], offset: usize) -> Option<usize> {
-    let field = bytes.get(offset..offset.checked_add(4)?)?;
-    Some(u32::from_le_bytes(field.try_into().ok()?) as usize)
-}
-
 /// The nodes of `db`, or `None` when its list size does not match.
 fn nodes(db: &[u8]) -> Option<&[u8]> {
     if db.is_empty() {
         return Some(&[]);
     }
-    (read_u32(db, 0)? == db.len()).then(|| db.get(LIST_HEADER_SIZE..))?
+    let (size, nodes) = U32::ref_from_prefix(db).ok()?;
+    (size.get() as usize == db.len()).then_some(nodes)
 }
 
 /// The node at the start of `nodes`, `None` when malformed.
 fn node(nodes: &[u8]) -> Option<Node<'_>> {
-    let size = read_u32(nodes, 16)?;
-    let name_size = read_u32(nodes, 20)?.checked_mul(2)?;
-    let data_size = read_u32(nodes, 24)?;
-    if NODE_HEADER_SIZE
-        .checked_add(name_size)?
-        .checked_add(data_size)?
-        != size
-    {
+    let (header, tail) = NodeHeader::ref_from_prefix(nodes).ok()?;
+    let size = header.size.get() as usize;
+    let name_size = (header.name_len.get() as usize).checked_mul(2)?;
+    let (name, tail) = tail.split_at_checked(name_size)?;
+    let data = tail.get(..header.data_size.get() as usize)?;
+    if size_of::<NodeHeader>() + name.len() + data.len() != size {
         return None;
     }
-    let (name, data) = nodes
-        .get(NODE_HEADER_SIZE..size)?
-        .split_at_checked(name_size)?;
     Some(Node {
-        guid: nodes.get(..16)?,
+        guid: &header.guid,
         name,
         data,
         size,
@@ -143,7 +144,7 @@ pub fn stage(
     digest: Option<&[u8; DIGEST_SIZE]>,
 ) -> Result<usize, Status> {
     let mut rest = nodes(db).ok_or(Status::DEVICE_ERROR)?;
-    let mut length = LIST_HEADER_SIZE;
+    let mut length = size_of::<U32>();
     while !rest.is_empty() {
         let node = node(rest).ok_or(Status::DEVICE_ERROR)?;
         if !node.matches(guid, name) {
@@ -156,12 +157,15 @@ pub fn stage(
         let name_units = u32::try_from(name.len()).map_err(|_| Status::INVALID_PARAMETER)?;
         let node_size = name_units
             .checked_mul(2)
-            .and_then(|size| size.checked_add((NODE_HEADER_SIZE + DIGEST_SIZE) as u32))
+            .and_then(|size| size.checked_add((size_of::<NodeHeader>() + DIGEST_SIZE) as u32))
             .ok_or(Status::INVALID_PARAMETER)?;
-        length = transaction.push(length, guid)?;
-        length = transaction.push(length, &node_size.to_le_bytes())?;
-        length = transaction.push(length, &name_units.to_le_bytes())?;
-        length = transaction.push(length, &(DIGEST_SIZE as u32).to_le_bytes())?;
+        let header = NodeHeader {
+            guid: *guid,
+            size: node_size.into(),
+            name_len: name_units.into(),
+            data_size: U32::new(DIGEST_SIZE as u32),
+        };
+        length = transaction.push(length, header.as_bytes())?;
         for unit in name {
             length = transaction.push(length, &unit.to_le_bytes())?;
         }
