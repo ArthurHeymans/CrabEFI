@@ -439,9 +439,7 @@ pub(crate) fn get_device_handle_from_parent(parent_handle: Handle) -> Handle {
     // Try to get the LoadedImageProtocol from the parent
     let efi_state = super::tables::tables();
     efi_state
-        .handles
-        .iter()
-        .find(|entry| entry.handle == parent_handle)
+        .handle(parent_handle)
         .and_then(|entry| {
             entry
                 .protocols

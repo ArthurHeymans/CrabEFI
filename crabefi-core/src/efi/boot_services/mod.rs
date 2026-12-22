@@ -302,11 +302,7 @@ pub(super) extern "efiapi" fn open_protocol(
     );
 
     let result = with_tables_mut(|efi_state| {
-        let Some(handle_entry) = efi_state
-            .handles
-            .iter()
-            .find(|entry| entry.handle == handle)
-        else {
+        let Some(handle_entry) = efi_state.handle(handle) else {
             return Err(Status::INVALID_PARAMETER);
         };
         let Some(protocol_entry) = handle_entry
@@ -507,7 +503,7 @@ extern "efiapi" fn protocols_per_handle(
     let efi_state = tables();
 
     // Find the handle entry
-    let entry = match efi_state.handles.iter().find(|e| e.handle == handle) {
+    let entry = match efi_state.handle(handle) {
         Some(e) => e,
         None => {
             log::debug!("  -> NOT_FOUND");
@@ -883,11 +879,7 @@ fn uninstall_multiple_pairs(handle: Handle, pairs: &[(Guid, *mut c_void)]) -> St
     }
 
     let validation = tables();
-    let Some(handle_entry) = validation
-        .handles
-        .iter()
-        .find(|entry| entry.handle == handle)
-    else {
+    let Some(handle_entry) = validation.handle(handle) else {
         return Status::INVALID_PARAMETER;
     };
     for (guid, interface) in pairs {
@@ -1222,9 +1214,7 @@ pub fn get_protocol_on_handle(handle: Handle, guid: &Guid) -> *mut c_void {
     let efi_state = tables();
 
     efi_state
-        .handles
-        .iter()
-        .find(|e| e.handle == handle)
+        .handle(handle)
         .and_then(|e| e.protocols.iter().find(|p| p.guid == *guid))
         .map_or(core::ptr::null_mut(), |p| p.interface)
 }
