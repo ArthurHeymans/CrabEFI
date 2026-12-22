@@ -373,7 +373,13 @@ fn ahci_security_receive(
 ) -> Result<usize, &'static str> {
     ahci::with_controller(controller_index, |controller| {
         controller
-            .trusted_receive(port, protocol_id, sp_specific, buffer)
+            .trusted_receive(
+                port,
+                ahci::DataProtocol::Pio,
+                protocol_id,
+                sp_specific,
+                buffer,
+            )
             .map_err(|_| "AHCI trusted receive failed")
     })
     .ok_or("AHCI controller not found")?
@@ -389,7 +395,13 @@ fn ahci_security_send(
 ) -> Result<(), &'static str> {
     ahci::with_controller(controller_index, |controller| {
         controller
-            .trusted_send(port, protocol_id, sp_specific, buffer)
+            .trusted_send(
+                port,
+                ahci::DataProtocol::Pio,
+                protocol_id,
+                sp_specific,
+                buffer,
+            )
             .map_err(|_| "AHCI trusted send failed")
     })
     .ok_or("AHCI controller not found")?

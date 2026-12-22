@@ -12,7 +12,11 @@ use core::ffi::c_void;
 use r_efi::efi::{Event, Guid, Status};
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 
-use crate::drivers::ahci;
+use crate::drivers::ahci::regs::{
+    ATA_CMD_TRUSTED_NON_DATA, ATA_CMD_TRUSTED_RECEIVE, ATA_CMD_TRUSTED_RECEIVE_DMA,
+    ATA_CMD_TRUSTED_SEND, ATA_CMD_TRUSTED_SEND_DMA,
+};
+use crate::drivers::ahci::{self, DataProtocol};
 use crate::efi::protocols::device_path::{self, SataDevicePathNode};
 use crate::efi::utils::allocate_protocol_value_with_log;
 
@@ -298,84 +302,77 @@ extern "efiapi" fn ata_pass_thru(
             }
         };
 
-        // Handle specific commands
-        match command {
-            0x5C => {
-                // TRUSTED RECEIVE
-                if !packet.in_data_buffer.is_null() && packet.in_transfer_length > 0 {
-                    let buffer = unsafe {
-                        core::slice::from_raw_parts_mut(
-                            packet.in_data_buffer as *mut u8,
-                            packet.in_transfer_length as usize,
-                        )
-                    };
-                    let protocol_id = acb.ata_features;
-                    let sp_specific =
-                        u16::from_le_bytes([acb.ata_cylinder_low, acb.ata_cylinder_high]);
-
-                    match controller.trusted_receive(port_index, protocol_id, sp_specific, buffer) {
-                        Ok(bytes) => {
-                            if !packet.asb.is_null() {
-                                let asb = unsafe { &mut *packet.asb };
-                                asb.ata_status = 0x50; // Ready, no error
-                                asb.ata_error = 0;
-                            }
-                            packet.in_transfer_length = bytes as u32;
-                            return Status::SUCCESS;
-                        }
-                        Err(e) => {
-                            log::error!("AtaPassThru: TRUSTED RECEIVE failed: {:?}", e);
-                            if !packet.asb.is_null() {
-                                let asb = unsafe { &mut *packet.asb };
-                                asb.ata_status = 0x51; // Error
-                                asb.ata_error = 0x04; // Aborted command
-                            }
-                            return Status::DEVICE_ERROR;
-                        }
-                    }
-                }
+        let security_protocol = acb.ata_features;
+        let sp_specific = u16::from_le_bytes([acb.ata_cylinder_low, acb.ata_cylinder_high]);
+        let result = match command {
+            ATA_CMD_TRUSTED_NON_DATA => {
+                controller.trusted_non_data(port_index, security_protocol, sp_specific)
             }
-            0x5E => {
-                // TRUSTED SEND
-                if !packet.out_data_buffer.is_null() && packet.out_transfer_length > 0 {
-                    let buffer = unsafe {
-                        core::slice::from_raw_parts(
-                            packet.out_data_buffer as *const u8,
-                            packet.out_transfer_length as usize,
-                        )
-                    };
-                    let protocol_id = acb.ata_features;
-                    let sp_specific =
-                        u16::from_le_bytes([acb.ata_cylinder_low, acb.ata_cylinder_high]);
-
-                    match controller.trusted_send(port_index, protocol_id, sp_specific, buffer) {
-                        Ok(()) => {
-                            if !packet.asb.is_null() {
-                                let asb = unsafe { &mut *packet.asb };
-                                asb.ata_status = 0x50; // Ready, no error
-                                asb.ata_error = 0;
-                            }
-                            return Status::SUCCESS;
-                        }
-                        Err(e) => {
-                            log::error!("AtaPassThru: TRUSTED SEND failed: {:?}", e);
-                            if !packet.asb.is_null() {
-                                let asb = unsafe { &mut *packet.asb };
-                                asb.ata_status = 0x51; // Error
-                                asb.ata_error = 0x04; // Aborted command
-                            }
-                            return Status::DEVICE_ERROR;
-                        }
-                    }
+            ATA_CMD_TRUSTED_RECEIVE | ATA_CMD_TRUSTED_RECEIVE_DMA => {
+                if packet.in_data_buffer.is_null() || packet.in_transfer_length == 0 {
+                    return Status::INVALID_PARAMETER;
                 }
+                // SAFETY: the caller supplies a writable buffer of this length.
+                let buffer = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        packet.in_data_buffer.cast::<u8>(),
+                        packet.in_transfer_length as usize,
+                    )
+                };
+                let protocol = if command == ATA_CMD_TRUSTED_RECEIVE_DMA {
+                    DataProtocol::Dma
+                } else {
+                    DataProtocol::Pio
+                };
+                controller
+                    .trusted_receive(port_index, protocol, security_protocol, sp_specific, buffer)
+                    .map(|bytes| packet.in_transfer_length = bytes as u32)
+            }
+            ATA_CMD_TRUSTED_SEND | ATA_CMD_TRUSTED_SEND_DMA => {
+                if packet.out_data_buffer.is_null() || packet.out_transfer_length == 0 {
+                    return Status::INVALID_PARAMETER;
+                }
+                // SAFETY: the caller supplies a readable buffer of this length.
+                let buffer = unsafe {
+                    core::slice::from_raw_parts(
+                        packet.out_data_buffer.cast::<u8>(),
+                        packet.out_transfer_length as usize,
+                    )
+                };
+                let protocol = if command == ATA_CMD_TRUSTED_SEND_DMA {
+                    DataProtocol::Dma
+                } else {
+                    DataProtocol::Pio
+                };
+                controller.trusted_send(
+                    port_index,
+                    protocol,
+                    security_protocol,
+                    sp_specific,
+                    buffer,
+                )
             }
             _ => {
                 log::warn!("AtaPassThru: unsupported command {:#x}", command);
                 return Status::UNSUPPORTED;
             }
-        }
+        };
 
-        Status::INVALID_PARAMETER
+        // Status and error registers: ready, or an aborted command.
+        let (ata_status, ata_error, status) = match result {
+            Ok(()) => (0x50, 0, Status::SUCCESS),
+            Err(error) => {
+                log::error!("AtaPassThru: command {command:#x} failed: {error}");
+                (0x51, 0x04, Status::DEVICE_ERROR)
+            }
+        };
+        if !packet.asb.is_null() {
+            // SAFETY: the caller supplies a writable status block.
+            let asb = unsafe { &mut *packet.asb };
+            asb.ata_status = ata_status;
+            asb.ata_error = ata_error;
+        }
+        status
     })
     .unwrap_or_else(|| {
         log::error!("AtaPassThru.PassThru: controller not found");

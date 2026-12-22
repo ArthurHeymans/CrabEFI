@@ -81,6 +81,15 @@ impl CommandHeader {
     }
 }
 
+/// How a drive moves the data of a command that comes in both variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataProtocol {
+    /// Programmed I/O.
+    Pio,
+    /// DMA.
+    Dma,
+}
+
 /// Extract the ATA model string from an IDENTIFY buffer (words 27-46).
 ///
 /// ATA strings are stored with bytes swapped within each 16-bit word.
@@ -1967,12 +1976,11 @@ impl AhciController {
     // Security Commands (TCG Opal, IEEE 1667)
     // ========================================================================
 
-    /// ATA TRUSTED RECEIVE (command 0x5C)
-    ///
-    /// Receives data from the security subsystem (e.g., TCG Opal response).
+    /// Read a response from the security subsystem.
     ///
     /// # Arguments
     /// * `port_index` - Port index
+    /// * `protocol` - How the drive moves the data
     /// * `protocol_id` - Security Protocol ID (0x00=enumerate, 0x01=TCG, 0xEE=IEEE 1667)
     /// * `sp_specific` - Protocol-specific value (e.g., ComID for TCG)
     /// * `buffer` - Buffer to receive data
@@ -1982,174 +1990,83 @@ impl AhciController {
     pub fn trusted_receive(
         &mut self,
         port_index: usize,
+        protocol: DataProtocol,
         protocol_id: u8,
         sp_specific: u16,
         buffer: &mut [u8],
     ) -> Result<usize, AhciError> {
-        if port_index >= self.ports.len() {
-            return Err(AhciError::InvalidParameter);
-        }
-
-        if buffer.is_empty() || buffer.len() > 65536 {
-            return Err(AhciError::InvalidParameter);
-        }
-
-        log::debug!(
-            "AHCI Trusted Receive: port={}, protocol={:#x}, sp_specific={:#x}, len={}",
-            port_index,
-            protocol_id,
-            sp_specific,
-            buffer.len()
-        );
-
-        let port_num = self.ports[port_index].port_num;
-        let cmd_list = self.ports[port_index].cmd_list_dma.cpu_address() as *mut CommandHeader;
-        let cmd_tables = self.ports[port_index].cmd_tables_dma.cpu_address() as *mut u8;
-
-        let slot = self
-            .find_free_slot(port_num)
-            .ok_or(AhciError::PortNotReady)?;
-
-        // Allocate an aligned DMA buffer large enough for the protocol's
-        // 512-byte-block rounded transfer length.
-        let transfer_blocks = (buffer.len() as u32).div_ceil(512);
-        let transfer_len = (transfer_blocks as usize) * 512;
-        let dma_buffer = self.allocate_dma(transfer_len)?;
-        let dma_addr = dma_buffer.dma_address();
-        dma_buffer
-            .sync_for_device(0..dma_buffer.len(), DmaDirection::FromDevice)
-            .map_err(|_| AhciError::DmaError)?;
-
-        // Setup command header
-        let header = unsafe { &mut *cmd_list.add(slot as usize) };
-        header.dw0 = 0;
-        header.set_cfl(5); // 5 DWORDs for H2D FIS
-        header.set_write(false); // Read from device
-        header.set_prdtl(1);
-        header.prdbc = 0;
-
-        // Setup command table
-        let table = unsafe {
-            &mut *(cmd_tables.add(slot as usize * core::mem::size_of::<CommandTable>())
-                as *mut CommandTable)
+        let command = match protocol {
+            DataProtocol::Pio => ATA_CMD_TRUSTED_RECEIVE,
+            DataProtocol::Dma => ATA_CMD_TRUSTED_RECEIVE_DMA,
         };
-        *table = CommandTable::default();
-
-        let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
-        *fis = FisRegH2D::trusted(
-            ATA_CMD_TRUSTED_RECEIVE,
-            encode_trusted_fis(protocol_id, sp_specific, transfer_blocks as u16),
-        );
-
-        // Setup PRDT
-        table.prdt[0].set_address(dma_addr);
-        table.prdt[0].set_byte_count(transfer_blocks * 512, true)?;
-
-        // Issue command
-        let result = self.issue_command(&self.ports[port_index], slot);
-        let dma_buffer = Self::finish_dma_command(dma_buffer, result)?;
-
-        dma_buffer
-            .sync_for_cpu(0..dma_buffer.len(), DmaDirection::FromDevice)
-            .map_err(|_| AhciError::DmaError)?;
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                dma_buffer.cpu_address() as *const u8,
-                buffer.as_mut_ptr(),
-                buffer.len(),
-            );
-        }
-        log::debug!("AHCI Trusted Receive: {} bytes transferred", buffer.len());
-        Ok(buffer.len())
+        let len = buffer.len();
+        let data = Some(Transfer::Read(buffer));
+        self.trusted(port_index, command, protocol_id, sp_specific, data)?;
+        Ok(len)
     }
 
-    /// ATA TRUSTED SEND (command 0x5E)
-    ///
-    /// Sends data to the security subsystem (e.g., TCG Opal command).
-    ///
-    /// # Arguments
-    /// * `port_index` - Port index
-    /// * `protocol_id` - Security Protocol ID (0x00=enumerate, 0x01=TCG, 0xEE=IEEE 1667)
-    /// * `sp_specific` - Protocol-specific value (e.g., ComID for TCG)
-    /// * `buffer` - Buffer containing data to send
-    ///
-    /// # Returns
-    /// Ok(()) on success
+    /// Send a command to the security subsystem, padded with zeros to whole
+    /// 512-byte blocks. Arguments as for [`Self::trusted_receive`].
     pub fn trusted_send(
         &mut self,
         port_index: usize,
+        protocol: DataProtocol,
         protocol_id: u8,
         sp_specific: u16,
         buffer: &[u8],
     ) -> Result<(), AhciError> {
-        if port_index >= self.ports.len() {
-            return Err(AhciError::InvalidParameter);
-        }
-
-        if buffer.is_empty() || buffer.len() > 65536 {
-            return Err(AhciError::InvalidParameter);
-        }
-
-        log::debug!(
-            "AHCI Trusted Send: port={}, protocol={:#x}, sp_specific={:#x}, len={}",
-            port_index,
-            protocol_id,
-            sp_specific,
-            buffer.len()
-        );
-
-        let port_num = self.ports[port_index].port_num;
-        let cmd_list = self.ports[port_index].cmd_list_dma.cpu_address() as *mut CommandHeader;
-        let cmd_tables = self.ports[port_index].cmd_tables_dma.cpu_address() as *mut u8;
-
-        let slot = self
-            .find_free_slot(port_num)
-            .ok_or(AhciError::PortNotReady)?;
-
-        // Allocate an aligned DMA buffer large enough for the protocol's
-        // 512-byte-block rounded transfer length.
-        let transfer_blocks = (buffer.len() as u32).div_ceil(512);
-        let transfer_len = (transfer_blocks as usize) * 512;
-        let mut dma_buffer = self.allocate_dma(transfer_len)?;
-        let dma_addr = dma_buffer.dma_address();
-
-        // Zero-fill rounded padding before device ownership.
-        dma_buffer.as_mut_slice().fill(0);
-        dma_buffer.as_mut_slice()[..buffer.len()].copy_from_slice(buffer);
-        dma_buffer
-            .sync_for_device(0..dma_buffer.len(), DmaDirection::ToDevice)
-            .map_err(|_| AhciError::DmaError)?;
-
-        // Setup command header
-        let header = unsafe { &mut *cmd_list.add(slot as usize) };
-        header.dw0 = 0;
-        header.set_cfl(5); // 5 DWORDs for H2D FIS
-        header.set_write(true); // Write to device
-        header.set_prdtl(1);
-        header.prdbc = 0;
-
-        // Setup command table
-        let table = unsafe {
-            &mut *(cmd_tables.add(slot as usize * core::mem::size_of::<CommandTable>())
-                as *mut CommandTable)
+        let command = match protocol {
+            DataProtocol::Pio => ATA_CMD_TRUSTED_SEND,
+            DataProtocol::Dma => ATA_CMD_TRUSTED_SEND_DMA,
         };
-        *table = CommandTable::default();
+        let data = Some(Transfer::Write(buffer));
+        self.trusted(port_index, command, protocol_id, sp_specific, data)
+    }
 
-        let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
-        *fis = FisRegH2D::trusted(
-            ATA_CMD_TRUSTED_SEND,
-            encode_trusted_fis(protocol_id, sp_specific, transfer_blocks as u16),
-        );
+    /// Send a security command that has no payload.
+    pub fn trusted_non_data(
+        &mut self,
+        port_index: usize,
+        protocol_id: u8,
+        sp_specific: u16,
+    ) -> Result<(), AhciError> {
+        let command = ATA_CMD_TRUSTED_NON_DATA;
+        self.trusted(port_index, command, protocol_id, sp_specific, None)
+    }
 
-        // Setup PRDT
-        table.prdt[0].set_address(dma_addr);
-        table.prdt[0].set_byte_count(transfer_blocks * 512, true)?;
-
-        // Issue command
-        let result = self.issue_command(&self.ports[port_index], slot);
-        let _dma_buffer = Self::finish_dma_command(dma_buffer, result)?;
-        log::debug!("AHCI Trusted Send: success");
-        Ok(())
+    fn trusted(
+        &mut self,
+        port_index: usize,
+        command: u8,
+        protocol_id: u8,
+        sp_specific: u16,
+        data: Option<Transfer<'_>>,
+    ) -> Result<(), AhciError> {
+        let port = self
+            .ports
+            .get(port_index)
+            .ok_or(AhciError::InvalidParameter)?;
+        let fis = |blocks| {
+            let fields = encode_trusted_fis(protocol_id, sp_specific, blocks);
+            FisRegH2D::trusted(command, fields)
+        };
+        let Some(data) = data else {
+            return self.issue_sata(port, fis(0), None);
+        };
+        if !(1..=65536).contains(&data.len()) {
+            return Err(AhciError::InvalidParameter);
+        }
+        let blocks = data.len().div_ceil(512);
+        let mut bounce = self.allocate_dma(blocks * 512)?;
+        // The drive also reads the padding, which prepare() does not cover.
+        bounce.as_mut_slice().fill(0);
+        bounce
+            .sync_for_device(0..bounce.len(), DmaDirection::ToDevice)
+            .and_then(|()| data.prepare(&mut bounce))
+            .map_err(|_| AhciError::DmaError)?;
+        let result = self.issue_sata(port, fis(blocks as u16), Some((&bounce, &data)));
+        let mut bounce = Self::finish_dma_command(bounce, result)?;
+        data.complete(&mut bounce).map_err(|_| AhciError::DmaError)
     }
 
     fn discard_unregistered(mut self) {
