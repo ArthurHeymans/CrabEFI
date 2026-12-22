@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use core::panic::PanicInfo;
 use r_efi::efi::{self, Boolean, Char16, Guid, Handle, Status, SystemTable};
 use r_efi::protocols::{
-    device_path, device_path_from_text, device_path_to_text, device_path_utilities,
+    block_io, device_path, device_path_from_text, device_path_to_text, device_path_utilities,
 };
 
 static mut BOOT_SERVICES: *mut efi::BootServices = core::ptr::null_mut();
@@ -872,6 +872,81 @@ fn test_device_path_from_text(
     (passed, failed)
 }
 
+/// The device path on a handle, or `None` if it has none or an empty one.
+fn handle_path(dpu: &device_path_utilities::Protocol, handle: Handle) -> Option<&'static [u8]> {
+    let bs = unsafe { &*BOOT_SERVICES };
+    let mut guid = device_path::PROTOCOL_GUID;
+    let mut path: *mut c_void = core::ptr::null_mut();
+    let status = unsafe { (bs.handle_protocol)(handle, &mut guid, &mut path) };
+    if status != Status::SUCCESS || path.is_null() {
+        return None;
+    }
+    // SAFETY: a device path interface is a complete path. The firmware keeps
+    // it, and nothing changes it while this application runs.
+    let bytes = unsafe {
+        let size = (dpu.get_device_path_size)(path.cast());
+        core::slice::from_raw_parts(path.cast::<u8>(), size)
+    };
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+/// A device path names one disk or partition handle: boot loaders that match
+/// on a path could otherwise find the wrong one.
+///
+/// Checks block devices only. Storage security handles may still repeat the
+/// path of their disk.
+fn test_block_device_paths_are_unique(
+    dpu: &device_path_utilities::Protocol,
+    dpt: &device_path_to_text::Protocol,
+) -> bool {
+    let bs = unsafe { &*BOOT_SERVICES };
+    let mut guid = block_io::PROTOCOL_GUID;
+    let mut count = 0usize;
+    let mut buffer: *mut Handle = core::ptr::null_mut();
+    let status = unsafe {
+        (bs.locate_handle_buffer)(
+            efi::BY_PROTOCOL,
+            &mut guid,
+            core::ptr::null_mut(),
+            &mut count,
+            &mut buffer,
+        )
+    };
+    if status != Status::SUCCESS || buffer.is_null() {
+        println("  no block devices found");
+        return false;
+    }
+    // SAFETY: LocateHandleBuffer returned `count` handles.
+    let handles = unsafe { core::slice::from_raw_parts(buffer, count) };
+    let mut unique = true;
+    for (index, &handle) in handles.iter().enumerate() {
+        let Some(path) = handle_path(dpu, handle) else {
+            println("  a block device has no device path");
+            unique = false;
+            continue;
+        };
+        if handles[..index]
+            .iter()
+            .any(|&other| handle_path(dpu, other) == Some(path))
+        {
+            let text = unsafe {
+                (dpt.convert_device_path_to_text)(
+                    path.as_ptr() as *mut _,
+                    Boolean::FALSE,
+                    Boolean::FALSE,
+                )
+            };
+            print("  shared path: ");
+            ucs2_to_ascii_print(text);
+            println("");
+            free_pool(text.cast());
+            unique = false;
+        }
+    }
+    free_pool(buffer.cast());
+    unique
+}
+
 // ============================================================================
 // Entry point
 // ============================================================================
@@ -921,6 +996,14 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             let (p, f) = test_device_path_to_text(dpu, dpt);
             total_passed += p;
             total_failed += f;
+
+            if test_block_device_paths_are_unique(dpu, dpt) {
+                println("[PASS] unique_paths: every block device has its own path");
+                total_passed += 1;
+            } else {
+                println("[FAIL] unique_paths: a block device has no path of its own");
+                total_failed += 1;
+            }
 
             // Locate Device Path From Text
             let mut dpft_guid = device_path_from_text::PROTOCOL_GUID;

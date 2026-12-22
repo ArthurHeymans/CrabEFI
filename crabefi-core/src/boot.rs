@@ -61,11 +61,17 @@ fn measure_gpt_once(_disk: &mut dyn BlockDevice, _header: &fs::gpt::GptHeader, _
 /// * `storage` - Disk to read the partition table from
 /// * `info` - Geometry of the disk
 /// * `path_info` - Device-specific info for constructing device paths
+/// * `boot_partition` - Partition about to be booted
+///
+/// # Returns
+/// The new handle of `boot_partition`. `None` when it is not in the partition
+/// table, as for an El Torito image, or could not be published.
 pub fn install_block_io_protocols(
     storage: StorageId,
     info: BlockDeviceInfo,
     path_info: &DevicePathInfo,
-) {
+    boot_partition: &fs::gpt::Partition,
+) -> Option<r_efi::efi::Handle> {
     publish_block_device(
         "whole disk",
         block_io::create_disk_block_io(storage, info.num_blocks, info.block_size),
@@ -76,21 +82,22 @@ pub fn install_block_io_protocols(
         Ok(Ok(partitions)) => partitions,
         Ok(Err(fs::gpt::GptError::OutOfMemory)) => {
             log::error!("Out of heap scanning partitions on {:?}", storage);
-            return;
+            return None;
         }
         Ok(Err(error)) => {
             log::debug!("Failed to read partition table: {:?}", error);
-            return;
+            return None;
         }
         Err(error) => {
             log::debug!("Failed to access {:?}: {}", storage, error);
-            return;
+            return None;
         }
     };
 
+    let mut boot_handle = None;
     for partition in &partitions {
         let blocks = partition.size_sectors();
-        publish_block_device(
+        let handle = publish_block_device(
             "partition",
             block_io::create_partition_block_io(
                 storage,
@@ -109,24 +116,33 @@ pub fn install_block_io_protocols(
                 )
             },
         );
+        // The device path holds the number, extent and signature, so another
+        // handle for this partition would repeat it.
+        if partition.number == boot_partition.number
+            && partition.first_lba == boot_partition.first_lba
+            && partition.last_lba == boot_partition.last_lba
+            && partition.signature() == boot_partition.signature()
+        {
+            boot_handle = handle;
+        }
     }
+    boot_handle
 }
 
 /// Give a disk or partition a handle with BlockIO, DiskIO and its device path.
 ///
-/// Does nothing without a BlockIO instance. DiskIO forwards to BlockIO on the
-/// same handle, so it goes second.
+/// Returns `None` without a BlockIO instance or handle. Protocols that cannot
+/// be installed are logged and left out. DiskIO forwards to BlockIO on the same
+/// handle, so it goes second.
 fn publish_block_device(
     what: &str,
     block_io: *mut block_io::BlockIoProtocol,
     device_path: impl FnOnce() -> *mut r_efi::protocols::device_path::Protocol,
-) {
+) -> Option<r_efi::efi::Handle> {
     if block_io.is_null() {
-        return;
+        return None;
     }
-    let Some(handle) = boot_services::create_handle() else {
-        return;
-    };
+    let handle = boot_services::create_handle()?;
     efi::install("BlockIO", handle, &BLOCK_IO_PROTOCOL_GUID, block_io.cast());
     efi::protocols::disk_io::install_disk_io_on_handle(handle);
     efi::install(
@@ -136,6 +152,7 @@ fn publish_block_device(
         device_path().cast(),
     );
     log::info!("Block device handle {handle:?}: {what}");
+    Some(handle)
 }
 
 /// Read the partition table, measuring a GPT into PCR 5 once per boot.
@@ -164,11 +181,12 @@ fn scan_partitions(
 
 /// Honor the selected entry's path rather than silently loading the fallback.
 ///
+/// `published` is the partition's handle from [`install_block_io_protocols`].
 /// `load_options` become the image's `LoadedImage.LoadOptions`, for example a
 /// Boot#### option's OptionalData; empty means none.
 pub(crate) fn try_boot_path_from_esp(
+    published: Option<r_efi::efi::Handle>,
     esp: &fs::gpt::Partition,
-    partition_num: u32,
     path_info: &DevicePathInfo,
     storage: StorageId,
     block_size: u32,
@@ -184,44 +202,34 @@ pub(crate) fn try_boot_path_from_esp(
     }
     log::info!("FAT filesystem mounted on ESP");
 
-    // Create a device handle with SimpleFileSystem and DevicePath protocols
-    let device_handle = match boot_services::create_handle() {
-        Some(h) => h,
-        None => {
-            log::error!("Failed to create device handle");
-            return false;
-        }
+    // One handle carries all of the partition's protocols: a second one would
+    // repeat its device path. Partitions without a handle yet, such as an
+    // El Torito image, get theirs here.
+    let Some(device_handle) = published.or_else(|| {
+        let blocks = esp.size_sectors();
+        publish_block_device(
+            "boot partition",
+            block_io::create_partition_block_io(
+                storage,
+                esp.number,
+                esp.first_lba,
+                blocks,
+                block_size,
+            ),
+            || {
+                device_path::create_partition_device_path(
+                    path_info,
+                    esp.number,
+                    esp.first_lba,
+                    blocks,
+                    esp.signature(),
+                )
+            },
+        )
+    }) else {
+        log::error!("Failed to create device handle");
+        return false;
     };
-
-    let partition_size = esp.size_sectors();
-    efi::install(
-        "DevicePath",
-        device_handle,
-        &DEVICE_PATH_PROTOCOL_GUID,
-        device_path::create_partition_device_path(
-            path_info,
-            partition_num,
-            esp.first_lba,
-            partition_size,
-            esp.signature(),
-        )
-        .cast(),
-    );
-    efi::install(
-        "BlockIO",
-        device_handle,
-        &BLOCK_IO_PROTOCOL_GUID,
-        block_io::create_partition_block_io(
-            storage,
-            partition_num,
-            esp.first_lba,
-            partition_size,
-            block_size,
-        )
-        .cast(),
-    );
-    // Byte-granular I/O over BlockIO.
-    efi::protocols::disk_io::install_disk_io_on_handle(device_handle);
     if !efi::install(
         "SimpleFileSystem",
         device_handle,

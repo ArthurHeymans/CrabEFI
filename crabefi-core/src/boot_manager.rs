@@ -846,11 +846,12 @@ fn boot_uefi_path(entry: &menu::BootEntry, path: &str, load_options: &[u8]) -> b
             return false;
         }
     };
-    boot::install_block_io_protocols(entry.storage, info, &path_info);
+    let published =
+        boot::install_block_io_protocols(entry.storage, info, &path_info, &entry.partition);
 
     if boot::try_boot_path_from_esp(
+        published,
         &entry.partition,
-        entry.partition_num,
         &path_info,
         entry.storage,
         info.block_size,
