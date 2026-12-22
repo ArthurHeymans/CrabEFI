@@ -146,13 +146,11 @@ fn init_nvme_pass_thru() {
             }
 
             // Install Storage Security Command Protocol
-            let storage_security = storage_security::create_storage_security_protocol(
-                nsid, // Use nsid as media_id
-                StorageId::Nvme {
+            let storage_security =
+                storage_security::create_storage_security_protocol(StorageId::Nvme {
                     controller_id: controller_index,
                     nsid,
-                },
-            );
+                });
             if publish(
                 ns_handle,
                 &STORAGE_SECURITY_COMMAND_GUID,
@@ -269,13 +267,11 @@ fn init_ahci_pass_thru() {
             }
 
             // Install Storage Security Command Protocol
-            let storage_security = storage_security::create_storage_security_protocol(
-                port_num as u32, // Use port number as media_id
-                StorageId::Ahci {
+            let storage_security =
+                storage_security::create_storage_security_protocol(StorageId::Ahci {
                     controller_id: controller_index,
                     port: port_index,
-                },
-            );
+                });
             publish(
                 device_handle,
                 &STORAGE_SECURITY_COMMAND_GUID,
@@ -356,14 +352,11 @@ fn init_usb_device_pass_thru(
     );
 
     // Install Storage Security Command Protocol for USB device
-    let storage_security = storage_security::create_storage_security_protocol(
-        device_addr as u32, // Use device address as media_id
-        StorageId::Usb {
-            controller_id: controller_index,
-            device_addr,
-            attachment_id,
-        },
-    );
+    let storage_security = storage_security::create_storage_security_protocol(StorageId::Usb {
+        controller_id: controller_index,
+        device_addr,
+        attachment_id,
+    });
     publish(
         device_handle,
         &STORAGE_SECURITY_COMMAND_GUID,
