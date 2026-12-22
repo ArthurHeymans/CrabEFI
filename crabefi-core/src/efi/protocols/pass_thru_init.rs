@@ -304,6 +304,13 @@ fn init_usb_device_pass_thru(
     device_addr: u8,
     attachment_id: core::num::NonZeroU64,
 ) {
+    let Some(pci_address) =
+        usb::with_controller(controller_index, |controller| controller.pci_address())
+    else {
+        log::error!("USB controller {} not found", controller_index);
+        return;
+    };
+
     log::info!(
         "Installing USB SCSI pass-through protocols for device {} on controller {}",
         device_addr,
@@ -319,10 +326,7 @@ fn init_usb_device_pass_thru(
         }
     };
 
-    // Get PCI info for the USB controller (use defaults if not available)
-    // USB controllers are typically at function 0, device varies
-    let pci_device = 0x14; // Common xHCI device number
-    let pci_function = 0;
+    let (pci_device, pci_function) = (pci_address.device(), pci_address.function());
     let usb_port = device_addr; // Use device address as port for simplicity
 
     // Install device path on device handle

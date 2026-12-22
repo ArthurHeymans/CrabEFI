@@ -704,11 +704,6 @@ impl UhciController {
 
         Ok(data_len)
     }
-
-    /// Get PCI address
-    pub fn pci_address(&self) -> PciAddress {
-        self.pci_address
-    }
 }
 
 /// Active TD errors can still be retried by UHCI. Only an inactive TD
@@ -793,6 +788,10 @@ mod control_tests {
 impl UsbController for UhciController {
     fn controller_type(&self) -> &'static str {
         "UHCI"
+    }
+
+    fn pci_address(&self) -> PciAddress {
+        self.pci_address
     }
 
     fn control_transfer(

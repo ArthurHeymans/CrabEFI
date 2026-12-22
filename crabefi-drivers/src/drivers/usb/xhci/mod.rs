@@ -160,7 +160,7 @@ impl ControlDma {
 /// xHCI Controller
 pub struct XhciController {
     /// PCI address (bus:device.function)
-    pci_address: PciAddress,
+    pub(super) pci_address: PciAddress,
     /// MMIO region (kept alive so the mapping is not dropped)
     #[expect(
         dead_code,
@@ -293,11 +293,6 @@ impl XhciController {
         self.slots
             .get_mut(slot_id as usize)
             .and_then(|s| s.as_deref_mut())
-    }
-
-    /// Get the PCI address of this controller
-    pub fn pci_address(&self) -> PciAddress {
-        self.pci_address
     }
 
     pub(super) fn dma_mask(&self) -> crate::dma::DmaMask {

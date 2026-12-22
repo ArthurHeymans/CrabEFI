@@ -668,16 +668,15 @@ impl OhciController {
 
         Ok(data_len)
     }
-
-    /// Get PCI address
-    pub fn pci_address(&self) -> PciAddress {
-        self.pci_address
-    }
 }
 
 impl UsbController for OhciController {
     fn controller_type(&self) -> &'static str {
         "OHCI"
+    }
+
+    fn pci_address(&self) -> PciAddress {
+        self.pci_address
     }
 
     fn control_transfer(
