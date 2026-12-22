@@ -19,10 +19,18 @@
 
 use alloc::vec::Vec;
 
+use crabefi_efi_types::secure_boot::{
+    DB_NAME, DBX_NAME, EFI_GLOBAL_VARIABLE_GUID, EFI_IMAGE_SECURITY_DATABASE_GUID, KEK_NAME,
+    PK_NAME, SECURE_BOOT_NAME,
+};
+use r_efi::efi::Guid;
+
+use crate::efi::utils::ucs2_len;
+
 use super::types::*;
 
 /// Read an EFI variable's data from the authoritative runtime image store.
-fn get_efi_variable(guid: &r_efi::efi::Guid, name: &[u16]) -> Option<Vec<u8>> {
+fn get_efi_variable(guid: &Guid, name: &[u16]) -> Option<Vec<u8>> {
     crate::efi::runtime_image::client::variables::get(guid, name).map(|(_, data)| data)
 }
 
@@ -47,17 +55,13 @@ fn get_efi_variable(guid: &r_efi::efi::Guid, name: &[u16]) -> Option<Vec<u8>> {
 /// }
 /// ```
 fn serialize_uefi_variable_data(
-    guid: &r_efi::efi::Guid,
+    guid: &Guid,
     name_utf16: &[u16],
     variable_data: &[u8],
 ) -> Option<Vec<u8>> {
     // EDK2 uses StrLen(VariableName) for UnicodeNameLength and copies only
     // that many CHAR16s, excluding the terminating NUL if present.
-    let name_len = name_utf16
-        .iter()
-        .position(|ch| *ch == 0)
-        .unwrap_or(name_utf16.len());
-    let name = &name_utf16[..name_len];
+    let name = &name_utf16[..ucs2_len(name_utf16)];
     let name_bytes = name.len().checked_mul(2)?;
     let total = 16usize
         .checked_add(8)?
@@ -69,8 +73,7 @@ fn serialize_uefi_variable_data(
     let mut off = 0;
 
     // EFI_GUID (16 bytes, same layout as r-efi::Guid)
-    let guid_bytes: &[u8; 16] = unsafe { &*(guid as *const r_efi::efi::Guid as *const [u8; 16]) };
-    buf[off..off + 16].copy_from_slice(guid_bytes);
+    buf[off..off + 16].copy_from_slice(guid.as_bytes());
     off += 16;
 
     // UnicodeNameLength (number of UTF-16 code units, not bytes, no NUL)
@@ -96,7 +99,7 @@ fn serialize_uefi_variable_data(
 fn measure_variable_all(
     pcr_index: u32,
     event_type: u32,
-    guid: &r_efi::efi::Guid,
+    guid: &Guid,
     name_utf16: &[u16],
     variable_data: &[u8],
     context: &str,
@@ -115,17 +118,6 @@ fn measure_variable_all(
         variable_data
     };
     measure_event_all(pcr_index, event_type, data_to_hash, &event_buf, context);
-}
-
-fn efi_global_variable_guid() -> r_efi::efi::Guid {
-    r_efi::efi::Guid::from_fields(
-        0x8BE4DF61,
-        0x93CA,
-        0x11D2,
-        0xAA,
-        0x0D,
-        &[0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C],
-    )
 }
 
 fn boot_option_name(option_number: u16) -> [u16; 9] {
@@ -174,41 +166,24 @@ pub fn measure_event_all(
 
 /// Measure Secure Boot policy variables through all installed TCG protocols.
 pub fn measure_secure_boot_variables_all() {
-    let global_guid = r_efi::efi::Guid::from_fields(
-        0x8BE4DF61,
-        0x93CA,
-        0x11D2,
-        0xAA,
-        0x0D,
-        &[0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C],
-    );
-    let security_guid = r_efi::efi::Guid::from_fields(
-        0xD719B2CB,
-        0x3D3A,
-        0x4596,
-        0xA3,
-        0xBC,
-        &[0xDA, 0xD0, 0x0E, 0x67, 0x65, 0x6F],
-    );
+    let global_guid = Guid::from_bytes(&EFI_GLOBAL_VARIABLE_GUID);
+    let security_guid = Guid::from_bytes(&EFI_IMAGE_SECURITY_DATABASE_GUID);
 
-    let secure_boot_name = [
-        0x53, 0x65, 0x63, 0x75, 0x72, 0x65, 0x42, 0x6F, 0x6F, 0x74, 0x00,
-    ];
     let secure_boot = [u8::from(crate::efi::auth::is_secure_boot_enabled())];
     measure_variable_all(
         7,
         EV_EFI_VARIABLE_DRIVER_CONFIG,
         &global_guid,
-        &secure_boot_name,
+        SECURE_BOOT_NAME,
         &secure_boot,
         "SecureBoot",
     );
 
-    let variables: &[(&r_efi::efi::Guid, &[u16], &str)] = &[
-        (&global_guid, &[0x50, 0x4B, 0x00], "PK"),
-        (&global_guid, &[0x4B, 0x45, 0x4B, 0x00], "KEK"),
-        (&security_guid, &[0x64, 0x62, 0x00], "db"),
-        (&security_guid, &[0x64, 0x62, 0x78, 0x00], "dbx"),
+    let variables: &[(&Guid, &[u16], &str)] = &[
+        (&global_guid, PK_NAME, "PK"),
+        (&global_guid, KEK_NAME, "KEK"),
+        (&security_guid, DB_NAME, "db"),
+        (&security_guid, DBX_NAME, "dbx"),
     ];
 
     for &(guid, name_utf16, display_name) in variables {
@@ -248,7 +223,7 @@ pub fn measure_secure_boot_variables_all() {
 
 /// Measure BootOrder and referenced Boot#### variables into PCR 1.
 pub fn measure_boot_variables_all() {
-    let global_guid = efi_global_variable_guid();
+    let global_guid = Guid::from_bytes(&EFI_GLOBAL_VARIABLE_GUID);
     let boot_order_name: [u16; 10] = [
         b'B' as u16,
         b'o' as u16,

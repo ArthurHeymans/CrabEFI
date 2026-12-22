@@ -2,6 +2,9 @@
 //!
 //! Common utility functions used across EFI modules.
 
+#[cfg(any(feature = "variable-store", target_arch = "x86_64"))]
+use crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN;
+
 use crate::efi::allocator::{MemoryType, allocate_pool};
 
 // ============================================================================
@@ -16,28 +19,37 @@ pub fn ucs2_len(s: &[u16]) -> usize {
     s.iter().position(|&c| c == 0).unwrap_or(s.len())
 }
 
-/// Compare two UCS-2 string slices for equality
-///
-/// Compares up to the first null terminator in each string.
-/// This is the canonical implementation - all other name comparison functions
-/// should delegate to this one.
-///
-/// # Examples
-/// ```ignore
-/// let a = [b'T' as u16, b'e' as u16, b's' as u16, b't' as u16, 0];
-/// let b = [b'T' as u16, b'e' as u16, b's' as u16, b't' as u16, 0, 0, 0];
-/// assert!(ucs2_eq(&a, &b));
-/// ```
-#[inline]
-pub fn ucs2_eq(a: &[u16], b: &[u16]) -> bool {
-    let a_len = ucs2_len(a);
-    let b_len = ucs2_len(b);
+/// A variable name with its terminating NUL, on the stack.
+#[cfg(any(feature = "variable-store", target_arch = "x86_64"))]
+pub(crate) struct TerminatedName {
+    units: [u16; MAX_VARIABLE_NAME_LEN + 1],
+    len: usize,
+}
 
-    if a_len != b_len {
-        return false;
+#[cfg(any(feature = "variable-store", target_arch = "x86_64"))]
+impl TerminatedName {
+    /// Copy `name` up to its first NUL. `None` if that is empty or longer than
+    /// the runtime image accepts.
+    pub(crate) fn new(name: &[u16]) -> Option<Self> {
+        let len = ucs2_len(name);
+        if len == 0 || len > MAX_VARIABLE_NAME_LEN {
+            return None;
+        }
+        let mut units = [0; MAX_VARIABLE_NAME_LEN + 1];
+        units[..len].copy_from_slice(&name[..len]);
+        Some(Self { units, len })
     }
 
-    a[..a_len] == b[..b_len]
+    /// The name and its NUL.
+    pub(crate) fn with_nul(&self) -> &[u16] {
+        &self.units[..=self.len]
+    }
+
+    /// The name without its NUL.
+    #[cfg(feature = "variable-store")]
+    pub(crate) fn as_units(&self) -> &[u16] {
+        &self.units[..self.len]
+    }
 }
 
 /// Move a fully initialized protocol value into the EFI pool.

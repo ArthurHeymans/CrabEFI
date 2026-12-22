@@ -12,6 +12,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crabefi_runtime_abi::mm::{self, DATA_MAX, DATA_OFFSET, NAME_CAPACITY, Request, command};
 use r_efi::efi::{Guid, Status};
 
+use crate::efi::utils::TerminatedName;
+
 pub use crabefi_runtime_abi::mm::MIN_STORE_SIZE;
 
 static COMM: AtomicU64 = AtomicU64::new(0);
@@ -242,19 +244,11 @@ pub fn firmware_write(offset: u64, data: &[u8]) -> Status {
 /// The newest authenticated timestamp MM recorded for `guid`/`name`, deletions
 /// included, as the 16 bytes of an EFI_TIME; `None` when it has none.
 pub fn auth_timestamp(guid: &Guid, name: &[u16]) -> Result<Option<[u8; 16]>, Status> {
-    let length = name
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(name.len());
-    let mut terminated = [0u16; NAME_CAPACITY / 2];
-    if length == 0 || length >= terminated.len() {
-        return Err(Status::INVALID_PARAMETER);
-    }
-    terminated[..length].copy_from_slice(&name[..length]);
+    let name = TerminatedName::new(name).ok_or(Status::INVALID_PARAMETER)?;
     let mut query = request(command::AUTH_TIMESTAMP);
     query.guid = *guid.as_bytes();
-    query.name_size = ((length + 1) * 2) as u32;
-    let reply = call_for_reply(query, &terminated[..=length], &[])?;
+    query.name_size = size_of_val(name.with_nul()) as u32;
+    let reply = call_for_reply(query, name.with_nul(), &[])?;
     match Status::from_usize(reply.status as usize) {
         Status::SUCCESS => Ok(Some(mm::unpack_timestamp(&reply))),
         Status::NOT_FOUND => Ok(None),
@@ -264,21 +258,15 @@ pub fn auth_timestamp(guid: &Guid, name: &[u16]) -> Result<Option<[u8; 16]>, Sta
 
 /// Write a protected firmware status variable (firmware phase only).
 pub fn set_firmware_variable(guid: &Guid, name: &[u16], attributes: u32, data: &[u8]) -> Status {
-    let length = name
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(name.len());
-    let mut terminated = [0u16; NAME_CAPACITY / 2];
-    if length == 0 || length >= terminated.len() {
+    let Some(name) = TerminatedName::new(name) else {
         return Status::INVALID_PARAMETER;
-    }
-    terminated[..length].copy_from_slice(&name[..length]);
+    };
     let mut set = request(command::SET_FIRMWARE_VARIABLE);
     set.guid = *guid.as_bytes();
     set.attributes = attributes;
-    set.name_size = ((length + 1) * 2) as u32;
+    set.name_size = size_of_val(name.with_nul()) as u32;
     set.data_size = data.len() as u64;
-    call(set, &terminated[..=length], data)
+    call(set, name.with_nul(), data)
 }
 
 /// Run a physical-presence setup action with its MM authorization open. Does

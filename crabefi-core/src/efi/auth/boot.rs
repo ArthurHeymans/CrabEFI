@@ -345,8 +345,6 @@ fn efi_time_from_timestamp(timestamp: VariableTimestamp) -> EfiTime {
     }
 }
 
-// name_matches consolidated into crate::efi::utils::ucs2_eq
-
 /// Enroll the default keys through the authoritative variable-store path.
 ///
 /// Enrollment is only allowed in Setup Mode. Existing boot-only caches are
