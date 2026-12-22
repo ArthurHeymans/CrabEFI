@@ -47,7 +47,7 @@ use crate::platform::{Tpm2Device, TpmDigest, TpmError, TpmPcrBanks};
 /// Global TCG2 state shared between all protocol function calls.
 ///
 /// Boxed so the uninitialized `None` state is a zero-initialized pointer in
-/// `.bss` rather than a multi-kilobyte non-zero niche in `.data`.
+/// `.bss` rather than a non-zero niche in `.data`.
 static TCG2_STATE: Mutex<Option<Box<Tcg2State>>> = Mutex::new(None);
 
 enum Tpm2Backend {

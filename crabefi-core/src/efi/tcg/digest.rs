@@ -27,7 +27,9 @@ fn hash_data_for_algorithm(algorithm: u16, data: &[u8]) -> Option<TaggedDigest> 
 }
 
 /// Hash `data` once for each algorithm in `algorithms`, the active PCR banks.
-pub fn hash_data(algorithms: &[u16], data: &[u8]) -> (usize, [TaggedDigest; 5]) {
+///
+/// Expects the algorithms of an event log, which holds at most five.
+pub(crate) fn hash_data(algorithms: &[u16], data: &[u8]) -> (usize, [TaggedDigest; 5]) {
     let mut digests = [TaggedDigest::zeroed(0); 5];
     let mut count = 0;
     for &algorithm in algorithms {
