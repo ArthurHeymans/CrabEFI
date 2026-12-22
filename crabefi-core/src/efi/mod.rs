@@ -502,7 +502,7 @@ fn init_tcg1_protocol(
 }
 
 /// Install `interface` on `handle`. A failure is logged and never fatal.
-fn install(
+pub(crate) fn install(
     name: &str,
     handle: efi::Handle,
     guid: &efi::Guid,
