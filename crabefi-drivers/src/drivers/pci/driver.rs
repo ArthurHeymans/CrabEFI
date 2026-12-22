@@ -1,11 +1,8 @@
 //! PCI Driver Model
 //!
-//! This module defines the PCI driver trait and a table-driven binding mechanism.
-//! Each PCI driver registers match criteria (class/subclass/vendor/device) and
-//! lifecycle methods (probe, init, shutdown).
-//!
-//! During PCI enumeration, the driver registry matches discovered devices against
-//! registered drivers and calls their lifecycle methods.
+//! A static table lists every PCI driver with its match criteria (class and
+//! subclass, or vendor and device) and its probe, init and shutdown functions.
+//! Binding looks each discovered device up in the table.
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -16,7 +13,7 @@ use crate::exec::{self, BoxFuture};
 
 /// Publishes an initialized controller so the rest of the firmware can use it.
 ///
-/// Returned by [`PciDriver::init`] so that hardware bring-up of all devices can
+/// Returned by a driver's `init` so that hardware bring-up of all devices can
 /// run concurrently while registration (which assigns controller indices)
 /// still happens in PCI enumeration order.
 pub type Registration = Box<dyn FnOnce() -> Result<(), RegisterError>>;
@@ -134,341 +131,179 @@ impl PciDriverMatch {
     }
 }
 
-/// PCI driver lifecycle trait
-///
-/// All PCI-based device drivers implement this trait to participate in
-/// automatic device binding during PCI enumeration.
-///
-/// # Lifecycle
-///
-/// 1. **Match**: PCI subsystem checks `match_criteria()` against discovered devices
-/// 2. **Probe**: `probe()` is called for matching devices to confirm the driver can handle them
-/// 3. **Init**: `init()` brings up the hardware; the returned [`Registration`]
-///    publishes the controller
-/// 4. **Shutdown**: `shutdown()` is called during ExitBootServices or system reset
-pub trait PciDriver: Sync {
-    /// Human-readable driver name
-    fn name(&self) -> &'static str;
+type Init = for<'a> fn(&'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>>;
 
-    /// PCI class or ID criteria this driver handles
-    ///
-    /// The driver will be considered for any device matching one of these entries.
-    fn match_criteria(&self) -> &'static [PciDriverMatch];
+/// A PCI driver: what it binds to and how its devices start and stop.
+struct PciDriver {
+    /// Name for the log
+    name: &'static str,
 
-    /// Probe a PCI device to check if this driver can handle it
-    ///
-    /// Called after match_criteria filtering. This allows drivers to perform
-    /// additional checks (e.g., vendor ID filtering, capability checks).
-    ///
-    /// # Arguments
-    /// * `device` - The PCI device to probe
-    ///
-    /// # Returns
-    /// `true` if this driver claims the device
-    fn probe(&self, device: &PciDevice) -> bool;
+    /// Devices the driver is considered for: any that matches one entry
+    matches: &'static [PciDriverMatch],
 
-    /// Initialize the device
-    ///
-    /// Called after `probe()` returns `true`. The driver should:
-    /// 1. Enable the device (bus master, memory/IO space)
-    /// 2. Configure hardware (queues, ports, DMA, etc.)
-    /// 3. Discover sub-devices (namespaces, ports, etc.)
+    /// Whether the driver claims a matching device, for checks a class or ID
+    /// match cannot express
+    probe: fn(&PciDevice) -> bool,
+
+    /// Bring up a claimed device: enable it, configure the hardware and
+    /// discover its namespaces, ports and so on.
     ///
     /// Hardware waits must be awaited (see [`crate::exec`]) so other devices
     /// initialize meanwhile. Publishing the controller (anything that assigns
     /// it an index or makes it visible to other code) is left to the returned
     /// [`Registration`]; short synchronous global accesses such as PCI config
     /// or allocations are fine.
-    ///
-    /// # Arguments
-    /// * `device` - The PCI device to initialize
-    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>>;
+    init: Init,
 
-    /// Shutdown all devices managed by this driver
-    ///
-    /// Called during ExitBootServices or system reset. The driver should:
-    /// 1. Stop all pending I/O operations
-    /// 2. Disable interrupts
-    /// 3. Put hardware into a safe state
-    fn shutdown(&self) -> Result<(), ShutdownError>;
+    /// Stop all I/O, interrupts and DMA of the driver's devices before the OS
+    /// takes over
+    shutdown: fn() -> Result<(), ShutdownError>,
 }
 
 // ============================================================================
 // Driver Registry
 // ============================================================================
 
+#[cfg(feature = "net")]
+use crate::drivers::net;
+#[cfg(feature = "virtio")]
+use crate::drivers::virtio;
 use crate::drivers::{ahci, nvme, sdhci, usb};
 
-/// NVMe PCI driver
-struct NvmePciDriver;
-
-static NVME_MATCH: [PciDriverMatch; 1] = [PciDriverMatch::Class {
-    class: super::CLASS_STORAGE,
-    subclass: super::SUBCLASS_NVME,
-    prog_if: None,
-}];
-
-impl PciDriver for NvmePciDriver {
-    fn name(&self) -> &'static str {
-        "NVMe"
-    }
-
-    fn match_criteria(&self) -> &'static [PciDriverMatch] {
-        &NVME_MATCH
-    }
-
-    fn probe(&self, _device: &PciDevice) -> bool {
-        true // Accept all NVMe controllers
-    }
-
-    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
-        Box::pin(async move {
-            let controller = nvme::init_controller(device).await;
-            registration(device, controller, nvme::register_controller)
-        })
-    }
-
-    fn shutdown(&self) -> Result<(), ShutdownError> {
-        nvme::shutdown();
-        Ok(())
+const fn class(class: u8, subclass: u8) -> PciDriverMatch {
+    PciDriverMatch::Class {
+        class,
+        subclass,
+        prog_if: None,
     }
 }
 
-/// AHCI PCI driver
-struct AhciPciDriver;
-
-static AHCI_MATCH: [PciDriverMatch; 1] = [PciDriverMatch::Class {
-    class: super::CLASS_STORAGE,
-    subclass: super::SUBCLASS_SATA,
-    prog_if: None,
-}];
-
-impl PciDriver for AhciPciDriver {
-    fn name(&self) -> &'static str {
-        "AHCI"
+fn claim_usb(device: &PciDevice) -> bool {
+    let Ok(controller_type) = super::UsbType::try_from(device.prog_if) else {
+        return false;
+    };
+    if controller_type == super::UsbType::Ehci && usb::ehci::debug_port_in_use(device) {
+        log::info!(
+            "PCI {}: preserving active EHCI debug console",
+            device.address
+        );
+        return false;
     }
-
-    fn match_criteria(&self) -> &'static [PciDriverMatch] {
-        &AHCI_MATCH
-    }
-
-    fn probe(&self, _device: &PciDevice) -> bool {
-        true // Accept all AHCI controllers
-    }
-
-    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
-        Box::pin(async move {
-            let controller = ahci::init_controller(device).await;
-            registration(device, controller, ahci::register_controller)
-        })
-    }
-
-    fn shutdown(&self) -> Result<(), ShutdownError> {
-        ahci::shutdown();
-        Ok(())
-    }
-}
-
-/// USB PCI driver (handles xHCI, EHCI, OHCI, UHCI via prog_if)
-struct UsbPciDriver;
-
-static USB_MATCH: [PciDriverMatch; 1] = [PciDriverMatch::Class {
-    class: super::CLASS_SERIAL,
-    subclass: 0x03, // USB controller
-    prog_if: None,  // Match all: xHCI(0x30), EHCI(0x20), OHCI(0x10), UHCI(0x00)
-}];
-
-impl PciDriver for UsbPciDriver {
-    fn name(&self) -> &'static str {
-        "USB"
-    }
-
-    fn match_criteria(&self) -> &'static [PciDriverMatch] {
-        &USB_MATCH
-    }
-
-    fn probe(&self, device: &PciDevice) -> bool {
-        let Ok(controller_type) = super::UsbType::try_from(device.prog_if) else {
-            return false;
-        };
-        if controller_type == super::UsbType::Ehci && usb::ehci::debug_port_in_use(device) {
-            log::info!(
-                "PCI {}: preserving active EHCI debug console",
-                device.address
-            );
-            return false;
-        }
-        // Do not claim a controller whose implementation was not selected.
-        matches!(controller_type, super::UsbType::Ohci | super::UsbType::Ehci)
-            || (cfg!(any(target_arch = "x86", target_arch = "x86_64"))
-                && controller_type == super::UsbType::Uhci)
-            || (cfg!(feature = "xhci") && controller_type == super::UsbType::Xhci)
-    }
-
-    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
-        Box::pin(async move {
-            let controller = usb::init_controller(device).await;
-            registration(device, controller, usb::register_controller)
-        })
-    }
-
-    fn shutdown(&self) -> Result<(), ShutdownError> {
-        usb::shutdown();
-        Ok(())
-    }
-}
-
-/// SDHCI PCI driver
-struct SdhciPciDriver;
-
-static SDHCI_MATCH: [PciDriverMatch; 1] = [PciDriverMatch::Class {
-    class: super::CLASS_SYSTEM,
-    subclass: super::SUBCLASS_SDHCI,
-    prog_if: None,
-}];
-
-impl PciDriver for SdhciPciDriver {
-    fn name(&self) -> &'static str {
-        "SDHCI"
-    }
-
-    fn match_criteria(&self) -> &'static [PciDriverMatch] {
-        &SDHCI_MATCH
-    }
-
-    fn probe(&self, _device: &PciDevice) -> bool {
-        true
-    }
-
-    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
-        Box::pin(async move {
-            let controller = sdhci::init_controller(device).await;
-            registration(device, controller, sdhci::register_controller)
-        })
-    }
-
-    fn shutdown(&self) -> Result<(), ShutdownError> {
-        sdhci::shutdown_pci().map_err(|_| ShutdownError)
-    }
-}
-
-#[cfg(feature = "net")]
-struct IntelNetPciDriver;
-
-#[cfg(feature = "net")]
-static ETHERNET_MATCH: [PciDriverMatch; 1] = [PciDriverMatch::Class {
-    class: 0x02,
-    subclass: 0x00,
-    prog_if: None,
-}];
-
-#[cfg(feature = "net")]
-impl PciDriver for IntelNetPciDriver {
-    fn name(&self) -> &'static str {
-        "IntelNet"
-    }
-
-    fn match_criteria(&self) -> &'static [PciDriverMatch] {
-        &ETHERNET_MATCH
-    }
-
-    fn probe(&self, device: &PciDevice) -> bool {
-        crate::drivers::net::intel::probe_pci(device)
-    }
-
-    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
-        Box::pin(async move {
-            let controller = crate::drivers::net::intel::init_controller(device).await;
-            registration(device, controller, crate::drivers::net::register_controller)
-        })
-    }
-
-    fn shutdown(&self) -> Result<(), ShutdownError> {
-        crate::drivers::net::shutdown();
-        Ok(())
-    }
-}
-
-#[cfg(feature = "net")]
-struct I40eNetPciDriver;
-
-#[cfg(feature = "net")]
-impl PciDriver for I40eNetPciDriver {
-    fn name(&self) -> &'static str {
-        "I40eNet"
-    }
-
-    fn match_criteria(&self) -> &'static [PciDriverMatch] {
-        &ETHERNET_MATCH
-    }
-
-    fn probe(&self, device: &PciDevice) -> bool {
-        crate::drivers::net::i40e::probe_pci(device)
-    }
-
-    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
-        Box::pin(async move {
-            let controller = crate::drivers::net::i40e::init_controller(device).await;
-            registration(device, controller, crate::drivers::net::register_controller)
-        })
-    }
-
-    fn shutdown(&self) -> Result<(), ShutdownError> {
-        crate::drivers::net::shutdown();
-        Ok(())
-    }
-}
-
-/// Virtio block driver. Virtio devices are identified by vendor and device
-/// ID; their class code varies between hypervisors.
-#[cfg(feature = "virtio")]
-struct VirtioBlkPciDriver;
-
-#[cfg(feature = "virtio")]
-impl PciDriver for VirtioBlkPciDriver {
-    fn name(&self) -> &'static str {
-        "VirtIO block"
-    }
-
-    fn match_criteria(&self) -> &'static [PciDriverMatch] {
-        &crate::drivers::virtio::blk::PCI_IDS
-    }
-
-    fn probe(&self, _device: &PciDevice) -> bool {
-        true
-    }
-
-    fn init<'a>(&'a self, device: &'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>> {
-        Box::pin(async move {
-            let disk = crate::drivers::virtio::blk::init_controller(device).await;
-            registration(
-                device,
-                disk,
-                crate::drivers::virtio::blk::register_controller,
-            )
-        })
-    }
-
-    fn shutdown(&self) -> Result<(), ShutdownError> {
-        crate::drivers::virtio::blk::shutdown().map_err(|_| ShutdownError)
-    }
+    // Do not claim a controller whose implementation was not selected.
+    matches!(controller_type, super::UsbType::Ohci | super::UsbType::Ehci)
+        || (cfg!(any(target_arch = "x86", target_arch = "x86_64"))
+            && controller_type == super::UsbType::Uhci)
+        || (cfg!(feature = "xhci") && controller_type == super::UsbType::Xhci)
 }
 
 /// Static table of all PCI drivers
 ///
 /// Drivers are probed in order. The first driver that matches and successfully
 /// probes a device gets to initialize it.
-static PCI_DRIVERS: &[&dyn PciDriver] = &[
-    &NvmePciDriver,
-    &AhciPciDriver,
-    &UsbPciDriver,
-    &SdhciPciDriver,
+static PCI_DRIVERS: &[PciDriver] = &[
+    PciDriver {
+        name: "NVMe",
+        matches: &[class(super::CLASS_STORAGE, super::SUBCLASS_NVME)],
+        probe: |_| true,
+        init: |device| {
+            Box::pin(async move {
+                let controller = nvme::init_controller(device).await;
+                registration(device, controller, nvme::register_controller)
+            })
+        },
+        shutdown: || {
+            nvme::shutdown();
+            Ok(())
+        },
+    },
+    PciDriver {
+        name: "AHCI",
+        matches: &[class(super::CLASS_STORAGE, super::SUBCLASS_SATA)],
+        probe: |_| true,
+        init: |device| {
+            Box::pin(async move {
+                let controller = ahci::init_controller(device).await;
+                registration(device, controller, ahci::register_controller)
+            })
+        },
+        shutdown: || {
+            ahci::shutdown();
+            Ok(())
+        },
+    },
+    PciDriver {
+        name: "USB",
+        // Any programming interface: xHCI 0x30, EHCI 0x20, OHCI 0x10, UHCI 0x00.
+        matches: &[class(super::CLASS_SERIAL, 0x03)],
+        probe: claim_usb,
+        init: |device| {
+            Box::pin(async move {
+                let controller = usb::init_controller(device).await;
+                registration(device, controller, usb::register_controller)
+            })
+        },
+        shutdown: || {
+            usb::shutdown();
+            Ok(())
+        },
+    },
+    PciDriver {
+        name: "SDHCI",
+        matches: &[class(super::CLASS_SYSTEM, super::SUBCLASS_SDHCI)],
+        probe: |_| true,
+        init: |device| {
+            Box::pin(async move {
+                let controller = sdhci::init_controller(device).await;
+                registration(device, controller, sdhci::register_controller)
+            })
+        },
+        shutdown: || sdhci::shutdown_pci().map_err(|_| ShutdownError),
+    },
     #[cfg(feature = "net")]
-    &IntelNetPciDriver,
+    PciDriver {
+        name: "IntelNet",
+        matches: &[class(0x02, 0x00)],
+        probe: net::intel::probe_pci,
+        init: |device| {
+            Box::pin(async move {
+                let controller = net::intel::init_controller(device).await;
+                registration(device, controller, net::register_controller)
+            })
+        },
+        shutdown: || {
+            net::shutdown();
+            Ok(())
+        },
+    },
     #[cfg(feature = "net")]
-    &I40eNetPciDriver,
+    PciDriver {
+        name: "I40eNet",
+        matches: &[class(0x02, 0x00)],
+        probe: net::i40e::probe_pci,
+        init: |device| {
+            Box::pin(async move {
+                let controller = net::i40e::init_controller(device).await;
+                registration(device, controller, net::register_controller)
+            })
+        },
+        shutdown: || {
+            net::shutdown();
+            Ok(())
+        },
+    },
     #[cfg(feature = "virtio")]
-    &VirtioBlkPciDriver,
+    PciDriver {
+        name: "VirtIO block",
+        matches: &virtio::blk::PCI_IDS,
+        probe: |_| true,
+        init: |device| {
+            Box::pin(async move {
+                let disk = virtio::blk::init_controller(device).await;
+                registration(device, disk, virtio::blk::register_controller)
+            })
+        },
+        shutdown: || virtio::blk::shutdown().map_err(|_| ShutdownError),
+    },
 ];
 
 static BOUND_DRIVERS: AtomicU8 = AtomicU8::new(0);
@@ -483,12 +318,12 @@ const _: () = assert!(PCI_DRIVERS.len() <= u8::BITS as usize);
 /// The claiming driver's table index and its pending registration, or None
 async fn init_device(device: &PciDevice) -> Option<(usize, Registration)> {
     for (driver_index, driver) in PCI_DRIVERS.iter().enumerate() {
-        if !driver.match_criteria().iter().any(|m| m.matches(device)) {
+        if !driver.matches.iter().any(|m| m.matches(device)) {
             continue;
         }
 
         // Probe the device
-        if !driver.probe(device) {
+        if !(driver.probe)(device) {
             continue;
         }
 
@@ -496,18 +331,18 @@ async fn init_device(device: &PciDevice) -> Option<(usize, Registration)> {
         log::info!(
             "PCI {}: binding {} driver to {:04x}:{:04x}",
             device.address,
-            driver.name(),
+            driver.name,
             device.vendor_id,
             device.device_id
         );
 
-        match driver.init(device).await {
+        match (driver.init)(device).await {
             Ok(registration) => return Some((driver_index, registration)),
             Err(e) => {
                 log::error!(
                     "PCI {}: {} driver init failed: {}",
                     device.address,
-                    driver.name(),
+                    driver.name,
                     e
                 );
                 // Continue to try other drivers
@@ -541,7 +376,7 @@ pub fn bind_all(devices: &[&PciDevice]) -> usize {
         .zip(initialized)
         .filter_map(|(device, initialized)| {
             let (driver_index, register) = initialized?;
-            let name = PCI_DRIVERS[driver_index].name();
+            let name = PCI_DRIVERS[driver_index].name;
             if let Err(e) = register() {
                 log::error!(
                     "PCI {}: {} driver registration failed: {}",
@@ -572,11 +407,11 @@ pub fn shutdown_all() {
         if bound & bit == 0 {
             continue;
         }
-        match driver.shutdown() {
+        match (driver.shutdown)() {
             Ok(()) => {
                 BOUND_DRIVERS.fetch_and(!bit, Ordering::Relaxed);
             }
-            Err(e) => log::warn!("{} driver shutdown failed: {}", driver.name(), e),
+            Err(e) => log::warn!("{} driver shutdown failed: {}", driver.name, e),
         }
     }
 }
