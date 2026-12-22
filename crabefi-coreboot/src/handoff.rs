@@ -32,10 +32,8 @@ pub(crate) fn boot(
     };
 
     let reset = CorebootReset;
-    let mut config =
-        crabefi::PlatformConfigBuilder::new_native(memory_map, &timer, &reset, &mut [])
-            .boot_policy(boot_policy())
-            .build();
+    let mut config = crabefi::PlatformConfig::new_native(memory_map, &timer, &reset, &mut []);
+    config.boot_policy = boot_policy();
     apply_tables(&mut config, cb_info, framebuffer, timestamp_recorder);
     config.fdt = discovery::fdt(cb_info);
 
@@ -90,26 +88,24 @@ pub(crate) fn boot(
 
     // Serial output is already set up; ACPI/FDT discovery below supplies
     // the ECAM regions.
-    let mut config = crabefi::PlatformConfigBuilder::new(
+    let mut config = crabefi::PlatformConfig::new(
         memory_map,
         &timer,
         &reset,
         &mut [],
         runtime_image_source(),
         runtime_platform_config(),
-    )
-    .variable_store_locator(&variable_store_locator)
-    .discover_mmio(cfg!(any(target_arch = "aarch64", target_arch = "riscv64")))
-    .capsule_delivery(if cfg!(feature = "capsule-on-disk-only") {
-        crabefi::CapsuleDelivery::DiskOnly
-    } else {
-        crabefi::CapsuleDelivery::RuntimeAndDisk(&capsule_regions[..capsule_count])
-    })
-    .capsule_backend(&mut capsule_backend)
-    .hooks(&hooks)
-    .tpm_event_log(crate::measured_boot::event_log(cb_info))
-    .boot_policy(boot_policy())
-    .build();
+    );
+    config.variable_storage = crabefi::VariableStorage::Spi(&variable_store_locator);
+    config.discover_mmio = cfg!(any(target_arch = "aarch64", target_arch = "riscv64"));
+    if !cfg!(feature = "capsule-on-disk-only") {
+        config.capsule_delivery =
+            crabefi::CapsuleDelivery::RuntimeAndDisk(&capsule_regions[..capsule_count]);
+    }
+    config.capsule_backend = Some(&mut capsule_backend);
+    config.hooks = Some(&hooks);
+    config.tpm_event_log = Some(crate::measured_boot::event_log(cb_info));
+    config.boot_policy = boot_policy();
     apply_tables(&mut config, cb_info, framebuffer, timestamp_recorder);
     config.fdt = fdt_slice;
     config.firmware_info = firmware_info;
@@ -172,16 +168,15 @@ pub(crate) fn boot(
     let mut devices = [];
     let mut runtime = crate::runtime::runtime_platform_config();
     runtime.deferred_buffer = crabefi::DeferredBufferConfig::disabled();
-    let mut config = crabefi::PlatformConfigBuilder::new(
+    let mut config = crabefi::PlatformConfig::new(
         memory_map,
         &timer,
         &reset,
         &mut devices,
         crate::runtime::runtime_image_source(),
         runtime,
-    )
-    .hooks(&crate::platform::MemoryBootHooks)
-    .build();
+    );
+    config.hooks = Some(&crate::platform::MemoryBootHooks);
     apply_tables(&mut config, cb_info, framebuffer, timestamp_recorder);
     crabefi::init_memory_boot(config, image)
 }

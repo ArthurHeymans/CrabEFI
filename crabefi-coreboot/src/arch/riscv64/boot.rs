@@ -178,39 +178,21 @@ fn riscv_fdt_only_boot(fdt_ptr: u64, fdt_size: u32) -> ! {
     // fdt_size bytes mapped and readable through handoff.
     let fdt_slice = unsafe { core::slice::from_raw_parts(fdt_ptr as *const u8, fdt_size as usize) };
 
-    let config = crabefi::PlatformConfig {
-        memory_map: &memory_regions[..region_count],
-        timer: &timer,
-        timestamp_recorder: None,
-        reset: &reset,
-        block_devices: &mut [],
-        variable_storage: crabefi::VariableStorage::None,
-        debug_output: None,
-        console_input: None,
-        peripherals: alloc::vec::Vec::new(),
-        framebuffer: None,
-        acpi_rsdp: None,
-        smbios: None,
-        fdt: Some(fdt_slice),
-        acpi_info: None,
-        discover_mmio: true,
-        firmware_info: None,
-        capsule_delivery: if cfg!(feature = "capsule-on-disk-only") {
-            crabefi::CapsuleDelivery::DiskOnly
-        } else {
-            crabefi::CapsuleDelivery::RuntimeAndDisk(&[])
-        },
-        capsule_backend: None,
-        boot_events: None,
-        hooks: Some(&hooks),
-        rng: None,
-        ecam_regions: &[],
-        runtime_image: runtime_image_source(),
-        runtime: runtime_platform_config(),
-        tpm_event_log: None,
-        boot_policy: boot_policy(),
-        heap_init: crabefi::platform::HeapInit::Managed,
-    };
+    let mut config = crabefi::PlatformConfig::new(
+        &memory_regions[..region_count],
+        &timer,
+        &reset,
+        &mut [],
+        runtime_image_source(),
+        runtime_platform_config(),
+    );
+    config.fdt = Some(fdt_slice);
+    config.discover_mmio = true;
+    if !cfg!(feature = "capsule-on-disk-only") {
+        config.capsule_delivery = crabefi::CapsuleDelivery::RuntimeAndDisk(&[]);
+    }
+    config.hooks = Some(&hooks);
+    config.boot_policy = boot_policy();
 
     crabefi::init_platform(config)
 }
