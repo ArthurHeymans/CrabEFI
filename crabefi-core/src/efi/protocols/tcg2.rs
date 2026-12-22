@@ -38,7 +38,7 @@ use crate::efi::tcg::pcr::PcrBanks;
 use crate::efi::tcg::tpm_tis::TpmTis;
 use crate::efi::tcg::types::*;
 use crate::efi::utils::allocate_protocol_value_with_log;
-use crate::platform::{Tpm2Device, TpmDigest, TpmError};
+use crate::platform::{Tpm2Device, TpmDigest, TpmError, TpmPcrBanks};
 
 // ============================================================================
 // Global TCG2 state
@@ -56,6 +56,13 @@ enum Tpm2Backend {
 }
 
 impl Tpm2Backend {
+    fn active_pcr_banks(&self) -> TpmPcrBanks {
+        match self {
+            Self::Tis(tpm) => tpm.active_pcr_banks(),
+            Self::Driver(tpm) => tpm.active_pcr_banks(),
+        }
+    }
+
     fn manufacturer_id(&self) -> u32 {
         match self {
             Self::Tis(tpm) => tpm.manufacturer_id(),
@@ -168,26 +175,60 @@ pub fn init_state(
     if existing_log.is_some() && selected_log.is_none() {
         return Err(TcgError::InternalError);
     }
-    let existing_log = selected_log;
-    let algorithms = &algorithms[..alg_count];
+    start_log(buffer, selected_log, &algorithms[..alg_count], None)
+}
 
-    let event_log = if let Some(existing) = existing_log {
-        CryptoAgileEventLog::from_existing(buffer, existing, algorithms)?
-    } else {
-        CryptoAgileEventLog::new(buffer, algorithms)?
+/// Continue `existing_log`, or start a fresh one, and publish the state.
+fn start_log(
+    buffer: &'static mut [u8],
+    existing_log: Option<&[u8]>,
+    algorithms: &[u16],
+    hardware_tpm: Option<Tpm2Backend>,
+) -> Result<(), TcgError> {
+    let event_log = match existing_log {
+        Some(existing) => CryptoAgileEventLog::from_existing(buffer, existing, algorithms)?,
+        None => CryptoAgileEventLog::new(buffer, algorithms)?,
     };
-
-    let pcr_banks = PcrBanks::from_algorithms(algorithms)?;
-
-    let state = Tcg2State {
-        pcr_banks,
+    *TCG2_STATE.lock() = Some(Box::new(Tcg2State {
+        pcr_banks: PcrBanks::from_algorithms(algorithms)?,
         event_log,
-        hardware_tpm: None,
+        hardware_tpm,
         get_event_log_called: false,
-    };
-
-    *TCG2_STATE.lock() = Some(Box::new(state));
+    }));
     Ok(())
+}
+
+/// Start the log of a hardware TPM, whose active PCR banks decide its
+/// algorithms.
+fn start_hardware_log(
+    buffer: &'static mut [u8],
+    existing_log: Option<&[u8]>,
+    tpm: Tpm2Backend,
+) -> Result<(), TcgError> {
+    let banks = tpm.active_pcr_banks();
+    if banks.is_truncated() {
+        log::error!("TPM active PCR bank list exceeds CrabEFI capacity");
+        return Err(TcgError::UnsupportedAlgorithm);
+    }
+    let active_algorithms = banks.algorithms();
+    if supported_algorithm_count(active_algorithms) == 0 {
+        log::error!("TPM does not expose a supported active PCR bank");
+        return Err(TcgError::UnsupportedAlgorithm);
+    }
+    if let Some(unsupported) = unsupported_active_algorithm(active_algorithms) {
+        log::error!(
+            "TPM active PCR bank {:#06x} is not supported by CrabEFI measured boot",
+            unsupported
+        );
+        return Err(TcgError::UnsupportedAlgorithm);
+    }
+
+    // Continue a previous firmware log only when its SpecID algorithm set
+    // exactly matches the TPM's active banks. Otherwise no event log can replay
+    // every active PCR consistently, so hardware-backed measured boot is rejected.
+    let (alg_count, algorithms, existing_log) =
+        hardware_log_selection(existing_log, active_algorithms)?;
+    start_log(buffer, existing_log, &algorithms[..alg_count], Some(tpm))
 }
 
 /// Initialize with a hardware TPM device.
@@ -203,46 +244,10 @@ pub unsafe fn init_state_with_hardware(
     buffer: &'static mut [u8],
     existing_log: Option<&[u8]>,
     tpm_base: u64,
-    _enable_sha1: bool,
 ) -> Result<(), TcgError> {
     // Probe for hardware TPM.
     let tpm = unsafe { TpmTis::probe(tpm_base)? };
-    if supported_algorithm_count(tpm.active_algorithms()) == 0 {
-        log::error!("Hardware TPM does not expose a supported active PCR bank");
-        return Err(TcgError::UnsupportedAlgorithm);
-    }
-
-    if let Some(unsupported) = unsupported_active_algorithm(tpm.active_algorithms()) {
-        log::error!(
-            "Hardware TPM active PCR bank {:#06x} is not supported by CrabEFI measured boot",
-            unsupported
-        );
-        return Err(TcgError::UnsupportedAlgorithm);
-    }
-
-    // Continue a previous firmware log only when its SpecID algorithm set
-    // exactly matches the TPM's active banks. Otherwise no event log can replay
-    // every active PCR consistently, so hardware-backed measured boot is rejected.
-    let (alg_count, algorithms, existing_log) =
-        hardware_log_selection(existing_log, tpm.active_algorithms())?;
-    let algorithms = &algorithms[..alg_count];
-
-    let event_log = if let Some(existing) = existing_log {
-        CryptoAgileEventLog::from_existing(buffer, existing, algorithms)?
-    } else {
-        CryptoAgileEventLog::new(buffer, algorithms)?
-    };
-
-    let pcr_banks = PcrBanks::from_algorithms(algorithms)?;
-
-    let state = Tcg2State {
-        pcr_banks,
-        event_log,
-        hardware_tpm: Some(Tpm2Backend::Tis(tpm)),
-        get_event_log_called: false,
-    };
-
-    *TCG2_STATE.lock() = Some(Box::new(state));
+    start_hardware_log(buffer, existing_log, Tpm2Backend::Tis(tpm))?;
     log::info!("TCG2 state initialized with TIS hardware TPM");
     Ok(())
 }
@@ -252,49 +257,8 @@ pub fn init_state_with_platform_tpm(
     buffer: &'static mut [u8],
     existing_log: Option<&[u8]>,
     tpm: &'static mut dyn Tpm2Device,
-    _enable_sha1: bool,
 ) -> Result<(), TcgError> {
-    let active_banks = tpm.active_pcr_banks();
-    if active_banks.is_truncated() {
-        log::error!("Platform TPM active PCR bank list exceeds CrabEFI capacity");
-        return Err(TcgError::UnsupportedAlgorithm);
-    }
-    if supported_algorithm_count(active_banks.algorithms()) == 0 {
-        log::error!("Platform TPM does not expose a supported active PCR bank");
-        return Err(TcgError::UnsupportedAlgorithm);
-    }
-    if let Some(unsupported) = unsupported_active_algorithm(active_banks.algorithms()) {
-        log::error!(
-            "Platform TPM active PCR bank {:#06x} is not supported by CrabEFI measured boot",
-            unsupported
-        );
-        return Err(TcgError::UnsupportedAlgorithm);
-    }
-
-    let backend = Tpm2Backend::Driver(tpm);
-
-    // Continue a previous firmware log only when its SpecID algorithm set
-    // exactly matches the platform TPM's active banks.
-    let (alg_count, algorithms, existing_log) =
-        hardware_log_selection(existing_log, active_banks.algorithms())?;
-    let algorithms = &algorithms[..alg_count];
-
-    let event_log = if let Some(existing) = existing_log {
-        CryptoAgileEventLog::from_existing(buffer, existing, algorithms)?
-    } else {
-        CryptoAgileEventLog::new(buffer, algorithms)?
-    };
-
-    let pcr_banks = PcrBanks::from_algorithms(algorithms)?;
-
-    let state = Tcg2State {
-        pcr_banks,
-        event_log,
-        hardware_tpm: Some(backend),
-        get_event_log_called: false,
-    };
-
-    *TCG2_STATE.lock() = Some(Box::new(state));
+    start_hardware_log(buffer, existing_log, Tpm2Backend::Driver(tpm))?;
     log::info!("TCG2 state initialized with platform TPM");
     Ok(())
 }

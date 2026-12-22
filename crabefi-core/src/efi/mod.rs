@@ -211,6 +211,7 @@ fn install_standard_protocols_and_finalize() {
 #[cfg(feature = "tpm")]
 fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
     use crate::platform::{Tpm2DeviceConfig, TpmLogFormat};
+    use protocols::tcg2;
 
     let install_tcg2 = matches!(
         config.format,
@@ -251,10 +252,13 @@ fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
         let area_span = area.as_ref().map(|buf| (buf.as_ptr() as u64, buf.len()));
         let had_area = area.is_some();
         let tcg2_result = match tpm2_device {
-            Tpm2DeviceConfig::None => init_tcg2_protocol(existing_log, area.take(), enable_sha1),
-            Tpm2DeviceConfig::TisMmio { base } => {
-                init_tcg2_protocol_tis(existing_log, area.take(), base, enable_sha1)
-            }
+            Tpm2DeviceConfig::None => init_tcg2_protocol(area.take(), |buffer| {
+                tcg2::init_state(buffer, existing_log, enable_sha1)
+            }),
+            Tpm2DeviceConfig::TisMmio { base } => init_tcg2_protocol(area.take(), |buffer| {
+                // SAFETY: the platform describes a TIS TPM at this address.
+                unsafe { tcg2::init_state_with_hardware(buffer, existing_log, base) }
+            }),
             Tpm2DeviceConfig::Crb {
                 control_area,
                 start,
@@ -262,19 +266,19 @@ fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
                 // SAFETY: the platform describes a CRB TPM no one else drives
                 // during boot services.
                 match unsafe { tcg::tpm_crb::TpmCrb::probe(control_area, start) } {
-                    Ok(tpm) => init_tcg2_protocol_platform_tpm(
-                        existing_log,
-                        area.take(),
-                        alloc::boxed::Box::leak(alloc::boxed::Box::new(tpm)),
-                        enable_sha1,
-                    ),
+                    Ok(tpm) => {
+                        let tpm = alloc::boxed::Box::leak(alloc::boxed::Box::new(tpm));
+                        init_tcg2_protocol(area.take(), |buffer| {
+                            tcg2::init_state_with_platform_tpm(buffer, existing_log, tpm)
+                        })
+                    }
                     // The log area stays for the log-only fallback.
                     Err(_) => Err("CRB TPM probe failed"),
                 }
             }
-            Tpm2DeviceConfig::Driver(driver) => {
-                init_tcg2_protocol_platform_tpm(existing_log, area.take(), driver, enable_sha1)
-            }
+            Tpm2DeviceConfig::Driver(tpm) => init_tcg2_protocol(area.take(), |buffer| {
+                tcg2::init_state_with_platform_tpm(buffer, existing_log, tpm)
+            }),
         };
 
         if tcg2_result.is_ok()
@@ -301,7 +305,9 @@ fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
                         "Platform event log area abandoned; ACPI log readers miss later events"
                     );
                 }
-                if let Err(e2) = init_tcg2_protocol(existing_log, area.take(), enable_sha1) {
+                if let Err(e2) = init_tcg2_protocol(area.take(), |buffer| {
+                    tcg2::init_state(buffer, existing_log, enable_sha1)
+                }) {
                     log::error!("TCG2 log-only fallback failed: {}", e2);
                 }
             } else {
@@ -344,100 +350,37 @@ fn event_log_buffer(area: Option<&'static mut [u8]>) -> Result<&'static mut [u8]
         .ok_or("failed to allocate the event log buffer")
 }
 
-/// Initialize and install EFI_TCG2_PROTOCOL (TPM 2.0).
+/// Start the TPM 2.0 event log with `init` and install EFI_TCG2_PROTOCOL.
 #[cfg(feature = "tpm")]
 fn init_tcg2_protocol(
-    existing_log: Option<&[u8]>,
     area: Option<&'static mut [u8]>,
-    enable_sha1: bool,
+    init: impl FnOnce(&'static mut [u8]) -> Result<(), tcg::types::TcgError>,
 ) -> Result<(), &'static str> {
-    let tcg2_buffer = event_log_buffer(area)?;
-
-    protocols::tcg2::init_state(tcg2_buffer, existing_log, enable_sha1)
-        .map_err(|_| "failed to initialize TCG2 state")?;
-
-    let protocol = protocols::tcg2::create_protocol();
-    if protocol.is_null() {
-        return Err("failed to create TCG2 protocol");
-    }
-
-    let handle = boot_services::create_handle().ok_or("failed to create TCG2 handle")?;
-
-    let status = boot_services::install_protocol(handle, &tcg::types::TCG2_PROTOCOL_GUID, protocol);
-    if status != Status::SUCCESS {
-        return Err("failed to install TCG2 protocol");
-    }
-
+    init(event_log_buffer(area)?).map_err(|_| "failed to initialize TCG2 state")?;
+    install_tpm_protocol(
+        &tcg::types::TCG2_PROTOCOL_GUID,
+        protocols::tcg2::create_protocol(),
+        "TCG2",
+    )?;
     system_table::install_tpm_event_log();
-    log::info!("EFI_TCG2_PROTOCOL installed on handle {:?}", handle);
     Ok(())
 }
 
-/// Initialize and install EFI_TCG2_PROTOCOL with a TIS MMIO hardware TPM.
+/// Install a TPM protocol on a handle of its own.
 #[cfg(feature = "tpm")]
-fn init_tcg2_protocol_tis(
-    existing_log: Option<&[u8]>,
-    area: Option<&'static mut [u8]>,
-    tpm_base: u64,
-    enable_sha1: bool,
+fn install_tpm_protocol(
+    guid: &efi::Guid,
+    protocol: *mut core::ffi::c_void,
+    name: &str,
 ) -> Result<(), &'static str> {
-    let tcg2_buffer = event_log_buffer(area)?;
-
-    unsafe {
-        protocols::tcg2::init_state_with_hardware(tcg2_buffer, existing_log, tpm_base, enable_sha1)
-            .map_err(|_| "failed to initialize TCG2 state with TIS hardware TPM")?;
-    }
-
-    let protocol = protocols::tcg2::create_protocol();
     if protocol.is_null() {
-        return Err("failed to create TCG2 protocol");
+        return Err("failed to create the protocol");
     }
-
-    let handle = boot_services::create_handle().ok_or("failed to create TCG2 handle")?;
-
-    let status = boot_services::install_protocol(handle, &tcg::types::TCG2_PROTOCOL_GUID, protocol);
-    if status != Status::SUCCESS {
-        return Err("failed to install TCG2 protocol");
+    let handle = boot_services::create_handle().ok_or("failed to create a handle")?;
+    if boot_services::install_protocol(handle, guid, protocol) != Status::SUCCESS {
+        return Err("failed to install the protocol");
     }
-
-    system_table::install_tpm_event_log();
-    log::info!(
-        "EFI_TCG2_PROTOCOL installed on handle {:?} (TIS hardware TPM)",
-        handle
-    );
-    Ok(())
-}
-
-/// Initialize and install EFI_TCG2_PROTOCOL with a platform TPM driver.
-#[cfg(feature = "tpm")]
-fn init_tcg2_protocol_platform_tpm(
-    existing_log: Option<&[u8]>,
-    area: Option<&'static mut [u8]>,
-    tpm: &'static mut dyn crate::platform::Tpm2Device,
-    enable_sha1: bool,
-) -> Result<(), &'static str> {
-    let tcg2_buffer = event_log_buffer(area)?;
-
-    protocols::tcg2::init_state_with_platform_tpm(tcg2_buffer, existing_log, tpm, enable_sha1)
-        .map_err(|_| "failed to initialize TCG2 state with platform TPM")?;
-
-    let protocol = protocols::tcg2::create_protocol();
-    if protocol.is_null() {
-        return Err("failed to create TCG2 protocol");
-    }
-
-    let handle = boot_services::create_handle().ok_or("failed to create TCG2 handle")?;
-
-    let status = boot_services::install_protocol(handle, &tcg::types::TCG2_PROTOCOL_GUID, protocol);
-    if status != Status::SUCCESS {
-        return Err("failed to install TCG2 protocol");
-    }
-
-    system_table::install_tpm_event_log();
-    log::info!(
-        "EFI_TCG2_PROTOCOL installed on handle {:?} (platform TPM)",
-        handle
-    );
+    log::info!("EFI_{}_PROTOCOL installed on handle {:?}", name, handle);
     Ok(())
 }
 
@@ -486,20 +429,11 @@ fn init_tcg1_protocol(
             .map_err(|_| "failed to initialize TCG state")?;
     }
 
-    let protocol = protocols::tcg::create_protocol();
-    if protocol.is_null() {
-        return Err("failed to create TCG protocol");
-    }
-
-    let handle = boot_services::create_handle().ok_or("failed to create TCG handle")?;
-
-    let status = boot_services::install_protocol(handle, &tcg::types::TCG_PROTOCOL_GUID, protocol);
-    if status != Status::SUCCESS {
-        return Err("failed to install TCG protocol");
-    }
-
-    log::info!("EFI_TCG_PROTOCOL installed on handle {:?}", handle);
-    Ok(())
+    install_tpm_protocol(
+        &tcg::types::TCG_PROTOCOL_GUID,
+        protocols::tcg::create_protocol(),
+        "TCG",
+    )
 }
 
 /// Install `interface` on `handle`. A failure is logged and never fatal.
