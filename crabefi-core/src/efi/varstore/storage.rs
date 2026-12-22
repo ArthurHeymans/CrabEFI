@@ -81,7 +81,7 @@ pub(crate) fn validate_range(size: u32, offset: u32, len: usize, alignment: u32)
 /// as storage backends without modifying them.
 #[cfg(feature = "spi-flash")]
 pub struct SpiStorageBackend {
-    /// The underlying SPI controller (boxed for dynamic dispatch)
+    /// The underlying SPI controller
     controller: AnySpiController,
     /// Storage size (typically SMMSTORE size)
     storage_size: u32,
@@ -94,7 +94,7 @@ pub struct SpiStorageBackend {
 #[cfg(feature = "spi-flash")]
 impl SpiStorageBackend {
     pub(crate) fn prepare_writes(&mut self) -> Result<()> {
-        self.controller.enable_writes().map_err(|e| {
+        self.controller.enable_bios_writes().map_err(|e| {
             log::warn!("SPI enable_writes failed: {:?}", e);
             match e {
                 SpiError::WriteProtected => StorageError::WriteProtected,
@@ -171,7 +171,7 @@ impl SpiStorageBackend {
             .ok_or(StorageError::InvalidArgument)?;
 
         self.controller
-            .read(flash_addr, buffer)
+            .read_flash(flash_addr, buffer)
             .map_err(|e| read_error("controller read", flash_addr, e))
     }
 }
@@ -253,7 +253,7 @@ impl StorageBackend for SpiStorageBackend {
             .ok_or(StorageError::InvalidArgument)?;
 
         self.controller
-            .read(flash_addr, buffer)
+            .read_flash(flash_addr, buffer)
             .map_err(|e| read_error("read", flash_addr, e))
     }
 
@@ -270,7 +270,7 @@ impl StorageBackend for SpiStorageBackend {
             .ok_or(StorageError::InvalidArgument)?;
 
         self.controller
-            .write(flash_addr, data)
+            .write_flash(flash_addr, data)
             .map_err(|e| write_error("write", flash_addr, e))
     }
 
@@ -297,7 +297,7 @@ impl StorageBackend for SpiStorageBackend {
             .ok_or(StorageError::InvalidArgument)?;
 
         self.controller
-            .erase(flash_addr, size)
+            .erase_flash(flash_addr, size)
             .map_err(|e| write_error("erase", flash_addr, e))
     }
 }

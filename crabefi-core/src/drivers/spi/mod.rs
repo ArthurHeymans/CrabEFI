@@ -218,6 +218,8 @@ pub enum AnySpiController {
     Qemu(qemu::QemuPflashController),
 }
 
+/// The flash operations have names of their own, so that calls through the public
+/// [`FirmwareStorage`] trait stay unambiguous.
 impl AnySpiController {
     pub fn erase_granularity(&self) -> u32 {
         match self {
@@ -249,7 +251,7 @@ impl AnySpiController {
     }
 
     /// Enable BIOS writes if possible
-    pub fn enable_writes(&mut self) -> Result<()> {
+    pub(crate) fn enable_bios_writes(&mut self) -> Result<()> {
         use rflasher_internal::controller::Controller;
 
         match self {
@@ -260,7 +262,7 @@ impl AnySpiController {
     }
 
     /// Read data from flash
-    pub fn read(&mut self, addr: u32, buf: &mut [u8]) -> Result<()> {
+    pub(crate) fn read_flash(&mut self, addr: u32, buf: &mut [u8]) -> Result<()> {
         use rflasher_internal::controller::Controller;
 
         match self {
@@ -271,7 +273,7 @@ impl AnySpiController {
     }
 
     /// Write data to flash (must be erased first)
-    pub fn write(&mut self, addr: u32, data: &[u8]) -> Result<()> {
+    pub(crate) fn write_flash(&mut self, addr: u32, data: &[u8]) -> Result<()> {
         use rflasher_internal::controller::Controller;
 
         match self {
@@ -282,7 +284,7 @@ impl AnySpiController {
     }
 
     /// Erase a region of flash
-    pub fn erase(&mut self, addr: u32, len: u32) -> Result<()> {
+    pub(crate) fn erase_flash(&mut self, addr: u32, len: u32) -> Result<()> {
         use rflasher_internal::controller::Controller;
 
         match self {
@@ -334,24 +336,27 @@ impl FirmwareStorage for AnySpiController {
     }
 
     fn enable_writes(&mut self) -> core::result::Result<(), StorageError> {
-        self.enable_writes().map_err(spi_error_to_storage_error)
+        self.enable_bios_writes()
+            .map_err(spi_error_to_storage_error)
     }
 
     fn read(&mut self, offset: u64, buffer: &mut [u8]) -> core::result::Result<(), StorageError> {
         let offset = u32::try_from(offset).map_err(|_| StorageError::InvalidArgument)?;
-        self.read(offset, buffer)
+        self.read_flash(offset, buffer)
             .map_err(spi_error_to_storage_error)
     }
 
     fn write(&mut self, offset: u64, data: &[u8]) -> core::result::Result<(), StorageError> {
         let offset = u32::try_from(offset).map_err(|_| StorageError::InvalidArgument)?;
-        self.write(offset, data).map_err(spi_error_to_storage_error)
+        self.write_flash(offset, data)
+            .map_err(spi_error_to_storage_error)
     }
 
     fn erase(&mut self, offset: u64, size: u64) -> core::result::Result<(), StorageError> {
         let offset = u32::try_from(offset).map_err(|_| StorageError::InvalidArgument)?;
         let size = u32::try_from(size).map_err(|_| StorageError::InvalidArgument)?;
-        self.erase(offset, size).map_err(spi_error_to_storage_error)
+        self.erase_flash(offset, size)
+            .map_err(spi_error_to_storage_error)
     }
 }
 
