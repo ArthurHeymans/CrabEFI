@@ -85,7 +85,7 @@ SHA-256 verification with stack-backed schoolbook Montgomery exponentiation
 (worst runtime frame ~4 KiB against the 16 KiB link-time stack budget). Each
 side keeps its own policy on top: the runtime image's authenticated-variable
 policy lives in `crabefi-runtime-image/src/auth/crypto.rs`, and boot's chain
-building, revocation and Authenticode policy in `efi::auth`. Signed-data
+building, dbx and Authenticode policy in `efi::auth`. Signed-data
 hashing is incremental, so the runtime image requires no global allocator.
 Neither path enforces certificate `notBefore`/`notAfter` for Secure Boot,
 preserving the old `check_validity_period = false` policy and matching EDK2 and

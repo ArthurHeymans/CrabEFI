@@ -38,8 +38,6 @@ pub mod dbx_update;
 pub mod enrollment;
 #[cfg(feature = "secure-boot")]
 pub mod key_files;
-#[cfg(feature = "pkcs7")]
-pub mod revocation;
 #[cfg(feature = "secure-boot")]
 mod signature;
 #[cfg(feature = "pkcs7")]
@@ -357,8 +355,6 @@ pub enum AuthError {
     BufferTooSmall,
     /// Input exceeds the runtime authentication or variable payload limit
     InputTooLarge,
-    /// Certificate has been revoked
-    CertificateRevoked,
     /// Certificate chain too deep (exceeded maximum allowed depth)
     ChainTooDeep,
     /// Could not build a valid certificate chain to a trusted root
@@ -405,7 +401,6 @@ impl From<AuthError> for r_efi::efi::Status {
             AuthError::CryptoError => r_efi::efi::Status::DEVICE_ERROR,
             AuthError::BufferTooSmall => r_efi::efi::Status::BUFFER_TOO_SMALL,
             AuthError::InputTooLarge => r_efi::efi::Status::BAD_BUFFER_SIZE,
-            AuthError::CertificateRevoked => r_efi::efi::Status::SECURITY_VIOLATION,
             AuthError::ChainTooDeep => r_efi::efi::Status::SECURITY_VIOLATION,
             AuthError::ChainBuildingFailed => r_efi::efi::Status::SECURITY_VIOLATION,
         }
