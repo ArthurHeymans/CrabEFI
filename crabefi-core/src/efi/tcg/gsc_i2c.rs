@@ -9,7 +9,7 @@
 //!   bytes 1 and 2, at most 63
 //! - a FIFO read takes the whole burst
 
-use super::tpm_tis::TpmTransport;
+use super::tpm_tis::{TpmTransport, message_header};
 use super::types::TcgError;
 use crate::peripheral::{I2cBus, I2cPeripheral, Interrupt};
 use crate::time::{Timeout, delay_ms};
@@ -227,8 +227,7 @@ impl<I: I2c> GscI2c<I> {
             return Err(TcgError::InternalError);
         }
         self.read(DATA_FIFO, &mut response[..first])?;
-        let expected = u32::from_be_bytes([response[2], response[3], response[4], response[5]]);
-        let expected = usize::try_from(expected).map_err(|_| TcgError::InternalError)?;
+        let expected = message_header(response)?.size.get() as usize;
         if expected < HEADER_SIZE {
             return Err(TcgError::InternalError);
         }

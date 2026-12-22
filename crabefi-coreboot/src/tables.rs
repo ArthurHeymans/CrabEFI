@@ -6,7 +6,10 @@
 use crate::framebuffer::FramebufferInfo;
 use crate::memory::{MemoryRegion, MemoryType};
 use heapless::Vec;
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+use zerocopy::{
+    FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
+    little_endian::{U16, U32},
+};
 
 /// Maximum number of memory regions we can store
 const MAX_MEMORY_REGIONS: usize = 64;
@@ -1471,80 +1474,86 @@ fn parse_tpm_cb_log_ref(record_bytes: &[u8], info: &mut CorebootInfo) {
     }
 }
 
-fn read_le_u16(data: &[u8], offset: usize) -> Option<u16> {
-    let bytes = data.get(offset..offset + 2)?;
-    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+/// The `TCG_PCClientPCREvent` that starts both kinds of coreboot TPM log. Its
+/// data is a Spec ID event.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct TpmLogHeader {
+    pcr_index: U32,
+    event_type: U32,
+    digest: [u8; 20],
+    event_data_size: U32,
 }
 
-fn read_le_u32(data: &[u8], offset: usize) -> Option<u32> {
-    let bytes = data.get(offset..offset + 4)?;
-    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+/// The Spec ID event up to where the TPM 1.2 and 2.0 forms differ.
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct SpecIdEventHeader {
+    signature: [u8; 16],
+    platform_class: U32,
+    spec_version_minor: u8,
+    spec_version_major: u8,
+    spec_errata: u8,
+    uintn_size: u8,
+}
+
+/// coreboot's vendor info in the Spec ID event (`struct tpm_1_vendor` and
+/// `struct tpm_2_vendor`).
+#[repr(C)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
+struct TpmLogVendorInfo {
+    reserved: u8,
+    version_major: u8,
+    version_minor: u8,
+    magic: U32,
+    max_entries: U16,
+    num_entries: U16,
+    entry_size: U32,
 }
 
 fn compute_cbmem_tpm_log_used_size(address: u64, allocation_size: u32, id: u32) -> Option<u32> {
     if address == 0 || allocation_size == 0 {
         return None;
     }
-
-    let allocation_size = allocation_size as usize;
     // SAFETY: coreboot's CBMEM entry describes a CBMEM allocation that remains
     // valid for the payload lifetime. We only read within the advertised
     // allocation and validate the embedded coreboot TPM log header before use.
-    let data = unsafe { core::slice::from_raw_parts(address as *const u8, allocation_size) };
+    let log =
+        unsafe { core::slice::from_raw_parts(address as *const u8, allocation_size as usize) };
+    tpm_log_used_size(log, id)
+}
 
-    let (header_end, vendor_offset, expected_magic) = match id {
-        cbmem_ids::CBMEM_ID_TCPA_TCG_LOG => {
-            // struct tpm_1_log_table begins with a TCG_PCClientPCREvent header:
-            // pcr(4), event_type(4), digest(20), event_data_size/spec_id_size(4).
-            // The event data is coreboot's spec_id_event_data (25 bytes), then
-            // the 15-byte coreboot vendor area carrying num_entries/entry_size.
-            let event_data_size = read_le_u32(data, 28)? as usize;
-            let header_end = 32usize.checked_add(event_data_size)?;
-            let vendor_info_size = *data.get(32 + 24)? as usize;
-            let vendor_offset = 32 + 25;
-            if vendor_info_size < 15 || header_end > allocation_size {
-                return None;
-            }
-            (header_end, vendor_offset, 0x3154_4243u32) // "CBT1"
-        }
+/// Bytes used in a coreboot TPM log: its header and the entries it counts.
+fn tpm_log_used_size(log: &[u8], id: u32) -> Option<u32> {
+    let (header, tail) = TpmLogHeader::ref_from_prefix(log).ok()?;
+    let (spec_id, entries) = tail.split_at_checked(header.event_data_size.get() as usize)?;
+    let (_, tail) = SpecIdEventHeader::ref_from_prefix(spec_id).ok()?;
+    let (vendor, magic) = match id {
+        cbmem_ids::CBMEM_ID_TCPA_TCG_LOG => (tail, *b"CBT1"),
         cbmem_ids::CBMEM_ID_TPM2_TCG_LOG => {
-            // struct tpm_2_log_table begins with a TCG_PCR_EVENT wrapper. The
-            // event payload contains the Spec ID Event03 header, digest_sizes,
-            // a vendor_info_size byte, and the coreboot vendor area.
-            let event_data_size = read_le_u32(data, 28)? as usize;
-            let header_end = 32usize.checked_add(event_data_size)?;
-            let alg_count = read_le_u32(data, 56)? as usize;
-            let vendor_info_size_offset = 60usize.checked_add(alg_count.checked_mul(4)?)?;
-            let vendor_info_size = *data.get(vendor_info_size_offset)? as usize;
-            let vendor_offset = vendor_info_size_offset.checked_add(1)?;
-            if vendor_info_size < 15 || header_end > allocation_size {
-                return None;
-            }
-            (header_end, vendor_offset, 0x3254_4243u32) // "CBT2"
+            let (count, tail) = U32::ref_from_prefix(tail).ok()?;
+            // An algorithm ID and digest size each.
+            let (_, tail) =
+                <[[U16; 2]]>::ref_from_prefix_with_elems(tail, count.get() as usize).ok()?;
+            (tail, *b"CBT2")
         }
         _ => return None,
     };
-
-    if vendor_offset.checked_add(15)? > header_end {
+    let (vendor_size, vendor) = vendor.split_first()?;
+    let (vendor, _) = TpmLogVendorInfo::ref_from_prefix(vendor).ok()?;
+    if usize::from(*vendor_size) < size_of::<TpmLogVendorInfo>()
+        || vendor.magic.to_bytes() != magic
+        || vendor.num_entries.get() > vendor.max_entries.get()
+        || vendor.entry_size.get() == 0
+    {
         return None;
     }
 
-    let magic = read_le_u32(data, vendor_offset + 3)?;
-    let max_entries = read_le_u16(data, vendor_offset + 7)? as usize;
-    let num_entries = read_le_u16(data, vendor_offset + 9)? as usize;
-    let log_entry_size = read_le_u32(data, vendor_offset + 11)? as usize;
-
-    if magic != expected_magic || num_entries > max_entries || log_entry_size == 0 {
-        return None;
-    }
-
-    let entries_size = num_entries.checked_mul(log_entry_size)?;
-    let used = header_end.checked_add(entries_size)?;
-    if used > allocation_size || used > u32::MAX as usize {
-        return None;
-    }
-
-    Some(used as u32)
+    let used = u32::from(vendor.num_entries.get()).checked_mul(vendor.entry_size.get())?;
+    entries.get(..used as usize)?;
+    u32::try_from(log.len() - entries.len())
+        .ok()?
+        .checked_add(used)
 }
 
 /// Parse CBMEM entry record

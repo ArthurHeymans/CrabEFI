@@ -1,6 +1,7 @@
 //! TPM tables and event logs coreboot describes in ACPI, for measured boot.
 
 use super::{SdtHeader, find_table};
+use crabefi::efi::tcg::event_log::{crypto_agile_log_used_length, sha1_log_used_length};
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
     little_endian::{U16, U32, U64},
@@ -64,7 +65,7 @@ pub unsafe fn find_tcpa_event_log(rsdp_addr: u64) -> Option<&'static [u8]> {
 
     let allocation =
         unsafe { core::slice::from_raw_parts(log_address as *const u8, maximum_length) };
-    let used = tcpa_log_used_length(allocation)?;
+    let used = sha1_log_used_length(allocation)?;
     log::info!(
         "ACPI TCPA event log found at {:#x} ({} used of {} bytes)",
         log_address,
@@ -151,7 +152,7 @@ pub unsafe fn find_tpm2_event_log(rsdp_addr: u64) -> Option<&'static [u8]> {
 
     let allocation =
         unsafe { core::slice::from_raw_parts(log_address as *const u8, maximum_length) };
-    let used = tpm2_log_used_length(allocation)?;
+    let used = crypto_agile_log_used_length(allocation)?;
     log::info!(
         "ACPI TPM2 event log found at {:#x} ({} used of {} bytes)",
         log_address,
@@ -245,67 +246,4 @@ fn set_tpm2_log_area(table: &mut [u8], length: u32, address: u64) -> Option<()> 
         .fold(0u8, u8::wrapping_add);
     fields.prefix.header.checksum = sum.wrapping_neg();
     Some(())
-}
-
-fn tpm2_log_used_length(log: &[u8]) -> Option<usize> {
-    const LEGACY_HEADER_SIZE: usize = 4 + 4 + 20 + 4;
-    const EVENT2_PREFIX_SIZE: usize = 4 + 4 + 4;
-
-    if log.len() < LEGACY_HEADER_SIZE {
-        return None;
-    }
-    let spec_hdr = &log[..LEGACY_HEADER_SIZE];
-    if spec_hdr.iter().all(|byte| *byte == 0) || spec_hdr.iter().all(|byte| *byte == 0xff) {
-        return None;
-    }
-    let spec_event_size = u32::from_le_bytes(spec_hdr[28..32].try_into().ok()?) as usize;
-    let mut offset = LEGACY_HEADER_SIZE.checked_add(spec_event_size)?;
-    if offset > log.len() {
-        return None;
-    }
-
-    while offset + EVENT2_PREFIX_SIZE <= log.len() {
-        let prefix = &log[offset..offset + EVENT2_PREFIX_SIZE];
-        if prefix.iter().all(|byte| *byte == 0) || prefix.iter().all(|byte| *byte == 0xff) {
-            break;
-        }
-        let digest_count = u32::from_le_bytes(prefix[8..12].try_into().ok()?) as usize;
-        let mut cursor = offset + EVENT2_PREFIX_SIZE;
-        for _ in 0..digest_count {
-            let alg_bytes: [u8; 2] = log.get(cursor..cursor + 2)?.try_into().ok()?;
-            let digest_size =
-                crabefi::efi::tcg::types::digest_size_for_algorithm(u16::from_le_bytes(alg_bytes))?;
-            cursor = cursor.checked_add(2)?.checked_add(digest_size)?;
-            if cursor > log.len() {
-                return None;
-            }
-        }
-        let size_bytes: [u8; 4] = log.get(cursor..cursor + 4)?.try_into().ok()?;
-        let event_size = u32::from_le_bytes(size_bytes) as usize;
-        cursor = cursor.checked_add(4)?.checked_add(event_size)?;
-        if cursor > log.len() {
-            return None;
-        }
-        offset = cursor;
-    }
-
-    Some(offset)
-}
-
-fn tcpa_log_used_length(log: &[u8]) -> Option<usize> {
-    const HEADER_SIZE: usize = 4 + 4 + 20 + 4;
-    let mut offset = 0usize;
-    while offset + HEADER_SIZE <= log.len() {
-        let header = &log[offset..offset + HEADER_SIZE];
-        if header.iter().all(|byte| *byte == 0) || header.iter().all(|byte| *byte == 0xff) {
-            break;
-        }
-        let event_size = u32::from_le_bytes(header[28..32].try_into().ok()?) as usize;
-        let next = offset.checked_add(HEADER_SIZE)?.checked_add(event_size)?;
-        if next > log.len() {
-            return None;
-        }
-        offset = next;
-    }
-    (offset != 0).then_some(offset)
 }
