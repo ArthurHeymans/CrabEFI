@@ -28,7 +28,7 @@ use sha1::Sha1;
 use spin::Mutex;
 
 use crate::efi::auth::authenticode::compute_authenticode_digests;
-use crate::efi::tcg::event_log::{EventLog, Sha1EventLog};
+use crate::efi::tcg::event_log::Sha1EventLog;
 use crate::efi::tcg::tpm_tis::Tpm12Tis;
 use crate::efi::tcg::types::*;
 use crate::efi::utils::allocate_protocol_value_with_log;

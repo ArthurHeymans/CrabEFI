@@ -1,7 +1,6 @@
 //! TPM event log management.
 //!
-//! This module provides the [`EventLog`] trait that abstracts over different
-//! TPM event log formats, and concrete implementations for:
+//! There is one type for each TPM event log format:
 //!
 //! - **Crypto-agile log** (TPM 2.0): `TCG_PCR_EVENT2` entries with multiple
 //!   hash algorithms per event. Used by `EFI_TCG2_PROTOCOL`.
@@ -17,12 +16,6 @@
 //! [`crate::platform::TpmEventLogConfig`].
 //! The event log implementations support initializing from existing data,
 //! allowing CrabEFI to append firmware-phase measurements to coreboot's log.
-//!
-//! # Design
-//!
-//! The trait is object-safe so it can be used behind `&dyn EventLog` in the
-//! protocol implementations. This allows runtime selection of the log format
-//! based on TPM capabilities without generic monomorphization.
 
 use super::types::{
     CryptoAgileEvent, SHA1_DIGEST_SIZE, SpecIdEvent, TaggedDigest, TcgError, TcgPcrEventHdr,
@@ -90,71 +83,6 @@ fn parse_crypto_agile_last_entry_offset(data: &[u8]) -> Result<Option<usize>, ()
     }
 
     Ok(last_entry)
-}
-
-// ============================================================================
-// Event Log Format
-// ============================================================================
-
-/// Event log format identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EventLogFormat {
-    /// TCG PC Client SHA1-only log (TPM 1.2).
-    Sha1,
-    /// TCG2 crypto-agile log (TPM 2.0).
-    CryptoAgile,
-}
-
-// ============================================================================
-// Event Log Trait
-// ============================================================================
-
-/// Abstraction over TPM event log formats.
-///
-/// Multiple variants exist in practice:
-/// - TPM 1.2 SHA1-only log (`TCG_PCClientPCREvent`)
-/// - TPM 2.0 crypto-agile log (`TCG_PCR_EVENT2` with multiple digests)
-/// - Coreboot TCPA log (in CBMEM, follows either format above)
-///
-/// Implementations manage an in-memory buffer that grows as events are
-/// appended. The buffer is allocated once at initialization and has a
-/// fixed maximum size.
-pub trait EventLog {
-    /// Return the log format.
-    fn format(&self) -> EventLogFormat;
-
-    /// Return the raw event log bytes written so far.
-    fn log_data(&self) -> &[u8];
-
-    /// Return the total capacity of the event log buffer.
-    fn capacity(&self) -> usize;
-
-    /// Whether the log has been truncated (an event was dropped due to
-    /// insufficient space).
-    fn is_truncated(&self) -> bool;
-
-    /// Return the byte offset of the last event written to the log.
-    ///
-    /// Returns `None` if no events have been written yet. The offset is
-    /// relative to the start of `log_data()`. Linux's `tpm_read_log_efi()`
-    /// uses this (via `GetEventLog`'s `event_log_last_entry`) to determine
-    /// the log size.
-    fn last_entry_offset(&self) -> Option<usize>;
-
-    /// Check that a complete event can be appended before extending PCRs.
-    /// Marks the log truncated on capacity failure, but does not write bytes.
-    fn check_event(&mut self, digests: &[TaggedDigest], event_data: &[u8]) -> Result<(), TcgError>;
-
-    /// Append a crypto-agile event to the log.
-    ///
-    /// For SHA1-only logs, only the SHA-1 digest from `digests` is used.
-    fn log_event(
-        &mut self,
-        pcr_index: u32,
-        event_type: u32,
-        digests: &[TaggedDigest],
-        event_data: &[u8],
-    ) -> Result<(), TcgError>;
 }
 
 // ============================================================================
@@ -314,8 +242,14 @@ impl CryptoAgileEventLog {
     }
 }
 
-impl EventLog for CryptoAgileEventLog {
-    fn check_event(&mut self, digests: &[TaggedDigest], event_data: &[u8]) -> Result<(), TcgError> {
+impl CryptoAgileEventLog {
+    /// Check that a complete event can be appended before extending PCRs.
+    /// Marks the log truncated on capacity failure, but does not write bytes.
+    pub fn check_event(
+        &mut self,
+        digests: &[TaggedDigest],
+        event_data: &[u8],
+    ) -> Result<(), TcgError> {
         u32::try_from(event_data.len()).map_err(|_| TcgError::EventTooLarge)?;
         u32::try_from(digests.len()).map_err(|_| TcgError::EventTooLarge)?;
         let mut needed = 16usize; // PCR, type, digest count, event data size
@@ -336,27 +270,34 @@ impl EventLog for CryptoAgileEventLog {
         Ok(())
     }
 
-    fn format(&self) -> EventLogFormat {
-        EventLogFormat::CryptoAgile
-    }
-
-    fn log_data(&self) -> &[u8] {
+    /// Return the raw event log bytes written so far.
+    pub fn log_data(&self) -> &[u8] {
         &self.buffer[..self.used]
     }
 
-    fn capacity(&self) -> usize {
+    /// Return the total capacity of the event log buffer.
+    pub fn capacity(&self) -> usize {
         self.buffer.len()
     }
 
-    fn is_truncated(&self) -> bool {
+    /// Whether the log has been truncated (an event was dropped due to
+    /// insufficient space).
+    pub fn is_truncated(&self) -> bool {
         self.truncated
     }
 
-    fn last_entry_offset(&self) -> Option<usize> {
+    /// Return the byte offset of the last event written to the log.
+    ///
+    /// Returns `None` if no events have been written yet. The offset is
+    /// relative to the start of `log_data()`. Linux's `tpm_read_log_efi()`
+    /// uses this (via `GetEventLog`'s `event_log_last_entry`) to determine
+    /// the log size.
+    pub fn last_entry_offset(&self) -> Option<usize> {
         self.last_entry
     }
 
-    fn log_event(
+    /// Append an event to the log.
+    pub fn log_event(
         &mut self,
         pcr_index: u32,
         event_type: u32,
@@ -436,8 +377,14 @@ impl Sha1EventLog {
     }
 }
 
-impl EventLog for Sha1EventLog {
-    fn check_event(&mut self, digests: &[TaggedDigest], event_data: &[u8]) -> Result<(), TcgError> {
+impl Sha1EventLog {
+    /// Check that a complete event can be appended before extending PCRs.
+    /// Marks the log truncated on capacity failure, but does not write bytes.
+    pub fn check_event(
+        &mut self,
+        digests: &[TaggedDigest],
+        event_data: &[u8],
+    ) -> Result<(), TcgError> {
         if !digests
             .iter()
             .any(|digest| digest.algorithm == super::types::TPM_ALG_SHA1)
@@ -455,27 +402,34 @@ impl EventLog for Sha1EventLog {
         Ok(())
     }
 
-    fn format(&self) -> EventLogFormat {
-        EventLogFormat::Sha1
-    }
-
-    fn log_data(&self) -> &[u8] {
+    /// Return the raw event log bytes written so far.
+    pub fn log_data(&self) -> &[u8] {
         &self.buffer[..self.used]
     }
 
-    fn capacity(&self) -> usize {
+    /// Return the total capacity of the event log buffer.
+    pub fn capacity(&self) -> usize {
         self.buffer.len()
     }
 
-    fn is_truncated(&self) -> bool {
+    /// Whether the log has been truncated (an event was dropped due to
+    /// insufficient space).
+    pub fn is_truncated(&self) -> bool {
         self.truncated
     }
 
-    fn last_entry_offset(&self) -> Option<usize> {
+    /// Return the byte offset of the last event written to the log.
+    ///
+    /// Returns `None` if no events have been written yet. The offset is
+    /// relative to the start of `log_data()`. Linux's `tpm_read_log_efi()`
+    /// uses this (via `GetEventLog`'s `event_log_last_entry`) to determine
+    /// the log size.
+    pub fn last_entry_offset(&self) -> Option<usize> {
         self.last_entry
     }
 
-    fn log_event(
+    /// Append an event to the log with the SHA-1 digest from `digests`.
+    pub fn log_event(
         &mut self,
         pcr_index: u32,
         event_type: u32,

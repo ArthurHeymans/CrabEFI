@@ -34,7 +34,7 @@ use spin::Mutex;
 
 use crate::efi::auth::authenticode::compute_authenticode_digests;
 use crate::efi::tcg::digest::hash_data;
-use crate::efi::tcg::event_log::{CryptoAgileEventLog, EventLog};
+use crate::efi::tcg::event_log::CryptoAgileEventLog;
 use crate::efi::tcg::tpm_tis::TpmTis;
 use crate::efi::tcg::types::*;
 use crate::efi::utils::allocate_protocol_value_with_log;

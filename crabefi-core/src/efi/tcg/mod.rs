@@ -5,10 +5,9 @@
 //! `EFI_TCG2_PROTOCOL` (TPM 2.0) implementations in `efi/protocols`. PCR
 //! values live in the TPM only.
 //!
-//! # Event Log Abstraction
+//! # Event Logs
 //!
-//! The [`EventLog`](event_log::EventLog) trait abstracts over the two
-//! standard log formats:
+//! [`event_log`] has one type for each of the two standard log formats:
 //!
 //! - **SHA1-only** (TPM 1.2): `TCG_PCClientPCREvent` entries with a fixed
 //!   20-byte SHA-1 digest per event.
@@ -36,6 +35,6 @@ pub mod tpm_crb;
 pub mod tpm_tis;
 pub mod types;
 
-pub use event_log::{CryptoAgileEventLog, EventLog, EventLogFormat, Sha1EventLog};
+pub use event_log::{CryptoAgileEventLog, Sha1EventLog};
 pub use tpm_tis::{Tpm2, Tpm12Tis, TpmFamily, TpmTis, TpmTransport};
 pub use types::*;
