@@ -502,6 +502,7 @@ pub(super) async fn buses() {
                             kind,
                             number,
                             root_number: number,
+                            route: alloc::vec![number],
                             hub: None,
                             companion_scan,
                             #[cfg(test)]
@@ -624,6 +625,8 @@ struct Port {
     kind: RootKind,
     number: u8,
     root_number: u8,
+    /// Ports from the root down to this one, see [`super::UsbLocation::ports`].
+    route: Vec<u8>,
     companion_scan: Option<usize>,
     #[cfg(test)]
     test_root: Option<Rc<tests::TestRoot>>,
@@ -1345,7 +1348,7 @@ impl PortOps for Port {
             return;
         };
         let storage = if info.is_mass_storage {
-            super::publish_storage(pipe, true).await
+            super::publish_storage(pipe, &self.route, true).await
         } else {
             Ok(())
         };
@@ -1356,10 +1359,13 @@ impl PortOps for Port {
                     exec::sleep_ms(delay.max(100)).await;
                     let mut tasks = PortTasks::default();
                     for number in 1..=ports {
+                        let mut route = self.route.clone();
+                        route.push(number - 1);
                         tasks.add(
                             Self {
                                 hub: Some(hub.clone()),
                                 number,
+                                route,
                                 ..self.clone()
                             },
                             2,
@@ -1378,7 +1384,7 @@ impl PortOps for Port {
         }
         drop(startup);
         retry_storage_probe(self, storage, async || {
-            super::publish_storage(pipe, false).await
+            super::publish_storage(pipe, &self.route, false).await
         })
         .await;
     }
@@ -2013,6 +2019,7 @@ mod tests {
             kind: RootKind::Uhci,
             number: 0,
             root_number: 0,
+            route: Vec::new(),
             hub: None,
             companion_scan: None,
             test_root: Some(root.clone()),

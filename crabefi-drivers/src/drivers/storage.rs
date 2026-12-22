@@ -164,7 +164,7 @@ pub fn devices() -> Vec<StorageDevice> {
                         device_addr,
                         attachment_id,
                     },
-                    pci: None,
+                    pci: Some(controller.pci_address()),
                     info: usb_disk_info(device),
                     external: true,
                     label: label(format_args!("{} USB", controller.controller_type())),

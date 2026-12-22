@@ -10,7 +10,7 @@ use crate::drivers::storage::StorageId;
 use crate::drivers::{ahci, nvme, usb};
 use crate::efi::boot_services;
 use crate::efi::protocols::ata_pass_thru::{self, ATA_PASS_THRU_GUID};
-use crate::efi::protocols::device_path;
+use crate::efi::protocols::device_path::{self, DevicePathInfo};
 use crate::efi::protocols::nvme_pass_thru::{self, NVM_EXPRESS_PASS_THRU_GUID};
 use crate::efi::protocols::scsi_pass_thru::{self, EXT_SCSI_PASS_THRU_GUID};
 use crate::efi::protocols::storage_security::{self, STORAGE_SECURITY_COMMAND_GUID};
@@ -307,6 +307,12 @@ fn init_usb_device_pass_thru(
         return;
     };
 
+    let storage = StorageId::Usb {
+        controller_id: controller_index,
+        device_addr,
+        attachment_id,
+    };
+
     log::info!(
         "Installing USB SCSI pass-through protocols for device {} on controller {}",
         device_addr,
@@ -322,11 +328,11 @@ fn init_usb_device_pass_thru(
         }
     };
 
-    let (pci_device, pci_function) = (pci_address.device(), pci_address.function());
-    let usb_port = device_addr; // Use device address as port for simplicity
-
     // Install device path on device handle
-    let device_path_ptr = device_path::create_usb_device_path(pci_device, pci_function, usb_port);
+    let device_path_ptr = DevicePathInfo::for_disk(storage, Some(pci_address))
+        .map_or(core::ptr::null_mut(), |info| {
+            device_path::create_disk_device_path(&info)
+        });
     if !device_path_ptr.is_null() {
         boot_services::install_protocol(
             device_handle,
@@ -340,9 +346,7 @@ fn init_usb_device_pass_thru(
         controller_index,
         device_addr,
         attachment_id,
-        pci_device,
-        pci_function,
-        usb_port,
+        pci_address,
     );
     publish(
         device_handle,
@@ -352,11 +356,7 @@ fn init_usb_device_pass_thru(
     );
 
     // Install Storage Security Command Protocol for USB device
-    let storage_security = storage_security::create_storage_security_protocol(StorageId::Usb {
-        controller_id: controller_index,
-        device_addr,
-        attachment_id,
-    });
+    let storage_security = storage_security::create_storage_security_protocol(storage);
     publish(
         device_handle,
         &STORAGE_SECURITY_COMMAND_GUID,

@@ -890,17 +890,9 @@ fn handle_path(dpu: &device_path_utilities::Protocol, handle: Handle) -> Option<
     (!bytes.is_empty()).then_some(bytes)
 }
 
-/// A device path names one disk or partition handle: boot loaders that match
-/// on a path could otherwise find the wrong one.
-///
-/// Checks block devices only. Storage security handles may still repeat the
-/// path of their disk.
-fn test_block_device_paths_are_unique(
-    dpu: &device_path_utilities::Protocol,
-    dpt: &device_path_to_text::Protocol,
-) -> bool {
+/// The handles that carry a protocol, in a pool buffer the caller frees.
+fn locate_handles(mut guid: Guid) -> Option<&'static [Handle]> {
     let bs = unsafe { &*BOOT_SERVICES };
-    let mut guid = block_io::PROTOCOL_GUID;
     let mut count = 0usize;
     let mut buffer: *mut Handle = core::ptr::null_mut();
     let status = unsafe {
@@ -913,21 +905,38 @@ fn test_block_device_paths_are_unique(
         )
     };
     if status != Status::SUCCESS || buffer.is_null() {
-        println("  no block devices found");
-        return false;
+        return None;
     }
     // SAFETY: LocateHandleBuffer returned `count` handles.
-    let handles = unsafe { core::slice::from_raw_parts(buffer, count) };
+    Some(unsafe { core::slice::from_raw_parts(buffer, count) })
+}
+
+/// A device path names one disk or partition handle: boot loaders that match
+/// on a path could otherwise find the wrong one.
+///
+/// Compares block devices with every handle that has a path, such as those for
+/// Storage Security.
+fn test_block_device_paths_are_unique(
+    dpu: &device_path_utilities::Protocol,
+    dpt: &device_path_to_text::Protocol,
+) -> bool {
+    let (Some(devices), Some(all)) = (
+        locate_handles(block_io::PROTOCOL_GUID),
+        locate_handles(device_path::PROTOCOL_GUID),
+    ) else {
+        println("  no block devices found");
+        return false;
+    };
     let mut unique = true;
-    for (index, &handle) in handles.iter().enumerate() {
+    for &handle in devices {
         let Some(path) = handle_path(dpu, handle) else {
             println("  a block device has no device path");
             unique = false;
             continue;
         };
-        if handles[..index]
+        if all
             .iter()
-            .any(|&other| handle_path(dpu, other) == Some(path))
+            .any(|&other| other != handle && handle_path(dpu, other) == Some(path))
         {
             let text = unsafe {
                 (dpt.convert_device_path_to_text)(
@@ -943,7 +952,8 @@ fn test_block_device_paths_are_unique(
             unique = false;
         }
     }
-    free_pool(buffer.cast());
+    free_pool(devices.as_ptr().cast_mut().cast());
+    free_pool(all.as_ptr().cast_mut().cast());
     unique
 }
 

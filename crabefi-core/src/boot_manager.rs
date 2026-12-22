@@ -837,7 +837,10 @@ fn boot_uefi_path(entry: &menu::BootEntry, path: &str, load_options: &[u8]) -> b
     use crate::boot;
     use crate::drivers::storage;
 
-    let path_info = boot::device_path_info_from_entry(entry);
+    let Some(path_info) = boot::device_path_info_from_entry(entry) else {
+        log::error!("{:?} is gone", entry.storage);
+        return false;
+    };
 
     let info = match storage::with_disk(entry.storage, |disk| disk.info()) {
         Ok(info) => info,
