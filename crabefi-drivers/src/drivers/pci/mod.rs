@@ -690,6 +690,55 @@ fn bridge_bus_range(access: &impl PciAccess, address: PciAddress) -> Option<(u8,
     Some((secondary, subordinate))
 }
 
+/// Where a PCI function sits below its root bus.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PciRoute {
+    pub segment: u16,
+    pub root_bus: u8,
+    /// Device and function of each bridge from the root down, then of the
+    /// function itself.
+    pub functions: alloc::vec::Vec<(u8, u8)>,
+}
+
+/// Find the bridges that lead to `address`.
+pub fn route(address: PciAddress) -> PciRoute {
+    let state = PCI.borrow();
+    route_through(address, |segment, bus| {
+        state
+            .devices
+            .iter()
+            .filter(|device| matches!(device.header_type, HeaderType::PciPciBridge))
+            .map(|device| device.address)
+            .filter(|bridge| bridge.segment() == segment)
+            .find(|&bridge| {
+                bridge_bus_range(&state.access, bridge)
+                    .is_some_and(|(secondary, _)| secondary == bus)
+            })
+    })
+}
+
+/// `bridge_to` returns the bridge whose secondary bus is the given one.
+fn route_through(
+    address: PciAddress,
+    bridge_to: impl Fn(u16, u8) -> Option<PciAddress>,
+) -> PciRoute {
+    let mut at = address;
+    let mut functions = alloc::vec![(at.device(), at.function())];
+    // A bridge sits on a lower bus than the one behind it. Anything else is
+    // misconfigured and could loop.
+    while let Some(bridge) =
+        bridge_to(at.segment(), at.bus()).filter(|bridge| bridge.bus() < at.bus())
+    {
+        at = bridge;
+        functions.insert(0, (at.device(), at.function()));
+    }
+    PciRoute {
+        segment: at.segment(),
+        root_bus: at.bus(),
+        functions,
+    }
+}
+
 /// Clear PCI Bus Master Enable on every present function in the selected backend.
 ///
 /// This is a conservative OS-handoff safety net: once ExitBootServices has
@@ -1051,6 +1100,26 @@ pub fn write_config_u8(addr: PciAddress, offset: u16, value: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_lists_every_bridge_and_stops_at_the_root_bus() {
+        // Bus 3 is behind 02:01.0, which is behind root port 00:1c.4. Bus 0x40
+        // is another root. The bridge "to" bus 7 claims to sit on bus 7.
+        let bridge_to = |segment: u16, bus: u8| match (segment, bus) {
+            (0, 3) => Some(PciAddress::new(0, 2, 1, 0)),
+            (0, 2) => Some(PciAddress::new(0, 0, 0x1c, 4)),
+            (0, 7) => Some(PciAddress::new(0, 7, 0, 0)),
+            _ => None,
+        };
+        let route = |segment, bus| {
+            let route = route_through(PciAddress::new(segment, bus, 0, 0), bridge_to);
+            (route.segment, route.root_bus, route.functions)
+        };
+        assert_eq!(route(0, 3), (0, 0, alloc::vec![(0x1c, 4), (1, 0), (0, 0)]));
+        assert_eq!(route(0, 0x40), (0, 0x40, alloc::vec![(0, 0)]));
+        assert_eq!(route(1, 3), (1, 3, alloc::vec![(0, 0)]));
+        assert_eq!(route(0, 7), (0, 7, alloc::vec![(0, 0)]));
+    }
 
     #[test]
     fn display_path_keeps_bus_mastering_at_handoff() {

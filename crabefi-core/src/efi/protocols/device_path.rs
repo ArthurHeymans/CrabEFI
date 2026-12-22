@@ -13,7 +13,7 @@ use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::drivers::ahci;
-use crate::drivers::pci::PciAddress;
+use crate::drivers::pci::{self, PciAddress};
 use crate::drivers::storage::StorageId;
 use crate::drivers::usb::{self, UsbLocation};
 use crate::efi::allocator::{MemoryType, allocate_pool};
@@ -66,11 +66,21 @@ fn allocate_path(nodes: &[&[u8]]) -> *mut Protocol {
     path.cast()
 }
 
-/// The path of a function on the root PCI bus, then `nodes` below it.
-fn allocate_pci_path(device: u8, function: u8, bus_node: &[u8], media: &[u8]) -> *mut Protocol {
+/// The path of a PCI function from its root bus down, then the nodes below it.
+///
+/// Root bridges are told apart by segment and bus number. The first one is
+/// PciRoot(0); others need not match the _UID of their ACPI device.
+fn allocate_pci_path(pci: PciAddress, bus_node: &[u8], media: &[u8]) -> *mut Protocol {
+    let route = pci::route(pci);
+    let root = u32::from(route.segment) << 8 | u32::from(route.root_bus);
+    let functions: Vec<PciDevicePathNode> = route
+        .functions
+        .iter()
+        .map(|&(device, function)| PciDevicePathNode::new(device, function))
+        .collect();
     allocate_path(&[
-        AcpiDevicePathNode::new(0).as_bytes(),
-        PciDevicePathNode::new(device, function).as_bytes(),
+        AcpiDevicePathNode::new(root).as_bytes(),
+        functions.as_bytes(),
         bus_node,
         media,
     ])
@@ -257,10 +267,10 @@ impl MacAddressDevicePathNode {
     }
 }
 
-/// Create a full device path for a PCI Ethernet controller (ACPI + PCI + MAC + End).
-pub fn create_mac_device_path(pci_device: u8, pci_function: u8, mac: [u8; 6]) -> *mut Protocol {
+/// Create a full device path for a PCI Ethernet controller (ACPI + PCI... + MAC + End).
+pub fn create_mac_device_path(pci: PciAddress, mac: [u8; 6]) -> *mut Protocol {
     let mac = MacAddressDevicePathNode::new_ethernet(mac);
-    allocate_pci_path(pci_device, pci_function, mac.as_bytes(), &[])
+    allocate_pci_path(pci, mac.as_bytes(), &[])
 }
 
 /// Create a HardDrive (partition) device path node (safe)
@@ -336,22 +346,18 @@ impl NvmeDevicePathNode {
 
 /// Create a device path for an NVMe namespace (whole disk)
 ///
-/// Creates a device path: ACPI(PNP0A03,0)/PCI(dev,func)/NVMe(nsid,eui64)/End
+/// Creates PciRoot/Pci.../NVMe(nsid,eui64)/End, with a Pci node for each
+/// bridge and for the controller.
 ///
 /// # Arguments
-/// * `pci_device` - PCI device number of the NVMe controller
-/// * `pci_function` - PCI function number
+/// * `pci` - PCI address of the NVMe controller
 /// * `namespace_id` - NVMe namespace ID
 ///
 /// # Returns
 /// A pointer to the device path protocol, or null on failure
-pub fn create_nvme_device_path(
-    pci_device: u8,
-    pci_function: u8,
-    namespace_id: u32,
-) -> *mut Protocol {
+pub fn create_nvme_device_path(pci: PciAddress, namespace_id: u32) -> *mut Protocol {
     let nvme = NvmeDevicePathNode::new(namespace_id);
-    allocate_pci_path(pci_device, pci_function, nvme.as_bytes(), &[])
+    allocate_pci_path(pci, nvme.as_bytes(), &[])
 }
 
 // ============================================================================
@@ -393,18 +399,18 @@ impl SataDevicePathNode {
 
 /// Create a device path for a SATA device (whole disk)
 ///
-/// Creates a device path: ACPI(PNP0A03,0)/PCI(dev,func)/SATA(port,0xFFFF,0)/End
+/// Creates PciRoot/Pci.../Sata(port,0xFFFF,0)/End, with a Pci node for each
+/// bridge and for the controller.
 ///
 /// # Arguments
-/// * `pci_device` - PCI device number of the AHCI controller
-/// * `pci_function` - PCI function number
+/// * `pci` - PCI address of the AHCI controller
 /// * `port` - AHCI port number
 ///
 /// # Returns
 /// A pointer to the device path protocol, or null on failure
-pub fn create_sata_device_path(pci_device: u8, pci_function: u8, port: u16) -> *mut Protocol {
+pub fn create_sata_device_path(pci: PciAddress, port: u16) -> *mut Protocol {
     let sata = SataDevicePathNode::new(port);
-    allocate_pci_path(pci_device, pci_function, sata.as_bytes(), &[])
+    allocate_pci_path(pci, sata.as_bytes(), &[])
 }
 
 // ============================================================================
@@ -727,27 +733,17 @@ pub fn create_video_device_path() -> *mut Protocol {
 #[derive(Debug, Clone)]
 pub enum DevicePathInfo {
     /// NVMe namespace
-    Nvme {
-        pci_device: u8,
-        pci_function: u8,
-        namespace_id: u32,
-    },
+    Nvme { pci: PciAddress, namespace_id: u32 },
     /// AHCI/SATA port
-    Ahci {
-        pci_device: u8,
-        pci_function: u8,
-        port: u16,
-    },
+    Ahci { pci: PciAddress, port: u16 },
     /// USB mass storage
     Usb {
-        pci_device: u8,
-        pci_function: u8,
+        pci: PciAddress,
         location: UsbLocation,
     },
     /// AHCI/SATA CD-ROM (El Torito)
     AhciCdrom {
-        pci_device: u8,
-        pci_function: u8,
+        pci: PciAddress,
         port: u16,
         /// El Torito boot catalog entry number (usually 0)
         boot_entry: u32,
@@ -757,9 +753,9 @@ pub enum DevicePathInfo {
         partition_size: u64,
     },
     /// SDHCI (SD card) - uses USB device path with port=0
-    Sdhci { pci_device: u8, pci_function: u8 },
+    Sdhci { pci: PciAddress },
     /// Virtio block device: the PCI node alone, as OVMF publishes it
-    Virtio { pci_device: u8, pci_function: u8 },
+    Virtio { pci: PciAddress },
     /// Platform-provided block device (non-PCI).
     ///
     /// Uses a vendor-defined device path node since these devices have no
@@ -773,20 +769,17 @@ impl DevicePathInfo {
     ///
     /// `None` when a USB or SATA disk is gone; the others do not say.
     pub fn for_disk(storage: StorageId, pci: Option<PciAddress>) -> Option<Self> {
-        let (pci_device, pci_function) =
-            pci.map_or((0, 0), |address| (address.device(), address.function()));
+        let pci = pci.unwrap_or(PciAddress::new(0, 0, 0, 0));
         Some(match storage {
             StorageId::Nvme { nsid, .. } => Self::Nvme {
-                pci_device,
-                pci_function,
+                pci,
                 namespace_id: nsid,
             },
             StorageId::Ahci {
                 controller_id,
                 port,
             } => Self::Ahci {
-                pci_device,
-                pci_function,
+                pci,
                 port: ahci::with_controller(controller_id, |controller| {
                     controller.get_port(port).map(|port| port.port_num)
                 })??
@@ -797,18 +790,11 @@ impl DevicePathInfo {
                 device_addr,
                 attachment_id,
             } => Self::Usb {
-                pci_device,
-                pci_function,
+                pci,
                 location: usb::mass_storage::location(controller_id, device_addr, attachment_id)?,
             },
-            StorageId::Sdhci { .. } => Self::Sdhci {
-                pci_device,
-                pci_function,
-            },
-            StorageId::Virtio { .. } => Self::Virtio {
-                pci_device,
-                pci_function,
-            },
+            StorageId::Sdhci { .. } => Self::Sdhci { pci },
+            StorageId::Virtio { .. } => Self::Virtio { pci },
             StorageId::Platform { index } => Self::Platform { index },
         })
     }
@@ -900,33 +886,15 @@ pub fn create_partition_device_path(
 /// The path of the disk `info` names, then an optional `media` node.
 fn create_device_path(info: &DevicePathInfo, media: &[u8]) -> *mut Protocol {
     match *info {
-        DevicePathInfo::Nvme {
-            pci_device,
-            pci_function,
-            namespace_id,
-        } => {
+        DevicePathInfo::Nvme { pci, namespace_id } => {
             let nvme = NvmeDevicePathNode::new(namespace_id);
-            allocate_pci_path(pci_device, pci_function, nvme.as_bytes(), media)
+            allocate_pci_path(pci, nvme.as_bytes(), media)
         }
-        DevicePathInfo::Ahci {
-            pci_device,
-            pci_function,
-            port,
-        }
-        | DevicePathInfo::AhciCdrom {
-            pci_device,
-            pci_function,
-            port,
-            ..
-        } => {
+        DevicePathInfo::Ahci { pci, port } | DevicePathInfo::AhciCdrom { pci, port, .. } => {
             let sata = SataDevicePathNode::new(port);
-            allocate_pci_path(pci_device, pci_function, sata.as_bytes(), media)
+            allocate_pci_path(pci, sata.as_bytes(), media)
         }
-        DevicePathInfo::Usb {
-            pci_device,
-            pci_function,
-            ref location,
-        } => {
+        DevicePathInfo::Usb { pci, ref location } => {
             // Hubs have a single interface, number 0.
             let mut nodes: Vec<UsbDevicePathNode> = location
                 .ports
@@ -936,20 +904,14 @@ fn create_device_path(info: &DevicePathInfo, media: &[u8]) -> *mut Protocol {
             if let Some(disk) = nodes.last_mut() {
                 disk.interface = location.interface;
             }
-            allocate_pci_path(pci_device, pci_function, nodes.as_bytes(), media)
+            allocate_pci_path(pci, nodes.as_bytes(), media)
         }
         // SD cards are published as USB port 0.
-        DevicePathInfo::Sdhci {
-            pci_device,
-            pci_function,
-        } => {
+        DevicePathInfo::Sdhci { pci } => {
             let usb = UsbDevicePathNode::new(0, 0);
-            allocate_pci_path(pci_device, pci_function, usb.as_bytes(), media)
+            allocate_pci_path(pci, usb.as_bytes(), media)
         }
-        DevicePathInfo::Virtio {
-            pci_device,
-            pci_function,
-        } => allocate_pci_path(pci_device, pci_function, &[], media),
+        DevicePathInfo::Virtio { pci } => allocate_pci_path(pci, &[], media),
         // Loaders build file paths from their device's path (systemd-boot:
         // "Error making file device path" without one), so every platform
         // disk needs one.
@@ -976,7 +938,7 @@ mod tests {
     /// not its disc, has a CD-ROM node.
     #[test]
     fn disks_and_partitions_keep_their_published_paths() {
-        let (pci_device, pci_function) = (0x1f, 2);
+        let pci = PciAddress::new(0, 0, 0x1f, 2);
         let paths = |info: DevicePathInfo| {
             let signature = PartitionSignature::Mbr(0x1234_5678);
             (
@@ -987,18 +949,14 @@ mod tests {
             )
         };
         crate::efi::allocator::with_host_pages(|| {
-            let (disk, partition) = paths(DevicePathInfo::Sdhci {
-                pci_device,
-                pci_function,
-            });
+            let (disk, partition) = paths(DevicePathInfo::Sdhci { pci });
             assert_eq!(disk, "PciRoot(0x0)/Pci(0x1F,0x2)/USB(0x0,0x0)");
             assert_eq!(
                 partition.strip_prefix(&disk),
                 Some("/HD(1,MBR,0x12345678,0x800,0x1000)")
             );
             let (disc, image) = paths(DevicePathInfo::AhciCdrom {
-                pci_device,
-                pci_function,
+                pci,
                 port: 3,
                 boot_entry: 0,
                 partition_start: 0x40,
@@ -1008,8 +966,7 @@ mod tests {
             assert_eq!(image.strip_prefix(&disc), Some("/CDROM(0x0,0x40,0x200)"));
             // Behind a hub, which adds a node of its own.
             let (disk, _) = paths(DevicePathInfo::Usb {
-                pci_device,
-                pci_function,
+                pci,
                 location: UsbLocation {
                     ports: alloc::vec![4, 1],
                     interface: 2,

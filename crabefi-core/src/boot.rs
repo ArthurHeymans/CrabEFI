@@ -485,22 +485,19 @@ impl LoadedBootImage {
 pub fn device_path_info_from_entry(entry: &menu::BootEntry) -> Option<DevicePathInfo> {
     let info = DevicePathInfo::for_disk(entry.storage, entry.pci)?;
     Some(match info {
-        DevicePathInfo::Ahci {
-            pci_device,
-            pci_function,
-            port,
-        } if entry.partition_num == 0 => DevicePathInfo::AhciCdrom {
-            pci_device,
-            pci_function,
-            port,
-            boot_entry: 0, // Default boot catalog entry
-            partition_start: entry.partition.first_lba,
-            partition_size: entry
-                .partition
-                .last_lba
-                .saturating_sub(entry.partition.first_lba)
-                + 1,
-        },
+        DevicePathInfo::Ahci { pci, port } if entry.partition_num == 0 => {
+            DevicePathInfo::AhciCdrom {
+                pci,
+                port,
+                boot_entry: 0, // Default boot catalog entry
+                partition_start: entry.partition.first_lba,
+                partition_size: entry
+                    .partition
+                    .last_lba
+                    .saturating_sub(entry.partition.first_lba)
+                    + 1,
+            }
+        }
         info => info,
     })
 }

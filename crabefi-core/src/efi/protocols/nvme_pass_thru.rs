@@ -13,6 +13,7 @@ use r_efi::efi::{Event, Guid, Status};
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 
 use crate::drivers::nvme;
+use crate::drivers::pci::PciAddress;
 use crate::efi::protocols::device_path::{self, NvmeDevicePathNode};
 use crate::efi::utils::allocate_protocol_value_with_log;
 
@@ -167,10 +168,8 @@ pub struct NvmExpressPassThruProtocol {
 struct NvmePassThruContext {
     /// Controller index in the global controller list
     controller_index: usize,
-    /// PCI device number
-    pci_device: u8,
-    /// PCI function number
-    pci_function: u8,
+    /// PCI address of the controller
+    pci: PciAddress,
 }
 
 use super::instance::Registry;
@@ -372,7 +371,7 @@ extern "efiapi" fn nvme_build_device_path(
     log::debug!("NvmePassThru.BuildDevicePath: nsid={}", namespace_id);
 
     // Create NVMe device path
-    let path = device_path::create_nvme_device_path(ctx.pci_device, ctx.pci_function, namespace_id);
+    let path = device_path::create_nvme_device_path(ctx.pci, namespace_id);
 
     if path.is_null() {
         return Status::OUT_OF_RESOURCES;
@@ -439,8 +438,7 @@ pub(super) fn discard_unpublished(protocol: *mut NvmExpressPassThruProtocol) {
 /// Returns null on failure.
 pub fn create_nvme_pass_thru_protocol(
     controller_index: usize,
-    pci_device: u8,
-    pci_function: u8,
+    pci: PciAddress,
 ) -> *mut NvmExpressPassThruProtocol {
     // Get controller to read version
     let nvme_version =
@@ -471,8 +469,7 @@ pub fn create_nvme_pass_thru_protocol(
         "NvmExpressPassThruProtocol",
         NvmePassThruContext {
             controller_index,
-            pci_device,
-            pci_function,
+            pci,
         },
         NvmExpressPassThruProtocol {
             mode: mode_ptr,
@@ -488,10 +485,9 @@ pub fn create_nvme_pass_thru_protocol(
     }
 
     log::info!(
-        "NvmePassThru: created protocol for controller {} (PCI {:02x}:{:x}, NVMe version {:#x})",
+        "NvmePassThru: created protocol for controller {} ({}, NVMe version {:#x})",
         controller_index,
-        pci_device,
-        pci_function,
+        pci,
         nvme_version
     );
 
