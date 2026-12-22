@@ -66,44 +66,11 @@ pub fn install_block_io_protocols(
     info: BlockDeviceInfo,
     path_info: &DevicePathInfo,
 ) {
-    // Create BlockIO for the raw disk (whole device)
-    let disk_block_io = block_io::create_disk_block_io(storage, info.num_blocks, info.block_size);
-
-    if !disk_block_io.is_null()
-        && let Some(disk_handle) = boot_services::create_handle()
-    {
-        // Install BlockIO protocol
-        let status = boot_services::install_protocol(
-            disk_handle,
-            &BLOCK_IO_PROTOCOL_GUID,
-            disk_block_io as *mut core::ffi::c_void,
-        );
-        if status == Status::SUCCESS {
-            log::info!(
-                "BlockIO protocol installed for raw disk on handle {:?}",
-                disk_handle
-            );
-        }
-
-        // Install DiskIO protocol on raw disk handle
-        efi::protocols::disk_io::install_disk_io_on_handle(disk_handle);
-
-        // Install DevicePath protocol for the raw disk
-        let disk_device_path = device_path::create_disk_device_path(path_info);
-        if !disk_device_path.is_null() {
-            let status = boot_services::install_protocol(
-                disk_handle,
-                &DEVICE_PATH_PROTOCOL_GUID,
-                disk_device_path as *mut core::ffi::c_void,
-            );
-            if status == Status::SUCCESS {
-                log::info!(
-                    "DevicePath protocol installed for raw disk on handle {:?}",
-                    disk_handle
-                );
-            }
-        }
-    }
+    publish_block_device(
+        "whole disk",
+        block_io::create_disk_block_io(storage, info.num_blocks, info.block_size),
+        || device_path::create_disk_device_path(path_info),
+    );
 
     let partitions = match storage::with_disk(storage, scan_partitions) {
         Ok(Ok(partitions)) => partitions,
@@ -121,67 +88,54 @@ pub fn install_block_io_protocols(
         }
     };
 
-    // Create BlockIO for each partition
     for partition in &partitions {
-        let partition_num = partition.number;
-        let partition_blocks = partition.size_sectors();
-
-        let partition_block_io = block_io::create_partition_block_io(
-            storage,
-            partition_num,
-            partition.first_lba,
-            partition_blocks,
-            info.block_size,
+        let blocks = partition.size_sectors();
+        publish_block_device(
+            "partition",
+            block_io::create_partition_block_io(
+                storage,
+                partition.number,
+                partition.first_lba,
+                blocks,
+                info.block_size,
+            ),
+            || {
+                device_path::create_partition_device_path(
+                    path_info,
+                    partition.number,
+                    partition.first_lba,
+                    blocks,
+                    partition.signature(),
+                )
+            },
         );
-
-        if partition_block_io.is_null() {
-            continue;
-        }
-        let Some(part_handle) = boot_services::create_handle() else {
-            continue;
-        };
-
-        // Install BlockIO
-        let status = boot_services::install_protocol(
-            part_handle,
-            &BLOCK_IO_PROTOCOL_GUID,
-            partition_block_io as *mut core::ffi::c_void,
-        );
-        if status == Status::SUCCESS {
-            log::info!(
-                "BlockIO protocol installed for partition {} on handle {:?}",
-                partition_num,
-                part_handle
-            );
-        }
-
-        // Install DiskIO protocol on partition handle
-        efi::protocols::disk_io::install_disk_io_on_handle(part_handle);
-
-        // Install DevicePath for partition
-        let part_device_path = device_path::create_partition_device_path(
-            path_info,
-            partition_num,
-            partition.first_lba,
-            partition_blocks,
-            partition.signature(),
-        );
-
-        if !part_device_path.is_null() {
-            let status = boot_services::install_protocol(
-                part_handle,
-                &DEVICE_PATH_PROTOCOL_GUID,
-                part_device_path as *mut core::ffi::c_void,
-            );
-            if status == Status::SUCCESS {
-                log::info!(
-                    "DevicePath protocol installed for partition {} on handle {:?}",
-                    partition_num,
-                    part_handle
-                );
-            }
-        }
     }
+}
+
+/// Give a disk or partition a handle with BlockIO, DiskIO and its device path.
+///
+/// Does nothing without a BlockIO instance. DiskIO forwards to BlockIO on the
+/// same handle, so it goes second.
+fn publish_block_device(
+    what: &str,
+    block_io: *mut block_io::BlockIoProtocol,
+    device_path: impl FnOnce() -> *mut r_efi::protocols::device_path::Protocol,
+) {
+    if block_io.is_null() {
+        return;
+    }
+    let Some(handle) = boot_services::create_handle() else {
+        return;
+    };
+    efi::install("BlockIO", handle, &BLOCK_IO_PROTOCOL_GUID, block_io.cast());
+    efi::protocols::disk_io::install_disk_io_on_handle(handle);
+    efi::install(
+        "DevicePath",
+        handle,
+        &DEVICE_PATH_PROTOCOL_GUID,
+        device_path().cast(),
+    );
+    log::info!("Block device handle {handle:?}: {what}");
 }
 
 /// Read the partition table, measuring a GPT into PCR 5 once per boot.
@@ -239,76 +193,43 @@ pub(crate) fn try_boot_path_from_esp(
         }
     };
 
-    // Install DevicePath protocol on the device handle
     let partition_size = esp.size_sectors();
-    let dp = device_path::create_partition_device_path(
-        path_info,
-        partition_num,
-        esp.first_lba,
-        partition_size,
-        esp.signature(),
+    efi::install(
+        "DevicePath",
+        device_handle,
+        &DEVICE_PATH_PROTOCOL_GUID,
+        device_path::create_partition_device_path(
+            path_info,
+            partition_num,
+            esp.first_lba,
+            partition_size,
+            esp.signature(),
+        )
+        .cast(),
     );
-
-    if !dp.is_null() {
-        let status = boot_services::install_protocol(
-            device_handle,
-            &DEVICE_PATH_PROTOCOL_GUID,
-            dp as *mut core::ffi::c_void,
-        );
-        if status == Status::SUCCESS {
-            log::info!(
-                "DevicePath protocol installed on device handle {:?}",
-                device_handle
-            );
-        } else {
-            log::warn!("Failed to install DevicePath protocol: {:?}", status);
-        }
-    }
-
-    // Install BlockIO protocol on the device handle
-    let block_io = block_io::create_partition_block_io(
-        storage,
-        partition_num,
-        esp.first_lba,
-        partition_size,
-        block_size,
+    efi::install(
+        "BlockIO",
+        device_handle,
+        &BLOCK_IO_PROTOCOL_GUID,
+        block_io::create_partition_block_io(
+            storage,
+            partition_num,
+            esp.first_lba,
+            partition_size,
+            block_size,
+        )
+        .cast(),
     );
-
-    if !block_io.is_null() {
-        let status = boot_services::install_protocol(
-            device_handle,
-            &BLOCK_IO_PROTOCOL_GUID,
-            block_io as *mut core::ffi::c_void,
-        );
-        if status == Status::SUCCESS {
-            log::info!(
-                "BlockIO protocol installed on device handle {:?}",
-                device_handle
-            );
-        } else {
-            log::warn!("Failed to install BlockIO protocol: {:?}", status);
-        }
-    }
-
-    // Install DiskIO protocol (byte-granular I/O wrapper over BlockIO)
+    // Byte-granular I/O over BlockIO.
     efi::protocols::disk_io::install_disk_io_on_handle(device_handle);
-
-    // Install SimpleFileSystem protocol on the device handle
-    let status = boot_services::install_protocol(
+    if !efi::install(
+        "SimpleFileSystem",
         device_handle,
         &SIMPLE_FILE_SYSTEM_GUID,
-        sfs_protocol as *mut core::ffi::c_void,
-    );
-
-    if status != Status::SUCCESS {
-        log::error!("Failed to install SimpleFileSystem protocol: {:?}", status);
+        sfs_protocol.cast(),
+    ) {
         return false;
     }
-
-    log::info!(
-        "SimpleFileSystem protocol installed on device handle {:?}",
-        device_handle
-    );
 
     // Read the bootloader, then release the disk before executing it: the
     // loaded image reads through the same disk via the installed protocols.
