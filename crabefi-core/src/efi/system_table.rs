@@ -383,9 +383,9 @@ pub fn install_acpi_tables(rsdp: u64) {
     );
 
     // Walk the complete table chain so RAM-backed tables are re-typed even
-    // when the RSDP itself lives in platform-reserved memory. The allocator
-    // preserves tables already covered by ReservedMemoryType,
-    // AcpiReclaimMemory, or AcpiMemoryNvs descriptors.
+    // when the RSDP itself lives in platform-reserved memory. Tables inside a
+    // reserved range become AcpiReclaimMemory too; the allocator only keeps
+    // the types of existing AcpiReclaimMemory and AcpiMemoryNvs descriptors.
     mark_acpi_tables_memory(rsdp);
 
     // Install in EFI configuration table.

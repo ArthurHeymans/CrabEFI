@@ -1057,24 +1057,8 @@ pub struct RuntimePlatformConfig<'a> {
     pub mm_proxy: crabefi_runtime_abi::MmProxyConfig,
 }
 
-/// Result of the UEFI boot manager.
-///
-/// Describes the outcome when the boot manager exhausts all boot attempts
-/// without successfully handing off to an OS. Currently informational;
-/// [`crate::init_platform()`] is `-> !` and halts the CPU on failure.
-///
-/// Note: when a UEFI application successfully calls `ExitBootServices`,
-/// [`crate::init_platform()`] never returns — the OS has taken control.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BootResult {
-    /// No bootable media found on any provided block device.
-    NoBootMedia,
-    /// Boot entries were found but all attempts failed.
-    AllFailed,
-    /// A UEFI application was loaded and ran, but returned control
-    /// (e.g., GRUB exited, or the application called `Exit()`).
-    ImageReturned,
-}
+/// One standards-compliant PCIe ECAM allocation.
+pub use crabefi_drivers::platform::PciEcamRegion;
 
 /// Platform configuration for CrabEFI.
 ///
@@ -1093,9 +1077,6 @@ pub enum BootResult {
 ///
 /// At minimum, provide `memory_map`, `timer`, `reset`, `runtime_image`, and
 /// `runtime`. Everything else is optional (with reduced functionality).
-/// One standards-compliant PCIe ECAM allocation.
-pub use crabefi_drivers::platform::PciEcamRegion;
-
 pub struct PlatformConfig<'a> {
     // ---- Required ----
     /// Physical memory map describing all RAM, MMIO, and reserved regions.

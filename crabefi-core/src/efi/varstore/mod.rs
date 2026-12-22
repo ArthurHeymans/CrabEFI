@@ -25,8 +25,6 @@ pub(crate) fn import_variable_into_runtime(
 #[cfg(feature = "spi-flash")]
 pub use persistence::with_spi_storage_mut;
 pub use persistence::{get_variable_timestamp, init as init_persistence, is_varstore_writable};
-#[cfg(feature = "variable-store")]
-pub use persistence::{get_varstore_stats, is_storage_available, is_varstore_initialized};
 #[cfg(feature = "spi-flash")]
 pub use storage::SpiStorageBackend;
 pub use storage::{StorageBackend, StorageError};

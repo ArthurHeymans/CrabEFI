@@ -166,13 +166,6 @@ impl Storage {
             Self::Spi(backend) => backend.has_mapped_read_base(),
         }
     }
-    fn base_offset(&self) -> u32 {
-        match self {
-            Self::Platform(_) => 0,
-            #[cfg(feature = "spi-flash")]
-            Self::Spi(backend) => backend.base_offset(),
-        }
-    }
 }
 
 static STORAGE: Local<Option<Storage>> = Local::new(None);
@@ -1050,16 +1043,6 @@ fn delete_existing_record_except(
     Ok(())
 }
 
-/// Check if storage backend is available
-pub fn is_storage_available() -> bool {
-    with_storage_mut(|_| ()).is_some()
-}
-
-/// Check if variable store is initialized.
-pub fn is_varstore_initialized() -> bool {
-    VARSTORE.get().initialized
-}
-
 /// Check whether the initialized store accepts durable authenticated writes.
 pub fn is_varstore_writable() -> bool {
     let store = VARSTORE.get();
@@ -1068,17 +1051,6 @@ pub fn is_varstore_writable() -> bool {
         && with_storage_mut(|backend| !backend.is_write_protected()).unwrap_or(false)
 }
 
-/// Get variable store statistics
-///
-/// Returns (base_offset, size, write_offset)
-pub fn get_varstore_stats() -> Option<(u32, u32, u32)> {
-    let vs = VARSTORE.get();
-    let (base, size) = with_storage_mut(|s| (s.base_offset(), s.size()))?;
-    Some((base, size, vs.write_offset))
-}
-
-/// Durably write a firmware-private value, then import it through the
-/// privileged pre-boot runtime-image interface.
 /// Like [`persist_firmware_variable`], for data that may be dropped: the
 /// write fails with `StoreFull` instead of compacting. Compaction erases the
 /// only bank of this store, which a routine write every boot must not risk.
@@ -1121,6 +1093,8 @@ pub(crate) fn persist_firmware_variable_if_room(
     persist_firmware_variable(guid, name, attributes, data)
 }
 
+/// Durably write a firmware-private value, then import it through the
+/// privileged pre-boot runtime-image interface.
 pub(crate) fn persist_firmware_variable(
     guid: &r_efi::efi::Guid,
     name: &[u16],

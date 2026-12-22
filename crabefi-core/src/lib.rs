@@ -91,13 +91,13 @@ pub use crabefi_runtime_abi::{
     time_mechanism,
 };
 pub use platform::{
-    BlockDevice, BlockDeviceInfo, BlockError, BootResult, CapsuleBackend, CapsuleDelivery,
-    CapsuleRegion, ConsoleInput, CrbStart, DebugOutput, DeferredBufferConfig, FirmwareInfo,
-    FirmwareSlots, FmapRegion, FramebufferConfig, Key, KeyState, MemoryRegion, MemoryType,
-    PciEcamRegion, PlatformConfig, PlatformConfigBuilder, PlatformEventLog, PlatformHooks,
-    ResetHandler, ResetType, Rng, RngError, RuntimeImageSource, RuntimePlatformConfig,
-    StorageBackend, StorageError, Timer, TimestampRecorder, Tpm2Device, Tpm2DeviceConfig,
-    TpmDigest, TpmError, TpmEventLogConfig, TpmLogFormat, TpmPcrBanks, VariableStorage,
+    BlockDevice, BlockDeviceInfo, BlockError, CapsuleBackend, CapsuleDelivery, CapsuleRegion,
+    ConsoleInput, CrbStart, DebugOutput, DeferredBufferConfig, FirmwareInfo, FirmwareSlots,
+    FmapRegion, FramebufferConfig, Key, KeyState, MemoryRegion, MemoryType, PciEcamRegion,
+    PlatformConfig, PlatformConfigBuilder, PlatformEventLog, PlatformHooks, ResetHandler,
+    ResetType, Rng, RngError, RuntimeImageSource, RuntimePlatformConfig, StorageBackend,
+    StorageError, Timer, TimestampRecorder, Tpm2Device, Tpm2DeviceConfig, TpmDigest, TpmError,
+    TpmEventLogConfig, TpmLogFormat, TpmPcrBanks, VariableStorage,
 };
 #[cfg(feature = "spi-flash")]
 pub use platform::{
@@ -223,10 +223,8 @@ fn lock_firmware(backend: Option<&mut dyn CapsuleBackend>) {
 
 /// Common boot tail: variable persistence, Secure Boot, and boot manager.
 ///
-/// This is the shared sequence executed by both [`init_platform()`] and
-/// [`init()`] after architecture/platform-specific initialization is done.
-/// Extracting it eliminates ~40 lines of near-identical code between the
-/// two entry points.
+/// [`init_platform()`] ends here, once the EFI environment, PCI and platform
+/// block devices are up. Native and staged boots have their own tails.
 fn init_persistence_and_boot(
     variable_storage: platform::VariableStorage<'_>,
     capsule_backend: Option<&mut dyn platform::CapsuleBackend>,
