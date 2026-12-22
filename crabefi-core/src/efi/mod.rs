@@ -173,7 +173,7 @@ pub fn init_from_platform(config: &mut crate::platform::PlatformConfig) {
 /// Install standard EFI protocols and finalize table checksums.
 ///
 /// None of these depend on discovered devices. The RNG protocol is left out when
-/// the CPU has no working random number instruction.
+/// the architecture code finds no working random number source.
 fn install_standard_protocols_and_finalize() {
     init_hii();
     init_unicode_collation();
