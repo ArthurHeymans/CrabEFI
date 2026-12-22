@@ -135,10 +135,8 @@ fn try_boot(bytes: Vec<u8>, cut: Option<(usize, Cut)>) -> Result<Arc<Mutex<Media
     }));
     let disk: &'static mut dyn StorageBackend = Box::leak(Box::new(Disk(media.clone())));
     detach_backend();
-    VARSTORE.set(VarStoreState::new());
     validate_backend(disk).unwrap();
-    *STORAGE.borrow_mut() = Some(Storage::Platform(disk));
-    init_varstore()?;
+    *STORE.borrow_mut() = Some(VarStore::open(Storage::Platform(disk))?);
     // Count only the operations of the write under test.
     let mut state = media.lock().unwrap();
     state.operations = 0;
@@ -197,12 +195,7 @@ fn delete(n: u8, year: u16) -> Result<(), VarStoreError> {
 
 /// The visible state of every variable, as the next boot imports them.
 fn visible() -> Vec<Var> {
-    let vs = VARSTORE.get();
-    let records = with_storage_mut(|storage| {
-        let mut read = |offset: u32, buf: &mut [u8]| storage.read(offset, buf).is_ok();
-        edk2::walk_variables(&mut read, vs.auth_format, vs.data_size)
-    })
-    .unwrap();
+    let records = with_store(VarStore::records).unwrap();
     let mut values: Vec<_> = live_records(&records)
         .into_iter()
         .map(|record| {
@@ -325,7 +318,6 @@ fn power_loss_scenario(
         }
     }
     detach_backend();
-    VARSTORE.set(VarStoreState::new());
     erases
 }
 
@@ -406,7 +398,33 @@ fn compaction_refuses_an_incomplete_inventory() {
     boot(bytes(&media), None);
     assert_eq!(visible(), before);
     detach_backend();
-    VARSTORE.set(VarStoreState::new());
+}
+
+/// A second backend whose contents are not a store must not leave the first
+/// one open.
+#[test]
+fn a_failed_open_leaves_no_store() {
+    let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    boot(vec![0xff; SIZE], None);
+    assert!(is_varstore_writable());
+    let media = Arc::new(Mutex::new(Media {
+        bytes: vec![0; SIZE],
+        operations: 0,
+        erases: 0,
+        cut: None,
+        powered: true,
+        unreadable: None,
+    }));
+    let disk = Box::leak(Box::new(Disk(media.clone())));
+    assert_eq!(
+        init(VariableStorage::Platform(disk)),
+        Err(VarStoreError::InvalidHeader)
+    );
+    assert!(!is_varstore_writable());
+    assert_eq!(set(1, b"new"), Err(VarStoreError::NotInitialized));
+    assert_eq!(media.lock().unwrap().operations, 0);
 }
 
 /// Known gap: a write torn mid-record leaves bytes at the append point that

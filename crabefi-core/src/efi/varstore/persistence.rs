@@ -29,11 +29,12 @@
 //! the library persistence path.
 
 use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
 
 use crabefi_efi_types::authentication::EfiTime;
 use crabefi_runtime_abi::VariableTimestamp;
 
-use crate::cell::{Local, LocalCell};
+use crate::cell::Local;
 #[cfg(feature = "spi-flash")]
 use crate::drivers::spi::{self, SpiController};
 use crate::efi::utils::{TerminatedName, ucs2_len};
@@ -49,15 +50,12 @@ use super::edk2;
 use super::storage::SpiStorageBackend;
 use super::storage::{StorageBackend, validate_range};
 
-/// Variable store persistence state
-///
-/// Tracks the runtime state of the persistent variable store region.
-/// The actual storage location is determined at runtime from coreboot
-/// tables (SMMSTORE v2) or FMAP (SMMSTORE region).
-#[derive(Clone, Copy)]
-struct VarStoreState {
-    /// Whether the store header has been validated/written
-    initialized: bool,
+/// An open variable store: its medium and what its headers and records say.
+struct VarStore {
+    /// Dropped only when [`init`] replaces it, not when opening the store
+    /// fails: SPI controller destructors write chipset registers, and after
+    /// ExitBootServices the boot allocator is sealed.
+    storage: ManuallyDrop<Storage>,
     /// Next free location for appending records (relative to store start)
     write_offset: u32,
     /// Whether the EDK2 FV uses authenticated variable headers (60 bytes vs 32)
@@ -66,23 +64,10 @@ struct VarStoreState {
     data_size: u32,
 }
 
-impl VarStoreState {
-    const fn new() -> Self {
-        Self {
-            initialized: false,
-            write_offset: 0,
-            auth_format: false,
-            data_size: 0,
-        }
-    }
-}
-
-/// Persistent variable-store bookkeeping.
-static VARSTORE: LocalCell<VarStoreState> = LocalCell::new(VarStoreState::new());
 /// Boot-lifetime backend, never callable from the sealed runtime image.
 #[expect(
     clippy::large_enum_variant,
-    reason = "the backend lives in static STORAGE; initialization stack usage is bounded"
+    reason = "the backend lives in static STORE; initialization stack usage is bounded"
 )]
 enum Storage {
     Platform(&'static mut dyn StorageBackend),
@@ -160,6 +145,57 @@ impl Storage {
             Self::Spi(backend) => backend.read_controller(offset, data),
         }
     }
+    /// Check that a flash range is erased before programming it.
+    fn is_erased(&mut self, offset: u32, len: u32) -> Result<bool, VarStoreError> {
+        const CHUNK_SIZE: usize = 256;
+
+        let mut remaining = len as usize;
+        let mut current = offset;
+        let mut buffer = [0u8; CHUNK_SIZE];
+
+        while remaining > 0 {
+            let chunk_len = remaining.min(CHUNK_SIZE);
+            self.read_controller(current, &mut buffer[..chunk_len])?;
+
+            if buffer[..chunk_len].iter().any(|&byte| byte != 0xFF) {
+                return Ok(false);
+            }
+
+            remaining -= chunk_len;
+            current += chunk_len as u32;
+        }
+
+        Ok(true)
+    }
+
+    /// Verify completed media writes; the SPI adapter also diagnoses stale mapped reads.
+    fn verify_record(&mut self, offset: u32, expected: &[u8]) -> Result<(), VarStoreError> {
+        let mut controller_bytes = alloc::vec![0; expected.len()];
+        self.read_controller(offset, &mut controller_bytes)?;
+
+        if controller_bytes.as_slice() != expected {
+            log_record_mismatch("controller", offset, expected, &controller_bytes);
+            return Err(VarStoreError::StorageFailure);
+        }
+
+        if self.has_mapped_read_base() {
+            let mut mapped_bytes = alloc::vec![0; expected.len()];
+            match self.read(offset, &mut mapped_bytes) {
+                Ok(()) if mapped_bytes.as_slice() != expected => {
+                    log_record_mismatch("mapped", offset, expected, &mapped_bytes);
+                    log::warn!(
+                        "Variable store mapped readback differs from controller readback; \
+                         subsequent reads may use stale or incorrectly resolved mapped flash"
+                    );
+                }
+                Ok(()) => {}
+                Err(e) => log::warn!("Variable store mapped readback failed: {:?}", e),
+            }
+        }
+
+        Ok(())
+    }
+
     fn has_mapped_read_base(&self) -> bool {
         match self {
             Self::Platform(_) => false,
@@ -169,27 +205,39 @@ impl Storage {
     }
 }
 
-static STORAGE: Local<Option<Storage>> = Local::new(None);
+// Dropping a store must not run a backend destructor; see `VarStore::storage`.
+const _: () = assert!(!core::mem::needs_drop::<VarStore>());
 
-fn with_storage_mut<R>(f: impl FnOnce(&mut Storage) -> R) -> Option<R> {
-    STORAGE.borrow_mut().as_mut().map(f)
+/// The open store. `None` before [`init`] and after ExitBootServices.
+static STORE: Local<Option<VarStore>> = Local::new(None);
+
+/// Run `f` on the open store.
+///
+/// The store stays borrowed meanwhile, also while it logs and while its
+/// backend runs. None of these may call back into this module.
+fn with_store<R>(f: impl FnOnce(&mut VarStore) -> R) -> Result<R, VarStoreError> {
+    STORE
+        .borrow_mut()
+        .as_mut()
+        .map(f)
+        .ok_or(VarStoreError::NotInitialized)
 }
 
 /// Standalone capsule code may explicitly use its SPI adapter, never a platform backend.
 #[cfg(feature = "spi-flash")]
 pub fn with_spi_storage_mut<R>(f: impl FnOnce(&mut SpiStorageBackend) -> R) -> Option<R> {
-    with_storage_mut(|storage| match storage {
+    with_store(|store| match &mut *store.storage {
         Storage::Spi(backend) => Some(f(backend)),
         Storage::Platform(_) => None,
     })
+    .ok()
     .flatten()
 }
 
 /// Forget the boot-owned reference before its memory can be reclaimed by the OS.
 pub(crate) fn detach_backend() {
-    // After EBS the boot allocator is sealed. Reclaiming the boot memory is
-    // the OS's job; erase access without running backend allocation destructors.
-    let _detached = core::mem::ManuallyDrop::new(STORAGE.borrow_mut().take());
+    // Reclaiming the boot memory is the OS's job; this only erases access.
+    *STORE.borrow_mut() = None;
 }
 
 fn validate_backend(backend: &dyn StorageBackend) -> Result<(), VarStoreError> {
@@ -229,13 +277,16 @@ pub fn init(source: VariableStorage<'static>) -> Result<(), VarStoreError> {
         #[cfg(feature = "spi-flash")]
         VariableStorage::Spi(locator) => Storage::Spi(probe_spi(locator)?),
     };
-    *STORAGE.borrow_mut() = Some(storage);
-    if let Err(error) = init_varstore().and_then(|()| load_variables_from_storage()) {
-        VARSTORE.set(VarStoreState::new());
-        detach_backend();
-        return Err(error);
+    // The new backend replaces an earlier one, even if it cannot be opened.
+    // Only here may a controller restore its registers.
+    if let Some(replaced) = STORE.borrow_mut().take() {
+        let _dropped = ManuallyDrop::into_inner(replaced.storage);
     }
-    Ok(())
+    let mut store = VarStore::open(storage)?;
+    let variables = store.records();
+    // The store is in place before the runtime image learns of its variables.
+    *STORE.borrow_mut() = Some(store);
+    import_variables(&variables).inspect_err(|_| detach_backend())
 }
 
 #[cfg(feature = "spi-flash")]
@@ -372,167 +423,361 @@ fn validate_variable_store_region(
     Ok(region)
 }
 
-/// Initialize the variable store region
-///
-/// Regions are formatted only when entirely erased; invalid non-erased contents
-/// are preserved, independent of transport. Selecting SPI never authorizes reset.
-/// This uses EDK2 Firmware Volume format compatible with coreboot's SMMSTORE.
-fn init_varstore() -> Result<(), VarStoreError> {
-    // Read enough bytes for FV header + VS header
-    let header_size = edk2::FV_HEADER_LENGTH + edk2::VS_HEADER_LENGTH;
-    let mut header_bytes = [0u8; 128]; // Enough for FV + VS headers (100 bytes needed)
-    let storage_size = with_storage_mut(|storage| {
-        storage
-            .read(0, &mut header_bytes[..header_size])
-            .map_err(VarStoreError::from)?;
-        Ok::<u32, VarStoreError>(storage.size())
-    })
-    .ok_or(VarStoreError::NotInitialized)??;
+impl VarStore {
+    /// Initialize the variable store region
+    ///
+    /// Regions are formatted only when entirely erased; invalid non-erased contents
+    /// are preserved, independent of transport. Selecting SPI never authorizes reset.
+    /// This uses EDK2 Firmware Volume format compatible with coreboot's SMMSTORE.
+    fn open(storage: Storage) -> Result<Self, VarStoreError> {
+        let mut storage = ManuallyDrop::new(storage);
+        // Read enough bytes for FV header + VS header
+        let header_size = edk2::FV_HEADER_LENGTH + edk2::VS_HEADER_LENGTH;
+        let mut header_bytes = [0u8; 128]; // Enough for FV + VS headers (100 bytes needed)
+        storage.read(0, &mut header_bytes[..header_size])?;
+        let storage_size = storage.size();
 
-    // Log raw header bytes for debugging
-    log::debug!(
-        "Variable store header bytes: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
-        header_bytes[0],
-        header_bytes[1],
-        header_bytes[2],
-        header_bytes[3],
-        header_bytes[4],
-        header_bytes[5],
-        header_bytes[6],
-        header_bytes[7],
-        header_bytes[8],
-        header_bytes[9],
-        header_bytes[10],
-        header_bytes[11],
-        header_bytes[12],
-        header_bytes[13],
-        header_bytes[14],
-        header_bytes[15]
-    );
-
-    // Validate EDK2 FV header
-    let validation = edk2::validate_fv(&header_bytes[..header_size], storage_size);
-
-    if validation.valid {
-        log::info!(
-            "EDK2 FV found: auth_format={}, data_size={} KB",
-            validation.auth_format,
-            validation.data_size / 1024
+        // Log raw header bytes for debugging
+        log::debug!(
+            "Variable store header bytes: {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
+            header_bytes[0],
+            header_bytes[1],
+            header_bytes[2],
+            header_bytes[3],
+            header_bytes[4],
+            header_bytes[5],
+            header_bytes[6],
+            header_bytes[7],
+            header_bytes[8],
+            header_bytes[9],
+            header_bytes[10],
+            header_bytes[11],
+            header_bytes[12],
+            header_bytes[13],
+            header_bytes[14],
+            header_bytes[15]
         );
 
-        if !validation.auth_format {
-            migrate_non_auth_store(storage_size, validation.data_size)?;
-            return Ok(());
+        // Validate EDK2 FV header
+        let validation = edk2::validate_fv(&header_bytes[..header_size], storage_size);
+
+        if validation.valid {
+            log::info!(
+                "EDK2 FV found: auth_format={}, data_size={} KB",
+                validation.auth_format,
+                validation.data_size / 1024
+            );
+
+            let mut store = Self {
+                storage,
+                write_offset: 0,
+                auth_format: validation.auth_format,
+                data_size: validation.data_size,
+            };
+            if !store.auth_format {
+                store.report_non_auth_migration(storage_size)?;
+            }
+            store.write_offset = store.find_write_offset();
+            if store.auth_format {
+                log::info!("Variable store write offset: {:#x}", store.write_offset);
+            }
+            return Ok(store);
         }
 
-        VARSTORE.update(|vs| {
-            vs.initialized = true;
-            vs.auth_format = true;
-            vs.data_size = validation.data_size;
-        });
-        let write_offset = with_storage_mut(|storage| {
-            let mut read_fn =
-                |offset: u32, buf: &mut [u8]| -> bool { storage.read(offset, buf).is_ok() };
-            edk2::find_write_offset(&mut read_fn, true, validation.data_size)
+        if !storage.is_erased(0, storage_size)? {
+            return Err(VarStoreError::InvalidHeader);
+        }
+
+        if storage.is_write_protected() {
+            return Err(VarStoreError::WriteProtected);
+        }
+
+        // Only completely erased storage may be initialized, on every transport.
+        log::info!(
+            "Formatting variable store as EDK2 FV (size {} KB)...",
+            storage_size / 1024
+        );
+
+        // Build EDK2 FV + VS headers
+        let fv_headers = edk2::build_fv_headers(storage_size);
+
+        // Erase and initialize only within the selected region; never unlock here.
+        storage.erase(0, storage_size)?;
+        storage.program(0, &fv_headers)?;
+
+        let data_size =
+            storage_size - edk2::FV_HEADER_LENGTH as u32 - edk2::VS_HEADER_LENGTH as u32;
+
+        log::info!("Variable store formatted as authenticated EDK2 FV successfully");
+        Ok(Self {
+            storage,
+            write_offset: edk2::VARIABLE_DATA_OFFSET,
+            auth_format: true,
+            data_size,
         })
-        .ok_or(VarStoreError::NotInitialized)?;
-        VARSTORE.update(|vs| vs.write_offset = write_offset);
-        log::info!("Variable store write offset: {:#x}", write_offset);
-        return Ok(());
     }
 
-    if !is_erased_for_write(0, storage_size)? {
-        return Err(VarStoreError::InvalidHeader);
+    /// A store with unauthenticated headers stays readable but is never written:
+    /// report whether its records would fit the authenticated format.
+    fn report_non_auth_migration(&mut self, storage_size: u32) -> Result<(), VarStoreError> {
+        let mut active = Vec::new();
+        for variable in self
+            .records()
+            .into_iter()
+            .filter(|variable| edk2::is_var_added(variable.state))
+        {
+            active.retain(|existing: &edk2::FvVariable| {
+                !(existing.guid == variable.guid
+                    && edk2::name_matches(&existing.name, &variable.name))
+            });
+            active.push(variable);
+        }
+
+        // Prebuild and bounds-check every expanded authenticated record before any
+        // write could be enabled. This catches deterministic legacy->authenticated
+        // growth without risking the source generation.
+        match preflight_non_auth_migration(storage_size, self.data_size, &active) {
+            Ok(final_offset) => log::warn!(
+                "Legacy variable store requires authenticated migration ({} records, {:#x} bytes), but the sole flash bank was preserved because no atomic staging bank is available",
+                active.len(),
+                final_offset
+            ),
+            Err(VarStoreError::StoreFull) => log::warn!(
+                "Legacy variable store cannot fit authenticated headers; preserving it read-only"
+            ),
+            Err(error) => return Err(error),
+        }
+        Ok(())
     }
 
-    if with_storage_mut(|storage| storage.is_write_protected())
-        .ok_or(VarStoreError::NotInitialized)?
-    {
-        return Err(VarStoreError::WriteProtected);
-    }
-
-    // Only completely erased storage may be initialized, on every transport.
-    log::info!(
-        "Formatting variable store as EDK2 FV (size {} KB)...",
-        storage_size / 1024
-    );
-
-    // Build EDK2 FV + VS headers
-    let fv_headers = edk2::build_fv_headers(storage_size);
-
-    // Erase and initialize only within the selected region; never unlock here.
-    with_storage_mut(|storage| {
-        // Erase the region
-        storage
-            .erase(0, storage_size)
-            .map_err(VarStoreError::from)?;
-
-        // Write new FV + VS headers
-        storage
-            .program(0, &fv_headers)
-            .map_err(VarStoreError::from)?;
-
-        Ok::<(), VarStoreError>(())
-    })
-    .ok_or(VarStoreError::NotInitialized)??;
-
-    let data_size = storage_size - edk2::FV_HEADER_LENGTH as u32 - edk2::VS_HEADER_LENGTH as u32;
-
-    VARSTORE.update(|vs| {
-        vs.initialized = true;
-        vs.auth_format = true;
-        vs.data_size = data_size;
-        vs.write_offset = edk2::VARIABLE_DATA_OFFSET;
-    });
-
-    log::info!("Variable store formatted as authenticated EDK2 FV successfully");
-    Ok(())
-}
-
-fn migrate_non_auth_store(storage_size: u32, data_size: u32) -> Result<(), VarStoreError> {
-    let variables = with_storage_mut(|storage| {
+    /// Every record in the store, as far as it can be read.
+    fn records(&mut self) -> Vec<edk2::FvVariable> {
+        let storage = &mut self.storage;
         let mut read_fn = |offset: u32, buffer: &mut [u8]| storage.read(offset, buffer).is_ok();
-        edk2::walk_variables(&mut read_fn, false, data_size)
-    })
-    .ok_or(VarStoreError::NotInitialized)?;
-    let mut active = Vec::new();
-    for variable in variables
-        .into_iter()
-        .filter(|variable| edk2::is_var_added(variable.state))
-    {
-        active.retain(|existing: &edk2::FvVariable| {
-            !(existing.guid == variable.guid && edk2::name_matches(&existing.name, &variable.name))
-        });
-        active.push(variable);
+        edk2::walk_variables(&mut read_fn, self.auth_format, self.data_size)
     }
 
-    // Prebuild and bounds-check every expanded authenticated record before any
-    // write could be enabled. This catches deterministic legacy->authenticated
-    // growth without risking the source generation.
-    match preflight_non_auth_migration(storage_size, data_size, &active) {
-        Ok(final_offset) => log::warn!(
-            "Legacy variable store requires authenticated migration ({} records, {:#x} bytes), but the sole flash bank was preserved because no atomic staging bank is available",
-            active.len(),
-            final_offset
-        ),
-        Err(VarStoreError::StoreFull) => log::warn!(
-            "Legacy variable store cannot fit authenticated headers; preserving it read-only"
-        ),
-        Err(error) => return Err(error),
-    }
-
-    let write_offset = with_storage_mut(|storage| {
+    /// Every record in the store, or `None` if any part of it is unreadable or
+    /// malformed.
+    fn records_checked(&mut self) -> Option<Vec<edk2::FvVariable>> {
+        let storage = &mut self.storage;
         let mut read_fn = |offset: u32, buffer: &mut [u8]| storage.read(offset, buffer).is_ok();
-        edk2::find_write_offset(&mut read_fn, false, data_size)
-    })
-    .ok_or(VarStoreError::NotInitialized)?;
-    VARSTORE.update(|store| {
-        store.initialized = true;
-        store.auth_format = false;
-        store.data_size = data_size;
-        store.write_offset = write_offset;
-    });
-    Ok(())
+        edk2::walk_variables_checked(&mut read_fn, self.auth_format, self.data_size)
+    }
+
+    fn find_write_offset(&mut self) -> u32 {
+        let storage = &mut self.storage;
+        let mut read_fn = |offset: u32, buffer: &mut [u8]| storage.read(offset, buffer).is_ok();
+        edk2::find_write_offset(&mut read_fn, self.auth_format, self.data_size)
+    }
+
+    /// Refuse writes to a store whose headers cannot carry timestamps.
+    fn require_writable(&self) -> Result<(), VarStoreError> {
+        if self.auth_format {
+            Ok(())
+        } else {
+            Err(VarStoreError::NotInitialized)
+        }
+    }
+
+    /// Write a variable to storage using EDK2 FV format
+    ///
+    /// The new prepared record is committed and verified before older records are
+    /// retired. A full store is compacted first, which erases its only bank.
+    fn write(
+        &mut self,
+        guid: &r_efi::efi::Guid,
+        name: &[u16],
+        attributes: u32,
+        data: &[u8],
+        timestamp: Option<VariableTimestamp>,
+    ) -> Result<(), VarStoreError> {
+        self.require_writable()?;
+
+        let guid_bytes = edk2::guid_to_bytes(guid);
+
+        // Preflight a new record without changing the currently visible durable value.
+        let record = edk2::build_variable_record(&guid_bytes, name, attributes, data, timestamp)
+            .ok_or(VarStoreError::InvalidArgument)?;
+        let record_len = record.len() as u32;
+
+        if !self.has_room(record_len)? {
+            self.compact()?;
+            if !self.has_room(record_len)? {
+                return Err(VarStoreError::StoreFull);
+            }
+        }
+        let write_offset = self.write_offset;
+
+        // Write the new record using multi-stage protocol
+        let new_offset = self
+            .storage
+            .with_program(|mut write| {
+                edk2::write_variable(
+                    &mut write,
+                    write_offset,
+                    &guid_bytes,
+                    name,
+                    attributes,
+                    data,
+                    timestamp,
+                )
+            })?
+            .ok_or(VarStoreError::StorageFailure)?;
+
+        let mut expected_record = record;
+        if let Some(state) = expected_record.get_mut(2) {
+            *state = edk2::VAR_ADDED;
+        }
+        self.storage.verify_record(write_offset, &expected_record)?;
+
+        // The new VAR_ADDED record is now durable and is the visible commit point.
+        // Retirement cannot turn that committed outcome back into a reported
+        // failure; a later compaction will reclaim any stale predecessor.
+        self.write_offset = new_offset;
+        if let Err(error) = self.retire_records(&guid_bytes, name, Some(write_offset + 2)) {
+            log::warn!(
+                "Variable committed but predecessor retirement failed: {:?}",
+                error
+            );
+        }
+
+        log::debug!(
+            "Variable persisted at offset {:#x}: {}",
+            write_offset,
+            variable_name_for_log(name).as_str()
+        );
+        Ok(())
+    }
+
+    /// Whether `len` erased bytes follow the last record.
+    fn has_room(&mut self, len: u32) -> Result<bool, VarStoreError> {
+        let offset = self.write_offset;
+        Ok(offset
+            .checked_add(len)
+            .is_some_and(|end| end <= self.storage.size())
+            && self.storage.is_erased(offset, len)?)
+    }
+
+    /// Compact live EDK2 records when the append area is full.
+    ///
+    /// The runtime-image bridge calls this only before it is sealed. The current
+    /// SMMSTORE integration has one erasable region, so compaction is necessarily
+    /// a platform power-failure boundary; records are nevertheless rebuilt with
+    /// the normal header-valid then VAR_ADDED protocol rather than becoming
+    /// permanently unreclaimable after ordinary updates.
+    fn compact(&mut self) -> Result<(), VarStoreError> {
+        if !self.auth_format {
+            return Err(VarStoreError::StoreFull);
+        }
+        // Compaction erases the only copy, so it needs the complete inventory: a
+        // read failure partway through must not drop every record after it.
+        let vars = self.records_checked().ok_or_else(|| {
+            log::error!("Variable store inventory incomplete; refusing to compact");
+            VarStoreError::StorageFailure
+        })?;
+        // Keep only live records, so superseded payloads are freed before the
+        // rewrite.
+        let live = live_record_indices(&vars);
+        let mut active: Vec<edk2::FvVariable> = Vec::new();
+        let mut live = live.into_iter().peekable();
+        for (index, record) in vars.into_iter().enumerate() {
+            if live.peek() == Some(&index) {
+                live.next();
+                active.push(record);
+            }
+        }
+        let storage = &mut self.storage;
+        let storage_size = storage.size();
+        storage.erase(0, storage_size)?;
+        storage.program(0, &edk2::build_fv_headers(storage_size))?;
+        let mut offset = edk2::VARIABLE_DATA_OFFSET;
+        for variable in &active {
+            offset = storage
+                .with_program(|mut write| {
+                    edk2::write_variable(
+                        &mut write,
+                        offset,
+                        &variable.guid,
+                        &variable.name,
+                        variable.attributes,
+                        &variable.data,
+                        variable.timestamp,
+                    )
+                })?
+                .ok_or(VarStoreError::StorageFailure)?;
+        }
+        self.write_offset = offset;
+        log::info!(
+            "Compacted variable store; retained {} live records",
+            active.len()
+        );
+        Ok(())
+    }
+
+    /// Delete a variable from storage by marking its record as deleted
+    ///
+    /// The one-way state transition is verified by rereading the state byte.
+    fn delete(
+        &mut self,
+        guid: &r_efi::efi::Guid,
+        name: &[u16],
+        attributes: u32,
+        timestamp: Option<VariableTimestamp>,
+    ) -> Result<(), VarStoreError> {
+        self.require_writable()?;
+        if timestamp.is_some() {
+            // An active zero-length authenticated record is invisible to coreboot's
+            // variable reader but retains the verified deletion replay floor.
+            return self.write(guid, name, attributes, &[], timestamp);
+        }
+
+        let guid_bytes = edk2::guid_to_bytes(guid);
+        self.retire_records(&guid_bytes, name, None)
+    }
+
+    /// Find and mark as deleted any existing record with the given GUID+name
+    fn retire_records(
+        &mut self,
+        guid_bytes: &[u8; 16],
+        name: &[u16],
+        keep_state_offset: Option<u32>,
+    ) -> Result<(), VarStoreError> {
+        // Find and delete matching VAR_ADDED records
+        for var in self.records() {
+            if Some(var.state_offset) != keep_state_offset
+                && edk2::is_var_added(var.state)
+                && var.guid == *guid_bytes
+                && edk2::name_matches(&var.name, name)
+            {
+                // Mark as deleted by writing to the state byte
+                let deleted = self
+                    .storage
+                    .with_program(|mut write| edk2::mark_deleted(&mut write, var.state_offset))?;
+
+                if !deleted {
+                    log::warn!(
+                        "Failed to mark variable as deleted at state_offset {:#x}",
+                        var.state_offset
+                    );
+                    return Err(VarStoreError::StorageFailure);
+                }
+                let mut state_byte = [0u8; 1];
+                self.storage
+                    .read_controller(var.state_offset, &mut state_byte)?;
+                if edk2::is_var_added(state_byte[0]) {
+                    return Err(VarStoreError::StorageFailure);
+                }
+
+                log::debug!(
+                    "Marked existing variable as deleted at state_offset {:#x}",
+                    var.state_offset
+                );
+            }
+        }
+
+        Ok(())
+    }
 }
 
 fn preflight_non_auth_migration(
@@ -563,24 +808,9 @@ fn preflight_non_auth_migration(
     Ok(offset)
 }
 
-/// Load variables from storage into the in-memory cache
-fn load_variables_from_storage() -> Result<(), VarStoreError> {
-    let vs = VARSTORE.get();
-    if !vs.initialized {
-        return Err(VarStoreError::NotInitialized);
-    }
-    let auth_format = vs.auth_format;
-    let data_size = vs.data_size;
-
-    // Walk all variable records in the FV
-    let vars = with_storage_mut(|storage| {
-        let mut read_fn =
-            |offset: u32, buf: &mut [u8]| -> bool { storage.read(offset, buf).is_ok() };
-        edk2::walk_variables(&mut read_fn, auth_format, data_size)
-    })
-    .ok_or(VarStoreError::NotInitialized)?;
-
-    let active_vars = live_records(&vars);
+/// Import the live variables of an opened store into the runtime image.
+fn import_variables(records: &[edk2::FvVariable]) -> Result<(), VarStoreError> {
+    let active_vars = live_records(records);
 
     let client = crate::efi::runtime_image::installed().ok_or(VarStoreError::NotInitialized)?;
     for variable in &active_vars {
@@ -646,28 +876,23 @@ pub fn get_variable_timestamp(guid: &r_efi::efi::Guid, name: &[u16]) -> Option<V
 
 /// Unlike the compatibility accessor, distinguish absent authentication
 /// history from an unreadable store. Consent preflight must fail closed.
+/// Without an open store, as after ExitBootServices, this is an error.
 pub fn try_get_variable_timestamp(
     guid: &r_efi::efi::Guid,
     name: &[u16],
 ) -> Result<Option<VariableTimestamp>, VarStoreError> {
-    let variable_store = VARSTORE.get();
-    if !variable_store.initialized {
-        return Err(VarStoreError::NotInitialized);
-    }
-    if !variable_store.auth_format {
-        return Ok(None);
-    }
-    let guid = edk2::guid_to_bytes(guid);
-    with_storage_mut(|storage| {
-        let mut read_fn = |offset: u32, buffer: &mut [u8]| storage.read(offset, buffer).is_ok();
+    with_store(|store| {
+        if !store.auth_format {
+            return Ok(None);
+        }
         // The checked walk covers read failures and malformed records alike:
         // a truncated history is a storage failure, never "no history".
-        match edk2::walk_variables_checked(&mut read_fn, true, variable_store.data_size) {
-            Some(variables) => Ok(latest_matching_timestamp(&variables, &guid, name)),
-            None => Err(VarStoreError::StorageFailure),
-        }
-    })
-    .unwrap_or(Err(VarStoreError::NotInitialized))
+        let variables = store
+            .records_checked()
+            .ok_or(VarStoreError::StorageFailure)?;
+        let guid = edk2::guid_to_bytes(guid);
+        Ok(latest_matching_timestamp(&variables, &guid, name))
+    })?
 }
 
 fn efi_time_from_timestamp(timestamp: VariableTimestamp) -> EfiTime {
@@ -708,230 +933,6 @@ fn latest_matching_timestamp(
         })
 }
 
-/// Write a variable to storage using EDK2 FV format
-///
-/// The new prepared record is committed and verified before older records are
-/// retired. The function never performs destructive single-bank compaction.
-fn require_writable_store(initialized: bool, auth_format: bool) -> Result<(), VarStoreError> {
-    if initialized && auth_format {
-        Ok(())
-    } else {
-        Err(VarStoreError::NotInitialized)
-    }
-}
-
-pub(crate) fn write_variable_to_storage_internal(
-    guid: &r_efi::efi::Guid,
-    name: &[u16],
-    attributes: u32,
-    data: &[u8],
-    timestamp: Option<VariableTimestamp>,
-) -> Result<(), VarStoreError> {
-    let vs = VARSTORE.get();
-    require_writable_store(vs.initialized, vs.auth_format)?;
-
-    let guid_bytes = edk2::guid_to_bytes(guid);
-
-    // Preflight a new record without changing the currently visible durable value.
-    let record = edk2::build_variable_record(&guid_bytes, name, attributes, data, timestamp)
-        .ok_or(VarStoreError::InvalidArgument)?;
-    let record_len = record.len() as u32;
-
-    let storage_size = with_storage_mut(|s| s.size()).ok_or(VarStoreError::NotInitialized)?;
-
-    let mut write_offset = VARSTORE.get().write_offset;
-    if !write_slot_available(write_offset, record_len, storage_size)? {
-        compact_variable_store()?;
-        write_offset = VARSTORE.get().write_offset;
-        if !write_slot_available(write_offset, record_len, storage_size)? {
-            return Err(VarStoreError::StoreFull);
-        }
-    }
-
-    // Write the new record using multi-stage protocol
-    let new_offset = with_storage_mut(|storage| {
-        storage.with_program(|mut write| {
-            edk2::write_variable(
-                &mut write,
-                write_offset,
-                &guid_bytes,
-                name,
-                attributes,
-                data,
-                timestamp,
-            )
-        })
-    })
-    .ok_or(VarStoreError::NotInitialized)??
-    .ok_or(VarStoreError::StorageFailure)?;
-
-    let mut expected_record = record;
-    if let Some(state) = expected_record.get_mut(2) {
-        *state = edk2::VAR_ADDED;
-    }
-    verify_written_record(write_offset, &expected_record)?;
-
-    // The new VAR_ADDED record is now durable and is the visible commit point.
-    // Retirement cannot turn that committed outcome back into a reported
-    // failure; a later compaction will reclaim any stale predecessor.
-    VARSTORE.update(|vs| vs.write_offset = new_offset);
-    if let Err(error) = delete_existing_record_except(&guid_bytes, name, Some(write_offset + 2)) {
-        log::warn!(
-            "Variable committed but predecessor retirement failed: {:?}",
-            error
-        );
-    }
-
-    log::debug!(
-        "Variable persisted at offset {:#x}: {}",
-        write_offset,
-        variable_name_for_log(name).as_str()
-    );
-    Ok(())
-}
-
-fn write_slot_available(offset: u32, len: u32, storage_size: u32) -> Result<bool, VarStoreError> {
-    Ok(offset
-        .checked_add(len)
-        .is_some_and(|end| end <= storage_size)
-        && is_erased_for_write(offset, len)?)
-}
-
-/// Compact live EDK2 records when the append area is full.
-///
-/// The runtime-image bridge calls this only during BootActive. The current
-/// SMMSTORE integration has one erasable region, so compaction is necessarily
-/// a platform power-failure boundary; records are nevertheless rebuilt with
-/// the normal header-valid then VAR_ADDED protocol rather than becoming
-/// permanently unreclaimable after ordinary updates.
-fn compact_variable_store() -> Result<(), VarStoreError> {
-    let vs = VARSTORE.get();
-    if !vs.initialized || !vs.auth_format {
-        return Err(VarStoreError::StoreFull);
-    }
-    // Compaction erases the only copy, so it needs the complete inventory: a
-    // read failure partway through must not drop every record after it.
-    let vars = with_storage_mut(|storage| {
-        let mut read_fn = |offset: u32, buf: &mut [u8]| storage.read(offset, buf).is_ok();
-        edk2::walk_variables_checked(&mut read_fn, vs.auth_format, vs.data_size)
-    })
-    .ok_or(VarStoreError::NotInitialized)?
-    .ok_or_else(|| {
-        log::error!("Variable store inventory incomplete; refusing to compact");
-        VarStoreError::StorageFailure
-    })?;
-    // Keep only live records, so superseded payloads are freed before the
-    // rewrite.
-    let live = live_record_indices(&vars);
-    let mut active: Vec<edk2::FvVariable> = Vec::new();
-    let mut live = live.into_iter().peekable();
-    for (index, record) in vars.into_iter().enumerate() {
-        if live.peek() == Some(&index) {
-            live.next();
-            active.push(record);
-        }
-    }
-    let storage_size =
-        with_storage_mut(|storage| storage.size()).ok_or(VarStoreError::NotInitialized)?;
-    let end = with_storage_mut(|storage| {
-        storage
-            .erase(0, storage_size)
-            .map_err(VarStoreError::from)?;
-        storage
-            .program(0, &edk2::build_fv_headers(storage_size))
-            .map_err(VarStoreError::from)?;
-        let mut offset = edk2::VARIABLE_DATA_OFFSET;
-        for variable in &active {
-            offset = storage
-                .with_program(|mut write| {
-                    edk2::write_variable(
-                        &mut write,
-                        offset,
-                        &variable.guid,
-                        &variable.name,
-                        variable.attributes,
-                        &variable.data,
-                        variable.timestamp,
-                    )
-                })?
-                .ok_or(VarStoreError::StorageFailure)?;
-        }
-        Ok::<u32, VarStoreError>(offset)
-    })
-    .ok_or(VarStoreError::NotInitialized)??;
-    VARSTORE.update(|store| {
-        store.write_offset = end;
-    });
-    log::info!(
-        "Compacted variable store; retained {} live records",
-        active.len()
-    );
-    Ok(())
-}
-
-/// Check that a flash range is erased before programming it.
-fn is_erased_for_write(offset: u32, len: u32) -> Result<bool, VarStoreError> {
-    const CHUNK_SIZE: usize = 256;
-
-    with_storage_mut(|storage| {
-        let mut remaining = len as usize;
-        let mut current = offset;
-        let mut buffer = [0u8; CHUNK_SIZE];
-
-        while remaining > 0 {
-            let chunk_len = remaining.min(CHUNK_SIZE);
-            storage
-                .read_controller(current, &mut buffer[..chunk_len])
-                .map_err(VarStoreError::from)?;
-
-            if buffer[..chunk_len].iter().any(|&byte| byte != 0xFF) {
-                return Ok(false);
-            }
-
-            remaining -= chunk_len;
-            current += chunk_len as u32;
-        }
-
-        Ok::<bool, VarStoreError>(true)
-    })
-    .ok_or(VarStoreError::NotInitialized)?
-}
-
-/// Verify completed media writes; the SPI adapter also diagnoses stale mapped reads.
-fn verify_written_record(offset: u32, expected: &[u8]) -> Result<(), VarStoreError> {
-    with_storage_mut(|storage| {
-        let mut controller_bytes = alloc::vec![0; expected.len()];
-        storage
-            .read_controller(offset, &mut controller_bytes)
-            .map_err(VarStoreError::from)?;
-
-        if controller_bytes.as_slice() != expected {
-            log_record_mismatch("controller", offset, expected, &controller_bytes);
-            return Err(VarStoreError::StorageFailure);
-        }
-
-        if storage.has_mapped_read_base() {
-            let mut mapped_bytes = alloc::vec![0; expected.len()];
-            match storage.read(offset, &mut mapped_bytes) {
-                Ok(()) if mapped_bytes.as_slice() != expected => {
-                    log_record_mismatch("mapped", offset, expected, &mapped_bytes);
-                    log::warn!(
-                        "Variable store mapped readback differs from controller readback; \
-                         subsequent reads may use stale or incorrectly resolved mapped flash"
-                    );
-                }
-                Ok(()) => {}
-                Err(e) => log::warn!("Variable store mapped readback failed: {:?}", e),
-            }
-        }
-
-        Ok::<(), VarStoreError>(())
-    })
-    .ok_or(VarStoreError::NotInitialized)??;
-
-    Ok(())
-}
-
 fn log_record_mismatch(kind: &str, offset: u32, expected: &[u8], actual: &[u8]) {
     let mismatch = expected
         .iter()
@@ -958,94 +959,30 @@ fn variable_name_for_log(name: &[u16]) -> alloc::string::String {
         .collect()
 }
 
-/// Delete a variable from storage by marking its record as deleted
-///
-/// The one-way state transition is verified by rereading the state byte.
+/// Write a variable. See [`VarStore::write`].
+pub(crate) fn write_variable_to_storage_internal(
+    guid: &r_efi::efi::Guid,
+    name: &[u16],
+    attributes: u32,
+    data: &[u8],
+    timestamp: Option<VariableTimestamp>,
+) -> Result<(), VarStoreError> {
+    with_store(|store| store.write(guid, name, attributes, data, timestamp))?
+}
+
+/// Delete a variable. See [`VarStore::delete`].
 pub(crate) fn write_variable_deletion_internal(
     guid: &r_efi::efi::Guid,
     name: &[u16],
     attributes: u32,
     timestamp: Option<VariableTimestamp>,
 ) -> Result<(), VarStoreError> {
-    let vs = VARSTORE.get();
-    require_writable_store(vs.initialized, vs.auth_format)?;
-    if timestamp.is_some() {
-        // An active zero-length authenticated record is invisible to coreboot's
-        // variable reader but retains the verified deletion replay floor.
-        return write_variable_to_storage_internal(guid, name, attributes, &[], timestamp);
-    }
-
-    let guid_bytes = edk2::guid_to_bytes(guid);
-    delete_existing_record_except(&guid_bytes, name, None)
-}
-
-/// Find and mark as deleted any existing record with the given GUID+name
-fn delete_existing_record_except(
-    guid_bytes: &[u8; 16],
-    name: &[u16],
-    keep_state_offset: Option<u32>,
-) -> Result<(), VarStoreError> {
-    let vs = VARSTORE.get();
-    require_writable_store(vs.initialized, vs.auth_format)?;
-    let auth_format = vs.auth_format;
-    let data_size = vs.data_size;
-
-    // Walk all records to find matching ones
-    let vars = with_storage_mut(|storage| {
-        let mut read_fn =
-            |offset: u32, buf: &mut [u8]| -> bool { storage.read(offset, buf).is_ok() };
-        edk2::walk_variables(&mut read_fn, auth_format, data_size)
-    })
-    .ok_or(VarStoreError::NotInitialized)?;
-
-    // Find and delete matching VAR_ADDED records
-    for var in &vars {
-        if Some(var.state_offset) != keep_state_offset
-            && edk2::is_var_added(var.state)
-            && var.guid == *guid_bytes
-            && edk2::name_matches(&var.name, name)
-        {
-            // Mark as deleted by writing to the state byte
-            let deleted = with_storage_mut(|storage| {
-                storage.with_program(|mut write| edk2::mark_deleted(&mut write, var.state_offset))
-            })
-            .ok_or(VarStoreError::NotInitialized)??;
-
-            if !deleted {
-                log::warn!(
-                    "Failed to mark variable as deleted at state_offset {:#x}",
-                    var.state_offset
-                );
-                return Err(VarStoreError::StorageFailure);
-            }
-            let state_byte = with_storage_mut(|storage| {
-                let mut byte = [0u8; 1];
-                storage
-                    .read_controller(var.state_offset, &mut byte)
-                    .map_err(VarStoreError::from)?;
-                Ok::<u8, VarStoreError>(byte[0])
-            })
-            .ok_or(VarStoreError::NotInitialized)??;
-            if edk2::is_var_added(state_byte) {
-                return Err(VarStoreError::StorageFailure);
-            }
-
-            log::debug!(
-                "Marked existing variable as deleted at state_offset {:#x}",
-                var.state_offset
-            );
-        }
-    }
-
-    Ok(())
+    with_store(|store| store.delete(guid, name, attributes, timestamp))?
 }
 
 /// Check whether the initialized store accepts durable authenticated writes.
 pub fn is_varstore_writable() -> bool {
-    let store = VARSTORE.get();
-    store.initialized
-        && store.auth_format
-        && with_storage_mut(|backend| !backend.is_write_protected()).unwrap_or(false)
+    with_store(|store| store.auth_format && !store.storage.is_write_protected()).unwrap_or(false)
 }
 
 /// Like [`persist_firmware_variable`], for data that may be dropped: the
@@ -1071,12 +1008,7 @@ pub(crate) fn persist_firmware_variable_if_room(
         None,
     )
     .ok_or(VarStoreError::InvalidArgument)?;
-    let storage_size = with_storage_mut(|s| s.size()).ok_or(VarStoreError::NotInitialized)?;
-    if !write_slot_available(
-        VARSTORE.get().write_offset,
-        record.len() as u32,
-        storage_size,
-    )? {
+    if !with_store(|store| store.has_room(record.len() as u32))?? {
         return Err(VarStoreError::StoreFull);
     }
     persist_firmware_variable(guid, name, attributes, data)
