@@ -280,7 +280,7 @@ pub fn init(source: VariableStorage<'static>) -> Result<(), VarStoreError> {
     // The new backend replaces an earlier one, even if it cannot be opened.
     // Only here may a controller restore its registers.
     if let Some(replaced) = STORE.borrow_mut().take() {
-        drop(ManuallyDrop::into_inner(replaced.storage));
+        let _dropped = ManuallyDrop::into_inner(replaced.storage);
     }
     let mut store = VarStore::open(storage)?;
     let variables = store.records();
