@@ -28,13 +28,13 @@ const MAX_BLOCK_SIZE: usize = 4096;
 /// FAT Boot Parameter Block (BPB) - common fields
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
-struct BiosParameterBlock {
+pub(super) struct BiosParameterBlock {
     /// Jump instruction (3 bytes)
     jmp: [u8; 3],
     /// OEM name (8 bytes)
     oem_name: [u8; 8],
     /// Bytes per sector
-    bytes_per_sector: u16,
+    pub(super) bytes_per_sector: u16,
     /// Sectors per cluster
     sectors_per_cluster: u8,
     /// Reserved sectors (before first FAT)
@@ -44,7 +44,7 @@ struct BiosParameterBlock {
     /// Root entry count (0 for FAT32)
     root_entry_count: u16,
     /// Total sectors (16-bit, 0 if over 65535)
-    total_sectors_16: u16,
+    pub(super) total_sectors_16: u16,
     /// Media type
     media_type: u8,
     /// Sectors per FAT (FAT12/16, 0 for FAT32)
@@ -56,7 +56,7 @@ struct BiosParameterBlock {
     /// Hidden sectors
     hidden_sectors: u32,
     /// Total sectors (32-bit)
-    total_sectors_32: u32,
+    pub(super) total_sectors_32: u32,
 }
 
 /// FAT32 Extended Boot Record
@@ -77,18 +77,37 @@ struct Fat32Ebr {
     backup_boot_sector: u16,
     /// Reserved
     reserved: [u8; 12],
+    /// Volume ID and label
+    volume: VolumeRecord,
+}
+
+/// Volume ID and label. Follows the BPB on FAT12/16 and [`Fat32Ebr`] on FAT32.
+#[repr(C, packed)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
+struct VolumeRecord {
     /// Drive number
     drive_number: u8,
     /// Reserved
-    reserved1: u8,
+    reserved: u8,
     /// Extended boot signature
     boot_sig: u8,
     /// Volume serial number
-    volume_serial: u32,
+    serial: u32,
     /// Volume label
-    volume_label: [u8; 11],
+    label: [u8; 11],
     /// Filesystem type string
     fs_type: [u8; 8],
+}
+
+impl VolumeRecord {
+    /// Serial number and label, if the volume has them.
+    fn serial_and_label(&self) -> (Option<u32>, [u8; 11]) {
+        if self.boot_sig == 0x29 {
+            (Some(self.serial), self.label)
+        } else {
+            (None, [b' '; 11])
+        }
+    }
 }
 
 /// FAT directory entry
@@ -911,26 +930,13 @@ impl<'a> FatFilesystem<'a> {
                 }
                 let fs_info = (ebr.fs_info > 0 && (ebr.fs_info as u32) < reserved_sectors)
                     .then_some(ebr.fs_info as u32);
-                let (serial, label) = if ebr.boot_sig == 0x29 {
-                    (Some(ebr.volume_serial), ebr.volume_label)
-                } else {
-                    (None, [b' '; 11])
-                };
+                let (serial, label) = ebr.volume.serial_and_label();
                 (active, mirrored, fs_info, serial, label)
             } else {
-                let (serial, label) = if buffer.get(38) == Some(&0x29) {
-                    let serial = buffer
-                        .get(39..43)
-                        .and_then(|b| <[u8; 4]>::try_from(b).ok())
-                        .map(u32::from_le_bytes);
-                    let mut label = [b' '; 11];
-                    if let Some(src) = buffer.get(43..54) {
-                        label.copy_from_slice(src);
-                    }
-                    (serial, label)
-                } else {
-                    (None, [b' '; 11])
-                };
+                let (serial, label) = VolumeRecord::read_from_prefix(&buffer[36..])
+                    .map_err(|_| FatError::InvalidBpb)?
+                    .0
+                    .serial_and_label();
                 (0, true, None, serial, label)
             };
 
