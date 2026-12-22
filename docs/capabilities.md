@@ -90,16 +90,15 @@ all allocated image RAM before copying initialized sections and relocating it.
 `PlatformConfig.variable_storage` selects:
 
 - `VariableStorage::None`: no persistent backend; durable writes fail.
-- `VariableStorage::Platform(&mut backend)`: a host-owned bounded region. The
-  builder shorthand is `.variable_storage(&mut backend)`.
+- `VariableStorage::Platform(&mut backend)`: a host-owned bounded region.
 - `VariableStorage::Spi(&locator)`: the optional standalone `spi-flash` adapter.
   This is not required for hosts that provide their own region/backend.
 
 There is one `StorageBackend` contract, re-exported at the crate root. It exposes
 name, exact size, program/erase granularity, current protection state and
 region-relative `read`, `program`, `erase`. It has **no unlock/enable-writes or
-whole-device access method**. `VariableStorage::Platform` and its builder method
-are unavailable without `variable-store`, so forgetting the feature is a compile
+whole-device access method**. `VariableStorage::Platform` is
+unavailable without `variable-store`, so forgetting the feature is a compile
 error rather than a silent backend downgrade. Trusted platform metadata determines the region;
 mutable variable contents never determine device addresses or region bounds.
 Operations are bounded and checked for overflow/alignment. EDK2 variable state

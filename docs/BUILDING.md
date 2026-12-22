@@ -247,9 +247,8 @@ let touchpad = Peripheral::I2c(I2cPeripheral {
     address: 0x15,
     interrupt: Some(Interrupt::Level { line: InputLine::new(gpio_pin), active_low: true }),
 });
-let config = crabefi::PlatformConfigBuilder::new(/* ... */)
-    .peripheral(touchpad)
-    .build();
+let mut config = crabefi::PlatformConfig::new(/* ... */);
+config.peripherals.push(touchpad);
 ```
 
 `crabefi::peripheral::i2c_supported(ids)` tells whether the build has a
@@ -273,9 +272,8 @@ let touchpad = Peripheral::I2c(I2cPeripheral {
     interrupt: Some(Interrupt::Level { line: InputLine::new(gpio_pin), active_low: true }),
     hid_descriptor_register: None,
 });
-let config = crabefi::PlatformConfigBuilder::new(/* ... */)
-    .peripheral(touchpad)
-    .build();
+let mut config = crabefi::PlatformConfig::new(/* ... */);
+config.peripherals.push(touchpad);
 ```
 
 Memory-mapped SoC devices are described the same way, as
