@@ -5,7 +5,6 @@
 
 use core::ffi::c_void;
 use r_efi::efi::{Guid, Handle, SystemTable};
-use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 use r_efi::protocols::loaded_image;
 
 /// Re-export the GUID for external use
@@ -85,41 +84,5 @@ pub unsafe fn set_image_subsystem(protocol: *mut loaded_image::Protocol, subsyst
     unsafe {
         (*protocol).image_code_type = code as u32;
         (*protocol).image_data_type = data as u32;
-    }
-}
-
-/// Set load options on a loaded image protocol
-///
-/// # Safety
-/// The protocol pointer must be valid and the options buffer must remain valid
-/// for the lifetime of the loaded image.
-pub unsafe fn set_load_options(
-    protocol: *mut loaded_image::Protocol,
-    options: *mut c_void,
-    options_size: u32,
-) {
-    if !protocol.is_null() {
-        // SAFETY: Caller guarantees protocol pointer is valid and options buffer
-        // remains valid for the lifetime of the loaded image.
-        unsafe {
-            (*protocol).load_options = options;
-            (*protocol).load_options_size = options_size;
-        }
-    }
-}
-
-/// Set the file path on a loaded image protocol
-///
-/// # Safety
-/// The protocol and device_path pointers must be valid.
-pub unsafe fn set_file_path(
-    protocol: *mut loaded_image::Protocol,
-    device_path: *mut DevicePathProtocol,
-) {
-    if !protocol.is_null() {
-        // SAFETY: Caller guarantees protocol and device_path pointers are valid.
-        unsafe {
-            (*protocol).file_path = device_path;
-        }
     }
 }

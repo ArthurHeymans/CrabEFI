@@ -138,10 +138,7 @@ pub fn init_secure_boot(config: &SecureBootConfig) -> Result<EnrollmentStatus, A
         }
     }
 
-    // Step 4: Create/update status variables
-    create_status_variables()?;
-
-    // Step 5: Load and apply SecureBootEnable preference from persistent storage
+    // Step 4: Load and apply SecureBootEnable preference from persistent storage
     // This is the user's saved preference from previous boot
     if config.enable_secure_boot && !load_secure_boot_enable_preference() {
         super::enable_secure_boot().map_err(|_| AuthError::CryptoError)?;
@@ -619,27 +616,6 @@ fn submit_key_variable(
     }
 }
 
-/// Create or update the SecureBoot and SetupMode status variables
-fn create_status_variables() -> Result<(), AuthError> {
-    // SetupMode and SecureBoot are synthesized read-only by the runtime image.
-    Ok(())
-}
-
-/// Update status variables after a mode change
-///
-/// Call this after enter_user_mode() or enter_setup_mode() to keep
-/// the status variables in sync.
-pub fn update_status_variables() -> Result<(), AuthError> {
-    create_status_variables()
-}
-
-/// Check if Secure Boot keys are enrolled
-///
-/// Returns true if at least PK is enrolled (system is in User Mode).
-pub fn is_enrolled() -> bool {
-    !pk_database().is_empty()
-}
-
 /// Get a summary of enrolled keys
 pub fn get_enrollment_summary() -> (usize, usize, usize, usize) {
     let pk_count = pk_database().len();
@@ -721,7 +697,6 @@ pub fn clear_all_keys() -> Result<(), AuthError> {
     // An already-absent variable is an idempotent delete, but stale boot-only
     // caches must still be discarded.
     force_refresh_key_databases();
-    update_status_variables()?;
     log::info!("All Secure Boot keys cleared - system in Setup Mode");
     Ok(())
 }

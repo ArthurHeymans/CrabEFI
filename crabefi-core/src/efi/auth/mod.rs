@@ -48,7 +48,6 @@ mod variables;
 #[cfg(feature = "pkcs7")]
 pub use crypto::*;
 #[cfg(feature = "secure-boot")]
-pub use signature::*;
 #[cfg(feature = "secure-boot")]
 pub use variables::*;
 

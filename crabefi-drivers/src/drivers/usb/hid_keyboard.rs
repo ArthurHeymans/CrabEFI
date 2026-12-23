@@ -61,16 +61,6 @@ impl KeyboardReport {
         (self.modifiers & (Self::MOD_LEFT_CTRL | Self::MOD_RIGHT_CTRL)) != 0
     }
 
-    /// Check if any alt is pressed
-    pub fn alt_pressed(&self) -> bool {
-        (self.modifiers & (Self::MOD_LEFT_ALT | Self::MOD_RIGHT_ALT)) != 0
-    }
-
-    /// Check if a key is pressed (in this report)
-    pub fn is_key_pressed(&self, keycode: u8) -> bool {
-        self.keys.iter().any(|&k| k == keycode && k != 0)
-    }
-
     /// Find new keys that weren't in the previous report
     pub fn new_keys<'a>(&'a self, prev: &'a KeyboardReport) -> impl Iterator<Item = u8> + 'a {
         self.keys

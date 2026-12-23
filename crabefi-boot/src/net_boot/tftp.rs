@@ -245,8 +245,3 @@ pub fn download(
 
     Err(NetBootError::TftpTimeout)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

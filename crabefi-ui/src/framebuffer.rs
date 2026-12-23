@@ -54,19 +54,6 @@ impl FramebufferConfig {
         (y as u64 * self.stride as u64 * bpp + x as u64 * bpp) as usize
     }
 
-    /// Encode a pixel value for the framebuffer's native format.
-    ///
-    /// For 32bpp, returns the native pixel encoding.
-    /// For 16bpp, returns the 16-bit pixel zero-extended to u32.
-    /// For other bpp, returns 0.
-    pub fn encode_pixel(&self, r: u8, g: u8, b: u8) -> u32 {
-        match self.bits_per_pixel {
-            32 => self.encode_pixel_32(r, g, b),
-            16 => self.encode_pixel_16(r, g, b) as u32,
-            _ => 0,
-        }
-    }
-
     /// Load the pixel of type `T` at byte `offset` of the framebuffer.
     ///
     /// `T` is `u32` or `u16` for 32 and 16 bpp, so a pixel stays one access

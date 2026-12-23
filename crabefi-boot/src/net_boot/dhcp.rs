@@ -701,8 +701,3 @@ pub fn acquire_lease(
         bootfile,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

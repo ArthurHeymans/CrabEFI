@@ -129,8 +129,6 @@ pub fn show_secure_boot_menu() {
                         match option {
                             MenuOption::ToggleSecureBoot => {
                                 status_message = Some(toggle_secure_boot_action());
-                                // Update status variables
-                                let _ = secure_boot::update_status_variables();
                             }
                             MenuOption::EnrollDefaultKeys => {
                                 view.draw(&mut fb_console, Some(("Enrolling keys...", true)));

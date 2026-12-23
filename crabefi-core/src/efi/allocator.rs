@@ -186,12 +186,6 @@ pub fn dump_memory_map() {
     alloc.dump_entries();
 }
 
-/// Get the memory map size
-pub fn get_memory_map_size() -> usize {
-    let alloc = ALLOCATOR.borrow();
-    alloc.entry_count() * core::mem::size_of::<MemoryDescriptor>()
-}
-
 /// Get current map key
 pub fn get_map_key() -> usize {
     let alloc = ALLOCATOR.borrow();

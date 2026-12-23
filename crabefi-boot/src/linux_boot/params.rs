@@ -257,12 +257,6 @@ impl SetupHeader {
         // The 64-bit entry point is at code32_start + 0x200
         0x200
     }
-
-    /// Get the EFI handover entry point offset (64-bit)
-    pub fn efi_handover_offset_64(&self) -> u32 {
-        // EFI handover 64-bit entry is at handover_offset + 512
-        self.handover_offset + 512
-    }
 }
 
 /// Offset of the setup header in the boot sector
@@ -426,20 +420,6 @@ impl BootParams {
     /// Create new boot params with default values
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Set the E820 memory map from platform memory regions
-    ///
-    /// # Arguments
-    ///
-    /// * `regions` - Slice of platform memory regions
-    pub fn set_memory_map(&mut self, regions: &[MemoryRegion]) {
-        let count = regions.len().min(128);
-        self.e820_entries = count as u8;
-
-        for (i, region) in regions.iter().take(count).enumerate() {
-            self.e820_table[i] = E820Entry::from(region);
-        }
     }
 
     /// Set the E820 memory map from the effective EFI memory map.

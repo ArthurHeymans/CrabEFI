@@ -203,11 +203,6 @@ pub fn buttons() -> u32 {
     CURSOR.lock().buttons
 }
 
-/// Check if the left mouse button is pressed (level-triggered).
-pub fn left_pressed() -> bool {
-    (buttons() & 1) != 0
-}
-
 /// Check if the left mouse button was just clicked (edge-triggered).
 ///
 /// Returns `true` exactly once per press-down transition (0→1).
@@ -220,11 +215,6 @@ pub fn left_clicked() -> bool {
     clicked
 }
 
-/// Check if the right mouse button is pressed.
-pub fn right_pressed() -> bool {
-    (buttons() & 2) != 0
-}
-
 /// Check if the cursor system is initialized.
 pub fn is_initialized() -> bool {
     CURSOR.lock().initialized
@@ -235,16 +225,6 @@ pub fn is_initialized() -> bool {
 /// 256 = 1x (no acceleration), 512 = 2x, etc.
 pub fn set_speed(speed: u32) {
     CURSOR.lock().speed = speed;
-}
-
-/// Get current speed multiplier.
-pub fn get_speed() -> u32 {
-    CURSOR.lock().speed
-}
-
-/// Set acceleration threshold.
-pub fn set_acceleration(threshold: u32) {
-    CURSOR.lock().acceleration = threshold;
 }
 
 /// Set cursor position directly (e.g., for touchscreen/absolute input).

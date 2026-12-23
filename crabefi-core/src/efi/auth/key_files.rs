@@ -226,7 +226,6 @@ pub(crate) fn enroll_key_files(result: KeyFileSearchResult) -> Result<&'static s
 
         // Persist all key databases
         super::boot::persist_key_databases()?;
-        super::boot::update_status_variables()?;
         Ok::<(), AuthError>(())
     })();
     super::boot::force_refresh_key_databases();

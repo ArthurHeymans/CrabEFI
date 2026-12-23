@@ -13,20 +13,6 @@ pub mod rng;
 pub mod sbi;
 pub mod trap;
 
-/// Read the current hart ID.
-///
-/// In S-mode the `mhartid` CSR is not directly accessible.  The hart ID is
-/// captured from the `a0` register at firmware entry and stored in a library
-/// atomic via `crabefi::efi::set_boot_hartid`.  Use that value instead of
-/// this function for the boot hart ID.
-///
-/// This stub is retained for API compatibility but always returns 0; callers
-/// that need the actual boot hart ID should read it through `efi::set_boot_hartid`.
-#[inline]
-pub fn read_hart_id() -> u64 {
-    0
-}
-
 /// Direct 16550 UART write (bypasses all logging infrastructure).
 ///
 /// Writes directly to the QEMU virt 16550 UART at 0x1000_0000.

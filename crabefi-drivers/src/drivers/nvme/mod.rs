@@ -472,17 +472,6 @@ struct IdentifyNamespace {
     lbaf: [u32; 16],
 }
 
-/// LBA Format descriptor
-#[derive(Debug, Clone, Copy)]
-pub struct LbaFormat {
-    /// Logical block size (power of 2)
-    pub lba_size: u32,
-    /// Metadata size
-    pub metadata_size: u16,
-    /// Relative performance (0=best, 3=degraded)
-    pub relative_perf: u8,
-}
-
 /// NVMe namespace information
 #[derive(Debug, Clone, Copy)]
 pub struct NvmeNamespace {
@@ -1551,11 +1540,6 @@ impl NvmeController {
     /// Get the first namespace
     pub fn get_namespace(&self, nsid: u32) -> Option<&NvmeNamespace> {
         self.namespaces.iter().find(|ns| ns.nsid == nsid)
-    }
-
-    /// Get the default namespace (usually namespace 1)
-    pub fn default_namespace(&self) -> Option<&NvmeNamespace> {
-        self.namespaces.first()
     }
 
     /// Get the PCI address of this controller

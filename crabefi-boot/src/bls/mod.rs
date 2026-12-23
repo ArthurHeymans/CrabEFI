@@ -292,11 +292,6 @@ fn try_load_entry(fs: &mut dyn BootFilesystem, path: &str) -> Option<BlsEntry> {
 
 pub use glob::glob_match;
 
-/// Check if a filesystem has BLS entries.
-pub fn has_bls_entries(fs: &mut dyn BootFilesystem) -> bool {
-    fs.file_size(LOADER_CONF_PATH).is_ok() || fs.list_files(ENTRIES_DIR, ".conf").is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

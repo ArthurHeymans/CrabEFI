@@ -812,11 +812,6 @@ impl<T: TpmTransport> Tpm2<T> {
         &self.active_algorithms[..self.num_algorithms]
     }
 
-    /// Return whether SHA-1 is among the active algorithms.
-    pub fn has_sha1(&self) -> bool {
-        self.active_algorithms[..self.num_algorithms].contains(&TPM_ALG_SHA1)
-    }
-
     /// Return whether SHA-256 is among the active algorithms.
     pub fn has_sha256(&self) -> bool {
         self.active_algorithms[..self.num_algorithms].contains(&TPM_ALG_SHA256)

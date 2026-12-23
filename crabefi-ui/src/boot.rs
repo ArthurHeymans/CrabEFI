@@ -105,11 +105,6 @@ impl BootEntry {
         )
     }
 
-    /// Check if this is a UEFI entry
-    pub fn is_uefi(&self) -> bool {
-        matches!(self.kind, BootEntryKind::Uefi | BootEntryKind::BlsUki)
-    }
-
     /// Check if this entry has an editable command line
     pub fn has_cmdline(&self) -> bool {
         self.is_linux_boot()
@@ -230,11 +225,6 @@ impl<E> BootMenu<E> {
     /// command-line edits are not applied to the entries returned here.
     pub fn get_entry(&self, index: usize) -> Option<&E> {
         self.entries.get(index)
-    }
-
-    /// Get the selected entry as discovered (see [`get_entry`](Self::get_entry))
-    pub fn selected_entry(&self) -> Option<&E> {
-        self.entries.get(self.selected)
     }
 
     /// Record a one-shot command-line edit for `index` (see `edited_cmdline`).

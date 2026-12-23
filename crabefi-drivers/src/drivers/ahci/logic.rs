@@ -91,17 +91,6 @@ pub fn identify_geometry(words: &[u16; 256]) -> Option<AtaGeometry> {
     })
 }
 
-/// Return whether the complete byte range is visible through a DMA mask.
-pub const fn dma_range_fits(address: u64, byte_len: usize, max_address: u64) -> bool {
-    if byte_len == 0 {
-        return false;
-    }
-    match address.checked_add(byte_len as u64 - 1) {
-        Some(last) => last <= max_address,
-        None => false,
-    }
-}
-
 /// Validate an ATA read range and command count encoding.
 pub const fn read_range_valid(
     addressing: AtaAddressing,
