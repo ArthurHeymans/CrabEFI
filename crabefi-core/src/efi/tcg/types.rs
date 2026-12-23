@@ -246,17 +246,6 @@ impl SpecIdEvent {
         }
     }
 
-    /// Create a spec ID event for SHA-1 + SHA-256.
-    pub fn sha1_and_sha256() -> Self {
-        let mut digest_sizes = [(0u16, 0u16); 5];
-        digest_sizes[0] = (TPM_ALG_SHA1, SHA1_DIGEST_SIZE as u16);
-        digest_sizes[1] = (TPM_ALG_SHA256, SHA256_DIGEST_SIZE as u16);
-        Self {
-            num_algorithms: 2,
-            digest_sizes,
-        }
-    }
-
     /// Serialize the Spec ID Event into a buffer.
     ///
     /// This writes the event data payload (not the legacy event header wrapper).
@@ -426,10 +415,6 @@ pub struct TcgBootServiceCapability {
     /// Whether TPM is deactivated.
     pub tpm_deactivated_flag: u8, // BOOLEAN
 }
-
-// ============================================================================
-// Error types
-// ============================================================================
 
 // ============================================================================
 // HashLogExtendEvent flags

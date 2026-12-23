@@ -234,8 +234,3 @@ impl LanHmc {
         regs::flush(mmio);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

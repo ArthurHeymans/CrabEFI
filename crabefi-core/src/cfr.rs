@@ -194,30 +194,6 @@ impl CfrInfo {
         }
         None
     }
-
-    /// Evaluate whether an option/form with the given dependency is visible.
-    ///
-    /// Returns true if:
-    /// - dependency_id is 0 (no dependency)
-    /// - The dependency option's current value matches one of dep_values
-    /// - dep_values is empty and the dependency value != 0
-    ///
-    /// Not yet wired into the menu renderer; dependency gating is a TODO.
-    pub fn is_dependency_met(&self, dependency_id: u64, dep_values: &[u32]) -> bool {
-        if dependency_id == 0 {
-            return true;
-        }
-        match self.find_numeric_value(dependency_id) {
-            Some(current) => {
-                if dep_values.is_empty() {
-                    current != 0
-                } else {
-                    dep_values.contains(&current)
-                }
-            }
-            None => true, // If we can't find the dependency, show the option
-        }
-    }
 }
 
 impl crabefi_ui::cfr::SettingsModel for CfrInfo {

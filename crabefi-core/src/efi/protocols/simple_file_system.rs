@@ -127,10 +127,6 @@ pub fn init_partition(
     SFS_PROTOCOL.get()
 }
 
-pub fn get_guid() -> &'static Guid {
-    &SIMPLE_FILE_SYSTEM_GUID
-}
-
 fn snapshot(this: *mut efi_file::Protocol) -> Result<(HandleId, Snapshot), Status> {
     let state = FILESYSTEM.get().ok_or(Status::NOT_READY)?;
     let snapshot = FILES.lock().snapshot(this)?;

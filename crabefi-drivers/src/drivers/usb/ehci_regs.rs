@@ -266,40 +266,6 @@ pub struct EhciPortRegs {
 }
 
 // ============================================================================
-// Capability Register Offsets
-// ============================================================================
-
-/// CAPLENGTH and HCIVERSION register offset
-pub const CAP_CAPLENGTH: u64 = 0x00;
-/// HCSPARAMS register offset
-pub const CAP_HCSPARAMS: u64 = 0x04;
-/// HCCPARAMS register offset
-pub const CAP_HCCPARAMS: u64 = 0x08;
-
-// ============================================================================
-// Operational Register Offsets
-// ============================================================================
-
-/// USBCMD register offset
-pub const OP_USBCMD: u64 = 0x00;
-/// USBSTS register offset
-pub const OP_USBSTS: u64 = 0x04;
-/// USBINTR register offset
-pub const OP_USBINTR: u64 = 0x08;
-/// FRINDEX register offset
-pub const OP_FRINDEX: u64 = 0x0C;
-/// CTRLDSSEGMENT register offset
-pub const OP_CTRLDSSEGMENT: u64 = 0x10;
-/// PERIODICLISTBASE register offset
-pub const OP_PERIODICLISTBASE: u64 = 0x14;
-/// ASYNCLISTADDR register offset
-pub const OP_ASYNCLISTADDR: u64 = 0x18;
-/// CONFIGFLAG register offset
-pub const OP_CONFIGFLAG: u64 = 0x40;
-/// PORTSC base offset (port 0)
-pub const OP_PORTSC_BASE: u64 = 0x44;
-
-// ============================================================================
 // EHCI Extended Capabilities
 // ============================================================================
 

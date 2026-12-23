@@ -34,7 +34,7 @@ mod tests {
 impl super::XhciController {
     /// Configure a mass storage device
     ///
-    /// Uses the shared parse_configuration() infrastructure from controller.rs
+    /// Uses the shared parse_configuration_checked() infrastructure from controller.rs
     pub(super) fn configure_mass_storage(
         &mut self,
         slot_id: u8,
@@ -112,7 +112,7 @@ impl super::XhciController {
 
     /// Configure a HID keyboard device
     ///
-    /// Uses the shared parse_configuration() infrastructure from controller.rs
+    /// Uses the shared parse_configuration_checked() infrastructure from controller.rs
     pub(super) fn configure_hid_keyboard(
         &mut self,
         slot_id: u8,

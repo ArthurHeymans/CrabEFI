@@ -1289,21 +1289,6 @@ pub(crate) fn compute_centered_text_layout(
     (cols, rows, delta_x, delta_y)
 }
 
-/// Output a string to the console (helper for internal use)
-pub fn console_print(s: &str) {
-    for byte in s.bytes() {
-        match byte {
-            b'\n' => {
-                serial::write_byte(b'\r');
-                serial::write_byte(b'\n');
-            }
-            _ => {
-                serial::write_byte(byte);
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod escape_tests {
     use super::*;

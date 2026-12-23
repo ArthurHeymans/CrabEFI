@@ -285,47 +285,5 @@ pub struct OhciPortRegs {
 // Register Offsets
 // ============================================================================
 
-/// HCREVISION register offset
-pub const HCREVISION_OFFSET: u64 = 0x00;
-/// HCCONTROL register offset
-pub const HCCONTROL_OFFSET: u64 = 0x04;
-/// HCCOMMANDSTATUS register offset
-pub const HCCOMMANDSTATUS_OFFSET: u64 = 0x08;
-/// HCINTERRUPTSTATUS register offset
-pub const HCINTERRUPTSTATUS_OFFSET: u64 = 0x0C;
-/// HCINTERRUPTENABLE register offset
-pub const HCINTERRUPTENABLE_OFFSET: u64 = 0x10;
-/// HCINTERRUPTDISABLE register offset
-pub const HCINTERRUPTDISABLE_OFFSET: u64 = 0x14;
-/// HCHCCA register offset
-pub const HCHCCA_OFFSET: u64 = 0x18;
-/// HCPERIODCURRENTED register offset
-pub const HCPERIODCURRENTED_OFFSET: u64 = 0x1C;
-/// HCCONTROLHEADED register offset
-pub const HCCONTROLHEADED_OFFSET: u64 = 0x20;
-/// HCCONTROLCURRENTED register offset
-pub const HCCONTROLCURRENTED_OFFSET: u64 = 0x24;
-/// HCBULKHEADED register offset
-pub const HCBULKHEADED_OFFSET: u64 = 0x28;
-/// HCBULKCURRENTED register offset
-pub const HCBULKCURRENTED_OFFSET: u64 = 0x2C;
-/// HCDONEHEAD register offset
-pub const HCDONEHEAD_OFFSET: u64 = 0x30;
-/// HCFMINTERVAL register offset
-pub const HCFMINTERVAL_OFFSET: u64 = 0x34;
-/// HCFMREMAINING register offset
-pub const HCFMREMAINING_OFFSET: u64 = 0x38;
-/// HCFMNUMBER register offset
-pub const HCFMNUMBER_OFFSET: u64 = 0x3C;
-/// HCPERIODICSTART register offset
-pub const HCPERIODICSTART_OFFSET: u64 = 0x40;
-/// HCLSTHRESHOLD register offset
-pub const HCLSTHRESHOLD_OFFSET: u64 = 0x44;
-/// HCRHDESCRIPTORA register offset
-pub const HCRHDESCRIPTORA_OFFSET: u64 = 0x48;
-/// HCRHDESCRIPTORB register offset
-pub const HCRHDESCRIPTORB_OFFSET: u64 = 0x4C;
-/// HCRHSTATUS register offset
-pub const HCRHSTATUS_OFFSET: u64 = 0x50;
 /// HCRHPORTSTATUS base offset (port 0)
 pub const HCRHPORTSTATUS_BASE: u64 = 0x54;

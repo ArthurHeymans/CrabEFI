@@ -487,21 +487,3 @@ where
     }
     false
 }
-
-/// Wait for a condition with a custom action on each iteration
-#[inline]
-pub fn wait_for_with<A, C>(timeout_ms: u64, mut action: A, condition: C) -> bool
-where
-    A: FnMut(),
-    C: Fn() -> bool,
-{
-    let timeout = Timeout::from_ms(timeout_ms);
-    while !timeout.is_expired() {
-        action();
-        if condition() {
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-    false
-}

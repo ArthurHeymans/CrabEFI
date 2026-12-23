@@ -543,17 +543,6 @@ impl SerialPort {
         true
     }
 
-    /// Initialize as a PL011 UART (already configured by firmware/TF-A)
-    ///
-    /// On SBSA platforms, the PL011 UART is already initialized by TF-A.
-    /// We just need to verify it's there and start using it.
-    pub fn init_pl011(&mut self) -> bool {
-        self.peeked_byte = None;
-        self.saved_lsr_errors = 0;
-        self.functional = true;
-        true
-    }
-
     /// Write a byte to the serial port
     pub fn write_byte(&mut self, byte: u8) {
         if !self.functional {

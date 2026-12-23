@@ -1080,28 +1080,6 @@ fn append_cmdline_arg(
     Ok(())
 }
 
-/// Check if a filesystem has a GRUB configuration.
-pub fn has_grub_config(fs: &mut dyn BootFilesystem) -> bool {
-    if GRUB_TOPLEVEL_PATHS
-        .iter()
-        .any(|path| fs.file_size(path).is_ok())
-    {
-        return true;
-    }
-    if let Ok(subdirs) = fs.list_subdirectories("EFI") {
-        for subdir in subdirs.iter() {
-            if subdir.as_str().eq_ignore_ascii_case("BOOT") {
-                continue;
-            }
-            let path = format!("EFI/{subdir}/grub.cfg");
-            if fs.file_size(&path).is_ok() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

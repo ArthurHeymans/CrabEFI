@@ -393,12 +393,6 @@ pub struct SdhciRegisters {
 /// SDHCI Specification Version 3.00
 pub const SDHCI_SPEC_300: u8 = 2;
 
-/// Maximum divider for SDHCI 2.0 (8-bit, powers of 2)
-pub const SDHCI_MAX_DIV_SPEC_200: u32 = 256;
-
-/// Maximum divider for SDHCI 3.0+ (10-bit)
-pub const SDHCI_MAX_DIV_SPEC_300: u32 = 2046;
-
 /// Default SDMA buffer boundary argument (7 = 512KB)
 pub const SDHCI_DEFAULT_BOUNDARY_ARG: u16 = 7;
 
@@ -510,15 +504,3 @@ pub const MMC_RSP_R7: u8 = 6;
 // ============================================================================
 // Helper Functions
 // ============================================================================
-
-/// Create block size value with SDMA buffer boundary
-#[inline]
-pub const fn make_blksz(boundary: u16, blksz: u16) -> u16 {
-    ((boundary & 0x7) << 12) | (blksz & 0xFFF)
-}
-
-/// Create command register value
-#[inline]
-pub const fn make_cmd(cmd_idx: u8, flags: u16) -> u16 {
-    ((cmd_idx as u16) << 8) | (flags & 0xFF)
-}

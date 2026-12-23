@@ -182,17 +182,6 @@ impl GptPartitionEntry {
     pub fn size_bytes(&self) -> u64 {
         self.size_sectors() * MIN_BLOCK_SIZE as u64
     }
-
-    /// Get partition name as ASCII (for display)
-    pub fn name_ascii(&self) -> heapless::String<72> {
-        let mut s = heapless::String::new();
-        // Copy name array to avoid reference to packed struct field
-        let name = self.name;
-        for &c in name.iter().take_while(|&&c| c != 0) {
-            let _ = s.push(if c < 128 { c as u8 as char } else { '?' });
-        }
-        s
-    }
 }
 
 /// What a HardDrive device path node identifies a partition by.

@@ -1364,24 +1364,6 @@ impl AhciController {
     /// Maximum number of retries for a failed read
     const MAX_RETRIES: u32 = 3;
 
-    /// Read sectors from a port with automatic chunking and retry
-    ///
-    /// Large reads are split into chunks appropriate for the device type:
-    /// - SATA: 128 sectors (64KB) per ATA READ DMA EXT
-    /// - SATAPI: 16 sectors (32KB) per SCSI READ(10) via ATAPI PACKET
-    ///
-    /// Each chunk is retried up to 3 times on transient errors.
-    ///
-    pub fn read_sectors_into(
-        &mut self,
-        port_index: usize,
-        start_lba: u64,
-        num_sectors: u32,
-        buffer: &mut [u8],
-    ) -> Result<(), AhciError> {
-        self.transfer(port_index, start_lba, num_sectors, Transfer::Read(buffer))
-    }
-
     pub(super) fn transfer(
         &mut self,
         port_index: usize,

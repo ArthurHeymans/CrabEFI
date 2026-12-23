@@ -3,7 +3,6 @@
 //! This module provides a trait for abstracting storage backends,
 //! allowing the variable store to work with different storage types:
 //! - SPI flash (Intel, AMD, QEMU pflash)
-//! - Memory-backed storage (for testing)
 //! - Future backends (NVMe namespaces, etc.)
 //!
 //! # Architecture
@@ -15,14 +14,6 @@
 //!
 //! This abstracts away the details of how storage is accessed, allowing
 //! the variable store persistence layer to be storage-agnostic.
-
-// Note: alloc imports are used by MemoryBackend in tests
-#[cfg(test)]
-use alloc::string::String;
-#[cfg(test)]
-use alloc::vec;
-#[cfg(test)]
-use alloc::vec::Vec;
 
 #[cfg(feature = "spi-flash")]
 use crate::drivers::spi::{AnySpiController, SpiError};
@@ -300,146 +291,4 @@ impl StorageBackend for SpiStorageBackend {
             .erase_flash(flash_addr, size)
             .map_err(|e| write_error("erase", flash_addr, e))
     }
-}
-
-/// Memory-backed storage backend for testing
-///
-/// This backend stores data in memory, simulating flash behavior:
-/// - Erase sets bytes to 0xFF
-/// - Write can only clear bits (1->0)
-#[cfg(test)]
-pub struct MemoryBackend {
-    /// Storage data
-    data: Vec<u8>,
-    /// Backend name
-    name: String,
-    /// Write protection flag
-    write_protected: bool,
-}
-
-#[cfg(test)]
-impl MemoryBackend {
-    /// Create a new memory backend with the given size
-    ///
-    /// The storage is initialized to all 0xFF (erased state).
-    pub fn new(size: u32, name: &str) -> Self {
-        Self {
-            data: vec![0xFF; size as usize],
-            name: String::from(name),
-            write_protected: false,
-        }
-    }
-
-    /// Create a memory backend from existing data
-    pub fn from_data(data: Vec<u8>, name: &str) -> Self {
-        Self {
-            data,
-            name: String::from(name),
-            write_protected: false,
-        }
-    }
-
-    /// Set write protection state
-    pub fn set_write_protected(&mut self, protected: bool) {
-        self.write_protected = protected;
-    }
-
-    /// Get a reference to the underlying data
-    pub fn data(&self) -> &[u8] {
-        &self.data
-    }
-
-    /// Get a mutable reference to the underlying data (bypasses flash semantics)
-    pub fn data_mut(&mut self) -> &mut [u8] {
-        &mut self.data
-    }
-}
-
-#[cfg(test)]
-impl StorageBackend for MemoryBackend {
-    fn program_granularity(&self) -> u32 {
-        1
-    }
-    fn erase_granularity(&self) -> u32 {
-        1
-    }
-
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn size(&self) -> u32 {
-        self.data.len() as u32
-    }
-
-    fn is_write_protected(&self) -> bool {
-        self.write_protected
-    }
-
-    fn read(&mut self, offset: u32, buffer: &mut [u8]) -> Result<()> {
-        let start = offset as usize;
-        let end = start
-            .checked_add(buffer.len())
-            .ok_or(StorageError::InvalidArgument)?;
-
-        if end > self.data.len() {
-            return Err(StorageError::InvalidArgument);
-        }
-
-        buffer.copy_from_slice(&self.data[start..end]);
-        Ok(())
-    }
-
-    fn program(&mut self, offset: u32, data: &[u8]) -> Result<()> {
-        if self.write_protected {
-            return Err(StorageError::WriteProtected);
-        }
-
-        let start = offset as usize;
-        let end = start
-            .checked_add(data.len())
-            .ok_or(StorageError::InvalidArgument)?;
-
-        if end > self.data.len() {
-            return Err(StorageError::InvalidArgument);
-        }
-
-        // Flash write semantics: can only clear bits (1->0)
-        for (i, &byte) in data.iter().enumerate() {
-            self.data[start + i] &= byte;
-        }
-
-        Ok(())
-    }
-
-    fn erase(&mut self, offset: u32, size: u32) -> Result<()> {
-        if self.write_protected {
-            return Err(StorageError::WriteProtected);
-        }
-
-        let start = offset as usize;
-        let end = start
-            .checked_add(size as usize)
-            .ok_or(StorageError::InvalidArgument)?;
-
-        if end > self.data.len() {
-            return Err(StorageError::InvalidArgument);
-        }
-
-        // Flash erase sets bytes to 0xFF
-        for byte in &mut self.data[start..end] {
-            *byte = 0xFF;
-        }
-
-        Ok(())
-    }
-}
-
-// Make StorageBackend object-safe by ensuring it can be used with dyn
-// This allows: Box<dyn StorageBackend>, &dyn StorageBackend, etc.
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn _assert_object_safe(_: &dyn StorageBackend) {}
 }

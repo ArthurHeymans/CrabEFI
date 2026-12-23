@@ -16,7 +16,7 @@
 
 use core::ptr::NonNull;
 use tock_registers::interfaces::{Readable, Writeable};
-use tock_registers::registers::{ReadOnly, ReadWrite, WriteOnly};
+use tock_registers::registers::{ReadOnly, WriteOnly};
 
 use crabefi_bounds::mmio::{checked_access, checked_region};
 
@@ -256,67 +256,12 @@ impl MmioRegion {
         reg.set(value);
     }
 
-    /// Read-modify-write a 32-bit register at the given offset.
-    ///
-    /// This is a convenience method for the common pattern of reading a
-    /// register, modifying some bits, and writing it back.
-    #[inline]
-    pub fn modify32<F>(&self, offset: u64, f: F)
-    where
-        F: FnOnce(u32) -> u32,
-    {
-        let offset = self.check_access(offset, 4, 4);
-        let reg = unsafe { &*(self.base.as_ptr().add(offset) as *const ReadWrite<u32>) };
-        let old = reg.get();
-        reg.set(f(old));
-    }
-
-    /// Read a 64-bit register at the given offset.
-    #[inline]
-    pub fn read64(&self, offset: u64) -> u64 {
-        let offset = self.check_access(offset, 8, 8);
-        let reg = unsafe { &*(self.base.as_ptr().add(offset) as *const ReadOnly<u64>) };
-        reg.get()
-    }
-
     /// Write a 64-bit register at the given offset.
     #[inline]
     pub fn write64(&self, offset: u64, value: u64) {
         let offset = self.check_access(offset, 8, 8);
         let reg = unsafe { &*(self.base.as_ptr().add(offset) as *const WriteOnly<u64>) };
         reg.set(value);
-    }
-
-    /// Write a 64-bit register as two 32-bit writes (low dword first, then high).
-    ///
-    /// Some hardware (notably xHCI) requires that 64-bit MMIO registers be
-    /// written as two separate 32-bit writes rather than a single 64-bit write.
-    /// The xHCI specification mandates low-dword-first ordering. On many PCI/PCIe
-    /// implementations, a single 64-bit MMIO write may be split arbitrarily by
-    /// the bus, causing the controller to see partial updates.
-    ///
-    /// This follows the Linux kernel's `lo_hi_writeq()` pattern.
-    #[inline]
-    pub fn write64_lo_hi(&self, offset: u64, value: u64) {
-        let offset = self.check_access(offset, 8, 4);
-        let lo = value as u32;
-        let hi = (value >> 32) as u32;
-        let lo_reg = unsafe { &*(self.base.as_ptr().add(offset) as *const WriteOnly<u32>) };
-        let hi_reg = unsafe { &*(self.base.as_ptr().add(offset + 4) as *const WriteOnly<u32>) };
-        lo_reg.set(lo);
-        hi_reg.set(hi);
-    }
-
-    /// Read-modify-write a 64-bit register at the given offset.
-    #[inline]
-    pub fn modify64<F>(&self, offset: u64, f: F)
-    where
-        F: FnOnce(u64) -> u64,
-    {
-        let offset = self.check_access(offset, 8, 8);
-        let reg = unsafe { &*(self.base.as_ptr().add(offset) as *const ReadWrite<u64>) };
-        let old = reg.get();
-        reg.set(f(old));
     }
 
     /// Read `out.len()` bytes starting at `offset`.

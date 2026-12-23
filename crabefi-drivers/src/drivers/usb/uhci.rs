@@ -38,16 +38,6 @@ impl FrameListPointer {
     pub fn terminated() -> Self {
         Self(Self::TERMINATE)
     }
-
-    /// Create a pointer to a QH
-    pub fn to_qh(addr: u32) -> Self {
-        Self((addr & !0xF) | Self::QH)
-    }
-
-    /// Create a pointer to a TD
-    pub fn to_td(addr: u32) -> Self {
-        Self(addr & !0xF)
-    }
 }
 
 /// Queue Head (16 bytes, 16-byte aligned)

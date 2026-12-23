@@ -112,10 +112,6 @@ impl BoundedVecSink {
     pub fn as_slice(&self) -> &[u8] {
         &self.inner
     }
-
-    pub fn into_vec(self) -> Vec<u8> {
-        self.inner
-    }
 }
 
 impl DownloadSink for BoundedVecSink {

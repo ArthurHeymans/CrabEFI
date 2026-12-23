@@ -103,10 +103,6 @@ pub fn draw_navigation(
         .collect();
     kit::draw_tabs(fb, &tabs);
 }
-/// Compatibility name for platform integrations; navigation is the tab row.
-pub fn draw_sidebar(fb: &FramebufferInfo, active: NavItem, hovered: Option<NavItem>) {
-    draw_navigation(fb, active, None, hovered);
-}
 pub fn draw_shell(fb: &FramebufferInfo, active: NavItem, focus: &Focus, hovered: Option<NavItem>) {
     controls::clear_buttons(fb);
     clear(fb);
@@ -124,21 +120,6 @@ pub fn navigation_hit(fb: &FramebufferInfo, x: i32, y: i32) -> Option<NavItem> {
         .zip(NAV_ITEMS)
         .find(|(rect, _)| dialog::contains(*rect, x, y))
         .map(|(_, (nav, _))| *nav)
-}
-pub fn update_sidebar_hover(
-    fb: &FramebufferInfo,
-    cursor: &mut CursorRenderer,
-    hovered: &mut Option<NavItem>,
-    active: NavItem,
-) -> bool {
-    let (x, y) = fb.position();
-    let next = navigation_hit(fb, x, y);
-    if next == *hovered {
-        return false;
-    }
-    *hovered = next;
-    cursor.while_hidden(fb, || draw_navigation(fb, active, None, next));
-    true
 }
 
 /// Pointer hover shared by every page: tabs and buttons highlight the same
@@ -229,23 +210,6 @@ pub fn nav_at(index: usize) -> NavItem {
     NAV_ITEMS[index.min(NAV_ITEMS.len() - 1)].0
 }
 
-/// Compatibility: a plain-text hint in the key legend band.
-pub fn draw_footer(fb: &FramebufferInfo, hint: &str) {
-    let m = Metrics::for_fb(fb);
-    let y = fb.height.saturating_sub(m.footer) as i32;
-    let (x, _, w, _) = m.canvas(fb);
-    render::fill_rect(fb, 0, y, fb.width, m.footer, theme::BAND);
-    render::fill_rect(fb, 0, y, fb.width, 1, theme::RULE_STRONG);
-    render::draw_text(
-        fb,
-        x,
-        y + ((m.footer - render::font_height(m.small)) / 2) as i32,
-        &render::ellipsize(hint, w, m.small),
-        m.small,
-        theme::INK2,
-        Some(theme::BAND),
-    );
-}
 pub fn canvas(fb: &FramebufferInfo) -> Rect {
     Metrics::for_fb(fb).canvas(fb)
 }
@@ -285,17 +249,6 @@ pub fn poll_and_render_cursor(fb: &FramebufferInfo, cursor: &mut CursorRenderer)
         (x, y) if x < 0 || y < 0 => cursor.hide(fb),
         (x, y) => cursor.update(fb, x, y),
     }
-}
-pub fn draw_scrollbar(
-    fb: &FramebufferInfo,
-    x: i32,
-    y: i32,
-    h: u32,
-    total: usize,
-    offset: usize,
-    visible: usize,
-) {
-    controls::scrollbar(fb, (x - 8, y, 16, h), total, offset, visible);
 }
 
 /// Show the graphical boot menu and return what the user chose. Boot

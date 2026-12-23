@@ -57,15 +57,6 @@ impl UsbSpeed {
         }
     }
 
-    /// Create from EHCI/OHCI/UHCI port status
-    pub fn from_ehci(is_low_speed: bool) -> Self {
-        if is_low_speed {
-            UsbSpeed::Low
-        } else {
-            UsbSpeed::High
-        }
-    }
-
     pub fn from_ohci(is_low_speed: bool) -> Self {
         if is_low_speed {
             UsbSpeed::Low
@@ -316,26 +307,6 @@ impl SuperSpeedCompanion {
     const DESCRIPTOR_TYPE: u8 = 48;
 }
 
-/// HID Descriptor
-#[repr(C, packed)]
-#[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Default, Debug)]
-pub struct HidDescriptor {
-    /// Size of this descriptor
-    pub length: u8,
-    /// Descriptor type (0x21 = HID)
-    pub descriptor_type: u8,
-    /// HID specification release number (BCD)
-    pub bcd_hid: u16,
-    /// Country code
-    pub country_code: u8,
-    /// Number of class descriptors
-    pub num_descriptors: u8,
-    /// Class descriptor type (usually 0x22 = report)
-    pub class_descriptor_type: u8,
-    /// Class descriptor length
-    pub class_descriptor_length: u16,
-}
-
 // ============================================================================
 // USB Request Types and Standard Requests
 // ============================================================================
@@ -392,25 +363,6 @@ pub mod hid_request {
 // ============================================================================
 // USB Hub Class Support
 // ============================================================================
-
-/// USB Hub descriptor (USB 2.0 Section 11.23.2.1)
-#[repr(C, packed)]
-#[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug, Default)]
-pub struct HubDescriptor {
-    /// Descriptor length
-    pub length: u8,
-    /// Descriptor type (0x29 for hub)
-    pub descriptor_type: u8,
-    /// Number of downstream facing ports
-    pub num_ports: u8,
-    /// Hub characteristics (power switching, compound device, etc.)
-    pub characteristics: u16,
-    /// Time from power-on to power-good (in 2ms units)
-    pub power_on_to_power_good: u8,
-    /// Maximum current requirements of the hub controller
-    pub hub_controller_current: u8,
-    // DeviceRemovable and PortPwrCtrlMask bitmaps follow (variable length)
-}
 
 /// Hub descriptor type (class-specific)
 pub const HUB_DESCRIPTOR_TYPE: u8 = 0x29;
@@ -611,15 +563,6 @@ pub enum UsbError {
     NotSupported,
     /// PCI configuration space could not be accessed safely.
     PciConfig,
-}
-
-/// USB device handle - identifies a device on a controller
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UsbDeviceHandle {
-    /// Controller index
-    pub controller: u8,
-    /// Device address or slot ID
-    pub address: u8,
 }
 
 /// Allocate an unused USB address in `1..=127` for a legacy controller.
@@ -1206,15 +1149,6 @@ pub fn parse_configuration_checked(config_data: &[u8]) -> Result<ConfigurationIn
         );
     }
     Ok(parse_configuration_inner(config_data))
-}
-
-/// Compatibility entry point for legacy enumeration. Invalid or unsupported
-/// descriptors must expose no partial interfaces/endpoints to those callers.
-pub fn parse_configuration(config_data: &[u8]) -> ConfigurationInfo {
-    parse_configuration_checked(config_data).unwrap_or_else(|error| {
-        log::warn!("USB: rejected configuration descriptor: {:?}", error);
-        ConfigurationInfo::default()
-    })
 }
 
 fn parse_configuration_inner(config_data: &[u8]) -> ConfigurationInfo {

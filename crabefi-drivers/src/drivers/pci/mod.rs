@@ -892,13 +892,6 @@ pub fn with_devices<R>(f: impl FnOnce(&[PciDevice]) -> R) -> R {
     f(&PCI.borrow().devices)
 }
 
-/// Get an owned snapshot of all enumerated PCI devices.
-///
-/// Prefer [`with_devices`] when the caller does not need ownership.
-pub fn get_all_devices() -> alloc::vec::Vec<PciDevice> {
-    PCI.borrow().devices.clone()
-}
-
 /// Print information about all PCI devices
 pub fn print_devices() {
     let pci = PCI.borrow();
@@ -1072,29 +1065,9 @@ pub fn read_config_u32(addr: PciAddress, offset: u16) -> u32 {
     with_access(|access| access.read32(addr, offset))
 }
 
-/// Write a 32-bit value, logging and ignoring an invalid access.
-pub fn write_config_u32(addr: PciAddress, offset: u16, value: u32) {
-    with_access(|access| access.write32(addr, offset, value))
-}
-
-/// Read a 16-bit value, returning all ones on invalid access.
-pub fn read_config_u16(addr: PciAddress, offset: u16) -> u16 {
-    with_access(|access| access.read16(addr, offset))
-}
-
 /// Write a 16-bit value, ignoring an invalid access.
 pub fn write_config_u16(addr: PciAddress, offset: u16, value: u16) {
     with_access(|access| access.write16(addr, offset, value))
-}
-
-/// Read an 8-bit value, returning all ones on invalid access.
-pub fn read_config_u8(addr: PciAddress, offset: u16) -> u8 {
-    with_access(|access| access.read8(addr, offset))
-}
-
-/// Write an 8-bit value, ignoring an invalid access.
-pub fn write_config_u8(addr: PciAddress, offset: u16, value: u8) {
-    with_access(|access| access.write8(addr, offset, value))
 }
 
 #[cfg(test)]

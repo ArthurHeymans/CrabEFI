@@ -656,36 +656,6 @@ pub fn update_crc32() {
     }
 }
 
-/// EFI Memory Attributes Table GUID
-pub const EFI_MEMORY_ATTRIBUTES_TABLE_GUID: Guid = Guid::from_fields(
-    0xdcfa911d,
-    0x26eb,
-    0x469f,
-    0xa2,
-    0x20,
-    &[0x38, 0xb7, 0xdc, 0x46, 0x12, 0x20],
-);
-
-/// EFI Memory Attributes Table
-///
-/// Describes the memory protection attributes of runtime regions.
-/// Linux and Windows use this to set proper page permissions (RO for code, XP for data)
-/// for EFI runtime services memory.
-///
-/// Reference: UEFI Specification 2.6+, Section 4.6
-#[repr(C)]
-pub struct EfiMemoryAttributesTable {
-    /// Version of the table (must be 1)
-    pub version: u32,
-    /// Number of EFI_MEMORY_DESCRIPTOR entries
-    pub number_of_entries: u32,
-    /// Size of each EFI_MEMORY_DESCRIPTOR
-    pub descriptor_size: u32,
-    /// Reserved, must be zero
-    pub reserved: u32,
-    // Followed by number_of_entries memory descriptors
-}
-
 /// TCG2 Final Events Table GUID
 #[cfg(feature = "tpm")]
 pub const EFI_TCG2_FINAL_EVENTS_TABLE_GUID: Guid = Guid::from_fields(
