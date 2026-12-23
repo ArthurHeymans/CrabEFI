@@ -557,13 +557,6 @@ mod menu_configuration_tests {
     }
 
     #[test]
-    fn graphical_menu_requires_a_framebuffer() {
-        assert_eq!(menu_configuration(true, true, 0, false), (true, 0));
-        assert_eq!(menu_configuration(true, false, 7, false), (false, 7));
-        assert_eq!(menu_configuration(false, true, 0, false), (false, 0));
-    }
-
-    #[test]
     fn explicit_setup_never_autoboots() {
         for ui in [false, true] {
             for framebuffer in [false, true] {

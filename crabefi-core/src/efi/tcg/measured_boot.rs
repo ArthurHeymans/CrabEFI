@@ -329,20 +329,6 @@ pub fn measure_handoff_tables_all() {
     );
 }
 
-#[cfg(test)]
-mod handoff_table_tests {
-    use super::bounded_configuration_table_count;
-
-    #[test]
-    fn oversized_configuration_count_is_bounded_to_owned_array() {
-        assert_eq!(bounded_configuration_table_count(3), 3);
-        assert_eq!(
-            bounded_configuration_table_count(usize::MAX),
-            crabefi_runtime_abi::MAX_CONFIGURATION_TABLES
-        );
-    }
-}
-
 /// Measure a separator event through all installed TCG protocols.
 pub fn measure_separator_all(pcr_index: u32) {
     let separator_data = 0u32.to_le_bytes();

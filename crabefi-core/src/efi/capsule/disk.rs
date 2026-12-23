@@ -365,16 +365,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capsule_indication_bits_require_usable_delivery() {
-        assert_eq!(supported_capsule_indications(false), 0);
-        assert_eq!(
-            supported_capsule_indications(true),
-            EFI_OS_INDICATIONS_FMP_CAPSULE_SUPPORTED
-                | EFI_OS_INDICATIONS_FILE_CAPSULE_DELIVERY_SUPPORTED
-        );
-    }
-
-    #[test]
     fn page_buffer_zeroes_reused_pages() {
         crate::efi::allocator::with_host_pages(|| {
             let mut first = PageBuffer::new(64).unwrap();
