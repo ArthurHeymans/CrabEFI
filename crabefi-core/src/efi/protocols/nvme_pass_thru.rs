@@ -15,8 +15,9 @@ use zerocopy::IntoBytes;
 
 use crate::drivers::nvme;
 use crate::drivers::pci::PciAddress;
-use crate::efi::protocols::device_path::{self, NvmeDevicePathNode, SUBTYPE_NVME};
+use crate::efi::protocols::device_path_nodes::NvmeNode;
 use crate::efi::protocols::device_path_utilities;
+use crate::efi::protocols::device_path_view::Node;
 use crate::efi::utils::allocate_protocol_value_with_log;
 
 /// NVM Express Pass Thru Protocol GUID
@@ -381,7 +382,7 @@ extern "efiapi" fn nvme_build_device_path(
     if !has_namespace(&ctx, namespace_id) {
         return Status::NOT_FOUND;
     }
-    let node = device_path_utilities::publish(NvmeDevicePathNode::new(namespace_id).as_bytes());
+    let node = device_path_utilities::publish(NvmeNode::new(namespace_id, [0; 8]).as_bytes());
     if node.is_null() {
         return Status::OUT_OF_RESOURCES;
     }
@@ -405,14 +406,11 @@ extern "efiapi" fn nvme_get_namespace(
         return Status::INVALID_PARAMETER;
     };
     // SAFETY: the caller passes a complete node, checked non-null above.
-    let node: Option<NvmeDevicePathNode> =
-        unsafe { device_path::read_messaging_node(device_path, SUBTYPE_NVME) };
-    let Some(NvmeDevicePathNode {
-        namespace_id: nsid, ..
-    }) = node
-    else {
+    let node = unsafe { Node::from_raw(device_path) }.and_then(Node::get_exact::<NvmeNode>);
+    let Some(node) = node else {
         return Status::UNSUPPORTED;
     };
+    let nsid = node.namespace_id.get();
     if !has_namespace(&ctx, nsid) {
         return Status::NOT_FOUND;
     }

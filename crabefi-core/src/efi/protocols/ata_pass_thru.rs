@@ -19,8 +19,9 @@ use crate::drivers::ahci::regs::{
 };
 use crate::drivers::ahci::{self, DataProtocol};
 use crate::drivers::pci::PciAddress;
-use crate::efi::protocols::device_path::{self, SUBTYPE_SATA, SataDevicePathNode};
+use crate::efi::protocols::device_path_nodes::SataNode;
 use crate::efi::protocols::device_path_utilities;
+use crate::efi::protocols::device_path_view::Node;
 use crate::efi::utils::allocate_protocol_value_with_log;
 
 /// ATA Pass Thru Protocol GUID
@@ -531,7 +532,7 @@ extern "efiapi" fn ata_build_device_path(
     if !has_device(&ctx, port, port_multiplier_port) {
         return Status::NOT_FOUND;
     }
-    let node = device_path_utilities::publish(SataDevicePathNode::new(port).as_bytes());
+    let node = device_path_utilities::publish(SataNode::direct(port).as_bytes());
     if node.is_null() {
         return Status::OUT_OF_RESOURCES;
     }
@@ -556,17 +557,17 @@ extern "efiapi" fn ata_get_device(
         return Status::INVALID_PARAMETER;
     };
     // SAFETY: the caller passes a complete node, checked non-null above.
-    let node: Option<SataDevicePathNode> =
-        unsafe { device_path::read_messaging_node(device_path, SUBTYPE_SATA) };
+    let node = unsafe { Node::from_raw(device_path) }.and_then(Node::get_exact::<SataNode>);
     let Some(node) = node else {
         return Status::UNSUPPORTED;
     };
-    if node.lun != 0 || !has_device(&ctx, node.hba_port, node.port_multiplier_port) {
+    let multiplier = node.port_multiplier_port.get();
+    if node.lun.get() != 0 || !has_device(&ctx, node.port.get(), multiplier) {
         return Status::NOT_FOUND;
     }
     unsafe {
-        *port = node.hba_port;
-        *port_multiplier_port = node.port_multiplier_port;
+        *port = node.port.get();
+        *port_multiplier_port = multiplier;
     }
     Status::SUCCESS
 }

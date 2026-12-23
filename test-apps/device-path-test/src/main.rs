@@ -856,6 +856,54 @@ fn test_device_path_from_text(
         }
     }
 
+    // The canonical text of a path made from text. The input differs from it, or
+    // a file path node with the same text would pass.
+    for (name, text, canonical) in [
+        ("round_trip_scsi", "scsi(1,2)", "Scsi(0x1,0x2)"),
+        (
+            "round_trip_hd_unsigned",
+            "hd(1,0,0,2048,4096)",
+            "HD(1,0,0,0x800,0x1000)",
+        ),
+        (
+            "round_trip_sata_direct",
+            "Sata(0x1)",
+            "Sata(0x1,0xFFFF,0x0)",
+        ),
+    ] {
+        let mut wide = [0u16; 64];
+        for (unit, c) in wide.iter_mut().zip(text.encode_utf16()) {
+            *unit = c;
+        }
+        let path = unsafe { (dpft.convert_text_to_device_path)(wide.as_ptr()) };
+        let back =
+            unsafe { (dpt.convert_device_path_to_text)(path, Boolean::FALSE, Boolean::FALSE) };
+        let same = !back.is_null() && ucs2_equals_ascii(back, canonical);
+        print(if same { "[PASS] " } else { "[FAIL] " });
+        print(name);
+        println(": Text to path to text");
+        passed += usize::from(same);
+        failed += usize::from(!same);
+        free_pool(back.cast());
+        free_pool(path.cast());
+    }
+
+    // A file name outside ASCII
+    {
+        let name = [b'\\' as u16, 0xe9, 0x4e2d, 0];
+        let node = unsafe { (dpft.convert_text_to_device_node)(name.as_ptr()) };
+        let same = !node.is_null()
+            && unsafe { bytes_match(node, &[4, 4, 12, 0, b'\\', 0, 0xe9, 0, 0x2d, 0x4e, 0, 0]) };
+        if same {
+            println("[PASS] text_to_node_unicode: File name kept its characters");
+            passed += 1;
+        } else {
+            println("[FAIL] text_to_node_unicode: File name lost its characters");
+            failed += 1;
+        }
+        free_pool(node.cast());
+    }
+
     // Test 5: NULL input returns NULL
     {
         let node = unsafe { (dpft.convert_text_to_device_node)(core::ptr::null()) };
