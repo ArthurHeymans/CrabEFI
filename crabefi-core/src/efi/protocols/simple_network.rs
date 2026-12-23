@@ -18,8 +18,8 @@ use r_efi::efi::{Boolean, Event, Guid, IpAddress, MacAddress as EfiMacAddress, S
 use r_efi::protocols::simple_network as snp;
 
 use crate::drivers::net::{
-    self, ETHERNET_HEADER_LEN, ETHERNET_MAX_FRAME_LEN, ETHERNET_MTU, MacAddress, NetError,
-    ReceiveFilters,
+    self, ETHERNET_HEADER_LEN, ETHERNET_MAX_FRAME_LEN, ETHERNET_MTU, MacAddress, NetDevice,
+    NetError, ReceiveFilters,
 };
 use crate::drivers::pci::PciAddress;
 use crate::efi::allocator;
@@ -177,16 +177,45 @@ fn write_ethernet_header(
     Ok(())
 }
 
+impl SnpState {
+    /// Call the driver of this interface.
+    fn device<R>(
+        &self,
+        f: impl FnOnce(&mut dyn NetDevice) -> Result<R, NetError>,
+    ) -> Result<R, Status> {
+        net::with_device(self.controller_index, f)
+            .ok_or(Status::DEVICE_ERROR)?
+            .map_err(net_error_to_status)
+    }
+}
+
 /// Run `f` with a scoped mutable reference to the validated `SnpState` for `this`.
-fn with_state<R>(
+fn with_state(
     this: *mut snp::Protocol,
-    f: impl FnOnce(&mut SnpState) -> R,
-) -> Result<R, Status> {
-    let ptr = INSTANCES.get(this).ok_or(Status::INVALID_PARAMETER)?;
+    f: impl FnOnce(&mut SnpState) -> Result<(), Status>,
+) -> Status {
+    let Some(ptr) = INSTANCES.get(this) else {
+        return Status::INVALID_PARAMETER;
+    };
     // SAFETY: `ptr` was allocated during protocol creation, stays live for the
     // firmware lifetime while registered in `INSTANCES`, and CrabEFI is
     // single-threaded with no foreign callbacks invoked inside `f`.
-    Ok(f(unsafe { &mut *ptr }))
+    match f(unsafe { &mut *ptr }) {
+        Ok(()) => Status::SUCCESS,
+        Err(status) => status,
+    }
+}
+
+/// Run `f` if the interface is initialized, as most calls require.
+fn with_initialized(
+    this: *mut snp::Protocol,
+    f: impl FnOnce(&mut SnpState) -> Result<(), Status>,
+) -> Status {
+    with_state(this, |state| match state.mode.state {
+        snp::INITIALIZED => f(state),
+        snp::STOPPED => Err(Status::NOT_STARTED),
+        _ => Err(Status::DEVICE_ERROR),
+    })
 }
 
 extern "efiapi" fn wait_for_packet_notify(event: Event, context: *mut c_void) {
@@ -214,33 +243,36 @@ extern "efiapi" fn wait_for_packet_notify(event: Event, context: *mut c_void) {
 // ============================================================================
 
 unsafe extern "efiapi" fn snp_start(this: *mut snp::Protocol) -> Status {
-    match with_state(this, |state| match state.mode.state {
+    with_state(this, |state| match state.mode.state {
         snp::STOPPED => {
             state.mode.state = snp::STARTED;
-            Status::SUCCESS
+            Ok(())
         }
-        snp::STARTED | snp::INITIALIZED => Status::ALREADY_STARTED,
-        _ => Status::DEVICE_ERROR,
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+        snp::STARTED | snp::INITIALIZED => Err(Status::ALREADY_STARTED),
+        _ => Err(Status::DEVICE_ERROR),
+    })
 }
 
 unsafe extern "efiapi" fn snp_stop(this: *mut snp::Protocol) -> Status {
-    match with_state(this, |state| match state.mode.state {
-        snp::STOPPED => Status::NOT_STARTED,
+    with_state(this, |state| match state.mode.state {
+        snp::STOPPED => Err(Status::NOT_STARTED),
         snp::STARTED => {
             state.mode.state = snp::STOPPED;
-            Status::SUCCESS
+            Ok(())
         }
         // UEFI Spec: callers must call Shutdown() before Stop().
-        snp::INITIALIZED => Status::DEVICE_ERROR,
-        _ => Status::DEVICE_ERROR,
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
+        _ => Err(Status::DEVICE_ERROR),
+    })
+}
+
+/// Apply the receive filters to a device that was just started, and return
+/// whether its link is up. Stops the device if it refuses the filters.
+fn bring_up(dev: &mut dyn NetDevice, filters: ReceiveFilters) -> Result<bool, NetError> {
+    if let Err(e) = dev.set_receive_filters(filters) {
+        let _ = dev.stop();
+        return Err(e);
     }
+    Ok(dev.is_link_up())
 }
 
 unsafe extern "efiapi" fn snp_initialize(
@@ -248,123 +280,63 @@ unsafe extern "efiapi" fn snp_initialize(
     _extra_rx_buffer_size: usize,
     _extra_tx_buffer_size: usize,
 ) -> Status {
-    match with_state(this, |state| {
+    with_state(this, |state| {
         match state.mode.state {
-            snp::STOPPED => return Status::NOT_STARTED,
-            snp::INITIALIZED => return Status::DEVICE_ERROR,
+            snp::STOPPED => return Err(Status::NOT_STARTED),
             snp::STARTED => {}
-            _ => return Status::DEVICE_ERROR,
+            _ => return Err(Status::DEVICE_ERROR),
         }
 
         if !net::try_claim_raw(state.controller_index) {
-            return Status::ACCESS_DENIED;
+            return Err(Status::ACCESS_DENIED);
         }
 
         let filters = ReceiveFilters::from_bits_truncate(state.mode.receive_filter_setting);
-        let result = net::with_device(state.controller_index, |dev| {
-            dev.start()?;
-            if let Err(e) = dev.set_receive_filters(filters) {
-                let _ = dev.stop();
-                return Err(e);
-            }
-            Ok::<bool, NetError>(dev.is_link_up())
-        });
-
-        match result {
-            Some(Ok(link_up)) => {
-                state.recycled_tx.clear();
-                state.mode.media_present = Boolean::from(link_up);
-                state.mode.state = snp::INITIALIZED;
-                Status::SUCCESS
-            }
-            Some(Err(e)) => {
-                net::release_claim(state.controller_index);
-                net_error_to_status(e)
-            }
-            None => {
-                net::release_claim(state.controller_index);
-                Status::DEVICE_ERROR
-            }
-        }
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+        let link_up = state
+            .device(|dev| {
+                dev.start()?;
+                bring_up(dev, filters)
+            })
+            .inspect_err(|_| net::release_claim(state.controller_index))?;
+        state.recycled_tx.clear();
+        state.mode.media_present = Boolean::from(link_up);
+        state.mode.state = snp::INITIALIZED;
+        Ok(())
+    })
 }
 
 unsafe extern "efiapi" fn snp_reset(
     this: *mut snp::Protocol,
     _extended_verification: Boolean,
 ) -> Status {
-    match with_state(this, |state| {
-        match state.mode.state {
-            snp::STOPPED => return Status::NOT_STARTED,
-            snp::STARTED => return Status::DEVICE_ERROR,
-            snp::INITIALIZED => {}
-            _ => return Status::DEVICE_ERROR,
-        }
-
+    with_initialized(this, |state| {
         let filters = ReceiveFilters::from_bits_truncate(state.mode.receive_filter_setting);
-        let result = net::with_device(state.controller_index, |dev| {
+        let result = state.device(|dev| {
             dev.reset()?;
-            if let Err(e) = dev.set_receive_filters(filters) {
-                let _ = dev.stop();
-                return Err(e);
-            }
-            Ok::<bool, NetError>(dev.is_link_up())
+            bring_up(dev, filters)
         });
 
         state.recycled_tx.clear();
-        match result {
-            Some(Ok(link_up)) => {
-                state.mode.media_present = Boolean::from(link_up);
-                Status::SUCCESS
-            }
-            Some(Err(e)) => {
-                let _ = net::with_device(state.controller_index, |dev| dev.stop());
-                net::release_claim(state.controller_index);
-                state.mode.media_present = Boolean::FALSE;
-                state.mode.state = snp::STARTED;
-                net_error_to_status(e)
-            }
-            None => {
-                net::release_claim(state.controller_index);
-                state.mode.media_present = Boolean::FALSE;
-                state.mode.state = snp::STARTED;
-                Status::DEVICE_ERROR
-            }
+        if result.is_err() {
+            let _ = state.device(|dev| dev.stop());
+            net::release_claim(state.controller_index);
+            state.mode.state = snp::STARTED;
         }
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+        state.mode.media_present = Boolean::from(result.unwrap_or(false));
+        result.map(|_| ())
+    })
 }
 
 unsafe extern "efiapi" fn snp_shutdown(this: *mut snp::Protocol) -> Status {
-    match with_state(this, |state| {
-        match state.mode.state {
-            snp::STOPPED => return Status::NOT_STARTED,
-            snp::STARTED => return Status::DEVICE_ERROR,
-            snp::INITIALIZED => {}
-            _ => return Status::DEVICE_ERROR,
-        }
-
-        let stop_res = net::with_device(state.controller_index, |dev| dev.stop());
+    with_initialized(this, |state| {
+        let stopped = state.device(|dev| dev.stop());
         state.recycled_tx.clear();
         state.mode.media_present = Boolean::FALSE;
-        match stop_res {
-            Some(Ok(())) => {
-                net::release_claim(state.controller_index);
-                state.mode.state = snp::STARTED;
-                Status::SUCCESS
-            }
-            Some(Err(e)) => net_error_to_status(e),
-            None => Status::DEVICE_ERROR,
-        }
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+        stopped?;
+        net::release_claim(state.controller_index);
+        state.mode.state = snp::STARTED;
+        Ok(())
+    })
 }
 
 unsafe extern "efiapi" fn snp_receive_filters(
@@ -375,42 +347,25 @@ unsafe extern "efiapi" fn snp_receive_filters(
     mcast_filter_cnt: usize,
     mcast_filter: *mut EfiMacAddress,
 ) -> Status {
-    match with_state(this, |state| {
-        match state.mode.state {
-            snp::STOPPED => return Status::NOT_STARTED,
-            snp::STARTED => return Status::DEVICE_ERROR,
-            snp::INITIALIZED => {}
-            _ => return Status::DEVICE_ERROR,
-        }
-
+    with_initialized(this, |state| {
         let supported = state.mode.receive_filter_mask;
         if (enable & !supported) != 0 || (disable & !supported) != 0 {
-            return Status::INVALID_PARAMETER;
+            return Err(Status::INVALID_PARAMETER);
         }
         // `max_mcast_filter_count == 0`, so any non-empty filter list is invalid.
         if mcast_filter_cnt > state.mode.max_mcast_filter_count as usize
             || (mcast_filter_cnt > 0 && mcast_filter.is_null())
         {
-            return Status::INVALID_PARAMETER;
+            return Err(Status::INVALID_PARAMETER);
         }
 
         // Disable requested bits first, then enable requested bits.
         let next_setting = (state.mode.receive_filter_setting & !disable) | enable;
         let filters = ReceiveFilters::from_bits_truncate(next_setting);
-        match net::with_device(state.controller_index, |dev| {
-            dev.set_receive_filters(filters)
-        }) {
-            Some(Ok(())) => {
-                state.mode.receive_filter_setting = next_setting;
-                Status::SUCCESS
-            }
-            Some(Err(e)) => net_error_to_status(e),
-            None => Status::DEVICE_ERROR,
-        }
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+        state.device(|dev| dev.set_receive_filters(filters))?;
+        state.mode.receive_filter_setting = next_setting;
+        Ok(())
+    })
 }
 
 unsafe extern "efiapi" fn snp_station_address(
@@ -418,24 +373,16 @@ unsafe extern "efiapi" fn snp_station_address(
     reset: Boolean,
     new: *mut EfiMacAddress,
 ) -> Status {
-    match with_state(this, |state| match state.mode.state {
-        snp::STOPPED => Status::NOT_STARTED,
-        snp::STARTED => Status::DEVICE_ERROR,
-        snp::INITIALIZED => {
-            if reset == Boolean::TRUE {
-                state.mode.current_address = state.mode.permanent_address;
-                Status::SUCCESS
-            } else if new.is_null() {
-                Status::INVALID_PARAMETER
-            } else {
-                Status::UNSUPPORTED
-            }
+    with_initialized(this, |state| {
+        if reset == Boolean::TRUE {
+            state.mode.current_address = state.mode.permanent_address;
+            Ok(())
+        } else if new.is_null() {
+            Err(Status::INVALID_PARAMETER)
+        } else {
+            Err(Status::UNSUPPORTED)
         }
-        _ => Status::DEVICE_ERROR,
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+    })
 }
 
 unsafe extern "efiapi" fn snp_statistics(
@@ -444,22 +391,15 @@ unsafe extern "efiapi" fn snp_statistics(
     statistics_size: *mut usize,
     statistics_table: *mut snp::Statistics,
 ) -> Status {
-    match with_state(this, |state| {
-        match state.mode.state {
-            snp::STOPPED => return Status::NOT_STARTED,
-            snp::STARTED => return Status::DEVICE_ERROR,
-            snp::INITIALIZED => {}
-            _ => return Status::DEVICE_ERROR,
-        }
-
+    with_initialized(this, |state| {
         if reset == Boolean::TRUE {
             state.stats = zero_stats();
         }
         if statistics_size.is_null() && statistics_table.is_null() {
-            return Status::SUCCESS;
+            return Ok(());
         }
         if statistics_size.is_null() {
-            return Status::INVALID_PARAMETER;
+            return Err(Status::INVALID_PARAMETER);
         }
 
         let needed = core::mem::size_of::<snp::Statistics>();
@@ -468,7 +408,7 @@ unsafe extern "efiapi" fn snp_statistics(
         unsafe { *statistics_size = needed };
 
         if statistics_table.is_null() {
-            return Status::BUFFER_TOO_SMALL;
+            return Err(Status::BUFFER_TOO_SMALL);
         }
         if provided < needed {
             if provided > 0 {
@@ -482,15 +422,12 @@ unsafe extern "efiapi" fn snp_statistics(
                     );
                 }
             }
-            return Status::BUFFER_TOO_SMALL;
+            return Err(Status::BUFFER_TOO_SMALL);
         }
         // SAFETY: caller provided a buffer at least `size_of::<Statistics>()` bytes.
         unsafe { ptr::write(statistics_table, state.stats) };
-        Status::SUCCESS
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+        Ok(())
+    })
 }
 
 unsafe extern "efiapi" fn snp_mcast_ip_to_mac(
@@ -499,24 +436,15 @@ unsafe extern "efiapi" fn snp_mcast_ip_to_mac(
     ip: *mut IpAddress,
     mac: *mut EfiMacAddress,
 ) -> Status {
-    match with_state(this, |state| {
-        match state.mode.state {
-            snp::STOPPED => return Status::NOT_STARTED,
-            snp::STARTED => return Status::DEVICE_ERROR,
-            snp::INITIALIZED => {}
-            _ => return Status::DEVICE_ERROR,
-        }
+    with_initialized(this, |_| {
         if ip.is_null() || mac.is_null() {
-            return Status::INVALID_PARAMETER;
+            return Err(Status::INVALID_PARAMETER);
         }
         // SAFETY: `ip` and `mac` were checked non-null.
         let converted = mcast_ip_to_mac_impl(ipv6 == Boolean::TRUE, unsafe { &*ip });
         unsafe { ptr::write(mac, converted) };
-        Status::SUCCESS
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+        Ok(())
+    })
 }
 
 unsafe extern "efiapi" fn snp_nv_data(
@@ -526,15 +454,7 @@ unsafe extern "efiapi" fn snp_nv_data(
     _buffer_size: usize,
     _buffer: *mut c_void,
 ) -> Status {
-    match with_state(this, |state| match state.mode.state {
-        snp::STOPPED => Status::NOT_STARTED,
-        snp::STARTED => Status::DEVICE_ERROR,
-        snp::INITIALIZED => Status::UNSUPPORTED,
-        _ => Status::DEVICE_ERROR,
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+    with_initialized(this, |_| Err(Status::UNSUPPORTED))
 }
 
 unsafe extern "efiapi" fn snp_get_status(
@@ -546,14 +466,7 @@ unsafe extern "efiapi" fn snp_get_status(
         return Status::INVALID_PARAMETER;
     }
 
-    match with_state(this, |state| {
-        match state.mode.state {
-            snp::STOPPED => return Status::NOT_STARTED,
-            snp::STARTED => return Status::DEVICE_ERROR,
-            snp::INITIALIZED => {}
-            _ => return Status::DEVICE_ERROR,
-        }
-
+    with_initialized(this, |state| {
         let (link_up, rx_ready) = net::with_device(state.controller_index, |dev| {
             (dev.is_link_up(), dev.has_rx_packet())
         })
@@ -591,11 +504,8 @@ unsafe extern "efiapi" fn snp_get_status(
             unsafe { *tx_buf = recycled };
         }
 
-        Status::SUCCESS
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+        Ok(())
+    })
 }
 
 unsafe extern "efiapi" fn snp_transmit(
@@ -607,28 +517,21 @@ unsafe extern "efiapi" fn snp_transmit(
     dest_addr: *mut EfiMacAddress,
     protocol: *mut u16,
 ) -> Status {
-    match with_state(this, |state| {
-        match state.mode.state {
-            snp::STOPPED => return Status::NOT_STARTED,
-            snp::STARTED => return Status::DEVICE_ERROR,
-            snp::INITIALIZED => {}
-            _ => return Status::DEVICE_ERROR,
-        }
-
+    with_initialized(this, |state| {
         if buffer.is_null() || buffer_size > ETHERNET_MAX_FRAME_LEN {
-            return Status::INVALID_PARAMETER;
+            return Err(Status::INVALID_PARAMETER);
         }
         if buffer_size < ETHERNET_HEADER_LEN {
-            return Status::BUFFER_TOO_SMALL;
+            return Err(Status::BUFFER_TOO_SMALL);
         }
         if header_size != 0 && header_size != ETHERNET_HEADER_LEN {
-            return Status::INVALID_PARAMETER;
+            return Err(Status::INVALID_PARAMETER);
         }
 
         // Snapshot header inputs BEFORE mutating `buffer` in case any pointer aliases it.
         let header_to_write = if header_size == ETHERNET_HEADER_LEN {
             if dest_addr.is_null() || protocol.is_null() {
-                return Status::INVALID_PARAMETER;
+                return Err(Status::INVALID_PARAMETER);
             }
             // SAFETY: `dest_addr` and `protocol` were checked non-null.
             let dst_mac = unsafe { ptr::read(dest_addr) };
@@ -648,33 +551,22 @@ unsafe extern "efiapi" fn snp_transmit(
 
         // SAFETY: caller supplied `buffer` of `buffer_size` bytes.
         let frame = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), buffer_size) };
-        if let Some((dst, src, ethertype)) = header_to_write
-            && let Err(status) = write_ethernet_header(frame, &dst, &src, ethertype)
-        {
-            return status;
+        if let Some((dst, src, ethertype)) = header_to_write {
+            write_ethernet_header(frame, &dst, &src, ethertype)?;
         }
 
         if state.recycled_tx.is_full() {
-            return Status::NOT_READY;
+            return Err(Status::NOT_READY);
         }
 
-        match net::with_device(state.controller_index, |dev| dev.transmit(frame)) {
-            Some(Ok(())) => {
-                let _ = state.recycled_tx.push_back(buffer as usize);
-                state.stats.tx_total_frames += 1;
-                state.stats.tx_total_bytes += buffer_size as u64;
-                Status::SUCCESS
-            }
-            Some(Err(e)) => {
-                state.stats.tx_dropped_frames += 1;
-                net_error_to_status(e)
-            }
-            None => Status::DEVICE_ERROR,
-        }
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+        state
+            .device(|dev| dev.transmit(frame))
+            .inspect_err(|_| state.stats.tx_dropped_frames += 1)?;
+        let _ = state.recycled_tx.push_back(buffer as usize);
+        state.stats.tx_total_frames += 1;
+        state.stats.tx_total_bytes += buffer_size as u64;
+        Ok(())
+    })
 }
 
 unsafe extern "efiapi" fn snp_receive(
@@ -686,15 +578,9 @@ unsafe extern "efiapi" fn snp_receive(
     dest_addr: *mut EfiMacAddress,
     protocol: *mut u16,
 ) -> Status {
-    match with_state(this, |state| {
-        match state.mode.state {
-            snp::STOPPED => return Status::NOT_STARTED,
-            snp::STARTED => return Status::DEVICE_ERROR,
-            snp::INITIALIZED => {}
-            _ => return Status::DEVICE_ERROR,
-        }
+    with_initialized(this, |state| {
         if buffer_size.is_null() || buffer.is_null() {
-            return Status::INVALID_PARAMETER;
+            return Err(Status::INVALID_PARAMETER);
         }
 
         // SAFETY: `buffer_size` and `buffer` were checked non-null; EFI callers may
@@ -702,46 +588,38 @@ unsafe extern "efiapi" fn snp_receive(
         let cap = unsafe { *buffer_size };
         let out = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<MaybeUninit<u8>>(), cap) };
 
-        match net::with_device(state.controller_index, |dev| dev.receive(out)) {
-            Some(Ok(len)) => {
-                unsafe { *buffer_size = len };
-                if !header_size.is_null() {
-                    unsafe { *header_size = ETHERNET_HEADER_LEN };
+        let len = state.device(|dev| {
+            dev.receive(out).inspect_err(|e| {
+                if let NetError::BufferTooSmall { required } = *e {
+                    // SAFETY: `buffer_size` was checked non-null.
+                    unsafe { *buffer_size = required };
                 }
-                if len >= ETHERNET_HEADER_LEN {
-                    // SAFETY: `dev.receive` initialized `out[..len]`.
-                    let frame = unsafe { core::slice::from_raw_parts(buffer.cast::<u8>(), len) };
-                    if !dest_addr.is_null() {
-                        let mut dst = [0u8; 32];
-                        dst[..6].copy_from_slice(&frame[0..6]);
-                        unsafe { ptr::write(dest_addr, EfiMacAddress { addr: dst }) };
-                    }
-                    if !src_addr.is_null() {
-                        let mut src = [0u8; 32];
-                        src[..6].copy_from_slice(&frame[6..12]);
-                        unsafe { ptr::write(src_addr, EfiMacAddress { addr: src }) };
-                    }
-                    if !protocol.is_null() {
-                        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
-                        unsafe { *protocol = ethertype };
-                    }
-                }
-                state.stats.rx_total_frames += 1;
-                state.stats.rx_good_frames += 1;
-                state.stats.rx_total_bytes += len as u64;
-                Status::SUCCESS
-            }
-            Some(Err(NetError::BufferTooSmall { required })) => {
-                unsafe { *buffer_size = required };
-                Status::BUFFER_TOO_SMALL
-            }
-            Some(Err(e)) => net_error_to_status(e),
-            None => Status::DEVICE_ERROR,
+            })
+        })?;
+        unsafe { *buffer_size = len };
+        if !header_size.is_null() {
+            unsafe { *header_size = ETHERNET_HEADER_LEN };
         }
-    }) {
-        Ok(status) => status,
-        Err(status) => status,
-    }
+        // SAFETY: `dev.receive` initialized `out[..len]`.
+        let frame = unsafe { core::slice::from_raw_parts(buffer.cast::<u8>(), len) };
+        if let Some((header, _)) = frame.split_first_chunk::<ETHERNET_HEADER_LEN>() {
+            let address =
+                |at: usize| to_efi_mac(MacAddress(core::array::from_fn(|i| header[at + i])));
+            if !dest_addr.is_null() {
+                unsafe { ptr::write(dest_addr, address(0)) };
+            }
+            if !src_addr.is_null() {
+                unsafe { ptr::write(src_addr, address(6)) };
+            }
+            if !protocol.is_null() {
+                unsafe { *protocol = u16::from_be_bytes([header[12], header[13]]) };
+            }
+        }
+        state.stats.rx_total_frames += 1;
+        state.stats.rx_good_frames += 1;
+        state.stats.rx_total_bytes += len as u64;
+        Ok(())
+    })
 }
 
 // ============================================================================
