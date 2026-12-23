@@ -39,6 +39,11 @@ pub const ESP_TYPE_GUID: [u8; 16] = [
     0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b, // BE: 00A0C93EC93B
 ];
 
+/// Basic data partition type GUID (EBD0A0A2-B9E5-4433-87C0-68B6B72699C7)
+pub const BASIC_DATA_TYPE_GUID: [u8; 16] = [
+    0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7,
+];
+
 /// GPT Header structure
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
