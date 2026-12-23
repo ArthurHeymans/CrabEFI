@@ -3,96 +3,51 @@
 //! Device path parsing, SFS handle matching, and file loading utilities
 //! used by the `load_image` Boot Service.
 
+use alloc::vec::Vec;
 use core::ffi::c_void;
 
 use r_efi::efi::{Guid, Handle, Status};
-use r_efi::protocols::device_path::{self, Media, Protocol as DevicePathProtocol};
+use r_efi::protocols::device_path::{self, Media, Protocol as DevicePathProtocol, TYPE_MEDIA};
 use r_efi::protocols::file::Protocol as FileProtocol;
 use r_efi::protocols::simple_file_system::Protocol as SimpleFileSystemProtocol;
 
 use super::allocator::{self, MemoryType};
 use super::boot_services;
+use super::protocols::device_path_to_text::format_path;
+use super::protocols::device_path_view::{DevicePath, Node};
 use super::protocols::loaded_image::LOADED_IMAGE_PROTOCOL_GUID;
 use super::protocols::simple_file_system::SIMPLE_FILE_SYSTEM_GUID;
 
-/// Device path type for Media
-const DEVICE_PATH_TYPE_MEDIA: u8 = device_path::TYPE_MEDIA;
-/// Device path subtype for File Path
-const DEVICE_PATH_SUBTYPE_FILE_PATH: u8 = Media::SUBTYPE_FILE_PATH;
-/// Device path type for End
-const DEVICE_PATH_TYPE_END: u8 = device_path::TYPE_END;
+/// Whether `node` names a file on the device the nodes before it lead to.
+fn is_file_path(node: &Node) -> bool {
+    (node.kind(), node.subtype()) == (TYPE_MEDIA, Media::SUBTYPE_FILE_PATH)
+}
 
-/// Maximum device path depth to prevent runaway walks on corrupted paths.
-const MAX_DEVICE_PATH_NODES: usize = 64;
+/// The nodes that lead to the device in the first instance of `path`.
+fn device_nodes(path: DevicePath<'_>) -> impl Iterator<Item = Node<'_>> {
+    path.nodes()
+        .take_while(|node| !node.is_end_instance() && !is_file_path(node))
+}
 
-/// Extract file path string from a device path
+/// The NUL-terminated file name in the first instance of `path`.
 ///
-/// Walks the device path nodes looking for a Media File Path node,
-/// then extracts the UTF-16 path string from it.
-///
-/// # Arguments
-/// * `device_path` - The device path to parse
-///
-/// # Returns
-/// A tuple of (file_path_utf16, length_in_u16_chars) or None if no file path found
-fn extract_file_path_from_device_path(
-    device_path: *mut DevicePathProtocol,
-) -> Option<alloc::vec::Vec<u16>> {
-    if device_path.is_null() {
-        return None;
-    }
-
-    let mut current = device_path;
-
-    // The path is caller-supplied and its total length is unknown, so cap
-    // the walk like the other parsers in this module: a path with no End
-    // node must not march the read pointer through memory.
-    unsafe {
-        for _ in 0..MAX_DEVICE_PATH_NODES {
-            let node_type = (*current).r#type;
-            let node_subtype = (*current).sub_type;
-            let node_length =
-                u16::from_le_bytes([(*current).length[0], (*current).length[1]]) as usize;
-
-            // Check for end of device path
-            if node_type == DEVICE_PATH_TYPE_END {
-                break;
-            }
-
-            // Check for file path node
-            if node_type == DEVICE_PATH_TYPE_MEDIA && node_subtype == DEVICE_PATH_SUBTYPE_FILE_PATH
-            {
-                // File path node: header (4 bytes) + unaligned UTF-16LE path.
-                // Decode byte-by-byte into an aligned, NUL-terminated buffer so
-                // odd-aligned device paths (e.g. MAC-prefixed) never cause UB.
-                if node_length > 4 {
-                    let byte_ptr = (current as *const u8).add(4);
-                    let units = (node_length - 4) / 2;
-                    let mut out = alloc::vec::Vec::new();
-                    out.try_reserve_exact(units + 1).ok()?;
-                    for i in 0..units {
-                        let lo = *byte_ptr.add(i * 2);
-                        let hi = *byte_ptr.add(i * 2 + 1);
-                        let u = u16::from_le_bytes([lo, hi]);
-                        out.push(u);
-                        if u == 0 {
-                            return Some(out);
-                        }
-                    }
-                    out.push(0);
-                    return Some(out);
-                }
-            }
-
-            // Move to next node
-            if node_length < 4 {
-                break; // Invalid length
-            }
-            current = (current as *const u8).add(node_length) as *mut DevicePathProtocol;
-        }
-    }
-
-    None
+/// It is copied because the UTF-16 in a node may be at an odd address.
+fn file_name(path: DevicePath) -> Option<Vec<u16>> {
+    let node = path
+        .nodes()
+        .take_while(|node| !node.is_end_instance())
+        .find(|node| is_file_path(node) && !node.payload().is_empty())?;
+    let units = node.payload().as_chunks::<2>().0;
+    let mut name = Vec::new();
+    name.try_reserve_exact(units.len() + 1).ok()?;
+    name.extend(
+        units
+            .iter()
+            .map(|&unit| u16::from_le_bytes(unit))
+            .take_while(|&unit| unit != 0),
+    );
+    name.push(0);
+    Some(name)
 }
 
 /// Look up a protocol interface pointer on a handle by GUID.
@@ -143,31 +98,21 @@ fn close_both(file: *mut FileProtocol, root: *mut FileProtocol) {
 fn read_image_file(
     device_path: *mut DevicePathProtocol,
 ) -> Result<(*mut c_void, usize, Handle), Status> {
-    // Extract the file path from the device path into an aligned UTF-16 buffer
-    let mut path_utf16 = extract_file_path_from_device_path(device_path).ok_or_else(|| {
-        log::error!("BS.LoadImage: No file path found in device path");
-        Status::INVALID_PARAMETER
-    })?;
+    // SAFETY: LoadImage's caller passes null or a complete device path.
+    let path = unsafe { DevicePath::from_raw(device_path) };
+    let (path, mut path_utf16) = path
+        .and_then(|path| Some((path, file_name(path)?)))
+        .ok_or_else(|| {
+            log::error!("BS.LoadImage: No file path found in device path");
+            Status::INVALID_PARAMETER
+        })?;
+    log::info!(
+        "BS.LoadImage: Loading from device path: {}",
+        format_path(path, true).as_str()
+    );
 
-    // Log the file path for debugging
-    let mut path_str = [0u8; 256];
-    let mut str_len = 0;
-    for &c in &path_utf16 {
-        if c == 0 {
-            break;
-        }
-        if str_len < path_str.len() - 1 && c < 128 {
-            path_str[str_len] = c as u8;
-            str_len += 1;
-        }
-    }
-    let path_display = core::str::from_utf8(&path_str[..str_len]).unwrap_or("<invalid>");
-    log::info!("BS.LoadImage: Loading from device path: {}", path_display);
-
-    // Find the best matching SFS handle by comparing device paths.
-    // Walk the input device path's non-file-path prefix and score each SFS handle
-    // by how many leading device path nodes match.
-    let sfs_handle = find_best_sfs_handle_for_device_path(device_path)
+    // The handle whose device path shares the most leading nodes with this one.
+    let sfs_handle = find_best_sfs_handle_for_device_path(path)
         .or_else(|| {
             log::warn!("BS.LoadImage: No device path match, falling back to first SFS handle");
             find_handle_with_protocol(&SIMPLE_FILE_SYSTEM_GUID)
@@ -289,145 +234,37 @@ pub(crate) fn find_handle_with_protocol(protocol_guid: &Guid) -> Option<Handle> 
         .map(|e| e.handle)
 }
 
-/// Compare two device path node sequences byte-by-byte, returning the number of
-/// consecutive matching nodes from the start.
-unsafe fn match_device_path_prefix(
-    input_dp: *const DevicePathProtocol,
-    handle_dp: *const DevicePathProtocol,
-) -> usize {
-    unsafe {
-        let mut matches = 0usize;
-        let mut inp = input_dp;
-        let mut hdl = handle_dp;
-
-        for _ in 0..MAX_DEVICE_PATH_NODES {
-            let inp_type = (*inp).r#type;
-            let inp_sub = (*inp).sub_type;
-            let inp_len = u16::from_le_bytes([(*inp).length[0], (*inp).length[1]]) as usize;
-
-            let hdl_type = (*hdl).r#type;
-            let hdl_sub = (*hdl).sub_type;
-            let hdl_len = u16::from_le_bytes([(*hdl).length[0], (*hdl).length[1]]) as usize;
-
-            // Stop at End or FilePath nodes on either side
-            if inp_type == DEVICE_PATH_TYPE_END || hdl_type == DEVICE_PATH_TYPE_END {
-                break;
-            }
-            if (inp_type == DEVICE_PATH_TYPE_MEDIA && inp_sub == DEVICE_PATH_SUBTYPE_FILE_PATH)
-                || (hdl_type == DEVICE_PATH_TYPE_MEDIA && hdl_sub == DEVICE_PATH_SUBTYPE_FILE_PATH)
-            {
-                break;
-            }
-
-            // Compare nodes: type, subtype, length, then content
-            if inp_type != hdl_type || inp_sub != hdl_sub || inp_len != hdl_len {
-                break;
-            }
-            if inp_len < 4 || hdl_len < 4 {
-                break;
-            }
-
-            // Byte-compare the full node
-            let inp_bytes = core::slice::from_raw_parts(inp as *const u8, inp_len);
-            let hdl_bytes = core::slice::from_raw_parts(hdl as *const u8, hdl_len);
-            if inp_bytes != hdl_bytes {
-                break;
-            }
-
-            matches += 1;
-            inp = (inp as *const u8).add(inp_len) as *const DevicePathProtocol;
-            hdl = (hdl as *const u8).add(hdl_len) as *const DevicePathProtocol;
-        }
-
-        matches
-    }
-}
-
-/// Count the number of device path nodes before the End or FilePath node
-unsafe fn count_device_path_prefix_nodes(dp: *const DevicePathProtocol) -> usize {
-    unsafe {
-        let mut count = 0usize;
-        let mut current = dp;
-        for _ in 0..MAX_DEVICE_PATH_NODES {
-            let node_type = (*current).r#type;
-            let node_subtype = (*current).sub_type;
-            let node_length =
-                u16::from_le_bytes([(*current).length[0], (*current).length[1]]) as usize;
-
-            // Stop at End node
-            if node_type == DEVICE_PATH_TYPE_END {
-                break;
-            }
-            // Stop at File Path node (that's the file-specific part, not device identity)
-            if node_type == DEVICE_PATH_TYPE_MEDIA && node_subtype == DEVICE_PATH_SUBTYPE_FILE_PATH
-            {
-                break;
-            }
-            if node_length < 4 {
-                break;
-            }
-            count += 1;
-            current = (current as *const u8).add(node_length) as *const DevicePathProtocol;
-        }
-        count
-    }
-}
-
 /// Find the SFS handle whose device path best matches the input device path.
-/// Returns the handle with the most matching prefix nodes, or None.
-fn find_best_sfs_handle_for_device_path(device_path: *mut DevicePathProtocol) -> Option<Handle> {
-    if device_path.is_null() {
-        return None;
-    }
+/// Returns the first handle with the most matching prefix nodes, or None.
+fn find_best_sfs_handle_for_device_path(path: DevicePath) -> Option<Handle> {
+    let dp_guid = device_path::PROTOCOL_GUID;
+    let mut best: Option<(Handle, usize)> = None;
 
-    let input_prefix_count = unsafe { count_device_path_prefix_nodes(device_path) };
-    if input_prefix_count == 0 {
-        return None;
-    }
-
-    let efi_state = super::tables::tables();
-    let dp_guid = r_efi::protocols::device_path::PROTOCOL_GUID;
-
-    let mut best_handle: Option<Handle> = None;
-    let mut best_score: usize = 0;
-
-    for entry in &efi_state.handles {
-        // Must have SimpleFileSystem
-        let has_sfs = entry
-            .protocols
-            .iter()
-            .any(|p| p.guid == SIMPLE_FILE_SYSTEM_GUID);
-        if !has_sfs {
+    for entry in &super::tables::tables().handles {
+        let interface = |guid| {
+            let protocol = entry.protocols.iter().find(|p| p.guid == guid)?;
+            Some(protocol.interface)
+        };
+        if interface(SIMPLE_FILE_SYSTEM_GUID).is_none() {
             continue;
         }
-
-        // Get handle's device path
-        let handle_dp = entry
-            .protocols
-            .iter()
-            .find(|p| p.guid == dp_guid)
-            .map(|p| p.interface as *const DevicePathProtocol);
-
-        if let Some(hdp) = handle_dp
-            && !hdp.is_null()
-        {
-            let score = unsafe { match_device_path_prefix(device_path, hdp) };
-            if score > best_score {
-                best_score = score;
-                best_handle = Some(entry.handle);
-            }
+        let handle_path = interface(dp_guid).unwrap_or(core::ptr::null_mut());
+        // SAFETY: an installed device path interface is a complete path.
+        let Some(handle_path) = (unsafe { DevicePath::from_raw(handle_path.cast()) }) else {
+            continue;
+        };
+        let score = device_nodes(path)
+            .zip(device_nodes(handle_path))
+            .take_while(|(wanted, node)| wanted == node)
+            .count();
+        if score > best.map_or(0, |(_, score)| score) {
+            best = Some((entry.handle, score));
         }
     }
 
-    if best_score > 0 {
-        log::info!(
-            "BS.LoadImage: Best SFS handle {:?} matched {} device path nodes",
-            best_handle,
-            best_score
-        );
-    }
-
-    best_handle
+    let (handle, score) = best?;
+    log::info!("BS.LoadImage: Best SFS handle {handle:?} matched {score} device path nodes");
+    Some(handle)
 }
 
 /// Get the device handle from a parent image's LoadedImageProtocol
