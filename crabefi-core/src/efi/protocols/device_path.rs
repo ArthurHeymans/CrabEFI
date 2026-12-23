@@ -17,6 +17,7 @@ use crate::drivers::pci::{self, PciAddress};
 use crate::drivers::storage::StorageId;
 use crate::drivers::usb::{self, UsbLocation};
 use crate::efi::allocator::{MemoryType, allocate_pool};
+use crate::efi::protocols::device_path_view::Node;
 pub use crate::fs::gpt::PartitionSignature;
 
 /// On-wire `EFI_DEVICE_PATH_PROTOCOL` node header (4 bytes).
@@ -64,6 +65,22 @@ fn allocate_path(nodes: &[&[u8]]) -> *mut Protocol {
     // SAFETY: the End node's bytes follow the last node.
     unsafe { write_end_node(path.add(offset)) };
     path.cast()
+}
+
+/// The messaging node a caller passed, if it has this subtype and the size of `T`.
+///
+/// # Safety
+/// As for [`Node::from_raw`].
+pub(crate) unsafe fn read_messaging_node<T: FromBytes>(
+    node: *const Protocol,
+    sub_type: u8,
+) -> Option<T> {
+    // SAFETY: forwarded from the caller.
+    let node = unsafe { Node::from_raw(node) }?;
+    if (node.kind(), node.subtype()) != (TYPE_MESSAGING, sub_type) {
+        return None;
+    }
+    T::read_from_bytes(node.as_bytes()).ok()
 }
 
 /// The path of a PCI function from its root bus down, then the nodes below it.
@@ -235,6 +252,34 @@ impl UsbDevicePathNode {
     }
 }
 
+/// Sub-type for SCSI device path
+pub(crate) const SUBTYPE_SCSI: u8 = 0x02;
+
+/// SCSI Device Path Node (UEFI Spec 10.3.4.2)
+#[repr(C, packed)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
+pub(crate) struct ScsiDevicePathNode {
+    r#type: u8,
+    sub_type: u8,
+    length: [u8; 2],
+    /// Target ID on the SCSI bus (PUN)
+    pub(crate) target: u16,
+    /// Logical Unit Number
+    pub(crate) lun: u16,
+}
+
+impl ScsiDevicePathNode {
+    pub(crate) const fn new(target: u16, lun: u16) -> Self {
+        Self {
+            r#type: TYPE_MESSAGING,
+            sub_type: SUBTYPE_SCSI,
+            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
+            target,
+            lun,
+        }
+    }
+}
+
 /// MAC Address Device Path Node (UEFI Spec 10.3.4.11).
 #[repr(C, packed)]
 #[derive(Clone, Copy, IntoBytes, Immutable)]
@@ -316,7 +361,7 @@ fn create_hard_drive_node(
 
 /// NVMe Namespace Device Path Node (UEFI Spec 10.3.4.17)
 #[repr(C, packed)]
-#[derive(Clone, Copy, IntoBytes, Immutable)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
 pub struct NvmeDevicePathNode {
     pub r#type: u8,
     pub sub_type: u8,
@@ -328,12 +373,12 @@ pub struct NvmeDevicePathNode {
 }
 
 /// Sub-type for NVMe namespace device path
-const SUBTYPE_NVME: u8 = 0x17;
+pub(crate) const SUBTYPE_NVME: u8 = 0x17;
 
 impl NvmeDevicePathNode {
     /// Create an NVMe device path node
     #[inline]
-    const fn new(namespace_id: u32) -> Self {
+    pub(crate) const fn new(namespace_id: u32) -> Self {
         Self {
             r#type: TYPE_MESSAGING,
             sub_type: SUBTYPE_NVME,
@@ -366,7 +411,7 @@ pub fn create_nvme_device_path(pci: PciAddress, namespace_id: u32) -> *mut Proto
 
 /// SATA Device Path Node (UEFI Spec 10.3.4.6)
 #[repr(C, packed)]
-#[derive(Clone, Copy, IntoBytes, Immutable)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
 pub struct SataDevicePathNode {
     pub r#type: u8,
     pub sub_type: u8,
@@ -380,12 +425,12 @@ pub struct SataDevicePathNode {
 }
 
 /// Sub-type for SATA device path
-const SUBTYPE_SATA: u8 = 0x12;
+pub(crate) const SUBTYPE_SATA: u8 = 0x12;
 
 impl SataDevicePathNode {
     /// Create a SATA device path node
     #[inline]
-    const fn new(port: u16) -> Self {
+    pub(crate) const fn new(port: u16) -> Self {
         Self {
             r#type: TYPE_MESSAGING,
             sub_type: SUBTYPE_SATA,

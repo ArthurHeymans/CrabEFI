@@ -1485,7 +1485,7 @@ impl UsbMassStorage {
     /// * `is_read` - True if reading data from device, false if writing
     ///
     /// # Returns
-    /// Number of bytes transferred, or error
+    /// Number of bytes the device sent or used, or error
     pub fn execute_scsi_command(
         &mut self,
         controller: &mut dyn UsbController,
@@ -1493,8 +1493,13 @@ impl UsbMassStorage {
         data: Option<&mut [u8]>,
         is_read: bool,
     ) -> Result<usize, MassStorageError> {
+        let requested = data.as_ref().map_or(0, |data| data.len());
         self.scsi_command(controller, cdb, data, is_read)
-            .map(|result| result.transferred)
+            .map(|result| {
+                // The residue is at most the requested length.
+                let used = requested - result.residue as usize;
+                result.transferred.min(used)
+            })
     }
 }
 

@@ -82,6 +82,32 @@ pub struct ExtScsiPassThruProtocol {
         extern "efiapi" fn(this: *mut ExtScsiPassThruProtocol, target: *mut *mut u8) -> Status,
 }
 
+/// The device path node of a disk leads back to its target and LUN.
+fn check_device_path(
+    protocol: *mut ExtScsiPassThruProtocol,
+    target: *mut u8,
+    lun: u64,
+) -> Result<(), Status> {
+    let mut node = core::ptr::null_mut();
+    // SAFETY: the protocol is live, and so are the outputs.
+    let status = unsafe { ((*protocol).build_device_path)(protocol, target, lun, &mut node) };
+    if status != Status::SUCCESS {
+        return Err(status);
+    }
+    let mut found = [0xff; TARGET_MAX_BYTES];
+    let mut found_ptr = found.as_mut_ptr();
+    let mut found_lun = u64::MAX;
+    let status = efi_helpers::with_built_node(node, 0x02, 8, |node| unsafe {
+        ((*protocol).get_target_lun)(protocol, node, &mut found_ptr, &mut found_lun)
+    })?;
+    // SAFETY: the caller passes a target ID of this size.
+    let same_target = unsafe { core::slice::from_raw_parts(target, TARGET_MAX_BYTES) } == found;
+    if status != Status::SUCCESS || !same_target || found_lun != lun {
+        return Err(Status::COMPROMISED_DATA);
+    }
+    Ok(())
+}
+
 /// Test SCSI Pass Through Protocol
 pub fn test_scsi_pass_thru() -> Result<bool, Status> {
     // Find all handles with SCSI Pass Through Protocol
@@ -152,6 +178,7 @@ pub fn test_scsi_pass_thru() -> Result<bool, Status> {
             console().print(":LUN");
             console().print_dec(lun);
             console().print(" ");
+            check_device_path(protocol, target_ptr, lun)?;
         }
 
         if target_count > 0 {
