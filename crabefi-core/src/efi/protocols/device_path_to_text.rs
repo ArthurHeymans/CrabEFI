@@ -12,50 +12,21 @@ use core::fmt::Write;
 use core::ptr;
 
 use r_efi::efi::{Boolean, Char16, Guid};
-use r_efi::protocols::device_path;
+use r_efi::protocols::device_path::{
+    self, Media, TYPE_ACPI, TYPE_HARDWARE, TYPE_MEDIA, TYPE_MESSAGING,
+};
 use r_efi::protocols::device_path_to_text;
 
 use crate::efi::allocator::{self, MemoryType};
 use crate::efi::utils::allocate_protocol_value_with_log;
 
+use super::device_path_nodes::{
+    AcpiNode, CdromNode, HardDriveNode, MacAddressNode, NodeType, NvmeNode, PciNode, SataNode,
+    ScsiNode, UsbNode, VendorMediaNode,
+};
 use super::device_path_view::{DevicePath, Node};
 
 pub const DEVICE_PATH_TO_TEXT_GUID: Guid = device_path_to_text::PROTOCOL_GUID;
-
-// Device path node types
-const TYPE_HARDWARE: u8 = 0x01;
-const TYPE_ACPI: u8 = 0x02;
-const TYPE_MESSAGING: u8 = 0x03;
-const TYPE_MEDIA: u8 = 0x04;
-
-// Hardware subtypes
-const HW_SUBTYPE_PCI: u8 = 0x01;
-
-// ACPI subtypes
-const ACPI_SUBTYPE_ACPI: u8 = 0x01;
-
-// Messaging subtypes
-const MSG_SUBTYPE_USB: u8 = 0x05;
-const MSG_SUBTYPE_MAC: u8 = 0x0b;
-const MSG_SUBTYPE_SATA: u8 = 0x12;
-const MSG_SUBTYPE_NVME: u8 = 0x17;
-
-// Media subtypes
-const MEDIA_SUBTYPE_HARDDRIVE: u8 = 0x01;
-const MEDIA_SUBTYPE_CDROM: u8 = 0x02;
-const MEDIA_SUBTYPE_VENDOR: u8 = 0x03;
-const MEDIA_SUBTYPE_FILEPATH: u8 = 0x04;
-
-// PNP ID for PCI root bridge (EISA encoded PNP0A03)
-const EISA_PNP_ID_PCI_ROOT: u32 = 0x0a0341d0;
-// PNP ID for PCIe root bridge (EISA encoded PNP0A08)
-const EISA_PNP_ID_PCIE_ROOT: u32 = 0x0a0841d0;
-// EISA PNP IDs are encoded as (numeric_id << 16) | "PNP".
-const EISA_PNP_VENDOR: u32 = 0x41d0;
-
-/// Signature type constants for HD() nodes
-const SIGNATURE_TYPE_MBR: u8 = 0x01;
-const SIGNATURE_TYPE_GUID: u8 = 0x02;
 
 // ============================================================================
 // ASCII string builder (we build ASCII first, then convert to UCS-2)
@@ -135,84 +106,67 @@ fn ascii_to_ucs2_alloc(s: &str) -> *mut Char16 {
 
 // ============================================================================
 // Per-node-type formatters
-//
-// Each reads every field it needs before writing anything. A node too short
-// for its type yields `None` and is rendered generically instead.
 // ============================================================================
 
-/// `Pci(Dev,Func)`. Layout: header(4) + function(1) + device(1).
-fn fmt_pci(node: Node, buf: &mut AsciiBuffer) -> Option<()> {
-    let function = node.u8_at(4)?;
-    let device = node.u8_at(5)?;
-    let _ = write!(buf, "Pci(0x{:X},0x{:X})", device, function);
-    Some(())
+fn fmt_pci(node: &PciNode, buf: &mut AsciiBuffer) {
+    let _ = write!(buf, "Pci(0x{:X},0x{:X})", node.device, node.function);
 }
 
-/// If HID matches PNP0A03 => `PciRoot(UID)`, PNP0A08 => `PcieRoot(UID)`,
-/// else generic `Acpi(HID,UID)`. Layout: header(4) + HID(4) + UID(4).
-fn fmt_acpi(node: Node, buf: &mut AsciiBuffer) -> Option<()> {
-    let hid = node.u32_at(4)?;
-    let uid = node.u32_at(8)?;
-    let _ = match hid {
-        EISA_PNP_ID_PCI_ROOT => write!(buf, "PciRoot(0x{:X})", uid),
-        EISA_PNP_ID_PCIE_ROOT => write!(buf, "PcieRoot(0x{:X})", uid),
-        _ if (hid & 0xffff) == EISA_PNP_VENDOR => {
+fn fmt_acpi(node: &AcpiNode, buf: &mut AsciiBuffer) {
+    let uid = node.uid.get();
+    let _ = match node.hid.get() {
+        AcpiNode::PCI_ROOT_HID => write!(buf, "PciRoot(0x{:X})", uid),
+        AcpiNode::PCIE_ROOT_HID => write!(buf, "PcieRoot(0x{:X})", uid),
+        hid if (hid & 0xffff) == AcpiNode::PNP_VENDOR => {
             write!(buf, "Acpi(PNP{:04X},0x{:X})", hid >> 16, uid)
         }
-        _ => write!(buf, "Acpi(0x{:08X},0x{:X})", hid, uid),
+        hid => write!(buf, "Acpi(0x{:08X},0x{:X})", hid, uid),
     };
-    Some(())
 }
 
-/// `USB(Port,Interface)`. Layout: header(4) + parent_port(1) + interface(1).
-fn fmt_usb(node: Node, buf: &mut AsciiBuffer) -> Option<()> {
-    let port = node.u8_at(4)?;
-    let interface = node.u8_at(5)?;
-    let _ = write!(buf, "USB(0x{:X},0x{:X})", port, interface);
-    Some(())
+fn fmt_scsi(node: &ScsiNode, buf: &mut AsciiBuffer) {
+    let _ = write!(
+        buf,
+        "Scsi(0x{:X},0x{:X})",
+        node.target.get(),
+        node.lun.get()
+    );
 }
 
-/// `MAC(Address,IfType)`. Layout: header(4) + mac(32) + if_type(1).
-fn fmt_mac(node: Node, buf: &mut AsciiBuffer) -> Option<()> {
-    let mac: [u8; 32] = node.field(4)?;
-    let if_type = node.u8_at(36)?;
+fn fmt_usb(node: &UsbNode, buf: &mut AsciiBuffer) {
+    let _ = write!(buf, "USB(0x{:X},0x{:X})", node.port, node.interface);
+}
+
+fn fmt_mac(node: &MacAddressNode, buf: &mut AsciiBuffer) {
     // UEFI Spec Table 10.7: 6 bytes for Ethernet/if_type 0 or 1, else 32 bytes.
-    let len = if if_type <= 1 { 6 } else { 32 };
+    let len = if node.if_type <= 1 { 6 } else { 32 };
     buf.push_str("MAC(");
-    for &b in &mac[..len] {
-        let _ = write!(buf, "{:02X}", b);
+    for byte in &node.address[..len] {
+        let _ = write!(buf, "{:02X}", byte);
     }
-    let _ = write!(buf, ",0x{:X})", if_type);
-    Some(())
+    let _ = write!(buf, ",0x{:X})", node.if_type);
 }
 
-/// `Sata(Port,PortMul,Lun)`. Layout: header(4) + port(2) + multiplier(2) + lun(2).
-fn fmt_sata(node: Node, buf: &mut AsciiBuffer) -> Option<()> {
-    let port = node.u16_at(4)?;
-    let pmul = node.u16_at(6)?;
-    let lun = node.u16_at(8)?;
-    let _ = write!(buf, "Sata(0x{:X},0x{:X},0x{:X})", port, pmul, lun);
-    Some(())
+fn fmt_sata(node: &SataNode, buf: &mut AsciiBuffer) {
+    let (port, multiplier) = (node.port.get(), node.port_multiplier_port.get());
+    let lun = node.lun.get();
+    let _ = write!(buf, "Sata(0x{:X},0x{:X},0x{:X})", port, multiplier, lun);
 }
 
-/// `NVMe(0xNSID,EUI64)`. Layout: header(4) + nsid(4) + eui64(8).
-fn fmt_nvme(node: Node, buf: &mut AsciiBuffer) -> Option<()> {
-    let nsid = node.u32_at(4)?;
-    let eui: [u8; 8] = node.field(8)?;
-    let _ = write!(buf, "NVMe(0x{:X},", nsid);
-    for (i, byte) in eui.iter().rev().enumerate() {
+fn fmt_nvme(node: &NvmeNode, buf: &mut AsciiBuffer) {
+    let _ = write!(buf, "NVMe(0x{:X},", node.namespace_id.get());
+    for (i, byte) in node.eui64.iter().rev().enumerate() {
         if i > 0 {
             buf.push_str("-");
         }
         let _ = write!(buf, "{:02X}", byte);
     }
     buf.push_str(")");
-    Some(())
 }
 
-/// Write a mixed-endian EFI GUID stored at `offset`.
-fn write_guid(buf: &mut AsciiBuffer, guid: [u8; 16]) {
-    let guid = Guid::from_bytes(&guid);
+/// Write a mixed-endian EFI GUID.
+fn write_guid(buf: &mut AsciiBuffer, guid: &[u8; 16]) {
+    let guid = Guid::from_bytes(guid);
     let (data1, data2, data3, clock_high, clock_low, node) = guid.as_fields();
     let _ = write!(
         buf,
@@ -224,55 +178,38 @@ fn write_guid(buf: &mut AsciiBuffer, guid: [u8; 16]) {
 }
 
 /// Display-only: `HD(PartNo,Type,Sig)`; full: `HD(PartNo,Type,Sig,Start,Size)`.
-///
-/// Layout: header(4) + partition_number(4) + partition_start(8) + partition_size(8) +
-///         signature(16) + partition_format(1) + signature_type(1) = 42 bytes
-fn fmt_hard_drive(node: Node, display_only: bool, buf: &mut AsciiBuffer) -> Option<()> {
-    let part_num = node.u32_at(4)?;
-    let part_start = node.u64_at(8)?;
-    let part_size = node.u64_at(16)?;
-    let signature: [u8; 16] = node.field(24)?;
-    let sig_type = node.u8_at(41)?;
-
-    let _ = write!(buf, "HD({},", part_num);
-    match sig_type {
-        SIGNATURE_TYPE_GUID => {
+fn fmt_hard_drive(node: &HardDriveNode, display_only: bool, buf: &mut AsciiBuffer) {
+    let _ = write!(buf, "HD({},", node.partition_number.get());
+    let _ = match node.signature_type {
+        HardDriveNode::SIGNATURE_GUID => {
             buf.push_str("GPT,");
-            write_guid(buf, signature);
+            write_guid(buf, &node.partition_signature);
+            Ok(())
         }
-        SIGNATURE_TYPE_MBR => {
-            let mbr_sig = node.u32_at(24)?;
-            let _ = write!(buf, "MBR,0x{:08X}", mbr_sig);
-        }
-        _ => buf.push_str("0"),
-    }
+        HardDriveNode::SIGNATURE_MBR => write!(buf, "MBR,0x{:08X}", node.mbr_signature()),
+        other => write!(buf, "{other},0"),
+    };
     if !display_only {
-        let _ = write!(buf, ",0x{:X},0x{:X}", part_start, part_size);
+        let (start, size) = (node.partition_start.get(), node.partition_size.get());
+        let _ = write!(buf, ",0x{:X},0x{:X}", start, size);
     }
     buf.push_str(")");
-    Some(())
 }
 
-/// `CDROM(Entry,Start,Size)`. Layout: header(4) + entry(4) + start(8) + size(8).
-fn fmt_cdrom(node: Node, display_only: bool, buf: &mut AsciiBuffer) -> Option<()> {
-    let entry = node.u32_at(4)?;
-    let start = node.u64_at(8)?;
-    let size = node.u64_at(16)?;
+fn fmt_cdrom(node: &CdromNode, display_only: bool, buf: &mut AsciiBuffer) {
+    let entry = node.boot_entry.get();
     let _ = if display_only {
         write!(buf, "CDROM(0x{:X})", entry)
     } else {
+        let (start, size) = (node.partition_start.get(), node.partition_size.get());
         write!(buf, "CDROM(0x{:X},0x{:X},0x{:X})", entry, start, size)
     };
-    Some(())
 }
 
-/// `VenMedia(GUID)`. Layout: header(4) + GUID(16) [+ optional data].
-fn fmt_vendor_media(node: Node, buf: &mut AsciiBuffer) -> Option<()> {
-    let guid: [u8; 16] = node.field(4)?;
+fn fmt_vendor_media(node: &VendorMediaNode, buf: &mut AsciiBuffer) {
     buf.push_str("VenMedia(");
-    write_guid(buf, guid);
+    write_guid(buf, &node.guid);
     buf.push_str(")");
-    Some(())
 }
 
 /// A File Path node: a NUL-terminated UCS-2 string after the header, written
@@ -312,25 +249,33 @@ fn fmt_unknown(node: Node, buf: &mut AsciiBuffer) {
     buf.push_str(")");
 }
 
+/// Format `node` with `fmt` if it is a `T`. A node too short for its type is not.
+fn fmt_as<T: NodeType>(
+    node: Node,
+    buf: &mut AsciiBuffer,
+    fmt: impl FnOnce(&T, &mut AsciiBuffer),
+) -> bool {
+    node.get().map(|node| fmt(node, buf)).is_some()
+}
+
 /// Format a single device path node.
 pub(crate) fn format_node(node: Node, display_only: bool, buf: &mut AsciiBuffer) {
-    let formatted = match (node.kind(), node.subtype()) {
-        (TYPE_HARDWARE, HW_SUBTYPE_PCI) => fmt_pci(node, buf),
-        (TYPE_ACPI, ACPI_SUBTYPE_ACPI) => fmt_acpi(node, buf),
-        (TYPE_MESSAGING, MSG_SUBTYPE_USB) => fmt_usb(node, buf),
-        (TYPE_MESSAGING, MSG_SUBTYPE_MAC) => fmt_mac(node, buf),
-        (TYPE_MESSAGING, MSG_SUBTYPE_SATA) => fmt_sata(node, buf),
-        (TYPE_MESSAGING, MSG_SUBTYPE_NVME) => fmt_nvme(node, buf),
-        (TYPE_MEDIA, MEDIA_SUBTYPE_HARDDRIVE) => fmt_hard_drive(node, display_only, buf),
-        (TYPE_MEDIA, MEDIA_SUBTYPE_CDROM) => fmt_cdrom(node, display_only, buf),
-        (TYPE_MEDIA, MEDIA_SUBTYPE_VENDOR) => fmt_vendor_media(node, buf),
-        (TYPE_MEDIA, MEDIA_SUBTYPE_FILEPATH) => {
-            fmt_file_path(node, buf);
-            Some(())
-        }
-        _ => None,
-    };
-    if formatted.is_none() {
+    if (node.kind(), node.subtype()) == (TYPE_MEDIA, Media::SUBTYPE_FILE_PATH) {
+        return fmt_file_path(node, buf);
+    }
+    let formatted = fmt_as(node, buf, fmt_pci)
+        || fmt_as(node, buf, fmt_acpi)
+        || fmt_as(node, buf, fmt_scsi)
+        || fmt_as(node, buf, fmt_usb)
+        || fmt_as(node, buf, fmt_mac)
+        || fmt_as(node, buf, fmt_sata)
+        || fmt_as(node, buf, fmt_nvme)
+        || fmt_as(node, buf, |node, buf| {
+            fmt_hard_drive(node, display_only, buf)
+        })
+        || fmt_as(node, buf, |node, buf| fmt_cdrom(node, display_only, buf))
+        || fmt_as(node, buf, fmt_vendor_media);
+    if !formatted {
         fmt_unknown(node, buf);
     }
 }
