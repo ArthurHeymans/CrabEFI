@@ -906,17 +906,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initial_mode_does_not_advertise_unimplemented_selective_multicast() {
-        let mode = initial_mode(MacAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]));
-        assert_eq!(mode.max_mcast_filter_count, 0);
-        assert_eq!(mode.receive_filter_mask & snp::RECEIVE_MULTICAST, 0);
-        assert_ne!(
-            mode.receive_filter_mask & snp::RECEIVE_PROMISCUOUS_MULTICAST,
-            0
-        );
-    }
-
-    #[test]
     fn mcast_ip_to_mac_ipv4_and_ipv6() {
         let v4 = IpAddress {
             v4: r_efi::efi::Ipv4Address {

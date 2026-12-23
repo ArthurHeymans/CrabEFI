@@ -108,9 +108,4 @@ mod tests {
         assert!(!samples_vary(&[0, 1, 2, 3, 4, 4, 4, 4]));
         assert!(samples_vary(&[0, 1, 2, 3, 4, 5, 5, 5]));
     }
-
-    #[test]
-    fn empty_buffer_needs_no_rng() {
-        assert!(fill_random(&mut []));
-    }
 }

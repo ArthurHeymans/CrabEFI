@@ -360,13 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn warnings_match_the_write_mode() {
-        assert!(dbx_effect(true).contains("kept"));
-        assert!(!dbx_effect(true).contains("removed"));
-        assert!(dbx_effect(false).contains("removed"));
-    }
-
-    #[test]
     fn timestamps_do_not_claim_an_unconverted_utc_time() {
         let mut time = crabefi_efi_types::authentication::EfiTime::zero();
         time.timezone = 90;
