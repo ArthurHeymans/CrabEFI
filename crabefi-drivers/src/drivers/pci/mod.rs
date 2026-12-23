@@ -24,7 +24,6 @@
 pub mod access;
 pub(crate) mod access_rules;
 pub(crate) mod capability;
-pub(crate) mod command;
 pub mod driver;
 
 pub use access::ConfigAccessError;
@@ -379,17 +378,16 @@ fn scan_device(
     Some(dev)
 }
 
+/// Decode only the BAR types that are assigned, and allow bus mastering.
 fn enabled_command(dev: &PciDevice, original: CommandRegister) -> CommandRegister {
     let has_io = dev.bars.iter().any(|bar| bar.io_port().is_some());
     let has_memory = dev.bars.iter().any(|bar| {
         matches!(bar.bar_type, BarType::Memory32 | BarType::Memory64) && bar.address != 0
     });
-    CommandRegister::from_bits_retain(command::enabled_command(
-        original.bits(),
-        has_io,
-        has_memory,
-        true,
-    ))
+    let mut command = original | CommandRegister::BUS_MASTER_ENABLE;
+    command.set(CommandRegister::IO_ENABLE, has_io);
+    command.set(CommandRegister::MEMORY_ENABLE, has_memory);
+    command
 }
 
 /// Read the device's typed PCI command register without changing decode state.

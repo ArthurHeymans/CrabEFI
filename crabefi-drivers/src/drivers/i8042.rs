@@ -1,15 +1,64 @@
 //! Shared i8042 command transport. Device commands must run with the other
 //! interface disabled: controller replies have no keyboard/AUX source tag.
 
-pub(super) const OUTPUT_FULL: u8 = 1 << 0;
-const INPUT_FULL: u8 = 1 << 1;
-pub(super) const AUX_DATA: u8 = 1 << 5;
-#[cfg(feature = "ui")]
-const KB_DISABLE: u8 = 1 << 4;
-#[cfg(feature = "ui")]
-const AUX_DISABLE: u8 = 1 << 5;
-#[cfg(feature = "ui")]
-const INTERRUPTS: u8 = 3;
+use tock_registers::fields::FieldValue;
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+register_bitfields![u8,
+    /// Status register bits (read from port 0x64)
+    pub Status [
+        /// Output buffer full - data available to read from port 0x60
+        OUTPUT_FULL OFFSET(0) NUMBITS(1) [],
+        /// Input buffer full - controller busy, don't write yet
+        INPUT_FULL OFFSET(1) NUMBITS(1) [],
+        /// System flag - set after successful self-test
+        SYSTEM_FLAG OFFSET(2) NUMBITS(1) [],
+        /// Command/Data - 0 = data written to 0x60, 1 = command written to 0x64
+        CMD_DATA OFFSET(3) NUMBITS(1) [],
+        /// Keyboard inhibit - 0 = keyboard enabled, 1 = keyboard inhibited
+        INHIBIT OFFSET(4) NUMBITS(1) [],
+        /// Auxiliary output buffer full - data is from mouse if set
+        AUX_DATA OFFSET(5) NUMBITS(1) [],
+        /// Timeout error
+        TIMEOUT_ERR OFFSET(6) NUMBITS(1) [],
+        /// Parity error
+        PARITY_ERR OFFSET(7) NUMBITS(1) [],
+    ],
+
+    /// Configuration byte bits (read/write via commands 0x20/0x60)
+    pub Config [
+        /// Enable keyboard interrupt (IRQ1)
+        KB_INT OFFSET(0) NUMBITS(1) [],
+        /// Enable auxiliary (mouse) interrupt (IRQ12)
+        AUX_INT OFFSET(1) NUMBITS(1) [],
+        /// System flag (POST passed)
+        SYSTEM OFFSET(2) NUMBITS(1) [],
+        /// Reserved - should be zero
+        RESERVED OFFSET(3) NUMBITS(1) [],
+        /// Disable keyboard clock
+        KB_DISABLE OFFSET(4) NUMBITS(1) [],
+        /// Disable auxiliary (mouse) clock
+        AUX_DISABLE OFFSET(5) NUMBITS(1) [],
+        /// Enable scancode translation (set 2 -> set 1)
+        TRANSLATION OFFSET(6) NUMBITS(1) [],
+        /// Reserved - should be zero
+        RESERVED2 OFFSET(7) NUMBITS(1) [],
+    ],
+];
+
+/// PS/2 controller port addresses
+pub(crate) mod ports {
+    /// Data port address (read/write)
+    pub const DATA: u16 = 0x60;
+    /// Status register (read) / Command register (write) address
+    pub const STATUS_CMD: u16 = 0x64;
+}
+
+/// A value read from the status register.
+pub(super) type StatusByte = LocalRegisterCopy<u8, Status::Register>;
+/// The controller configuration byte.
+pub(super) type ConfigByte = LocalRegisterCopy<u8, Config::Register>;
+
 const POLL_US: u64 = 50;
 const CONTROLLER_TIMEOUT_US: u64 = 500_000;
 const ACK_TIMEOUT_US: u64 = 200_000;
@@ -17,7 +66,7 @@ const ACK_TIMEOUT_US: u64 = 200_000;
 /// Small I/O boundary so command ordering and timeouts can be tested without
 /// executing privileged port instructions.
 pub(super) trait Controller {
-    fn status(&self) -> u8;
+    fn status(&self) -> StatusByte;
     fn read_data(&self) -> u8;
     fn write_data(&self, byte: u8);
     fn write_command(&self, byte: u8);
@@ -38,10 +87,10 @@ pub(super) trait Controller {
 
     /// Poll selected status bits with an elapsed-time bound, not a CPU-speed
     /// dependent iteration count.
-    fn wait_status(&self, mask: u8, value: u8) -> bool {
+    fn wait_status(&self, expected: FieldValue<u8, Status::Register>) -> bool {
         let start = self.now_us();
         loop {
-            if self.status() & mask == value {
+            if self.status().matches_all(expected) {
                 return true;
             }
             if self.now_us().wrapping_sub(start) >= CONTROLLER_TIMEOUT_US {
@@ -52,11 +101,11 @@ pub(super) trait Controller {
     }
 
     fn wait_input_ready(&self) -> bool {
-        self.wait_status(INPUT_FULL, 0)
+        self.wait_status(Status::INPUT_FULL::CLEAR)
     }
 
     fn wait_output_ready(&self) -> bool {
-        self.wait_status(OUTPUT_FULL, OUTPUT_FULL)
+        self.wait_status(Status::OUTPUT_FULL::SET)
     }
 
     /// Wait before and after sending a controller command. A timeout after
@@ -73,7 +122,7 @@ pub(super) trait Controller {
     /// Drain stale replies only while the interfaces are inhibited.
     fn flush_output(&self) -> bool {
         for _ in 0..128 {
-            if self.status() & OUTPUT_FULL == 0 {
+            if !self.status().is_set(Status::OUTPUT_FULL) {
                 return true;
             }
             self.read_data();
@@ -107,15 +156,16 @@ pub(super) trait Controller {
             let start = self.now_us();
             loop {
                 let status = self.status();
-                if status & OUTPUT_FULL != 0 {
+                if status.is_set(Status::OUTPUT_FULL) {
                     let response = self.read_data();
-                    if (status & AUX_DATA != 0) == aux {
+                    let from_aux = status.is_set(Status::AUX_DATA);
+                    if from_aux == aux {
                         match response {
                             0xFA => return true,
                             0xFE => break,
                             _ => {}
                         }
-                    } else if !aux && status & AUX_DATA != 0 {
+                    } else if from_aux {
                         on_unrelated_aux(response);
                     }
                 }
@@ -161,12 +211,18 @@ pub(super) fn init_aux<C: Controller>(
         }
         // Keep the keyboard inhibited while enabling the AUX clock. We poll
         // both devices, so do not inherit IRQ enables from an earlier firmware.
-        let config = (io.read_data() | KB_DISABLE) & !(AUX_DISABLE | INTERRUPTS);
+        let mut config = ConfigByte::new(io.read_data());
+        config.modify(
+            Config::KB_DISABLE::SET
+                + Config::AUX_DISABLE::CLEAR
+                + Config::KB_INT::CLEAR
+                + Config::AUX_INT::CLEAR,
+        );
         if !io.send_controller_cmd(0x60) || !io.wait_input_ready() {
             return false;
         }
         aux_enabled = true;
-        io.write_data(config);
+        io.write_data(config.get());
         if !io.wait_input_ready() {
             return false;
         }

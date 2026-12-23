@@ -32,8 +32,8 @@
 use spin::Mutex;
 use tock_registers::interfaces::{Readable, Writeable};
 
+use super::i8042::{Status, StatusByte, ports};
 use crate::arch::x86::port_regs::{PortAliased8, PortReadWrite8};
-use crate::drivers::keyboard::{Status, masks, ports};
 
 use super::i8042::{self, Controller};
 
@@ -171,8 +171,8 @@ struct MouseState {
 }
 
 impl Controller for MouseState {
-    fn status(&self) -> u8 {
-        self.status_port.get()
+    fn status(&self) -> StatusByte {
+        self.status_port.extract()
     }
 
     fn read_data(&self) -> u8 {
@@ -220,10 +220,7 @@ impl MouseState {
     // ── Port helpers ──────────────────────────────────────────────────────────
 
     fn wait_aux_output(&self) -> bool {
-        self.wait_status(
-            masks::OUTPUT_FULL | masks::AUX_DATA,
-            masks::OUTPUT_FULL | masks::AUX_DATA,
-        )
+        self.wait_status(Status::OUTPUT_FULL::SET + Status::AUX_DATA::SET)
     }
 
     fn send_controller_cmd(&self, cmd: u8) -> bool {
@@ -248,8 +245,8 @@ impl MouseState {
     }
 
     fn has_aux_data(&self) -> bool {
-        let st = self.status_port.get();
-        (st & masks::OUTPUT_FULL) != 0 && (st & masks::AUX_DATA) != 0
+        self.status()
+            .matches_all(Status::OUTPUT_FULL::SET + Status::AUX_DATA::SET)
     }
 
     // ── Synaptics helpers ─────────────────────────────────────────────────────

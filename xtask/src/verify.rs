@@ -247,11 +247,6 @@ const STANDALONE_TESTS: &[StandaloneTest] = &[
         rel_path: "crabefi-drivers/src/drivers/pci/capability.rs",
         bin_name: "pci_capability_tests",
     },
-    StandaloneTest {
-        edition: "2024",
-        rel_path: "crabefi-drivers/src/drivers/pci/command.rs",
-        bin_name: "pci_command_tests",
-    },
 ];
 
 pub(crate) fn run(root: &Path, command: VerifyCommand) -> Result<()> {
