@@ -11,10 +11,12 @@ use core::ffi::c_void;
 
 use r_efi::efi::{Event, Guid, Status};
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
+use zerocopy::IntoBytes;
 
 use crate::drivers::nvme;
 use crate::drivers::pci::PciAddress;
-use crate::efi::protocols::device_path::{self, NvmeDevicePathNode};
+use crate::efi::protocols::device_path::{self, NvmeDevicePathNode, SUBTYPE_NVME};
+use crate::efi::protocols::device_path_utilities;
 use crate::efi::utils::allocate_protocol_value_with_log;
 
 /// NVM Express Pass Thru Protocol GUID
@@ -168,8 +170,6 @@ pub struct NvmExpressPassThruProtocol {
 struct NvmePassThruContext {
     /// Controller index in the global controller list
     controller_index: usize,
-    /// PCI address of the controller
-    pci: PciAddress,
 }
 
 use super::instance::Registry;
@@ -350,7 +350,15 @@ extern "efiapi" fn nvme_get_next_namespace(
     .unwrap_or(Status::DEVICE_ERROR)
 }
 
-/// Build a device path for a namespace
+/// Whether the controller has the namespace `nsid`.
+fn has_namespace(ctx: &NvmePassThruContext, nsid: u32) -> bool {
+    nvme::with_controller(ctx.controller_index, |controller| {
+        controller.get_namespace(nsid).is_some()
+    })
+    .unwrap_or(false)
+}
+
+/// Build the device path node of a namespace
 extern "efiapi" fn nvme_build_device_path(
     this: *mut NvmExpressPassThruProtocol,
     namespace_id: u32,
@@ -370,18 +378,19 @@ extern "efiapi" fn nvme_build_device_path(
 
     log::debug!("NvmePassThru.BuildDevicePath: nsid={}", namespace_id);
 
-    // Create NVMe device path
-    let path = device_path::create_nvme_device_path(ctx.pci, namespace_id);
-
-    if path.is_null() {
+    if !has_namespace(&ctx, namespace_id) {
+        return Status::NOT_FOUND;
+    }
+    let node = device_path_utilities::publish(NvmeDevicePathNode::new(namespace_id).as_bytes());
+    if node.is_null() {
         return Status::OUT_OF_RESOURCES;
     }
 
-    unsafe { *device_path = path };
+    unsafe { *device_path = node };
     Status::SUCCESS
 }
 
-/// Get namespace ID from a device path
+/// Get the namespace ID from a device path node
 extern "efiapi" fn nvme_get_namespace(
     this: *mut NvmExpressPassThruProtocol,
     device_path: *mut DevicePathProtocol,
@@ -391,37 +400,24 @@ extern "efiapi" fn nvme_get_namespace(
         return Status::INVALID_PARAMETER;
     }
 
-    // Parse the device path to find the NVMe node
-    // Device path format: ACPI/PCI/NVMe/End
-    let mut current = device_path;
-
-    loop {
-        let header = unsafe { &*current };
-
-        // Check for end node
-        if header.r#type == 0x7F {
-            break;
-        }
-
-        // Check for NVMe namespace node (Type 0x03, SubType 0x17)
-        if header.r#type == 0x03 && header.sub_type == 0x17 {
-            let nvme_node = current as *const NvmeDevicePathNode;
-            let nsid = unsafe { (*nvme_node).namespace_id };
-            log::debug!("NvmePassThru.GetNamespace: found nsid={}", nsid);
-            unsafe { *namespace_id = nsid };
-            return Status::SUCCESS;
-        }
-
-        // Move to next node
-        let length = u16::from_le_bytes(header.length) as usize;
-        if length < 4 {
-            break;
-        }
-        current = unsafe { (current as *const u8).add(length) as *mut DevicePathProtocol };
+    let Some(ctx) = get_context(this) else {
+        log::error!("NvmePassThru.GetNamespace: unknown protocol instance");
+        return Status::INVALID_PARAMETER;
+    };
+    // SAFETY: the caller passes a complete node, checked non-null above.
+    let node: Option<NvmeDevicePathNode> =
+        unsafe { device_path::read_messaging_node(device_path, SUBTYPE_NVME) };
+    let Some(NvmeDevicePathNode {
+        namespace_id: nsid, ..
+    }) = node
+    else {
+        return Status::UNSUPPORTED;
+    };
+    if !has_namespace(&ctx, nsid) {
+        return Status::NOT_FOUND;
     }
-
-    log::debug!("NvmePassThru.GetNamespace: no NVMe node found in device path");
-    Status::NOT_FOUND
+    unsafe { *namespace_id = nsid };
+    Status::SUCCESS
 }
 
 // ============================================================================
@@ -467,10 +463,7 @@ pub fn create_nvme_pass_thru_protocol(
     // Allocate protocol structure
     let protocol_ptr = INSTANCES.allocate(
         "NvmExpressPassThruProtocol",
-        NvmePassThruContext {
-            controller_index,
-            pci,
-        },
+        NvmePassThruContext { controller_index },
         NvmExpressPassThruProtocol {
             mode: mode_ptr,
             pass_thru: nvme_pass_thru,

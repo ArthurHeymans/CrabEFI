@@ -11,6 +11,7 @@ use core::ffi::c_void;
 
 use r_efi::efi::{Event, Guid, Status};
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
+use zerocopy::IntoBytes;
 
 use crate::drivers::ahci::regs::{
     ATA_CMD_TRUSTED_NON_DATA, ATA_CMD_TRUSTED_RECEIVE, ATA_CMD_TRUSTED_RECEIVE_DMA,
@@ -18,7 +19,8 @@ use crate::drivers::ahci::regs::{
 };
 use crate::drivers::ahci::{self, DataProtocol};
 use crate::drivers::pci::PciAddress;
-use crate::efi::protocols::device_path::{self, SataDevicePathNode};
+use crate::efi::protocols::device_path::{self, SUBTYPE_SATA, SataDevicePathNode};
+use crate::efi::protocols::device_path_utilities;
 use crate::efi::utils::allocate_protocol_value_with_log;
 
 /// ATA Pass Thru Protocol GUID
@@ -241,8 +243,6 @@ pub struct AtaPassThruProtocol {
 struct AtaPassThruContext {
     /// Controller index in the global controller list
     controller_index: usize,
-    /// PCI address of the controller
-    pci: PciAddress,
 }
 
 use super::instance::Registry;
@@ -493,11 +493,25 @@ extern "efiapi" fn ata_get_next_device(
     .unwrap_or(Status::DEVICE_ERROR)
 }
 
-/// Build a device path for an ATA device
+/// Whether a device is attached to `port`. Port multipliers are not supported,
+/// so it has the multiplier port 0 of GetNextDevice or 0xffff for none.
+fn has_device(ctx: &AtaPassThruContext, port: u16, port_multiplier_port: u16) -> bool {
+    if !matches!(port_multiplier_port, 0 | 0xffff) {
+        return false;
+    }
+    ahci::with_controller(ctx.controller_index, |controller| {
+        (0..controller.num_active_ports())
+            .filter_map(|i| controller.get_port(i))
+            .any(|p| u16::from(p.port_num) == port)
+    })
+    .unwrap_or(false)
+}
+
+/// Build the device path node of an ATA device
 extern "efiapi" fn ata_build_device_path(
     this: *mut AtaPassThruProtocol,
     port: u16,
-    _port_multiplier_port: u16,
+    port_multiplier_port: u16,
     device_path: *mut *mut DevicePathProtocol,
 ) -> Status {
     if this.is_null() || device_path.is_null() {
@@ -514,18 +528,19 @@ extern "efiapi" fn ata_build_device_path(
 
     log::debug!("AtaPassThru.BuildDevicePath: port={}", port);
 
-    // Create SATA device path
-    let path = device_path::create_sata_device_path(ctx.pci, port);
-
-    if path.is_null() {
+    if !has_device(&ctx, port, port_multiplier_port) {
+        return Status::NOT_FOUND;
+    }
+    let node = device_path_utilities::publish(SataDevicePathNode::new(port).as_bytes());
+    if node.is_null() {
         return Status::OUT_OF_RESOURCES;
     }
 
-    unsafe { *device_path = path };
+    unsafe { *device_path = node };
     Status::SUCCESS
 }
 
-/// Get device (port/pmp) from a device path
+/// Get device (port/pmp) from a device path node
 extern "efiapi" fn ata_get_device(
     this: *mut AtaPassThruProtocol,
     device_path: *mut DevicePathProtocol,
@@ -536,45 +551,24 @@ extern "efiapi" fn ata_get_device(
         return Status::INVALID_PARAMETER;
     }
 
-    // Parse the device path to find the SATA node
-    // Device path format: ACPI/PCI/SATA/End
-    let mut current = device_path;
-
-    loop {
-        let header = unsafe { &*current };
-
-        // Check for end node
-        if header.r#type == 0x7F {
-            break;
-        }
-
-        // Check for SATA device path node (Type 0x03, SubType 0x12)
-        if header.r#type == 0x03 && header.sub_type == 0x12 {
-            let sata_node = current as *const SataDevicePathNode;
-            let found_port = unsafe { (*sata_node).hba_port };
-            let found_pmp = unsafe { (*sata_node).port_multiplier_port };
-            log::debug!(
-                "AtaPassThru.GetDevice: found port={}, pmp={}",
-                found_port,
-                found_pmp
-            );
-            unsafe {
-                *port = found_port;
-                *port_multiplier_port = found_pmp;
-            }
-            return Status::SUCCESS;
-        }
-
-        // Move to next node
-        let length = u16::from_le_bytes(header.length) as usize;
-        if length < 4 {
-            break;
-        }
-        current = unsafe { (current as *const u8).add(length) as *mut DevicePathProtocol };
+    let Some(ctx) = get_context(this) else {
+        log::error!("AtaPassThru.GetDevice: unknown protocol instance");
+        return Status::INVALID_PARAMETER;
+    };
+    // SAFETY: the caller passes a complete node, checked non-null above.
+    let node: Option<SataDevicePathNode> =
+        unsafe { device_path::read_messaging_node(device_path, SUBTYPE_SATA) };
+    let Some(node) = node else {
+        return Status::UNSUPPORTED;
+    };
+    if node.lun != 0 || !has_device(&ctx, node.hba_port, node.port_multiplier_port) {
+        return Status::NOT_FOUND;
     }
-
-    log::debug!("AtaPassThru.GetDevice: no SATA node found in device path");
-    Status::NOT_FOUND
+    unsafe {
+        *port = node.hba_port;
+        *port_multiplier_port = node.port_multiplier_port;
+    }
+    Status::SUCCESS
 }
 
 /// Reset a port
@@ -659,10 +653,7 @@ pub fn create_ata_pass_thru_protocol(
     // Allocate protocol structure
     let protocol_ptr = INSTANCES.allocate(
         "AtaPassThruProtocol",
-        AtaPassThruContext {
-            controller_index,
-            pci,
-        },
+        AtaPassThruContext { controller_index },
         AtaPassThruProtocol {
             mode: mode_ptr,
             pass_thru: ata_pass_thru,

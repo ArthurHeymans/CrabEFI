@@ -94,6 +94,24 @@ pub struct NvmExpressPassThruProtocol {
     ) -> Status,
 }
 
+/// The device path node of a namespace leads back to it.
+fn check_device_path(protocol: *mut NvmExpressPassThruProtocol, nsid: u32) -> Result<(), Status> {
+    let mut node = core::ptr::null_mut();
+    let mut found = 0;
+    // SAFETY: the protocol is live, and so are the outputs.
+    let status = unsafe { ((*protocol).build_device_path)(protocol, nsid, &mut node) };
+    if status != Status::SUCCESS {
+        return Err(status);
+    }
+    let status = efi_helpers::with_built_node(node, 0x17, 16, |node| unsafe {
+        ((*protocol).get_namespace)(protocol, node, &mut found)
+    })?;
+    if (status, found) != (Status::SUCCESS, nsid) {
+        return Err(Status::COMPROMISED_DATA);
+    }
+    Ok(())
+}
+
 /// Test NVMe Pass Through Protocol
 pub fn test_nvme_pass_thru() -> Result<bool, Status> {
     // Find all handles with NVMe Pass Through Protocol
@@ -163,6 +181,7 @@ pub fn test_nvme_pass_thru() -> Result<bool, Status> {
             console().print("NS");
             console().print_dec(nsid as u64);
             console().print(" ");
+            check_device_path(protocol, nsid)?;
         }
 
         if ns_count > 0 {

@@ -115,6 +115,24 @@ pub struct AtaPassThruProtocol {
     ) -> Status,
 }
 
+/// The device path node of a drive leads back to its port.
+fn check_device_path(protocol: *mut AtaPassThruProtocol, port: u16) -> Result<(), Status> {
+    let mut node = core::ptr::null_mut();
+    let (mut found, mut multiplier) = (0, 0);
+    // SAFETY: the protocol is live, and so are the outputs.
+    let status = unsafe { ((*protocol).build_device_path)(protocol, port, 0xffff, &mut node) };
+    if status != Status::SUCCESS {
+        return Err(status);
+    }
+    let status = efi_helpers::with_built_node(node, 0x12, 10, |node| unsafe {
+        ((*protocol).get_device)(protocol, node, &mut found, &mut multiplier)
+    })?;
+    if (status, found, multiplier) != (Status::SUCCESS, port, 0xffff) {
+        return Err(Status::COMPROMISED_DATA);
+    }
+    Ok(())
+}
+
 /// Test ATA Pass Through Protocol
 pub fn test_ata_pass_thru() -> Result<bool, Status> {
     // Find all handles with ATA Pass Through Protocol
@@ -170,6 +188,7 @@ pub fn test_ata_pass_thru() -> Result<bool, Status> {
             console().print("Port");
             console().print_dec(port as u64);
             console().print(" ");
+            check_device_path(protocol, port)?;
         }
 
         if port_count > 0 {

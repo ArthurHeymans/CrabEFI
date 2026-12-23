@@ -12,11 +12,12 @@ use core::num::NonZeroU64;
 
 use r_efi::efi::{Event, Guid, Status};
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
+use zerocopy::IntoBytes;
 
 use crate::drivers::pci::PciAddress;
-use crate::drivers::storage::StorageId;
 use crate::drivers::usb;
-use crate::efi::protocols::device_path::{self, DevicePathInfo, UsbDevicePathNode};
+use crate::efi::protocols::device_path::{self, SUBTYPE_SCSI, ScsiDevicePathNode};
+use crate::efi::protocols::device_path_utilities;
 use crate::efi::utils::allocate_protocol_value_with_log;
 
 /// Extended SCSI Pass Thru Protocol GUID
@@ -187,8 +188,6 @@ struct ScsiPassThruContext {
     /// USB device address (slot ID)
     device_addr: u8,
     attachment_id: NonZeroU64,
-    /// PCI address of the USB controller
-    pci_address: PciAddress,
     /// Stable target-ID buffer returned to protocol callers.
     target_id: *mut u8,
 }
@@ -436,51 +435,53 @@ extern "efiapi" fn scsi_get_next_target_lun(
     Status::NOT_FOUND
 }
 
-/// Build a device path for a SCSI target/LUN
+/// Whether `target` and `lun` are the only ones there are, all zero.
+///
+/// # Safety
+/// `target` must point to a target ID of `TARGET_MAX_BYTES` bytes.
+unsafe fn is_the_disk(target: *const u8, lun: u64) -> bool {
+    // SAFETY: forwarded from the caller.
+    let target = unsafe { core::slice::from_raw_parts(target, TARGET_MAX_BYTES) };
+    lun == 0 && target.iter().all(|&byte| byte == 0)
+}
+
+/// Build the device path node of the only target and LUN
+///
+/// The handle's own path already ends in the USB node of the disk.
 extern "efiapi" fn scsi_build_device_path(
     this: *mut ExtScsiPassThruProtocol,
-    _target: *mut u8,
+    target: *mut u8,
     lun: u64,
     device_path: *mut *mut DevicePathProtocol,
 ) -> Status {
-    if this.is_null() || device_path.is_null() {
+    if this.is_null() || target.is_null() || device_path.is_null() {
         return Status::INVALID_PARAMETER;
     }
 
-    // Only support LUN 0
-    if lun != 0 {
-        return Status::INVALID_PARAMETER;
-    }
-
-    let ctx = match get_context(this) {
-        Some(c) => c,
-        None => {
-            log::error!("ScsiPassThru.BuildDevicePath: unknown protocol instance");
-            return Status::INVALID_PARAMETER;
-        }
-    };
-
-    log::debug!("ScsiPassThru.BuildDevicePath: lun={}", lun);
-
-    let disk = StorageId::Usb {
-        controller_id: ctx.controller_index,
-        device_addr: ctx.device_addr,
-        attachment_id: ctx.attachment_id,
-    };
-    let Some(info) = DevicePathInfo::for_disk(disk, Some(ctx.pci_address)) else {
+    // SAFETY: the caller passes a complete target ID, checked non-null above.
+    if !unsafe { is_the_disk(target, lun) } {
         return Status::NOT_FOUND;
-    };
-    let path = device_path::create_disk_device_path(&info);
+    }
 
-    if path.is_null() {
+    let Some(ctx) = get_context(this) else {
+        log::error!("ScsiPassThru.BuildDevicePath: unknown protocol instance");
+        return Status::INVALID_PARAMETER;
+    };
+    let disk = (ctx.controller_index, ctx.device_addr, ctx.attachment_id);
+    if !usb::mass_storage::attachments().contains(&disk) {
+        return Status::NOT_FOUND;
+    }
+
+    let node = device_path_utilities::publish(ScsiDevicePathNode::new(0, 0).as_bytes());
+    if node.is_null() {
         return Status::OUT_OF_RESOURCES;
     }
 
-    unsafe { *device_path = path };
+    unsafe { *device_path = node };
     Status::SUCCESS
 }
 
-/// Get target and LUN from a device path
+/// Get target and LUN from a device path node
 extern "efiapi" fn scsi_get_target_lun(
     this: *mut ExtScsiPassThruProtocol,
     device_path: *mut DevicePathProtocol,
@@ -499,42 +500,22 @@ extern "efiapi" fn scsi_get_target_lun(
         }
     };
 
-    // Parse the device path to find the USB node
-    let mut current = device_path;
-
-    loop {
-        let header = unsafe { &*current };
-
-        // Check for end node
-        if header.r#type == 0x7F {
-            break;
-        }
-
-        // Check for USB device path node (Type 0x03, SubType 0x05)
-        if header.r#type == 0x03 && header.sub_type == 0x05 {
-            let usb_node = current as *const UsbDevicePathNode;
-            let port = unsafe { (*usb_node).parent_port };
-            log::debug!("ScsiPassThru.GetTargetLun: found USB port={}", port);
-
-            // Return target ID 0 and LUN 0
-            unsafe {
-                core::ptr::write_bytes(ctx.target_id, 0, TARGET_MAX_BYTES);
-                *target = ctx.target_id;
-                *lun = 0;
-            }
-            return Status::SUCCESS;
-        }
-
-        // Move to next node
-        let length = u16::from_le_bytes(header.length) as usize;
-        if length < 4 {
-            break;
-        }
-        current = unsafe { (current as *const u8).add(length) as *mut DevicePathProtocol };
+    // SAFETY: the caller passes a complete node, checked non-null above.
+    let node: Option<ScsiDevicePathNode> =
+        unsafe { device_path::read_messaging_node(device_path, SUBTYPE_SCSI) };
+    let Some(node) = node else {
+        return Status::UNSUPPORTED;
+    };
+    if (node.target, node.lun) != (0, 0) {
+        return Status::NOT_FOUND;
     }
 
-    log::debug!("ScsiPassThru.GetTargetLun: no USB node found in device path");
-    Status::NOT_FOUND
+    unsafe {
+        core::ptr::write_bytes(ctx.target_id, 0, TARGET_MAX_BYTES);
+        *target = ctx.target_id;
+        *lun = 0;
+    }
+    Status::SUCCESS
 }
 
 /// Reset the SCSI channel
@@ -669,7 +650,6 @@ pub fn create_scsi_pass_thru_protocol(
             controller_index,
             device_addr,
             attachment_id,
-            pci_address,
             target_id,
         },
         ExtScsiPassThruProtocol {

@@ -68,7 +68,7 @@ fn publish_with(len: usize, fill: impl FnOnce(&mut [u8])) -> *mut device_path::P
 }
 
 /// Copy `bytes` into a new pool allocation the caller frees.
-fn publish(bytes: &[u8]) -> *mut device_path::Protocol {
+pub(super) fn publish(bytes: &[u8]) -> *mut device_path::Protocol {
     publish_with(bytes.len(), |out| out.copy_from_slice(bytes))
 }
 

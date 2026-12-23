@@ -4,6 +4,7 @@
 
 use core::ffi::c_void;
 use r_efi::efi::{Guid, Handle, Status};
+use r_efi::protocols::device_path;
 
 use crate::boot_services;
 
@@ -139,4 +140,27 @@ pub fn free_pool(buffer: *mut u8) {
     unsafe {
         ((*bs).free_pool)(buffer as *mut c_void);
     }
+}
+
+/// Take a node that BuildDevicePath returned to `lookup`, then free it. It must
+/// be one messaging node of this subtype and length, not a whole device path.
+pub fn with_built_node<R>(
+    node: *mut device_path::Protocol,
+    sub_type: u8,
+    len: u16,
+    lookup: impl FnOnce(*mut device_path::Protocol) -> R,
+) -> Result<R, Status> {
+    if node.is_null() {
+        return Err(Status::DEVICE_ERROR);
+    }
+    // SAFETY: a successful BuildDevicePath returned this pool allocation.
+    let header = unsafe { &*node };
+    let expected = (device_path::TYPE_MESSAGING, sub_type, len.to_le_bytes());
+    if (header.r#type, header.sub_type, header.length) != expected {
+        crate::console().print_line("BuildDevicePath did not return a device node");
+        return Err(Status::COMPROMISED_DATA);
+    }
+    let found = lookup(node);
+    free_pool(node.cast());
+    Ok(found)
 }
