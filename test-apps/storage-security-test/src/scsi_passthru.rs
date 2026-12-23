@@ -100,11 +100,8 @@ fn check_device_path(
     let status = efi_helpers::with_built_node(node, 0x02, 8, |node| unsafe {
         ((*protocol).get_target_lun)(protocol, node, &mut found_ptr, &mut found_lun)
     })?;
-    // SAFETY: both point at target IDs of this size.
-    let same_target = unsafe {
-        core::slice::from_raw_parts(found_ptr, TARGET_MAX_BYTES)
-            == core::slice::from_raw_parts(target, TARGET_MAX_BYTES)
-    };
+    // SAFETY: the caller passes a target ID of this size.
+    let same_target = unsafe { core::slice::from_raw_parts(target, TARGET_MAX_BYTES) } == found;
     if status != Status::SUCCESS || !same_target || found_lun != lun {
         return Err(Status::COMPROMISED_DATA);
     }

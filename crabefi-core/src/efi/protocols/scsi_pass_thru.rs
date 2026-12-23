@@ -7,6 +7,7 @@
 //! which is necessary for TCG Opal self-encrypting drive management and other
 //! advanced storage operations via USB.
 
+use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::num::NonZeroU64;
 
@@ -15,7 +16,7 @@ use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 use zerocopy::IntoBytes;
 
 use crate::drivers::pci::PciAddress;
-use crate::drivers::usb;
+use crate::drivers::usb::{self, mass_storage::MassStorageError};
 use crate::efi::protocols::device_path::{self, SUBTYPE_SCSI, ScsiDevicePathNode};
 use crate::efi::protocols::device_path_utilities;
 use crate::efi::utils::allocate_protocol_value_with_log;
@@ -78,16 +79,11 @@ pub const TARGET_COMMAND_TERMINATED: u8 = 0x22;
 /// Maximum target ID bytes
 pub const TARGET_MAX_BYTES: usize = 16;
 
-// ============================================================================
-// SCSI Commands for TCG
-// ============================================================================
+/// REQUEST SENSE(6)
+const SCSI_REQUEST_SENSE: u8 = 0x03;
 
-/// SCSI SECURITY PROTOCOL IN command (opcode 0xA2)
-pub const SCSI_SECURITY_PROTOCOL_IN: u8 = 0xA2;
-/// SCSI SECURITY PROTOCOL OUT command (opcode 0xB5)
-pub const SCSI_SECURITY_PROTOCOL_OUT: u8 = 0xB5;
-/// SCSI INQUIRY command
-pub const SCSI_INQUIRY: u8 = 0x12;
+/// Longest CDB that fits a USB Command Block Wrapper.
+const MAX_CDB_LENGTH: u8 = 16;
 
 // ============================================================================
 // Protocol Data Structures
@@ -188,8 +184,6 @@ struct ScsiPassThruContext {
     /// USB device address (slot ID)
     device_addr: u8,
     attachment_id: NonZeroU64,
-    /// Stable target-ID buffer returned to protocol callers.
-    target_id: *mut u8,
 }
 
 use super::instance::Registry;
@@ -227,71 +221,26 @@ extern "efiapi" fn scsi_pass_thru(
 
     let packet = unsafe { &mut *packet };
 
-    if packet.cdb.is_null() || packet.cdb_length == 0 {
+    if packet.cdb.is_null() || !(1..=MAX_CDB_LENGTH).contains(&packet.cdb_length) {
         return Status::INVALID_PARAMETER;
     }
 
-    let cdb =
-        unsafe { core::slice::from_raw_parts(packet.cdb as *const u8, packet.cdb_length as usize) };
-    let opcode = cdb[0];
-
-    log::debug!(
-        "ScsiPassThru.PassThru: target={:?}, lun={}, opcode={:#x}, cdb_len={}",
-        unsafe { core::slice::from_raw_parts(target, 2) },
-        lun,
-        opcode,
-        packet.cdb_length
-    );
-
-    // Only support LUN 0 for USB mass storage
-    if lun != 0 {
+    // SAFETY: the caller passes a complete target ID, checked non-null above.
+    if !unsafe { is_the_disk(target, lun) } {
         return Status::INVALID_PARAMETER;
     }
 
-    // Execute the SCSI command via USB mass storage
+    let mut cdb = [0; MAX_CDB_LENGTH as usize];
+    let cdb = &mut cdb[..usize::from(packet.cdb_length)];
+    // SAFETY: the caller provides a CDB of `cdb_length` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(packet.cdb.cast::<u8>(), cdb.as_mut_ptr(), cdb.len()) };
+    log::debug!("ScsiPassThru.PassThru: cdb={cdb:02x?}");
+
     usb::mass_storage::with_device(
         ctx.controller_index,
         ctx.device_addr,
         ctx.attachment_id,
-        |device, controller| {
-            match packet.data_direction {
-                DATA_DIRECTION_READ => {
-                    if !packet.in_data_buffer.is_null() && packet.in_transfer_length > 0 {
-                        let buffer = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                packet.in_data_buffer as *mut u8,
-                                packet.in_transfer_length as usize,
-                            )
-                        };
-                        // Call the SCSI command helper
-                        execute_scsi_read(device, controller, cdb, buffer, packet)
-                    } else {
-                        Status::INVALID_PARAMETER
-                    }
-                }
-                DATA_DIRECTION_WRITE => {
-                    if !packet.out_data_buffer.is_null() && packet.out_transfer_length > 0 {
-                        let buffer = unsafe {
-                            core::slice::from_raw_parts(
-                                packet.out_data_buffer as *const u8,
-                                packet.out_transfer_length as usize,
-                            )
-                        };
-                        // Call the SCSI command helper
-                        execute_scsi_write(device, controller, cdb, buffer, packet)
-                    } else {
-                        Status::INVALID_PARAMETER
-                    }
-                }
-                _ => {
-                    log::warn!(
-                        "ScsiPassThru: unsupported data direction {}",
-                        packet.data_direction
-                    );
-                    Status::UNSUPPORTED
-                }
-            }
-        },
+        |device, controller| execute(device, controller, cdb, packet),
     )
     .unwrap_or_else(|| {
         packet.host_adapter_status = HOST_ADAPTER_OTHER;
@@ -299,89 +248,132 @@ extern "efiapi" fn scsi_pass_thru(
     })
 }
 
-/// Execute a SCSI read command (data from device)
-fn execute_scsi_read(
-    device: &mut usb::UsbMassStorage,
-    controller: &mut dyn usb::UsbController,
-    cdb: &[u8],
-    buffer: &mut [u8],
-    packet: &mut ExtScsiPassThruScsiRequestPacket,
-) -> Status {
-    // Use the internal scsi_command method via a wrapper
-    // We need to send the CDB and receive data
-    match send_scsi_command(device, controller, cdb, Some(buffer), true) {
-        Ok(transferred) => {
-            packet.in_transfer_length = transferred as u32;
-            packet.host_adapter_status = HOST_ADAPTER_OK;
-            packet.target_status = TARGET_GOOD;
-            Status::SUCCESS
-        }
-        Err(_) => {
-            packet.host_adapter_status = HOST_ADAPTER_OTHER;
-            packet.target_status = TARGET_CHECK_CONDITION;
-            Status::DEVICE_ERROR
-        }
-    }
-}
-
-/// Execute a SCSI write command (data to device)
-fn execute_scsi_write(
-    device: &mut usb::UsbMassStorage,
-    controller: &mut dyn usb::UsbController,
-    cdb: &[u8],
-    buffer: &[u8],
-    packet: &mut ExtScsiPassThruScsiRequestPacket,
-) -> Status {
-    // Convert to mutable buffer for the SCSI command interface
-    // This is safe because we're doing a write operation
-    let mut buf_copy = [0u8; 4096];
-    let len = buffer.len().min(buf_copy.len());
-    buf_copy[..len].copy_from_slice(&buffer[..len]);
-
-    match send_scsi_command(device, controller, cdb, Some(&mut buf_copy[..len]), false) {
-        Ok(_) => {
-            packet.host_adapter_status = HOST_ADAPTER_OK;
-            packet.target_status = TARGET_GOOD;
-            Status::SUCCESS
-        }
-        Err(_) => {
-            packet.host_adapter_status = HOST_ADAPTER_OTHER;
-            packet.target_status = TARGET_CHECK_CONDITION;
-            Status::DEVICE_ERROR
-        }
-    }
-}
-
-/// Send a SCSI command to the USB mass storage device
+/// Execute a SCSI command that reads or writes data, or moves none
 ///
-/// This is a wrapper that uses the USB Bulk-Only Transport protocol
-fn send_scsi_command(
-    _device: &mut usb::UsbMassStorage,
-    _controller: &mut dyn usb::UsbController,
+/// The USB drivers have timeouts of their own, so `packet.timeout` has no
+/// effect. The data goes through a copy: the drivers need initialized memory
+/// that they own, which the buffers of the caller need not be.
+fn execute(
+    device: &mut usb::UsbMassStorage,
+    controller: &mut dyn usb::UsbController,
     cdb: &[u8],
-    _data: Option<&mut [u8]>,
-    _is_read: bool,
-) -> Result<usize, ()> {
-    // For now, we only support specific security-related commands
-    // A full implementation would need direct access to the scsi_command method
-    let opcode = cdb[0];
+    packet: &mut ExtScsiPassThruScsiRequestPacket,
+) -> Status {
+    let is_read = packet.data_direction == DATA_DIRECTION_READ;
+    let (buffer, length) = match packet.data_direction {
+        DATA_DIRECTION_READ => (packet.in_data_buffer, &mut packet.in_transfer_length),
+        DATA_DIRECTION_WRITE => (packet.out_data_buffer, &mut packet.out_transfer_length),
+        direction => {
+            log::warn!("ScsiPassThru: unsupported data direction {direction}");
+            return Status::UNSUPPORTED;
+        }
+    };
+    let buffer = buffer.cast::<u8>();
+    let len = *length as usize;
+    if len > controller.max_bulk_transfer_size() {
+        *length = controller.max_bulk_transfer_size() as u32;
+        return Status::BAD_BUFFER_SIZE;
+    }
+    if len > 0 && buffer.is_null() {
+        return Status::INVALID_PARAMETER;
+    }
 
-    match opcode {
-        SCSI_SECURITY_PROTOCOL_IN | SCSI_SECURITY_PROTOCOL_OUT => {
-            // These need direct SCSI command support in mass_storage.rs
-            // which we'll add in the next step
-            log::warn!("ScsiPassThru: SECURITY PROTOCOL commands require driver support");
-            Err(())
+    let mut data = Vec::new();
+    if data.try_reserve_exact(len).is_err() {
+        return Status::OUT_OF_RESOURCES;
+    }
+    data.resize(len, 0u8);
+    if !is_read && len > 0 {
+        // SAFETY: the caller provides `len` bytes of data, and `data` has room.
+        unsafe { core::ptr::copy_nonoverlapping(buffer, data.as_mut_ptr(), len) };
+    }
+    let transfer = (len > 0).then_some(data.as_mut_slice());
+    let result = device.execute_scsi_command(controller, cdb, transfer, is_read);
+    let transferred = result.as_ref().map_or(0, |&transferred| transferred);
+    *length = transferred as u32;
+    if is_read && transferred > 0 {
+        // SAFETY: the caller provides a buffer of `len` bytes, and no more than
+        // that was transferred.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), buffer, transferred) };
+    }
+
+    let sense_capacity = core::mem::take(&mut packet.sense_data_length);
+    (packet.host_adapter_status, packet.target_status) = (HOST_ADAPTER_OK, TARGET_GOOD);
+    match result {
+        Ok(_) => Status::SUCCESS,
+        Err(MassStorageError::CommandFailed) => {
+            packet.target_status = TARGET_CHECK_CONDITION;
+            if !packet.sense_data.is_null() {
+                let mut sense = [0; u8::MAX as usize];
+                let sense = &mut sense[..usize::from(sense_capacity)];
+                let received = request_sense(device, controller, sense);
+                // SAFETY: the caller provides `sense_capacity` bytes for it.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        sense.as_ptr(),
+                        packet.sense_data.cast::<u8>(),
+                        usize::from(received),
+                    )
+                };
+                packet.sense_data_length = received;
+            }
+            Status::DEVICE_ERROR
         }
-        SCSI_INQUIRY => {
-            // INQUIRY is already supported, but we'd need to access it directly
-            log::debug!("ScsiPassThru: INQUIRY command");
-            Err(())
+        Err(MassStorageError::Usb(usb::UsbError::Timeout)) => {
+            packet.host_adapter_status = HOST_ADAPTER_TIMEOUT_COMMAND;
+            Status::TIMEOUT
         }
-        _ => {
-            log::warn!("ScsiPassThru: unsupported SCSI opcode {:#x}", opcode);
-            Err(())
+        Err(error) => {
+            log::debug!("ScsiPassThru: command failed: {error:?}");
+            packet.host_adapter_status = HOST_ADAPTER_OTHER;
+            Status::DEVICE_ERROR
         }
+    }
+}
+
+/// Why the drive refused the last command. Returns the length, 0 if unknown.
+fn request_sense(
+    device: &mut usb::UsbMassStorage,
+    controller: &mut dyn usb::UsbController,
+    sense: &mut [u8],
+) -> u8 {
+    let Ok(capacity @ 1..) = u8::try_from(sense.len()) else {
+        return 0;
+    };
+    let cdb = [SCSI_REQUEST_SENSE, 0, 0, 0, capacity, 0];
+    device
+        .execute_scsi_command(controller, &cdb, Some(sense), true)
+        .map_or(0, |received| received as u8)
+}
+
+/// Check that `this` is one of our protocols and its disk is still attached.
+fn check_attached(this: *mut ExtScsiPassThruProtocol) -> Result<(), Status> {
+    let ctx = get_context(this).ok_or(Status::INVALID_PARAMETER)?;
+    let disk = (ctx.controller_index, ctx.device_addr, ctx.attachment_id);
+    if usb::mass_storage::attachments().contains(&disk) {
+        Ok(())
+    } else {
+        Err(Status::NOT_FOUND)
+    }
+}
+
+/// Step from no target, all 0xff, to the only one, all zero.
+///
+/// # Safety
+/// `target` must be null or point to a target ID of `TARGET_MAX_BYTES` bytes.
+unsafe fn next_target(target: *mut u8) -> Status {
+    if target.is_null() {
+        return Status::INVALID_PARAMETER;
+    }
+    // SAFETY: forwarded from the caller.
+    let target = unsafe { &mut *target.cast::<[u8; TARGET_MAX_BYTES]>() };
+    match *target {
+        [0xff, ..] if target.iter().all(|&byte| byte == 0xff) => {
+            target.fill(0);
+            Status::SUCCESS
+        }
+        [0, ..] if target.iter().all(|&byte| byte == 0) => Status::NOT_FOUND,
+        _ => Status::INVALID_PARAMETER,
     }
 }
 
@@ -396,43 +388,16 @@ extern "efiapi" fn scsi_get_next_target_lun(
     if this.is_null() || target.is_null() || lun.is_null() {
         return Status::INVALID_PARAMETER;
     }
-
-    let ctx = match get_context(this) {
-        Some(ctx) => ctx,
-        None => {
-            log::error!("ScsiPassThru.GetNextTargetLun: unknown protocol instance");
-            return Status::INVALID_PARAMETER;
-        }
-    };
-
-    let target_ptr = unsafe { *target };
-
-    // Check if this is the initial call (target buffer is all 0xFF)
-    let is_initial = if target_ptr.is_null() {
-        true
-    } else {
-        let target_bytes = unsafe { core::slice::from_raw_parts(target_ptr, TARGET_MAX_BYTES) };
-        target_bytes.iter().all(|&b| b == 0xFF)
-    };
-
-    log::debug!(
-        "ScsiPassThru.GetNextTargetLun: controller={}, is_initial={}",
-        ctx.controller_index,
-        is_initial
-    );
-
-    if is_initial {
-        // Return the first (and only) target: target ID 0, LUN 0
-        unsafe {
-            core::ptr::write_bytes(ctx.target_id, 0, TARGET_MAX_BYTES);
-            *target = ctx.target_id;
-            *lun = 0;
-        }
-        return Status::SUCCESS;
+    if let Err(status) = check_attached(this) {
+        return status;
     }
-
-    // We only have one device per USB mass storage instance
-    Status::NOT_FOUND
+    // SAFETY: `target` was checked, and points to the caller's target ID.
+    let status = unsafe { next_target(*target) };
+    if status == Status::SUCCESS {
+        // SAFETY: `lun` was checked non-null.
+        unsafe { *lun = 0 };
+    }
+    status
 }
 
 /// Whether `target` and `lun` are the only ones there are, all zero.
@@ -463,13 +428,8 @@ extern "efiapi" fn scsi_build_device_path(
         return Status::NOT_FOUND;
     }
 
-    let Some(ctx) = get_context(this) else {
-        log::error!("ScsiPassThru.BuildDevicePath: unknown protocol instance");
-        return Status::INVALID_PARAMETER;
-    };
-    let disk = (ctx.controller_index, ctx.device_addr, ctx.attachment_id);
-    if !usb::mass_storage::attachments().contains(&disk) {
-        return Status::NOT_FOUND;
+    if let Err(status) = check_attached(this) {
+        return status;
     }
 
     let node = device_path_utilities::publish(ScsiDevicePathNode::new(0, 0).as_bytes());
@@ -492,13 +452,13 @@ extern "efiapi" fn scsi_get_target_lun(
         return Status::INVALID_PARAMETER;
     }
 
-    let ctx = match get_context(this) {
-        Some(ctx) => ctx,
-        None => {
-            log::error!("ScsiPassThru.GetTargetLun: unknown protocol instance");
-            return Status::INVALID_PARAMETER;
-        }
-    };
+    if let Err(status) = check_attached(this) {
+        return status;
+    }
+    // SAFETY: `target` was checked, and points to the caller's target ID.
+    if unsafe { *target }.is_null() {
+        return Status::INVALID_PARAMETER;
+    }
 
     // SAFETY: the caller passes a complete node, checked non-null above.
     let node: Option<ScsiDevicePathNode> =
@@ -511,8 +471,7 @@ extern "efiapi" fn scsi_get_target_lun(
     }
 
     unsafe {
-        core::ptr::write_bytes(ctx.target_id, 0, TARGET_MAX_BYTES);
-        *target = ctx.target_id;
+        core::ptr::write_bytes(*target, 0, TARGET_MAX_BYTES);
         *lun = 0;
     }
     Status::SUCCESS
@@ -560,42 +519,11 @@ extern "efiapi" fn scsi_get_next_target(
     if this.is_null() || target.is_null() {
         return Status::INVALID_PARAMETER;
     }
-
-    let ctx = match get_context(this) {
-        Some(ctx) => ctx,
-        None => {
-            log::error!("ScsiPassThru.GetNextTarget: unknown protocol instance");
-            return Status::INVALID_PARAMETER;
-        }
-    };
-
-    let target_ptr = unsafe { *target };
-
-    // Check if this is the initial call (target buffer is all 0xFF)
-    let is_initial = if target_ptr.is_null() {
-        true
-    } else {
-        let target_bytes = unsafe { core::slice::from_raw_parts(target_ptr, TARGET_MAX_BYTES) };
-        target_bytes.iter().all(|&b| b == 0xFF)
-    };
-
-    log::debug!(
-        "ScsiPassThru.GetNextTarget: controller={}, is_initial={}",
-        ctx.controller_index,
-        is_initial
-    );
-
-    if is_initial {
-        // Return the first (and only) target: target ID 0
-        unsafe {
-            core::ptr::write_bytes(ctx.target_id, 0, TARGET_MAX_BYTES);
-            *target = ctx.target_id;
-        }
-        return Status::SUCCESS;
+    if let Err(status) = check_attached(this) {
+        return status;
     }
-
-    // We only have one device per USB mass storage instance
-    Status::NOT_FOUND
+    // SAFETY: `target` was checked, and points to the caller's target ID.
+    unsafe { next_target(*target) }
 }
 
 // ============================================================================
@@ -603,8 +531,7 @@ extern "efiapi" fn scsi_get_next_target(
 // ============================================================================
 
 pub(super) fn discard_unpublished(protocol: *mut ExtScsiPassThruProtocol) {
-    INSTANCES.remove_with(protocol, |protocol, ctx| {
-        let _ = crate::efi::allocator::free_pool(ctx.target_id);
+    INSTANCES.remove_with(protocol, |protocol, _| {
         let _ = crate::efi::allocator::free_pool(protocol.mode as *mut u8);
     });
 }
@@ -621,7 +548,8 @@ pub fn create_scsi_pass_thru_protocol(
     let mode_ptr = allocate_protocol_value_with_log(
         "ExtScsiPassThruMode",
         ExtScsiPassThruMode {
-            adapter_id: controller_index as u32,
+            // Not a target, or bus drivers skip it.
+            adapter_id: u32::MAX,
             attributes: ATTRIBUTES_PHYSICAL | ATTRIBUTES_LOGICAL,
             io_align: 4, // 4-byte alignment
         },
@@ -631,18 +559,6 @@ pub fn create_scsi_pass_thru_protocol(
         return core::ptr::null_mut();
     }
 
-    let target_id = match crate::efi::allocator::allocate_pool(
-        crate::efi::allocator::MemoryType::BootServicesData,
-        TARGET_MAX_BYTES,
-    ) {
-        Ok(target_id) => target_id,
-        Err(_) => {
-            crate::efi::allocator::free_pool(mode_ptr.cast());
-            return core::ptr::null_mut();
-        }
-    };
-    unsafe { core::ptr::write_bytes(target_id, 0, TARGET_MAX_BYTES) };
-
     // Allocate the protocol only after every auxiliary allocation succeeds.
     let protocol_ptr = INSTANCES.allocate(
         "ExtScsiPassThruProtocol",
@@ -650,7 +566,6 @@ pub fn create_scsi_pass_thru_protocol(
             controller_index,
             device_addr,
             attachment_id,
-            target_id,
         },
         ExtScsiPassThruProtocol {
             mode: mode_ptr,
@@ -664,7 +579,6 @@ pub fn create_scsi_pass_thru_protocol(
         },
     );
     if protocol_ptr.is_null() {
-        crate::efi::allocator::free_pool(target_id);
         crate::efi::allocator::free_pool(mode_ptr.cast());
         return core::ptr::null_mut();
     }

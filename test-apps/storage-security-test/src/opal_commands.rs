@@ -16,6 +16,9 @@ use crate::nvme_passthru::{
     NvmExpressCommand, NvmExpressCompletion, NvmExpressPassThruCommandPacket,
     NvmExpressPassThruProtocol, NVM_EXPRESS_PASS_THRU_GUID,
 };
+use crate::scsi_passthru::{
+    ExtScsiPassThruProtocol, ExtScsiPassThruScsiRequestPacket, EXT_SCSI_PASS_THRU_GUID,
+};
 use crate::storage_security::{StorageSecurityCommandProtocol, STORAGE_SECURITY_COMMAND_GUID};
 use crate::{console, efi_helpers};
 
@@ -48,6 +51,10 @@ pub fn test_opal_commands() -> Result<bool, Status> {
     let count = efi_helpers::locate_handle_buffer(&ATA_PASS_THRU_GUID, &mut handles)?;
     for &controller in &handles[..count] {
         through_ata(controller)?;
+    }
+    let count = efi_helpers::locate_handle_buffer(&EXT_SCSI_PASS_THRU_GUID, &mut handles)?;
+    for &disk in &handles[..count] {
+        through_scsi(disk)?;
     }
     Ok(true)
 }
@@ -296,6 +303,109 @@ fn through_ata(controller: Handle) -> Result<(), Status> {
                 return Err(Status::BAD_BUFFER_SIZE);
             }
             data.check_reply(com_id)?;
+        }
+    }
+    Ok(())
+}
+
+fn through_scsi(disk: Handle) -> Result<(), Status> {
+    const SECURITY_PROTOCOL_IN: u8 = 0xa2;
+    const SECURITY_PROTOCOL_OUT: u8 = 0xb5;
+    /// The length counts 512-byte blocks. The TCG protocols require it.
+    const INC_512: u8 = 0x80;
+    const READ: u8 = 0;
+    const WRITE: u8 = 1;
+    const CHECK_CONDITION: u8 = 2;
+    // Sense key ILLEGAL REQUEST, additional sense code INVALID FIELD IN CDB.
+    const INVALID_FIELD: (u8, u8) = (0x05, 0x24);
+
+    let protocol: *mut ExtScsiPassThruProtocol = open(disk, &EXT_SCSI_PASS_THRU_GUID)?;
+    // Only target 0 is this drive.
+    let mut cdb = [0u8; 6]; // TEST UNIT READY
+                            // SAFETY: all-zero is valid for this plain structure.
+    let mut packet: ExtScsiPassThruScsiRequestPacket = unsafe { core::mem::zeroed() };
+    packet.cdb = cdb.as_mut_ptr().cast();
+    packet.cdb_length = cdb.len() as u8;
+    for (id, expected) in [(1, Status::INVALID_PARAMETER), (0, Status::SUCCESS)] {
+        let mut target = [0u8; 16];
+        target[0] = id;
+        // SAFETY: the packet points at live structures and moves no data.
+        let status = unsafe {
+            ((*protocol).pass_thru)(
+                protocol,
+                target.as_mut_ptr(),
+                0,
+                &mut packet,
+                core::ptr::null_mut(),
+            )
+        };
+        if status != expected {
+            console().print_line("    Wrong status for a SCSI command without data");
+            return Err(Status::DEVICE_ERROR);
+        }
+    }
+
+    let mut target = [0u8; 16];
+    // The drive refuses a length in bytes, and must then still accept the last
+    // command.
+    for (opcode, protocol_id, com_id, flags) in [
+        (SECURITY_PROTOCOL_IN, 1, LEVEL_0_DISCOVERY, INC_512),
+        (SECURITY_PROTOCOL_IN, 1, SESSION_COM_ID, INC_512),
+        (SECURITY_PROTOCOL_OUT, 2, TPER_RESET_COM_ID, INC_512),
+        (SECURITY_PROTOCOL_IN, 1, SESSION_COM_ID, 0),
+        (SECURITY_PROTOCOL_IN, 1, SESSION_COM_ID, INC_512),
+    ] {
+        let mut data = Buffer::pattern();
+        let mut sense = [0u8; 18];
+        let [com_id_high, com_id_low] = com_id.to_be_bytes();
+        let length: u32 = if flags == INC_512 { 1 } else { 512 };
+        let mut cdb = [0u8; 12];
+        cdb[..5].copy_from_slice(&[opcode, protocol_id, com_id_high, com_id_low, flags]);
+        cdb[6..10].copy_from_slice(&length.to_be_bytes());
+
+        // SAFETY: all-zero is valid for this plain structure.
+        let mut packet: ExtScsiPassThruScsiRequestPacket = unsafe { core::mem::zeroed() };
+        packet.cdb = cdb.as_mut_ptr().cast();
+        packet.cdb_length = cdb.len() as u8;
+        packet.sense_data = sense.as_mut_ptr().cast();
+        packet.sense_data_length = sense.len() as u8;
+        if opcode == SECURITY_PROTOCOL_IN {
+            packet.data_direction = READ;
+            packet.in_data_buffer = data.0.as_mut_ptr().cast();
+            packet.in_transfer_length = 512;
+        } else {
+            packet.data_direction = WRITE;
+            packet.out_data_buffer = data.0.as_mut_ptr().cast();
+            // More than the command uses.
+            packet.out_transfer_length = 1024;
+        }
+        // SAFETY: the packet points at live and large enough buffers.
+        let status = unsafe {
+            ((*protocol).pass_thru)(
+                protocol,
+                target.as_mut_ptr(),
+                0,
+                &mut packet,
+                core::ptr::null_mut(),
+            )
+        };
+        if flags != INC_512 {
+            let reason = (sense[2] & 0x0f, sense[12]);
+            let refused = (status, packet.target_status) == (Status::DEVICE_ERROR, CHECK_CONDITION);
+            if !refused || packet.sense_data_length != 18 || reason != INVALID_FIELD {
+                console().print_line("    No sense data for a refused SCSI command");
+                return Err(Status::DEVICE_ERROR);
+            }
+            continue;
+        }
+        check(status)?;
+        if opcode == SECURITY_PROTOCOL_IN {
+            if packet.in_transfer_length != 512 {
+                return Err(Status::BAD_BUFFER_SIZE);
+            }
+            data.check_reply(com_id)?;
+        } else if packet.out_transfer_length != 512 {
+            return Err(Status::BAD_BUFFER_SIZE);
         }
     }
     Ok(())

@@ -158,6 +158,7 @@ pub fn with_built_node<R>(
     let expected = (device_path::TYPE_MESSAGING, sub_type, len.to_le_bytes());
     if (header.r#type, header.sub_type, header.length) != expected {
         crate::console().print_line("BuildDevicePath did not return a device node");
+        free_pool(node.cast());
         return Err(Status::COMPROMISED_DATA);
     }
     let found = lookup(node);

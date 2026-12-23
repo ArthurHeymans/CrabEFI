@@ -58,6 +58,14 @@ const ATA_PASS_THRU: [Command; 7] = [
     (Receive, 1, BASE_COM_ID, 512, true),
 ];
 
+const SCSI_PASS_THRU: [Command; 5] = [
+    (Receive, 1, 1, 512, true),
+    (Receive, 1, BASE_COM_ID, 512, true),
+    (Send, 2, 4, 512, true),
+    (Receive, 1, BASE_COM_ID, 512, false),
+    (Receive, 1, BASE_COM_ID, 512, true),
+];
+
 /// Check the log of each drive against Storage Security, then `pass_thru`.
 fn finish(
     board: TestBoard,
@@ -164,7 +172,7 @@ fn build_usb_behind_hub(clock: Clock, esp: &[u8]) -> BuiltProfile {
         .attach(&PortPath::root(2), Box::new(hub))
         .expect("root port 2 is free");
     board.pci.add_endpoint(Bdf::new(0, 0x10, 0), Box::new(xhci));
-    finish(board, vec![drive], &[])
+    finish(board, vec![drive], &SCSI_PASS_THRU)
 }
 
 const fn profile(
