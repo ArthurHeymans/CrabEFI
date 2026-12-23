@@ -15,65 +15,14 @@
 
 use spin::Mutex;
 use tock_registers::interfaces::{Readable, Writeable};
-use tock_registers::register_bitfields;
 
-use super::i8042::Controller;
+use super::i8042::{Config, ConfigByte, Controller, Status, StatusByte, ports};
 use crate::arch::x86::port_regs::{PortAliased8, PortReadWrite8};
 use crate::time::Timeout;
 
 // ============================================================================
-// Register Definitions using tock-registers
+// Commands and responses
 // ============================================================================
-
-register_bitfields![u8,
-    /// Status register bits (read from port 0x64)
-    pub Status [
-        /// Output buffer full - data available to read from port 0x60
-        OUTPUT_FULL OFFSET(0) NUMBITS(1) [],
-        /// Input buffer full - controller busy, don't write yet
-        INPUT_FULL OFFSET(1) NUMBITS(1) [],
-        /// System flag - set after successful self-test
-        SYSTEM_FLAG OFFSET(2) NUMBITS(1) [],
-        /// Command/Data - 0 = data written to 0x60, 1 = command written to 0x64
-        CMD_DATA OFFSET(3) NUMBITS(1) [],
-        /// Keyboard inhibit - 0 = keyboard enabled, 1 = keyboard inhibited
-        INHIBIT OFFSET(4) NUMBITS(1) [],
-        /// Auxiliary output buffer full - data is from mouse if set
-        AUX_DATA OFFSET(5) NUMBITS(1) [],
-        /// Timeout error
-        TIMEOUT_ERR OFFSET(6) NUMBITS(1) [],
-        /// Parity error
-        PARITY_ERR OFFSET(7) NUMBITS(1) [],
-    ],
-
-    /// Configuration byte bits (read/write via commands 0x20/0x60)
-    pub Config [
-        /// Enable keyboard interrupt (IRQ1)
-        KB_INT OFFSET(0) NUMBITS(1) [],
-        /// Enable auxiliary (mouse) interrupt (IRQ12)
-        AUX_INT OFFSET(1) NUMBITS(1) [],
-        /// System flag (POST passed)
-        SYSTEM OFFSET(2) NUMBITS(1) [],
-        /// Reserved - should be zero
-        RESERVED OFFSET(3) NUMBITS(1) [],
-        /// Disable keyboard clock
-        KB_DISABLE OFFSET(4) NUMBITS(1) [],
-        /// Disable auxiliary (mouse) clock
-        AUX_DISABLE OFFSET(5) NUMBITS(1) [],
-        /// Enable scancode translation (set 2 -> set 1)
-        TRANSLATION OFFSET(6) NUMBITS(1) [],
-        /// Reserved - should be zero
-        RESERVED2 OFFSET(7) NUMBITS(1) [],
-    ],
-];
-
-/// PS/2 controller port addresses
-pub(crate) mod ports {
-    /// Data port address (read/write)
-    pub const DATA: u16 = 0x60;
-    /// Status register (read) / Command register (write) address
-    pub const STATUS_CMD: u16 = 0x64;
-}
 
 /// Controller commands (written to port 0x64)
 mod cmd {
@@ -113,25 +62,6 @@ mod response {
     pub const SELF_TEST_PASS: u8 = 0xAA;
 }
 
-/// Bit masks for raw byte manipulation
-///
-/// Note: tock-registers Field::mask is unshifted, so we define these
-/// pre-shifted constants for use with raw byte operations.
-pub(crate) mod masks {
-    // Status register bits
-    pub const OUTPUT_FULL: u8 = 1 << 0;
-    pub const AUX_DATA: u8 = 1 << 5;
-    pub const TIMEOUT_ERR: u8 = 1 << 6;
-
-    // Config byte bits
-    pub const KB_INT: u8 = 1 << 0;
-    pub const AUX_INT: u8 = 1 << 1;
-    pub const SYSTEM: u8 = 1 << 2;
-    pub const KB_DISABLE: u8 = 1 << 4;
-    pub const AUX_DISABLE: u8 = 1 << 5;
-    pub const TRANSLATION: u8 = 1 << 6;
-}
-
 // ============================================================================
 // PS/2 Port Registers
 // ============================================================================
@@ -155,8 +85,8 @@ impl PS2Ports {
 }
 
 impl Controller for PS2Ports {
-    fn status(&self) -> u8 {
-        self.status_cmd.get()
+    fn status(&self) -> StatusByte {
+        self.status_cmd.extract()
     }
 
     fn read_data(&self) -> u8 {
@@ -391,12 +321,18 @@ pub fn init() {
         return;
     }
 
-    let mut config_byte = kb.ports.data.get();
+    let mut config = ConfigByte::new(kb.ports.data.get());
 
     // Poll translated set 2, enabling only the keyboard. AUX must stay
     // inhibited until RESET/BAT and the keyboard command exchange complete.
-    config_byte |= masks::TRANSLATION | masks::SYSTEM | masks::AUX_DISABLE;
-    config_byte &= !(masks::KB_INT | masks::AUX_INT | masks::KB_DISABLE);
+    config.modify(
+        Config::TRANSLATION::SET
+            + Config::SYSTEM::SET
+            + Config::AUX_DISABLE::SET
+            + Config::KB_DISABLE::CLEAR
+            + Config::KB_INT::CLEAR
+            + Config::AUX_INT::CLEAR,
+    );
 
     if !kb.send_controller_cmd(cmd::WRITE_CONFIG) {
         log::warn!("Failed to write PS/2 controller config");
@@ -409,7 +345,7 @@ pub fn init() {
         return;
     }
 
-    kb.ports.data.set(config_byte);
+    kb.ports.data.set(config.get());
 
     // ---- Phase 2: keyboard-side reset (deferred) ----
     //
@@ -484,7 +420,7 @@ enum BatDecision {
     Failed,
 }
 
-fn classify_bat_response(status: u8, byte: u8, resends: u8, expired: bool) -> BatDecision {
+fn classify_bat_response(status: StatusByte, byte: u8, resends: u8, expired: bool) -> BatDecision {
     match byte {
         response::ACK => BatDecision::KeepWaiting,
         response::SELF_TEST_PASS => BatDecision::Passed,
@@ -492,7 +428,7 @@ fn classify_bat_response(status: u8, byte: u8, resends: u8, expired: bool) -> Ba
             let next_resends = resends.saturating_add(1);
             if !expired && next_resends <= MAX_BAT_RESET_RETRIES {
                 BatDecision::RetryReset { next_resends }
-            } else if (status & masks::TIMEOUT_ERR) != 0 {
+            } else if status.is_set(Status::TIMEOUT_ERR) {
                 // Controller timed out waiting for a device on the PS/2 lines.
                 BatDecision::Failed
             } else {
@@ -513,10 +449,10 @@ fn poll_bat_completion(kb: &mut KeyboardState) {
     let deadline = Timeout::from_raw(raw_deadline);
 
     // Read status once so OUTPUT_FULL and AUX_DATA are checked atomically.
-    let status = kb.ports.status_cmd.get();
+    let status = kb.ports.status();
 
-    if (status & masks::OUTPUT_FULL) != 0 {
-        if (status & masks::AUX_DATA) != 0 {
+    if status.is_set(Status::OUTPUT_FULL) {
+        if status.is_set(Status::AUX_DATA) {
             // A mouse/touchpad byte arrived while we were waiting for BAT.
             // Route it to the AUX FIFO so the mouse driver can process it;
             // do NOT treat it as a keyboard BAT response.
@@ -632,21 +568,21 @@ pub fn cleanup() {
 
     log::debug!("Cleaning up PS/2 keyboard controller for OS handoff");
 
-    let Some(mut config_byte) = read_config_byte_stable(&kb) else {
+    let Some(mut config) = read_config_byte_stable(&kb).map(ConfigByte::new) else {
         log::warn!("Failed to read PS/2 controller config during cleanup");
         return;
     };
 
     // Re-enable keyboard interrupt (IRQ1) and keyboard clock for the OS,
     // preserving the real hardware AUX_DISABLE bit and scancode translation.
-    config_byte = (config_byte | masks::KB_INT) & !masks::KB_DISABLE;
+    config.modify(Config::KB_INT::SET + Config::KB_DISABLE::CLEAR);
 
     if !kb.send_controller_cmd(cmd::WRITE_CONFIG) || !kb.wait_input_ready() {
         log::warn!("Failed to write PS/2 controller config during cleanup");
         return;
     }
 
-    kb.ports.data.set(config_byte);
+    kb.ports.data.set(config.get());
     let _ = kb.wait_input_ready();
 
     log::debug!("PS/2 keyboard controller ready for OS (IRQ1 enabled)");
@@ -670,9 +606,9 @@ fn read_config_byte_stable(kb: &KeyboardState) -> Option<u8> {
             if !kb.wait_output_ready() {
                 return None;
             }
-            let status = kb.ports.status_cmd.get();
+            let status = kb.ports.status();
             let byte = kb.ports.data.get();
-            if (status & masks::AUX_DATA) == 0 {
+            if !status.is_set(Status::AUX_DATA) {
                 reply = Some(byte);
                 break;
             }
@@ -745,14 +681,14 @@ fn try_read_key() -> Option<(u16, u16)> {
         return None;
     }
 
-    let status = kb.ports.status_cmd.get();
+    let status = kb.ports.status();
 
     // Check if keyboard data is available (not mouse data)
-    if (status & masks::OUTPUT_FULL) == 0 {
+    if !status.is_set(Status::OUTPUT_FULL) {
         return None;
     }
 
-    if (status & masks::AUX_DATA) != 0 {
+    if status.is_set(Status::AUX_DATA) {
         // Mouse data — forward to PS/2 mouse driver instead of discarding
         let byte = kb.ports.data.get();
         #[cfg(feature = "ui")]
@@ -1118,7 +1054,8 @@ mod tests {
 
     #[test]
     fn bat_resend_retries_are_bounded_and_timeout_fails_absent_keyboard() {
-        let timeout_status = masks::OUTPUT_FULL | masks::TIMEOUT_ERR;
+        let output = Status::OUTPUT_FULL::SET;
+        let timeout_status = StatusByte::new((output + Status::TIMEOUT_ERR::SET).value);
         for attempt in 0..MAX_BAT_RESET_RETRIES {
             assert_eq!(
                 classify_bat_response(timeout_status, response::RESEND, attempt, false),
@@ -1140,7 +1077,7 @@ mod tests {
         // Without TIMEOUT_ERR, keep the fallback that tries to enable scanning.
         assert_eq!(
             classify_bat_response(
-                masks::OUTPUT_FULL,
+                StatusByte::new(output.value),
                 response::RESEND,
                 MAX_BAT_RESET_RETRIES,
                 false
