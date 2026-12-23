@@ -916,6 +916,29 @@ fn volatile_variables_are_read_only_at_runtime() {
 }
 
 #[test]
+fn setting_no_attributes_deletes_the_variable() {
+    const NAME: &[u16] = &[b'Z' as u16, b'e' as u16, b'r' as u16, b'o' as u16];
+    let mut fixture = Fixture::retained();
+    for phase in [Phase::BootActive, Phase::SealedPhysical] {
+        assert_eq!(
+            fixture.write(phase, TEST_GUID, NAME, RAW_ATTRIBUTES, &[1; 10]),
+            efi::Status::SUCCESS
+        );
+        assert_eq!(
+            fixture.write(
+                phase,
+                TEST_GUID,
+                NAME,
+                VariableAttributes::empty(),
+                &[2; 10]
+            ),
+            efi::Status::SUCCESS
+        );
+        assert!(fixture.store.find(&TEST_GUID, NAME, false).is_none());
+    }
+}
+
+#[test]
 fn appending_nothing_does_not_create_a_variable() {
     const NAME: &[u16] = &[
         b'E' as u16,

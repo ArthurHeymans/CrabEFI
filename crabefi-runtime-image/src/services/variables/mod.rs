@@ -40,7 +40,10 @@ fn validate_set_arguments(
     data_size: usize,
 ) -> Result<(), efi::Status> {
     let boot_access = attributes.contains(VariableAttributes::BOOTSERVICE_ACCESS);
-    if (data_size != 0 || attributes.contains(VariableAttributes::RUNTIME_ACCESS)) && !boot_access {
+    if !attributes.is_empty()
+        && (data_size != 0 || attributes.contains(VariableAttributes::RUNTIME_ACCESS))
+        && !boot_access
+    {
         return Err(efi::Status::INVALID_PARAMETER);
     }
     let time_based = attributes.contains(VariableAttributes::TIME_BASED_AUTHENTICATED_WRITE_ACCESS);
@@ -152,6 +155,15 @@ fn apply_variable(
         mut deferred,
     } = context;
     validate_set_arguments(request.attributes, request.data.len())?;
+    // UEFI 2.10 8.2: setting a variable without attributes deletes it.
+    let request = if request.attributes.is_empty() {
+        VariableRequest {
+            data: &[],
+            ..request
+        }
+    } else {
+        request
+    };
     if phase.runtime() {
         check_runtime_target(store, &request)?;
     }
