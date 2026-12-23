@@ -461,11 +461,12 @@ jobs:
           path: target
       - name: Prepare xtask binary
         run: chmod +x "$CRABEFI_XTASK_BIN"
-      - name: USB storage (hello, image-exit, directory)
+      - name: USB storage (hello, basic data, image-exit, directory)
         run: |
           set -o pipefail
           ELF=target/x86_64-unknown-none/release/crabefi
           ./crabefi test --elf "$ELF" --app hello --disable-kvm --timeout 120 | tee qemu.log
+          ./crabefi test --elf "$ELF" --app basic-data-test --disable-kvm --timeout 120
           {
             echo '## Q35 runtime memory report'
             grep -F 'MEMORY_REPORT' qemu.log || true

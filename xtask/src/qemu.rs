@@ -1042,7 +1042,7 @@ impl StopMarker<'_> {
 /// cleanly on its own.
 fn early_stop_markers(app_name: &str) -> &'static [StopMarker<'static>] {
     match app_name {
-        "hello" => &[StopMarker::Substring("EFI app executed successfully!")],
+        "hello" | "basic-data-test" => &[StopMarker::Substring("EFI app executed successfully!")],
         "mm-gate-test" => &[StopMarker::Substring("MMGATE DONE")],
         "mm-seal-test" => &[StopMarker::Substring(
             "payload MM did not end the firmware phase",
