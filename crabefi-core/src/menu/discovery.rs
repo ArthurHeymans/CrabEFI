@@ -487,10 +487,12 @@ fn try_el_torito_fallback(device: &StorageDevice, menu: &mut BootMenu) {
     });
 }
 
-/// Check if a partition might be an ESP (fallback heuristic).
+/// Check if a partition might be an ESP (fallback heuristic): a small
+/// partition, or a basic data partition as on Windows installation media.
 fn is_potential_esp(partition: &gpt::Partition) -> bool {
     let size_mb = partition.size_bytes() / (1024 * 1024);
-    size_mb > 0 && size_mb < 512 && partition.first_lba > 0
+    partition.type_guid == gpt::BASIC_DATA_TYPE_GUID
+        || (size_mb > 0 && size_mb < 512 && partition.first_lba > 0)
 }
 
 /// Resolve a configured path relative to the boot directory without truncating it.

@@ -385,7 +385,7 @@ pub(super) fn check<'a>(
     // Only x86-64 QEMU runs carry on after SetVirtualAddressMap or a reset.
     let x86 = arch == Arch::X86_64;
     match app {
-        "hello" => {
+        "hello" | "basic-data-test" => {
             r.markers(HELLO);
             let extra = super::extra_nvme_controllers();
             if x86 && matches!(storage, StorageType::Nvme) && extra != 0 {

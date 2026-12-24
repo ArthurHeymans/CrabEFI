@@ -385,7 +385,7 @@ fn create_app_disk(disk_path: &Path, app: &str, arch: Arch) -> Result<()> {
     // mm-seal-test boots hello on a payload whose MM never closes the
     // firmware phase: hello must never run.
     let efi_app = match app {
-        "mm-seal-test" | "usb-hotplug-test" => "hello",
+        "mm-seal-test" | "usb-hotplug-test" | "basic-data-test" => "hello",
         // runtime-image-test on a payload that resets in the middle of
         // replaying its journal.
         "runtime-replay-interrupt-test" => "runtime-image-test",
@@ -402,6 +402,8 @@ fn create_app_disk(disk_path: &Path, app: &str, arch: Arch) -> Result<()> {
 
     if app == "directory-test" {
         disk::create_directory_test_disk(&disk_path.to_string_lossy(), &efi_path, arch)?;
+    } else if app == "basic-data-test" {
+        disk::create_basic_data_test_disk(&disk_path.to_string_lossy(), &efi_path, arch)?;
     } else if matches!(app, "boot-policy-test" | "usb-hotplug-test") {
         disk::create_boot_policy_disks(
             disk_path,
