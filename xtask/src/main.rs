@@ -16,12 +16,14 @@
 //! ./crabefi list-test-apps           # List available test apps
 //! ```
 
+mod capsule;
 mod checks;
 mod disk;
 mod eventlog;
 #[cfg(feature = "femu")]
 mod femu;
 mod fetch_shim;
+mod fmap;
 mod qemu;
 mod rom;
 mod runtime;
@@ -315,12 +317,14 @@ enum Commands {
         /// Path to a saved CrabEFIEventLog file (defaults to efivarfs)
         path: Option<PathBuf>,
     },
-
     /// Fetch Ubuntu 24.04's signed shim for secure-boot-auth-test
     FetchShim {
         /// Directory where the extracted shim binaries are written
         out: PathBuf,
     },
+
+    /// Build a signed FMP capsule with an RMAP manifest from a coreboot ROM
+    Mkcapsule(capsule::MkcapsuleArgs),
 }
 
 fn main() -> Result<()> {
@@ -412,6 +416,7 @@ fn main() -> Result<()> {
         }
         Commands::Eventlog { path } => eventlog::run(path.as_deref()),
         Commands::FetchShim { out } => fetch_shim::run(&out),
+        Commands::Mkcapsule(args) => capsule::run(args),
     }
 }
 

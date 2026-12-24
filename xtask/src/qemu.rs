@@ -84,8 +84,7 @@ fn add_x86_boot_args(cmd: &mut Command, firmware: &str, scenario: CaptureScenari
     }
 }
 
-const FMAP_HEADER_SIZE: usize = 56;
-const FMAP_AREA_SIZE: usize = 42;
+use crate::fmap::{FMAP_AREA_SIZE, Fmap};
 
 /// Location of the FMAP area table and of the SMMSTORE area, if any.
 struct FmapAreas {
@@ -96,43 +95,12 @@ struct FmapAreas {
 }
 
 fn fmap_smmstore(bytes: &[u8]) -> Result<FmapAreas> {
-    const FMAP_SIGNATURE: &[u8; 8] = b"__FMAP__";
-
-    let fmap = bytes
-        .windows(FMAP_SIGNATURE.len())
-        .position(|window| window == FMAP_SIGNATURE)
-        .context("runtime test flash has no FMAP")?;
-    let count_offset = fmap + 54;
-    let count = u16::from_le_bytes(
-        bytes
-            .get(count_offset..count_offset + 2)
-            .context("truncated FMAP header")?
-            .try_into()
-            .unwrap(),
-    );
-    let areas = fmap
-        .checked_add(FMAP_HEADER_SIZE)
-        .context("FMAP areas offset overflow")?;
-    let smmstore = (0..usize::from(count)).find_map(|index| {
-        let entry = areas.checked_add(index.checked_mul(FMAP_AREA_SIZE)?)?;
-        let bytes = bytes.get(entry..entry + FMAP_AREA_SIZE)?;
-        let name = &bytes[8..40];
-        let name_len = name
-            .iter()
-            .position(|byte| *byte == 0)
-            .unwrap_or(name.len());
-        (name.get(..name_len)? == b"SMMSTORE").then(|| {
-            (
-                u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize,
-                u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize,
-            )
-        })
-    });
+    let fmap = Fmap::parse(bytes)?;
     Ok(FmapAreas {
-        count_offset,
-        count,
-        areas,
-        smmstore,
+        count_offset: fmap.count_offset(),
+        count: fmap.count(),
+        areas: fmap.areas_offset(),
+        smmstore: fmap.area("SMMSTORE"),
     })
 }
 
