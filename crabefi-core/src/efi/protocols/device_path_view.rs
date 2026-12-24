@@ -9,15 +9,11 @@
 //! path.
 
 use alloc::vec::Vec;
-use r_efi::protocols::device_path::Protocol;
+use r_efi::protocols::device_path::{End, Protocol, TYPE_END};
+use zerocopy::IntoBytes;
 
-use super::device_path::{
-    MAX_DEVICE_PATH_SIZE, MIN_NODE_LENGTH, SUBTYPE_END_ENTIRE, SUBTYPE_END_INSTANCE,
-    device_path_size,
-};
-
-/// Node type of End-Entire and End-Instance nodes.
-pub(crate) const TYPE_END: u8 = 0x7F;
+use super::device_path::{MAX_DEVICE_PATH_SIZE, MIN_NODE_LENGTH, device_path_size};
+use super::device_path_nodes::{EndNode, NodeType};
 
 const HEADER: usize = MIN_NODE_LENGTH as usize;
 
@@ -43,12 +39,12 @@ impl<'a> DevicePath<'a> {
                     return None;
                 }
                 match node.subtype() {
-                    SUBTYPE_END_ENTIRE => {
+                    End::SUBTYPE_ENTIRE => {
                         return Some(Self {
                             bytes: &bytes[..offset],
                         });
                     }
-                    SUBTYPE_END_INSTANCE => {}
+                    End::SUBTYPE_INSTANCE => {}
                     _ => return None,
                 }
             }
@@ -191,36 +187,22 @@ impl<'a> Node<'a> {
     }
 
     pub(crate) fn is_end_instance(self) -> bool {
-        self.kind() == TYPE_END && self.subtype() == SUBTYPE_END_INSTANCE
+        self.kind() == TYPE_END && self.subtype() == End::SUBTYPE_INSTANCE
     }
 
-    /// `N` bytes at `offset` from the start of the node.
-    pub(crate) fn field<const N: usize>(self, offset: usize) -> Option<[u8; N]> {
-        self.bytes
-            .get(offset..offset.checked_add(N)?)?
-            .try_into()
-            .ok()
+    /// This node as a `T`, if it has that type and is long enough.
+    pub(crate) fn get<T: NodeType>(self) -> Option<&'a T> {
+        if (self.kind(), self.subtype()) != (T::TYPE, T::SUBTYPE) {
+            return None;
+        }
+        T::ref_from_prefix(self.bytes).ok().map(|(node, _)| node)
     }
 
-    pub(crate) fn u8_at(self, offset: usize) -> Option<u8> {
-        self.bytes.get(offset).copied()
-    }
-
-    pub(crate) fn u16_at(self, offset: usize) -> Option<u16> {
-        self.field(offset).map(u16::from_le_bytes)
-    }
-
-    pub(crate) fn u32_at(self, offset: usize) -> Option<u32> {
-        self.field(offset).map(u32::from_le_bytes)
-    }
-
-    pub(crate) fn u64_at(self, offset: usize) -> Option<u64> {
-        self.field(offset).map(u64::from_le_bytes)
+    /// This node as a `T`, if it has that type and exactly its length.
+    pub(crate) fn get_exact<T: NodeType>(self) -> Option<&'a T> {
+        self.get().filter(|_| self.len() == size_of::<T>())
     }
 }
-
-/// An End-Entire node.
-pub(crate) const END_ENTIRE: [u8; HEADER] = [TYPE_END, SUBTYPE_END_ENTIRE, HEADER as u8, 0];
 
 /// Build `body` followed by an End-Entire node, or `None` when the result
 /// would exceed [`MAX_DEVICE_PATH_SIZE`] or the heap cannot hold it.
@@ -235,6 +217,6 @@ pub(crate) fn terminated(body: &[&[u8]]) -> Option<Vec<u8>> {
     for part in body {
         path.extend_from_slice(part);
     }
-    path.extend_from_slice(&END_ENTIRE);
+    path.extend_from_slice(EndNode::ENTIRE.as_bytes());
     Some(path)
 }

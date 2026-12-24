@@ -13,13 +13,15 @@ use core::ptr;
 use r_efi::efi::{Boolean, Guid};
 use r_efi::protocols::device_path;
 use r_efi::protocols::device_path_utilities;
+use zerocopy::IntoBytes;
 
 use alloc::vec::Vec;
 
 use crate::efi::utils::allocate_protocol_value_with_log;
 
-use super::device_path::{MIN_NODE_LENGTH, SUBTYPE_END_INSTANCE, alloc_pool};
-use super::device_path_view::{DevicePath, Node, TYPE_END, terminated};
+use super::device_path::{MIN_NODE_LENGTH, alloc_pool};
+use super::device_path_nodes::EndNode;
+use super::device_path_view::{DevicePath, Node, terminated};
 
 pub const DEVICE_PATH_UTILITIES_GUID: Guid = device_path_utilities::PROTOCOL_GUID;
 
@@ -39,7 +41,7 @@ pub(crate) fn append(first: Option<DevicePath>, second: Option<DevicePath>) -> O
 /// `AppendDevicePathInstance`: the path, an End-Instance separator, then the
 /// new instance.
 pub(crate) fn append_instance(path: DevicePath, instance: DevicePath) -> Option<Vec<u8>> {
-    terminated(&[path.body(), &END_INSTANCE, instance.body()])
+    terminated(&[path.body(), EndNode::INSTANCE.as_bytes(), instance.body()])
 }
 
 /// The first instance as a complete path, and where the next one starts.
@@ -48,8 +50,6 @@ pub(crate) fn next_instance(path: DevicePath) -> Option<(Vec<u8>, Option<usize>)
     let next = rest.map(|rest| path.as_bytes().len() - rest.as_bytes().len());
     Some((terminated(&[instance])?, next))
 }
-
-const END_INSTANCE: [u8; 4] = [TYPE_END, SUBTYPE_END_INSTANCE, MIN_NODE_LENGTH as u8, 0];
 
 /// Allocate `len` zeroed bytes of pool memory the caller frees, and let
 /// `fill` write them.
@@ -73,7 +73,7 @@ pub(super) fn publish(bytes: &[u8]) -> *mut device_path::Protocol {
 }
 
 /// Publish a path built in memory; `None` means the heap was exhausted.
-fn publish_built(bytes: Option<Vec<u8>>) -> *mut device_path::Protocol {
+pub(super) fn publish_built(bytes: Option<Vec<u8>>) -> *mut device_path::Protocol {
     bytes.map_or(ptr::null_mut(), |bytes| publish(&bytes))
 }
 

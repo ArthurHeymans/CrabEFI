@@ -8,6 +8,7 @@ pub mod console;
 pub mod console_control;
 pub mod device_path;
 pub mod device_path_from_text;
+pub(crate) mod device_path_nodes;
 pub mod device_path_to_text;
 pub mod device_path_utilities;
 pub(crate) mod device_path_view;

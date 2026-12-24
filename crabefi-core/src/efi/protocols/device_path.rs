@@ -8,42 +8,20 @@ use alloc::vec::Vec;
 use core::ptr;
 
 use r_efi::efi::Guid;
-use r_efi::protocols::device_path::{self, End, Media, Protocol, TYPE_END, TYPE_MEDIA};
-use zerocopy::little_endian::{U16, U32, U64};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+use r_efi::protocols::device_path::{self, End, Protocol, TYPE_END};
+use zerocopy::IntoBytes;
 
+use super::device_path_nodes::{
+    AcpiNode, CdromNode, EndNode, HardDriveNode, Header, MacAddressNode, MemoryMappedNode,
+    NvmeNode, PciNode, SataNode, UsbNode, VendorHardwareNode, file_path_node,
+};
+use super::device_path_view::DevicePath;
 use crate::drivers::ahci;
 use crate::drivers::pci::{self, PciAddress};
 use crate::drivers::storage::StorageId;
 use crate::drivers::usb::{self, UsbLocation};
 use crate::efi::allocator::{MemoryType, allocate_pool};
-use crate::efi::protocols::device_path_view::Node;
 pub use crate::fs::gpt::PartitionSignature;
-
-/// On-wire `EFI_DEVICE_PATH_PROTOCOL` node header (4 bytes).
-#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-#[repr(C)]
-pub(crate) struct RawDevicePathHeader {
-    pub r#type: u8,
-    pub sub_type: u8,
-    pub length: U16,
-}
-
-/// On-wire `HARDDRIVE_DEVICE_PATH` media node (42 bytes).
-#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-#[repr(C)]
-pub(crate) struct RawHardDriveMedia {
-    pub header: RawDevicePathHeader,
-    pub partition_number: U32,
-    pub partition_start: U64,
-    pub partition_size: U64,
-    pub partition_signature: [u8; 16],
-    pub partition_format: u8,
-    pub signature_type: u8,
-}
-
-const _: () = assert!(core::mem::size_of::<RawDevicePathHeader>() == 4);
-const _: () = assert!(core::mem::size_of::<RawHardDriveMedia>() == 42);
 
 /// Allocate a device path from the bytes of its nodes, adding the End node.
 ///
@@ -67,22 +45,6 @@ fn allocate_path(nodes: &[&[u8]]) -> *mut Protocol {
     path.cast()
 }
 
-/// The messaging node a caller passed, if it has this subtype and the size of `T`.
-///
-/// # Safety
-/// As for [`Node::from_raw`].
-pub(crate) unsafe fn read_messaging_node<T: FromBytes>(
-    node: *const Protocol,
-    sub_type: u8,
-) -> Option<T> {
-    // SAFETY: forwarded from the caller.
-    let node = unsafe { Node::from_raw(node) }?;
-    if (node.kind(), node.subtype()) != (TYPE_MESSAGING, sub_type) {
-        return None;
-    }
-    T::read_from_bytes(node.as_bytes()).ok()
-}
-
 /// The path of a PCI function from its root bus down, then the nodes below it.
 ///
 /// Root bridges are told apart by segment and bus number. The first one is
@@ -90,13 +52,13 @@ pub(crate) unsafe fn read_messaging_node<T: FromBytes>(
 fn allocate_pci_path(pci: PciAddress, bus_node: &[u8], media: &[u8]) -> *mut Protocol {
     let route = pci::route(pci);
     let root = u32::from(route.segment) << 8 | u32::from(route.root_bus);
-    let functions: Vec<PciDevicePathNode> = route
+    let functions: Vec<PciNode> = route
         .functions
         .iter()
-        .map(|&(device, function)| PciDevicePathNode::new(device, function))
+        .map(|&(device, function)| PciNode::new(device, function))
         .collect();
     allocate_path(&[
-        AcpiDevicePathNode::new(root).as_bytes(),
+        AcpiNode::pci_root(root).as_bytes(),
         functions.as_bytes(),
         bus_node,
         media,
@@ -111,282 +73,15 @@ pub(crate) fn create_memory_device_path(start: u64, size: u64) -> *mut Protocol 
     let Some(end) = size.checked_sub(1).and_then(|last| start.checked_add(last)) else {
         return ptr::null_mut();
     };
-    const SUBTYPE_MEMORY_MAPPED: u8 = 0x03;
-    #[repr(C, packed)]
-    #[derive(IntoBytes, Immutable)]
-    struct MemoryMappedNode {
-        r#type: u8,
-        sub_type: u8,
-        length: [u8; 2],
-        memory_type: u32,
-        first: u64,
-        last: u64,
-    }
-    allocate_path(&[MemoryMappedNode {
-        r#type: TYPE_HARDWARE,
-        sub_type: SUBTYPE_MEMORY_MAPPED,
-        length: (core::mem::size_of::<MemoryMappedNode>() as u16).to_le_bytes(),
-        memory_type: MemoryType::ReservedMemoryType as u32,
-        first: start,
-        last: end,
-    }
-    .as_bytes()])
-}
-
-/// No partition signature (e.g., El Torito / synthetic partitions)
-const SIGNATURE_TYPE_NONE: u8 = 0x00;
-
-/// Signature type for GPT partitions
-const SIGNATURE_TYPE_GUID: u8 = 0x02;
-
-/// HardDrive node signature type: 32-bit MBR disk signature.
-const SIGNATURE_TYPE_MBR: u8 = 0x01;
-
-/// No defined partition format
-const PARTITION_FORMAT_NONE: u8 = 0x00;
-
-/// Partition format for GPT
-const PARTITION_FORMAT_GPT: u8 = 0x02;
-
-/// HardDrive node partition format: legacy MBR.
-const PARTITION_FORMAT_MBR: u8 = 0x01;
-
-/// USB Device Path Node (UEFI Spec 10.3.4.5)
-#[repr(C, packed)]
-#[derive(Clone, Copy, IntoBytes, Immutable)]
-pub struct UsbDevicePathNode {
-    pub r#type: u8,
-    pub sub_type: u8,
-    pub length: [u8; 2],
-    /// Parent port number
-    pub parent_port: u8,
-    /// USB interface number
-    pub interface: u8,
-}
-
-/// ACPI device path for the PCI root bridge
-#[repr(C, packed)]
-#[derive(Clone, Copy, IntoBytes, Immutable)]
-pub struct AcpiDevicePathNode {
-    pub r#type: u8,
-    pub sub_type: u8,
-    pub length: [u8; 2],
-    pub hid: u32,
-    pub uid: u32,
-}
-
-/// PCI device path node
-#[repr(C, packed)]
-#[derive(Clone, Copy, IntoBytes, Immutable)]
-pub struct PciDevicePathNode {
-    pub r#type: u8,
-    pub sub_type: u8,
-    pub length: [u8; 2],
-    pub function: u8,
-    pub device: u8,
-}
-
-/// Type for Messaging device paths
-const TYPE_MESSAGING: u8 = 0x03;
-/// Sub-type for USB device path
-const SUBTYPE_USB: u8 = 0x05;
-/// Sub-type for MAC Address device path (UEFI Spec 10.3.4.11)
-const SUBTYPE_MAC_ADDRESS: u8 = 0x0b;
-/// RFC 3232 interface type for Ethernet
-const IF_TYPE_ETHERNET: u8 = 0x01;
-/// Type for ACPI device paths
-const TYPE_ACPI: u8 = 0x02;
-/// Sub-type for ACPI device path
-const SUBTYPE_ACPI: u8 = 0x01;
-/// Type for Hardware device paths
-const TYPE_HARDWARE: u8 = 0x01;
-/// Sub-type for PCI device path
-const SUBTYPE_PCI: u8 = 0x01;
-
-/// PNP ID for PCI root bridge (ACPI HID: PNP0A03 or PNP0A08)
-const EISA_PNP_ID_PCI_ROOT: u32 = 0x0a0341d0; // EISA ID for PNP0A03
-
-// ============================================================================
-// Safe Node Constructors
-// ============================================================================
-
-impl AcpiDevicePathNode {
-    /// Create an ACPI device path node for the PCI root bridge
-    #[inline]
-    const fn new(uid: u32) -> Self {
-        Self {
-            r#type: TYPE_ACPI,
-            sub_type: SUBTYPE_ACPI,
-            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
-            hid: EISA_PNP_ID_PCI_ROOT,
-            uid,
-        }
-    }
-}
-
-impl PciDevicePathNode {
-    /// Create a PCI device path node
-    #[inline]
-    const fn new(device: u8, function: u8) -> Self {
-        Self {
-            r#type: TYPE_HARDWARE,
-            sub_type: SUBTYPE_PCI,
-            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
-            device,
-            function,
-        }
-    }
-}
-
-impl UsbDevicePathNode {
-    /// Create a USB device path node
-    #[inline]
-    const fn new(port: u8, interface: u8) -> Self {
-        Self {
-            r#type: TYPE_MESSAGING,
-            sub_type: SUBTYPE_USB,
-            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
-            parent_port: port,
-            interface,
-        }
-    }
-}
-
-/// Sub-type for SCSI device path
-pub(crate) const SUBTYPE_SCSI: u8 = 0x02;
-
-/// SCSI Device Path Node (UEFI Spec 10.3.4.2)
-#[repr(C, packed)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
-pub(crate) struct ScsiDevicePathNode {
-    r#type: u8,
-    sub_type: u8,
-    length: [u8; 2],
-    /// Target ID on the SCSI bus (PUN)
-    pub(crate) target: u16,
-    /// Logical Unit Number
-    pub(crate) lun: u16,
-}
-
-impl ScsiDevicePathNode {
-    pub(crate) const fn new(target: u16, lun: u16) -> Self {
-        Self {
-            r#type: TYPE_MESSAGING,
-            sub_type: SUBTYPE_SCSI,
-            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
-            target,
-            lun,
-        }
-    }
-}
-
-/// MAC Address Device Path Node (UEFI Spec 10.3.4.11).
-#[repr(C, packed)]
-#[derive(Clone, Copy, IntoBytes, Immutable)]
-pub struct MacAddressDevicePathNode {
-    pub r#type: u8,
-    pub sub_type: u8,
-    pub length: [u8; 2],
-    pub mac_address: [u8; 32],
-    pub if_type: u8,
-}
-
-impl MacAddressDevicePathNode {
-    /// Create an Ethernet MAC Address messaging device path node.
-    #[inline]
-    pub const fn new_ethernet(mac: [u8; 6]) -> Self {
-        let mut mac_address = [0u8; 32];
-        mac_address[0] = mac[0];
-        mac_address[1] = mac[1];
-        mac_address[2] = mac[2];
-        mac_address[3] = mac[3];
-        mac_address[4] = mac[4];
-        mac_address[5] = mac[5];
-        Self {
-            r#type: TYPE_MESSAGING,
-            sub_type: SUBTYPE_MAC_ADDRESS,
-            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
-            mac_address,
-            if_type: IF_TYPE_ETHERNET,
-        }
-    }
+    allocate_path(&[
+        MemoryMappedNode::new(MemoryType::ReservedMemoryType as u32, start, end).as_bytes(),
+    ])
 }
 
 /// Create a full device path for a PCI Ethernet controller (ACPI + PCI... + MAC + End).
 pub fn create_mac_device_path(pci: PciAddress, mac: [u8; 6]) -> *mut Protocol {
-    let mac = MacAddressDevicePathNode::new_ethernet(mac);
+    let mac = MacAddressNode::new_ethernet(mac);
     allocate_pci_path(pci, mac.as_bytes(), &[])
-}
-
-/// Create a HardDrive (partition) device path node (safe)
-#[inline]
-fn create_hard_drive_node(
-    partition_number: u32,
-    partition_start: u64,
-    partition_size: u64,
-    signature: PartitionSignature,
-) -> RawHardDriveMedia {
-    let mut partition_signature = [0u8; 16];
-    let (sig_type, fmt) = match signature {
-        PartitionSignature::Gpt(guid) => {
-            partition_signature = guid;
-            (SIGNATURE_TYPE_GUID, PARTITION_FORMAT_GPT)
-        }
-        PartitionSignature::Mbr(disk_signature) => {
-            partition_signature[..4].copy_from_slice(&disk_signature.to_le_bytes());
-            (SIGNATURE_TYPE_MBR, PARTITION_FORMAT_MBR)
-        }
-        // For example El Torito synthetic partitions.
-        PartitionSignature::None => (SIGNATURE_TYPE_NONE, PARTITION_FORMAT_NONE),
-    };
-
-    RawHardDriveMedia {
-        header: RawDevicePathHeader {
-            r#type: TYPE_MEDIA,
-            sub_type: Media::SUBTYPE_HARDDRIVE,
-            length: U16::new(core::mem::size_of::<RawHardDriveMedia>() as u16),
-        },
-        partition_number: U32::new(partition_number),
-        partition_start: U64::new(partition_start),
-        partition_size: U64::new(partition_size),
-        partition_signature,
-        partition_format: fmt,
-        signature_type: sig_type,
-    }
-}
-
-// ============================================================================
-// NVMe Device Paths
-// ============================================================================
-
-/// NVMe Namespace Device Path Node (UEFI Spec 10.3.4.17)
-#[repr(C, packed)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
-pub struct NvmeDevicePathNode {
-    pub r#type: u8,
-    pub sub_type: u8,
-    pub length: [u8; 2],
-    /// Namespace Identifier (NSID)
-    pub namespace_id: u32,
-    /// IEEE Extended Unique Identifier (EUI-64)
-    pub eui64: [u8; 8],
-}
-
-/// Sub-type for NVMe namespace device path
-pub(crate) const SUBTYPE_NVME: u8 = 0x17;
-
-impl NvmeDevicePathNode {
-    /// Create an NVMe device path node
-    #[inline]
-    pub(crate) const fn new(namespace_id: u32) -> Self {
-        Self {
-            r#type: TYPE_MESSAGING,
-            sub_type: SUBTYPE_NVME,
-            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
-            namespace_id,
-            eui64: [0; 8], // EUI-64 is optional, use zeros
-        }
-    }
 }
 
 /// Create a device path for an NVMe namespace (whole disk)
@@ -401,45 +96,8 @@ impl NvmeDevicePathNode {
 /// # Returns
 /// A pointer to the device path protocol, or null on failure
 pub fn create_nvme_device_path(pci: PciAddress, namespace_id: u32) -> *mut Protocol {
-    let nvme = NvmeDevicePathNode::new(namespace_id);
+    let nvme = NvmeNode::new(namespace_id, [0; 8]);
     allocate_pci_path(pci, nvme.as_bytes(), &[])
-}
-
-// ============================================================================
-// SATA (AHCI) Device Paths
-// ============================================================================
-
-/// SATA Device Path Node (UEFI Spec 10.3.4.6)
-#[repr(C, packed)]
-#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable)]
-pub struct SataDevicePathNode {
-    pub r#type: u8,
-    pub sub_type: u8,
-    pub length: [u8; 2],
-    /// HBA Port Number
-    pub hba_port: u16,
-    /// Port Multiplier Port Number (0xFFFF if no port multiplier)
-    pub port_multiplier_port: u16,
-    /// Logical Unit Number
-    pub lun: u16,
-}
-
-/// Sub-type for SATA device path
-pub(crate) const SUBTYPE_SATA: u8 = 0x12;
-
-impl SataDevicePathNode {
-    /// Create a SATA device path node
-    #[inline]
-    pub(crate) const fn new(port: u16) -> Self {
-        Self {
-            r#type: TYPE_MESSAGING,
-            sub_type: SUBTYPE_SATA,
-            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
-            hba_port: port,
-            port_multiplier_port: 0xFFFF, // No port multiplier
-            lun: 0,
-        }
-    }
 }
 
 /// Create a device path for a SATA device (whole disk)
@@ -454,59 +112,13 @@ impl SataDevicePathNode {
 /// # Returns
 /// A pointer to the device path protocol, or null on failure
 pub fn create_sata_device_path(pci: PciAddress, port: u16) -> *mut Protocol {
-    let sata = SataDevicePathNode::new(port);
+    let sata = SataNode::direct(port);
     allocate_pci_path(pci, sata.as_bytes(), &[])
-}
-
-// ============================================================================
-// CD-ROM Device Paths (El Torito)
-// ============================================================================
-
-/// CD-ROM Device Path Node (UEFI Spec 10.3.5.2)
-#[repr(C, packed)]
-#[derive(Clone, Copy, IntoBytes, Immutable)]
-pub struct CdromDevicePathNode {
-    pub r#type: u8,
-    pub sub_type: u8,
-    pub length: [u8; 2],
-    /// Boot Entry number from El Torito boot catalog
-    pub boot_entry: u32,
-    /// Starting LBA of the partition
-    pub partition_start: u64,
-    /// Size of the partition in blocks
-    pub partition_size: u64,
-}
-
-/// Sub-type for CD-ROM device path (Media type)
-const SUBTYPE_CDROM: u8 = 0x02;
-
-impl CdromDevicePathNode {
-    /// Create a CD-ROM device path node
-    #[inline]
-    const fn new(boot_entry: u32, partition_start: u64, partition_size: u64) -> Self {
-        Self {
-            r#type: TYPE_MEDIA,
-            sub_type: SUBTYPE_CDROM,
-            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
-            boot_entry,
-            partition_start,
-            partition_size,
-        }
-    }
 }
 
 // ============================================================================
 // File Path Device Paths
 // ============================================================================
-
-/// Compute the on-wire byte length of a Media/FilePath node for `path`.
-///
-/// Returns `None` if the encoded length would overflow `u16`.
-fn file_path_node_size(path: &str) -> Option<u16> {
-    let utf16_bytes = path.encode_utf16().count().checked_add(1)?.checked_mul(2)?;
-    let node_size = core::mem::size_of::<RawDevicePathHeader>().checked_add(utf16_bytes)?;
-    u16::try_from(node_size).ok()
-}
 
 /// Create a file path device path for a bootloader path like "\EFI\BOOT\BOOTX64.EFI"
 ///
@@ -516,42 +128,16 @@ fn file_path_node_size(path: &str) -> Option<u16> {
 /// # Returns
 /// A pointer to the device path protocol, or null on failure
 pub fn create_file_path_device_path(path: &str) -> *mut Protocol {
-    let Some(file_node_size_u16) = file_path_node_size(path) else {
+    let Some(file) = file_path_node(path) else {
         log::error!("File path device path exceeds maximum node length");
-        return core::ptr::null_mut();
+        return ptr::null_mut();
     };
-    let file_node_size = usize::from(file_node_size_u16);
-    let end_size = core::mem::size_of::<End>();
-    let total_size = file_node_size + end_size;
-
-    let ptr = match allocate_pool(MemoryType::BootServicesData, total_size) {
-        Ok(p) => p,
-        Err(_) => {
-            log::error!("Failed to allocate file path device path");
-            return core::ptr::null_mut();
-        }
-    };
-
-    unsafe {
-        write_file_path_node(ptr, path, file_node_size_u16);
-        write_end_node(ptr.add(file_node_size));
-    }
-
-    log::debug!("Created file path device path: {}", path);
-
-    ptr as *mut Protocol
+    allocate_path(&[&file])
 }
 
 // ============================================================================
-// Shared device path walking helpers (used by device_path_utilities,
-// device_path_to_text, device_path_from_text, and this module).
+// Shared device path walking helpers
 // ============================================================================
-
-/// End-entire-device-path subtype.
-pub(crate) const SUBTYPE_END_ENTIRE: u8 = 0xFF;
-
-/// End-this-instance subtype (multi-instance separator).
-pub(crate) const SUBTYPE_END_INSTANCE: u8 = 0x01;
 
 /// Minimum device path node length (4-byte header).
 pub(crate) const MIN_NODE_LENGTH: u16 = 4;
@@ -611,7 +197,7 @@ pub(crate) unsafe fn device_path_size_bounded(dp: *const Protocol, max_size: usi
                 return 0;
             }
 
-            let raw = ptr::read_unaligned(p.cast::<RawDevicePathHeader>());
+            let raw = ptr::read_unaligned(p.cast::<Header>());
             let node_type = raw.r#type;
             let node_sub = raw.sub_type;
             let node_len = raw.length.get() as usize;
@@ -629,8 +215,8 @@ pub(crate) unsafe fn device_path_size_bounded(dp: *const Protocol, max_size: usi
                     return 0;
                 }
                 match node_sub {
-                    SUBTYPE_END_ENTIRE => return next_consumed,
-                    SUBTYPE_END_INSTANCE => {}
+                    End::SUBTYPE_ENTIRE => return next_consumed,
+                    End::SUBTYPE_INSTANCE => {}
                     _ => return 0,
                 }
             }
@@ -641,47 +227,12 @@ pub(crate) unsafe fn device_path_size_bounded(dp: *const Protocol, max_size: usi
     }
 }
 
-/// Write a Media/FilePath device path node (header + NUL-terminated UTF-16LE path)
-/// at `dest`.
-///
-/// # Safety
-/// `dest` must point to at least `file_node_size` bytes of writable memory,
-/// where `file_node_size == file_path_node_size(path).unwrap()`.
-unsafe fn write_file_path_node(dest: *mut u8, path: &str, file_node_size: u16) {
-    debug_assert_eq!(Some(file_node_size), file_path_node_size(path));
-    let hdr = RawDevicePathHeader {
-        r#type: TYPE_MEDIA,
-        sub_type: Media::SUBTYPE_FILE_PATH,
-        length: U16::new(file_node_size),
-    };
-    let hdr_size = core::mem::size_of_val(&hdr);
-    unsafe {
-        ptr::copy_nonoverlapping(hdr.as_bytes().as_ptr(), dest, hdr_size);
-        let path_ptr = dest.add(hdr_size) as *mut U16;
-        let mut i = 0usize;
-        for unit in path.encode_utf16() {
-            let unit = if unit == u16::from(b'/') {
-                u16::from(b'\\')
-            } else {
-                unit
-            };
-            ptr::write_unaligned(path_ptr.add(i), U16::new(unit));
-            i += 1;
-        }
-        ptr::write_unaligned(path_ptr.add(i), U16::new(0));
-    }
-}
-
 /// Write an End-Entire device path node at the given pointer.
 ///
 /// # Safety
 /// `p` must point to at least 4 bytes of writable memory.
 pub(crate) unsafe fn write_end_node(p: *mut u8) {
-    let end = RawDevicePathHeader {
-        r#type: TYPE_END,
-        sub_type: SUBTYPE_END_ENTIRE,
-        length: U16::new(MIN_NODE_LENGTH),
-    };
+    let end = EndNode::ENTIRE;
     unsafe {
         ptr::copy_nonoverlapping(end.as_bytes().as_ptr(), p, core::mem::size_of_val(&end));
     }
@@ -709,49 +260,15 @@ pub(crate) fn create_loaded_image_device_path(
     device_dp: *const Protocol,
     file_path: &str,
 ) -> *mut Protocol {
-    if device_dp.is_null() {
+    // SAFETY: the caller passes null or the installed path of a handle.
+    let Some(device) = (unsafe { DevicePath::from_raw(device_dp) }) else {
         return create_file_path_device_path(file_path);
-    }
-
-    let dp_size = unsafe { device_path_size(device_dp) };
-    if dp_size == 0 {
-        return create_file_path_device_path(file_path);
-    }
-
-    // Size of the device path nodes WITHOUT the End node
-    let end_size = core::mem::size_of::<End>();
-    let dp_nodes_size = dp_size - end_size;
-
-    // File path node: header(4) + UTF-16LE path + null terminator
-    let Some(file_node_size_u16) = file_path_node_size(file_path) else {
+    };
+    let Some(file) = file_path_node(file_path) else {
         log::error!("Loaded image file path exceeds maximum node length");
         return ptr::null_mut();
     };
-    let file_node_size = usize::from(file_node_size_u16);
-
-    let Some(total_size) = dp_nodes_size
-        .checked_add(file_node_size)
-        .and_then(|n| n.checked_add(end_size))
-    else {
-        return ptr::null_mut();
-    };
-
-    let ptr = match allocate_pool(MemoryType::BootServicesData, total_size) {
-        Ok(p) => p,
-        Err(_) => return ptr::null_mut(),
-    };
-
-    unsafe {
-        // Copy device path nodes (without End)
-        ptr::copy_nonoverlapping(device_dp as *const u8, ptr, dp_nodes_size);
-
-        // Append file path node and End node
-        let fp = ptr.add(dp_nodes_size);
-        write_file_path_node(fp, file_path, file_node_size_u16);
-        write_end_node(fp.add(file_node_size));
-    }
-
-    ptr as *mut Protocol
+    allocate_path(&[device.body(), &file])
 }
 
 /// Create a device path for the video/graphics output device
@@ -763,7 +280,7 @@ pub(crate) fn create_loaded_image_device_path(
 /// # Returns
 /// A pointer to the device path protocol, or null on failure
 pub fn create_video_device_path() -> *mut Protocol {
-    allocate_path(&[AcpiDevicePathNode::new(0).as_bytes()])
+    allocate_path(&[AcpiNode::pci_root(0).as_bytes()])
 }
 
 // ============================================================================
@@ -845,9 +362,6 @@ impl DevicePathInfo {
     }
 }
 
-/// Hardware Vendor device path subtype (UEFI 10.3.2.4).
-const SUBTYPE_VENDOR: u8 = 0x04;
-
 /// Vendor GUID naming a platform-provided block device, the node's data its
 /// index in `PlatformConfig::block_devices`.
 pub const PLATFORM_BLOCK_DEVICE_GUID: Guid = Guid::from_fields(
@@ -858,30 +372,6 @@ pub const PLATFORM_BLOCK_DEVICE_GUID: Guid = Guid::from_fields(
     0x3e,
     &[0x95, 0xdc, 0x7e, 0x45, 0x38, 0xca],
 );
-
-/// `VenHw(PLATFORM_BLOCK_DEVICE_GUID, index)`: a platform block device has
-/// no PCI topology CrabEFI knows, so it gets a vendor-defined hardware node.
-#[repr(C, packed)]
-#[derive(Clone, Copy, IntoBytes, Immutable)]
-pub struct PlatformBlockNode {
-    pub r#type: u8,
-    pub sub_type: u8,
-    pub length: [u8; 2],
-    pub guid: [u8; 16],
-    pub index: u32,
-}
-
-impl PlatformBlockNode {
-    fn new(index: usize) -> Self {
-        Self {
-            r#type: TYPE_HARDWARE,
-            sub_type: SUBTYPE_VENDOR,
-            length: (core::mem::size_of::<Self>() as u16).to_le_bytes(),
-            guid: *PLATFORM_BLOCK_DEVICE_GUID.as_bytes(),
-            index: index as u32,
-        }
-    }
-}
 
 /// Create a whole-disk device path from a DevicePathInfo
 ///
@@ -920,11 +410,11 @@ pub fn create_partition_device_path(
         ..
     } = *info
     {
-        let cdrom = CdromDevicePathNode::new(boot_entry, partition_start, partition_size);
+        let cdrom = CdromNode::new(boot_entry, partition_start, partition_size);
         return create_device_path(info, cdrom.as_bytes());
     }
     let hard_drive =
-        create_hard_drive_node(partition_number, partition_start, partition_size, signature);
+        HardDriveNode::new(partition_number, partition_start, partition_size, signature);
     create_device_path(info, hard_drive.as_bytes())
 }
 
@@ -932,19 +422,19 @@ pub fn create_partition_device_path(
 fn create_device_path(info: &DevicePathInfo, media: &[u8]) -> *mut Protocol {
     match *info {
         DevicePathInfo::Nvme { pci, namespace_id } => {
-            let nvme = NvmeDevicePathNode::new(namespace_id);
+            let nvme = NvmeNode::new(namespace_id, [0; 8]);
             allocate_pci_path(pci, nvme.as_bytes(), media)
         }
         DevicePathInfo::Ahci { pci, port } | DevicePathInfo::AhciCdrom { pci, port, .. } => {
-            let sata = SataDevicePathNode::new(port);
+            let sata = SataNode::direct(port);
             allocate_pci_path(pci, sata.as_bytes(), media)
         }
         DevicePathInfo::Usb { pci, ref location } => {
             // Hubs have a single interface, number 0.
-            let mut nodes: Vec<UsbDevicePathNode> = location
+            let mut nodes: Vec<UsbNode> = location
                 .ports
                 .iter()
-                .map(|&port| UsbDevicePathNode::new(port, 0))
+                .map(|&port| UsbNode::new(port, 0))
                 .collect();
             if let Some(disk) = nodes.last_mut() {
                 disk.interface = location.interface;
@@ -953,23 +443,24 @@ fn create_device_path(info: &DevicePathInfo, media: &[u8]) -> *mut Protocol {
         }
         // SD cards are published as USB port 0.
         DevicePathInfo::Sdhci { pci } => {
-            let usb = UsbDevicePathNode::new(0, 0);
+            let usb = UsbNode::new(0, 0);
             allocate_pci_path(pci, usb.as_bytes(), media)
         }
         DevicePathInfo::Virtio { pci } => allocate_pci_path(pci, &[], media),
         // Loaders build file paths from their device's path (systemd-boot:
         // "Error making file device path" without one), so every platform
         // disk needs one.
-        DevicePathInfo::Platform { index } => {
-            allocate_path(&[PlatformBlockNode::new(index).as_bytes(), media])
-        }
+        DevicePathInfo::Platform { index } => allocate_path(&[
+            VendorHardwareNode::new(&PLATFORM_BLOCK_DEVICE_GUID, index as u32).as_bytes(),
+            media,
+        ]),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::efi::protocols::{device_path_to_text::format_path, device_path_view::DevicePath};
+    use crate::efi::protocols::device_path_to_text::format_path;
     use alloc::string::{String, ToString};
 
     fn text(path: *mut Protocol) -> String {

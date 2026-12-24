@@ -30,7 +30,7 @@ use zerocopy::little_endian::{U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::efi::auth::attributes;
-use crate::efi::protocols::device_path::{RawDevicePathHeader, RawHardDriveMedia};
+use crate::efi::protocols::device_path_nodes::{HardDriveNode, Header};
 use heapless::Vec as HeaplessVec;
 
 /// On-wire `EFI_LOAD_OPTION` fixed header (6 bytes).
@@ -477,28 +477,27 @@ pub enum PartitionTarget {
 pub fn partition_target(load_option: &LoadOption) -> PartitionTarget {
     let mut rest: &[u8] = &load_option.file_path;
     let mut file_only = true;
-    while let Ok((header, _)) = RawDevicePathHeader::ref_from_prefix(rest) {
+    while let Ok((header, _)) = Header::ref_from_prefix(rest) {
         let (node_type, subtype) = (header.r#type, header.sub_type);
         let length = usize::from(header.length.get());
-        if length < core::mem::size_of::<RawDevicePathHeader>()
+        if length < core::mem::size_of::<Header>()
             || length > rest.len()
             || (node_type == 0x7F && subtype == 0xFF)
         {
             break;
         }
         if node_type == 4 && subtype == 1 {
-            let Ok(node) = RawHardDriveMedia::ref_from_bytes(&rest[..length]) else {
+            let Ok(node) = HardDriveNode::ref_from_bytes(&rest[..length]) else {
                 return PartitionTarget::Unsupported;
             };
             let signature = node.partition_signature;
-            let disk_signature = U32::ref_from_prefix(&signature)
-                .expect("16-byte signature holds 4-byte disk signature")
-                .0
-                .get();
+            let disk_signature = node.mbr_signature();
             return match node.signature_type {
                 // MBR partitions have an all-zero GUID: it names nothing.
-                0x02 if signature != [0; 16] => PartitionTarget::Gpt(signature),
-                0x01 if disk_signature != 0 => PartitionTarget::Mbr {
+                HardDriveNode::SIGNATURE_GUID if signature != [0; 16] => {
+                    PartitionTarget::Gpt(signature)
+                }
+                HardDriveNode::SIGNATURE_MBR if disk_signature != 0 => PartitionTarget::Mbr {
                     number: node.partition_number.get(),
                     disk_signature,
                     start_lba: node.partition_start.get(),
@@ -528,12 +527,12 @@ pub fn partition_target(load_option: &LoadOption) -> PartitionTarget {
 pub fn extract_file_path(load_option: &LoadOption) -> Option<heapless::String<128>> {
     let mut rest: &[u8] = &load_option.file_path;
 
-    while let Ok((header, _)) = RawDevicePathHeader::ref_from_prefix(rest) {
+    while let Ok((header, _)) = Header::ref_from_prefix(rest) {
         let node_type = header.r#type;
         let node_subtype = header.sub_type;
         let node_length = usize::from(header.length.get());
 
-        if node_length < core::mem::size_of::<RawDevicePathHeader>() || node_length > rest.len() {
+        if node_length < core::mem::size_of::<Header>() || node_length > rest.len() {
             break;
         }
 
@@ -543,7 +542,7 @@ pub fn extract_file_path(load_option: &LoadOption) -> Option<heapless::String<12
         }
 
         // Media/FilePath node (type=4, subtype=4)
-        let hdr_len = core::mem::size_of::<RawDevicePathHeader>();
+        let hdr_len = core::mem::size_of::<Header>();
         if node_type == 4 && node_subtype == 4 && node_length > hdr_len {
             let path_data = &rest[hdr_len..node_length];
             let mut path = heapless::String::<128>::new();

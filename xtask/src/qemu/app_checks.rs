@@ -271,6 +271,10 @@ const DEVICE_PATH_TESTS: &[&str] = &[
     "text_to_node_acpi_pnp",
     "text_to_path_pci",
     "round_trip",
+    "round_trip_hd_unsigned",
+    "round_trip_scsi",
+    "round_trip_sata_direct",
+    "text_to_node_unicode",
 ];
 
 const CAPSULE: &[Marker] = &[
