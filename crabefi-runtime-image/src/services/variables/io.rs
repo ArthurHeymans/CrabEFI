@@ -83,9 +83,12 @@ fn write_variable_result(
 ) -> Result<(), efi::Status> {
     // SAFETY: the caller supplied the required writable size pointer.
     let supplied = unsafe { data_size.read() };
-    if supplied < value.len() || (!value.is_empty() && data.is_null()) {
+    if supplied < value.len() {
         unsafe { data_size.write(value.len()) };
         return Err(efi::Status::BUFFER_TOO_SMALL);
+    }
+    if !value.is_empty() && data.is_null() {
+        return Err(efi::Status::INVALID_PARAMETER);
     }
     if !value.is_empty() {
         // SAFETY: the caller reports a writable buffer large enough for value.
@@ -409,5 +412,25 @@ mod tests {
             read_name_bounded(name.as_ptr(), name.len()),
             Err(status) if status == efi::Status::INVALID_PARAMETER
         ));
+    }
+
+    /// UEFI 2.10, 8.2 GetVariable: a NULL Data is only an error when
+    /// DataSize is large enough.
+    #[test]
+    fn a_null_buffer_gets_the_size_or_invalid_parameter() {
+        let value = [1, 2, 3];
+        let read = |size: &mut usize| {
+            write_variable_result(
+                &value,
+                VariableAttributes::BOOTSERVICE_ACCESS,
+                core::ptr::null_mut(),
+                size,
+                core::ptr::null_mut(),
+            )
+        };
+        let mut size = 0;
+        assert!(matches!(read(&mut size), Err(status) if status == efi::Status::BUFFER_TOO_SMALL));
+        assert_eq!(size, value.len());
+        assert!(matches!(read(&mut size), Err(status) if status == efi::Status::INVALID_PARAMETER));
     }
 }
