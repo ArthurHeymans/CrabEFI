@@ -14,16 +14,13 @@
 
 use alloc::vec::Vec;
 
-use crabefi_runtime_abi::event_log::{EVENT_LOG_VARIABLE_NAME, SETTINGS_VARIABLE_GUID};
+use crabefi_runtime_abi::event_log::{
+    EVENT_LOG_VARIABLE_NAME, SETTINGS_VARIABLE_GUID,
+    elog::{
+        EVENT_HEADER_SIZE, HEADER_SIZE, MAX_EVENT_SIZE, SIGNATURE, TYPE_BOOT, TYPE_EOL, VERSION,
+    },
+};
 use r_efi::efi;
-
-const SIGNATURE: [u8; 4] = *b"ELOG";
-const VERSION: u8 = 1;
-const HEADER_SIZE: usize = 8;
-const EVENT_HEADER_SIZE: usize = 8;
-const MAX_EVENT_SIZE: usize = 0x7f;
-const TYPE_BOOT: u8 = 0x17;
-const TYPE_EOL: u8 = 0xff;
 
 /// Boots kept in the log.
 pub const MAX_BOOTS: usize = 32;

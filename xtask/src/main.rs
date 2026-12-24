@@ -18,6 +18,7 @@
 
 mod checks;
 mod disk;
+mod eventlog;
 #[cfg(feature = "femu")]
 mod femu;
 mod qemu;
@@ -308,6 +309,12 @@ enum Commands {
         #[arg(long)]
         efi_app: Option<String>,
     },
+
+    /// Print CrabEFI's boot event log (from efivarfs or a saved file)
+    Eventlog {
+        /// Path to a saved CrabEFIEventLog file (defaults to efivarfs)
+        path: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -397,6 +404,7 @@ fn main() -> Result<()> {
         Commands::CreateDisk { output, efi_app } => {
             cmd_create_disk(&output, efi_app.as_deref(), arch)
         }
+        Commands::Eventlog { path } => eventlog::run(path.as_deref()),
     }
 }
 

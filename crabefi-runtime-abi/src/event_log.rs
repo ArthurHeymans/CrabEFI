@@ -21,6 +21,17 @@ pub const EVENT_LOG_VARIABLE_NAME: &[u16] = &[
     b'g' as u16,
 ];
 
+/// ELOG wire-format constants shared by firmware and host log readers.
+pub mod elog {
+    pub const SIGNATURE: [u8; 4] = *b"ELOG";
+    pub const VERSION: u8 = 1;
+    pub const HEADER_SIZE: usize = 8;
+    pub const EVENT_HEADER_SIZE: usize = 8;
+    pub const MAX_EVENT_SIZE: usize = 0x7f;
+    pub const TYPE_BOOT: u8 = 0x17;
+    pub const TYPE_EOL: u8 = 0xff;
+}
+
 /// Return whether a variable is the firmware-owned boot event log.
 pub fn is_event_log_variable(guid: &[u8; 16], name: &[u16]) -> bool {
     if guid != &SETTINGS_VARIABLE_GUID {
