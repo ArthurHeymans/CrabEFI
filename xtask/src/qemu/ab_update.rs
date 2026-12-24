@@ -4,6 +4,8 @@
 //! separate QEMU process on one persistent flash and ESP; ab-update-test
 //! reports the trial and ESRT state and acts on marker files placed here.
 use super::*;
+use crate::capsule::{self, CapsuleSpec, Region, guid, openssl};
+use crate::fmap::Fmap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,19 +27,6 @@ const FW_CLASS: [u8; 16] = guid(
     0x6677,
     [0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
 );
-const FMP_CAPSULE_ID: [u8; 16] = guid(
-    0x6dcb_d5ed,
-    0xe82d,
-    0x4c44,
-    [0xbd, 0xa1, 0x71, 0x94, 0x19, 0x9a, 0xd9, 0x2a],
-);
-const CERT_TYPE_PKCS7: [u8; 16] = guid(
-    0x4aaf_d29d,
-    0x68df,
-    0x49ee,
-    [0x8a, 0xa9, 0x34, 0x7d, 0x37, 0x56, 0x65, 0xa7],
-);
-const CAPSULE_FLAGS_PERSIST_ACROSS_RESET: u32 = 0x0001_0000;
 const CURRENT_VERSION: u32 = 0x0001_0000;
 const V1: u32 = 0x0001_0001;
 const V2: u32 = 0x0001_0002;
@@ -45,33 +34,9 @@ const V3: u32 = 0x0001_0003;
 /// Unconfirmed boots of a new slot before the firmware rolls back.
 const MAX_TRIALS: usize = 3;
 
-const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
-    let a = d1.to_le_bytes();
-    let b = d2.to_le_bytes();
-    let c = d3.to_le_bytes();
-    [
-        a[0], a[1], a[2], a[3], b[0], b[1], c[0], c[1], d4[0], d4[1], d4[2], d4[3], d4[4], d4[5],
-        d4[6], d4[7],
-    ]
-}
-
 /// Test-only capsule signer; its certificate is the payload's trust root.
 fn signer_dir() -> PathBuf {
     crate::project_root().join("target/ab-update-test/signer")
-}
-
-fn openssl(args: &[&str], what: &str) -> Result<()> {
-    let output = Command::new("openssl")
-        .args(args)
-        .output()
-        .context("failed to run openssl (install the openssl CLI)")?;
-    if !output.status.success() {
-        bail!(
-            "openssl {what} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    Ok(())
 }
 
 /// Create the test signing key once and make its certificate the capsule
@@ -91,34 +56,35 @@ pub(crate) fn prepare_trust_root() -> Result<()> {
     );
     if !(key.exists() && cert.exists() && der.exists()) {
         fs::create_dir_all(&dir)?;
+        let os = std::ffi::OsStr::new;
         openssl(
-            &[
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-sha256",
-                "-days",
-                "3650",
-                "-subj",
-                "/CN=CrabEFI A-B update test capsule signer",
-                "-keyout",
-                &key.to_string_lossy(),
-                "-out",
-                &cert.to_string_lossy(),
+            [
+                os("req"),
+                os("-x509"),
+                os("-newkey"),
+                os("rsa:2048"),
+                os("-nodes"),
+                os("-sha256"),
+                os("-days"),
+                os("3650"),
+                os("-subj"),
+                os("/CN=CrabEFI A-B update test capsule signer"),
+                os("-keyout"),
+                key.as_os_str(),
+                os("-out"),
+                cert.as_os_str(),
             ],
             "req (capsule signer)",
         )?;
         openssl(
-            &[
-                "x509",
-                "-in",
-                &cert.to_string_lossy(),
-                "-outform",
-                "DER",
-                "-out",
-                &der.to_string_lossy(),
+            [
+                os("x509"),
+                os("-in"),
+                cert.as_os_str(),
+                os("-outform"),
+                os("DER"),
+                os("-out"),
+                der.as_os_str(),
             ],
             "x509 -outform DER",
         )?;
@@ -153,109 +119,25 @@ fn region_data(version: u32, slot: &str, size: usize) -> Vec<u8> {
 /// A signed FMP capsule for `version` whose image covers `regions` in order,
 /// followed by the RMAP manifest naming them.
 fn build_capsule(version: u32, regions: &[(&str, Vec<u8>)], work: &Path) -> Result<Vec<u8>> {
-    let manifest: String = regions
-        .iter()
-        .map(|(name, _)| format!("{name}\n"))
-        .collect();
-    // EDK2 FMP payload header "MSS1", then the image the firmware writes.
-    let mut signed = Vec::new();
-    signed.extend_from_slice(b"MSS1");
-    signed.extend_from_slice(&16u32.to_le_bytes());
-    signed.extend_from_slice(&version.to_le_bytes());
-    signed.extend_from_slice(&CURRENT_VERSION.to_le_bytes());
-    for (_, data) in regions {
-        signed.extend_from_slice(data);
-    }
-    signed.extend_from_slice(manifest.as_bytes());
-    signed.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
-
-    // UEFI 23.1: the signature covers the payload followed by MonotonicCount.
-    let monotonic_count = u64::from(version);
-    let to_sign = work.join(format!("{version:08x}.tbs"));
-    let signature = work.join(format!("{version:08x}.p7"));
-    let mut message = signed.clone();
-    message.extend_from_slice(&monotonic_count.to_le_bytes());
-    fs::write(&to_sign, message)?;
     let dir = signer_dir();
-    openssl(
-        &[
-            "cms",
-            "-sign",
-            "-binary",
-            "-noattr",
-            "-md",
-            "sha256",
-            "-outform",
-            "DER",
-            "-signer",
-            &dir.join("cert.pem").to_string_lossy(),
-            "-inkey",
-            &dir.join("key.pem").to_string_lossy(),
-            "-in",
-            &to_sign.to_string_lossy(),
-            "-out",
-            &signature.to_string_lossy(),
-        ],
-        "cms -sign (capsule)",
-    )?;
-    let pkcs7 = fs::read(&signature)?;
-
-    // EFI_FIRMWARE_IMAGE_AUTHENTICATION: MonotonicCount, WIN_CERTIFICATE_UEFI_GUID.
-    let mut update_image = Vec::new();
-    update_image.extend_from_slice(&monotonic_count.to_le_bytes());
-    update_image.extend_from_slice(&(24 + pkcs7.len() as u32).to_le_bytes());
-    update_image.extend_from_slice(&0x0200u16.to_le_bytes()); // WIN_CERT_REVISION_2_0
-    update_image.extend_from_slice(&0x0ef1u16.to_le_bytes()); // WIN_CERT_TYPE_EFI_GUID
-    update_image.extend_from_slice(&CERT_TYPE_PKCS7);
-    update_image.extend_from_slice(&pkcs7);
-    update_image.extend_from_slice(&signed);
-
-    // EFI_FIRMWARE_MANAGEMENT_CAPSULE_IMAGE_HEADER version 2.
-    let mut item = Vec::new();
-    item.extend_from_slice(&2u32.to_le_bytes());
-    item.extend_from_slice(&FW_CLASS);
-    item.extend_from_slice(&[1, 0, 0, 0]); // UpdateImageIndex, reserved
-    item.extend_from_slice(&(update_image.len() as u32).to_le_bytes());
-    item.extend_from_slice(&0u32.to_le_bytes()); // UpdateVendorCodeSize
-    item.extend_from_slice(&0u64.to_le_bytes()); // UpdateHardwareInstance
-    item.extend_from_slice(&update_image);
-
-    // EFI_FIRMWARE_MANAGEMENT_CAPSULE_HEADER with one payload item.
-    let mut fmp = Vec::new();
-    fmp.extend_from_slice(&1u32.to_le_bytes());
-    fmp.extend_from_slice(&0u16.to_le_bytes());
-    fmp.extend_from_slice(&1u16.to_le_bytes());
-    fmp.extend_from_slice(&16u64.to_le_bytes());
-    fmp.extend_from_slice(&item);
-
-    const HEADER_SIZE: u32 = 28;
-    let mut capsule = Vec::new();
-    capsule.extend_from_slice(&FMP_CAPSULE_ID);
-    capsule.extend_from_slice(&HEADER_SIZE.to_le_bytes());
-    capsule.extend_from_slice(&CAPSULE_FLAGS_PERSIST_ACROSS_RESET.to_le_bytes());
-    capsule.extend_from_slice(&(HEADER_SIZE + fmp.len() as u32).to_le_bytes());
-    capsule.extend_from_slice(&fmp);
+    let borrowed: Vec<Region<'_>> = regions
+        .iter()
+        .map(|(name, data)| Region { name, data })
+        .collect();
+    let capsule = capsule::build_fmp_capsule(&CapsuleSpec {
+        fw_class: FW_CLASS,
+        fw_version: version,
+        lsv: CURRENT_VERSION,
+        monotonic_count: u64::from(version),
+        initiate_reset: false,
+        regions: &borrowed,
+        signer_cert: &dir.join("cert.pem"),
+        signer_key: &dir.join("key.pem"),
+        other_cert: None,
+        passin: None,
+    })?;
     fs::write(work.join(format!("{version:08x}.cap")), &capsule)?;
     Ok(capsule)
-}
-
-/// Offset and size of FMAP area `name` in a flash image.
-fn fmap_area(bytes: &[u8], name: &str) -> Result<(usize, usize)> {
-    let fmap = fmap_smmstore(bytes)?;
-    (0..usize::from(fmap.count))
-        .find_map(|index| {
-            let entry = fmap.areas + index * FMAP_AREA_SIZE;
-            let area = bytes.get(entry..entry + FMAP_AREA_SIZE)?;
-            let field = &area[8..40];
-            let len = field.iter().position(|byte| *byte == 0).unwrap_or(32);
-            (&field[..len] == name.as_bytes()).then(|| {
-                (
-                    u32::from_le_bytes(area[..4].try_into().unwrap()) as usize,
-                    u32::from_le_bytes(area[4..8].try_into().unwrap()) as usize,
-                )
-            })
-        })
-        .with_context(|| format!("test flash has no FMAP area {name}"))
 }
 
 /// The ESP of the test disk, changed between boots.
@@ -514,7 +396,7 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
     {
         bail!("the test ROM's A/B slot range is not blank; use the 8 MiB payload MM fixture");
     }
-    let (fmap_offset, fmap_size) = fmap_area(&rom, OUTSIDE_REGION)?;
+    let (fmap_offset, fmap_size) = Fmap::parse(&rom)?.require_area(OUTSIDE_REGION)?;
     if (SLOT_A.1..SELECTOR + SELECTOR_SIZE).contains(&fmap_offset) {
         bail!("FMAP area {OUTSIDE_REGION} overlaps the test slots");
     }

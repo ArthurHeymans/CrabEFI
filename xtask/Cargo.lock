@@ -209,6 +209,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabefi-efi-types"
+version = "0.1.0"
+dependencies = [
+ "zerocopy",
+]
+
+[[package]]
 name = "crabefi-runtime-abi"
 version = "0.1.0"
 dependencies = [
@@ -1009,6 +1016,7 @@ dependencies = [
  "anyhow",
  "capstone",
  "clap",
+ "crabefi-efi-types",
  "crabefi-runtime-abi",
  "femu-ahci",
  "femu-amd",
