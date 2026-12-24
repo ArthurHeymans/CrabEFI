@@ -14,7 +14,11 @@ if [ -n "${CRABEFI_XTASK_BIN:-}" ] && [ -x "$CRABEFI_XTASK_BIN" ]; then
   exec "$CRABEFI_XTASK_BIN" --project-dir "$SCRIPT_DIR" "$@"
 fi
 
-# Run xtask from within its own directory. The workspace
-# rust-toolchain.toml pins the compiler for xtask and firmware alike.
-cd "$SCRIPT_DIR/xtask"
-exec cargo run -q -- --project-dir "$SCRIPT_DIR" "$@"
+# Preserve the caller's working directory for path arguments while still
+# honoring the workspace's pinned Rust toolchain.
+TOOLCHAIN="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$SCRIPT_DIR/rust-toolchain.toml" | head -n 1)"
+if [ -z "$TOOLCHAIN" ]; then
+  echo "error: no channel pinned in $SCRIPT_DIR/rust-toolchain.toml" >&2
+  exit 1
+fi
+exec cargo "+$TOOLCHAIN" run -q --manifest-path "$SCRIPT_DIR/xtask/Cargo.toml" -- --project-dir "$SCRIPT_DIR" "$@"
