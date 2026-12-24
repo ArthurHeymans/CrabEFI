@@ -21,6 +21,7 @@ mod disk;
 mod eventlog;
 #[cfg(feature = "femu")]
 mod femu;
+mod fetch_shim;
 mod qemu;
 mod rom;
 mod runtime;
@@ -309,11 +310,16 @@ enum Commands {
         #[arg(long)]
         efi_app: Option<String>,
     },
-
     /// Print CrabEFI's boot event log (from efivarfs or a saved file)
     Eventlog {
         /// Path to a saved CrabEFIEventLog file (defaults to efivarfs)
         path: Option<PathBuf>,
+    },
+
+    /// Fetch Ubuntu 24.04's signed shim for secure-boot-auth-test
+    FetchShim {
+        /// Directory where the extracted shim binaries are written
+        out: PathBuf,
     },
 }
 
@@ -405,6 +411,7 @@ fn main() -> Result<()> {
             cmd_create_disk(&output, efi_app.as_deref(), arch)
         }
         Commands::Eventlog { path } => eventlog::run(path.as_deref()),
+        Commands::FetchShim { out } => fetch_shim::run(&out),
     }
 }
 

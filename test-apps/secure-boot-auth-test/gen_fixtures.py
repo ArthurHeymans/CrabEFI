@@ -580,7 +580,7 @@ def generate(out):
     step("mode e-user-mode-after-reenroll 0 1")
     load_deny("e-unsigned-after-reenroll", "img-unsigned")
     load_deny("e-dbx-persisted", "img-hash-dbx")
-    # Ubuntu 24.04 shim (opt-in, see fetch_ubuntu_shim.py): Microsoft UEFI CA
+    # Ubuntu 24.04 shim (opt-in, see ./crabefi fetch-shim): Microsoft UEFI CA
     # 2011 chain; the dual-signed build carries it as its second signature.
     step("opt load u-shim-without-microsoft-ca ubuntu/shimx64.efi.signed.latest deny")
     auth("u-db-add-microsoft-uefi-ca", "db", AUTH | APPEND, "microsoft-uefi-ca.esl", "kek", 11,
