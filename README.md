@@ -16,7 +16,7 @@ Rust screens compiled to WebAssembly, with simulated boot devices and settings.
 
 ## Documentation
 
-See the [docs/](docs/README.md) directory:
+Read [The CrabEFI Book](https://arthurheymans.github.io/CrabEFI/book/) for an architectural overview comparing CrabEFI to EDK2 and U-Boot, or see the [docs/](docs/README.md) directory:
 
 - [Building](docs/BUILDING.md) - How to build CrabEFI and run tests; [workspace and build/test gotchas](docs/BUILDING.md#repository-layout--buildtest-gotchas)
 - [UI Testing](docs/UI_TESTING.md) - Test and screenshot the setup UI without firmware

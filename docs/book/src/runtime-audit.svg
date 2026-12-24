@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 290" role="img" aria-labelledby="ra-title ra-desc">
+  <title id="ra-title">Build-time panic and stack audits on the runtime binary</title>
+  <desc id="ra-desc">Without build-time checks, a hidden panic call or a 25 KiB stack frame in Runtime Services halts or corrupts the OS kernel. CrabEFI audits the linked runtime ELF at build time, rejecting any reachable panic call and any call chain that exceeds the 16 KiB stack budget.</desc>
+  <defs>
+    <marker id="tip-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#5b5850"/></marker>
+    <marker id="tip-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+  </defs>
+  <rect width="700" height="290" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12.5">
+    <!-- Top row: What goes wrong in bare-metal Rust -->
+    <rect x="18" y="18" width="664" height="114" rx="6" fill="white" stroke="#c3bfb4"/>
+    <text x="32" y="40" font-weight="700" fill="#963208">Without build audits: Rust's firmware footguns hit inside the OS kernel</text>
+
+    <rect x="32" y="54" width="186" height="62" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="125" y="76" text-anchor="middle" font-family="monospace" font-weight="650" fill="#963208">slice[i] / unwrap()</text>
+    <text x="125" y="96" text-anchor="middle" font-size="11.5" fill="#5b5850">Emits panic = "abort"</text>
+    <text x="125" y="110" text-anchor="middle" font-size="11" fill="#5b5850">or 25 KiB stack frame</text>
+
+    <rect x="278" y="54" width="150" height="62" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="353" y="80" text-anchor="middle" font-weight="650">Compiles cleanly</text>
+    <text x="353" y="100" text-anchor="middle" font-size="11.5" fill="#5b5850">100% safe Rust</text>
+
+    <rect x="492" y="54" width="174" height="62" rx="4" fill="#34312b"/>
+    <text x="579" y="78" text-anchor="middle" fill="white" font-weight="650">OS Runtime Call</text>
+    <text x="579" y="98" text-anchor="middle" fill="#f08a4b" font-size="11.5">Machine halts or</text>
+    <text x="579" y="112" text-anchor="middle" fill="#f08a4b" font-size="11.5">overflows kernel stack</text>
+
+    <path d="M218 85 H276" stroke="#5b5850" stroke-width="2" fill="none" marker-end="url(#tip-g)"/>
+    <path d="M428 85 H486" stroke="#b83d0b" stroke-width="2.4" stroke-dasharray="4 3" fill="none" marker-end="url(#tip-r)"/>
+    <g transform="translate(490,85)">
+      <polygon points="13.0,0.0 5.2,2.1 9.2,9.2 2.1,5.2 0.0,13.0 -2.1,5.2 -9.2,9.2 -5.2,2.1 -13.0,0.0 -5.2,-2.1 -9.2,-9.2 -2.1,-5.2 0.0,-13.0 2.1,-5.2 9.2,-9.2 5.2,-2.1" fill="#b83d0b" stroke="#f08a4b" stroke-width="1.5"/>
+      <circle r="3" fill="#fff6eb"/>
+    </g>
+
+    <!-- Bottom row: CrabEFI build-time gate -->
+    <rect x="18" y="148" width="664" height="124" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.5"/>
+    <text x="32" y="170" font-weight="700">CrabEFI: every runtime ELF is audited before it can be packaged</text>
+
+    <rect x="32" y="186" width="150" height="68" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="107" y="212" text-anchor="middle" font-weight="650">rustc + linker</text>
+    <text x="107" y="232" text-anchor="middle" font-size="11.5" fill="#5b5850">Emits Runtime ELF</text>
+    <text x="107" y="246" text-anchor="middle" font-size="11.5" fill="#5b5850">+ .stack_sizes</text>
+
+    <rect x="228" y="186" width="218" height="68" rx="4" fill="#fbeee6" stroke="#b83d0b"/>
+    <text x="337" y="208" text-anchor="middle" font-weight="650" fill="#963208">xtask binary audit</text>
+    <text x="337" y="227" text-anchor="middle" font-size="11.5" fill="#5b5850">1. Zero panic symbols / calls</text>
+    <text x="337" y="244" text-anchor="middle" font-size="11.5" fill="#5b5850">2. Call-graph stack &lt;= 16 KiB</text>
+
+    <rect x="492" y="186" width="174" height="68" rx="4" fill="#34312b"/>
+    <text x="579" y="212" text-anchor="middle" fill="white" font-weight="650">Pinned Runtime Image</text>
+    <text x="579" y="232" text-anchor="middle" fill="#d78a64" font-size="11.5">Worst frame &lt; 4 KiB</text>
+    <text x="579" y="246" text-anchor="middle" fill="#d5d1c7" font-size="11.5">No reachable panics</text>
+
+    <path d="M182 220 H226" stroke="#b83d0b" stroke-width="2.2" fill="none" marker-end="url(#tip-r)"/>
+    <path d="M446 220 H490" stroke="#b83d0b" stroke-width="2.2" fill="none" marker-end="url(#tip-r)"/>
+  </g>
+</svg>

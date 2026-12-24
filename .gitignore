@@ -5,6 +5,7 @@
 /target/
 **/target/
 **/node_modules/
+/docs/book/book/
 crabefi-coreboot/rust_out
 /firmware/coreboot.rom
 /sct-assets/

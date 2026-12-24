@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 430" role="img" aria-labelledby="cmp-title cmp-desc">
+  <title id="cmp-title">How EDK2, U-Boot, and CrabEFI compose firmware</title>
+  <desc id="cmp-desc">EDK2 builds independent PE/COFF modules into Firmware Volumes, hands state from PEI to DXE via HOBs, and dispatches drivers at boot with DEPEX bytecode over a protocol database. U-Boot links one C binary and initializes its EFI layer in efi_init_obj_list. CrabEFI links boot crates statically with PlatformConfig traits and isolates Runtime Services in a separate ELF.</desc>
+  <defs>
+    <marker id="cmp-tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+  </defs>
+  <rect width="680" height="430" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="13">
+    <!-- Column 1: EDK2 -->
+    <rect x="18" y="18" width="202" height="394" rx="6" fill="white" stroke="#c3bfb4"/>
+    <path d="M18 24Q18 18 24 18H214Q220 18 220 24V48H18Z" fill="#5b5850"/>
+    <text x="119" y="38" text-anchor="middle" fill="white" font-weight="650">EDK2 (boot-time modules)</text>
+
+    <rect x="30" y="62" width="178" height="46" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="40" y="81" font-weight="650">FV / FFS packages</text>
+    <text x="40" y="98" font-size="12" fill="#5b5850">PE/COFF drivers + .inf</text>
+
+    <rect x="30" y="132" width="178" height="44" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="40" y="151" font-weight="650">PEI builds HOB list</text>
+    <text x="40" y="168" font-size="12" fill="#5b5850">Memory, FVs, GUID data</text>
+
+    <rect x="30" y="200" width="178" height="60" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="40" y="219" font-weight="650" fill="#963208">DXE CoreDispatcher</text>
+    <text x="40" y="236" font-size="12" fill="#5b5850">Evaluates DEPEX bytecode</text>
+    <text x="40" y="252" font-size="12" fill="#5b5850">LoadImage / StartImage</text>
+
+    <rect x="30" y="284" width="178" height="54" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="40" y="303" font-weight="650">Protocol database</text>
+    <text x="40" y="320" font-size="12" fill="#5b5850">GUID lookup, VOID* ptrs,</text>
+    <text x="40" y="334" font-size="12" fill="#5b5850">UEFI Driver Binding</text>
+
+    <text x="30" y="366" font-size="12" fill="#5b5850">Runtime drivers live in the</text>
+    <text x="30" y="382" font-size="12" fill="#5b5850">same DXE pool and call</text>
+    <text x="30" y="398" font-size="12" fill="#5b5850">ConvertPointer() on SVAM.</text>
+
+    <g stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#cmp-tip)">
+      <path d="M119 108V130"/>
+      <path d="M119 176V198"/>
+      <path d="M119 260V282"/>
+    </g>
+
+    <!-- Column 2: U-Boot -->
+    <rect x="238" y="18" width="202" height="394" rx="6" fill="white" stroke="#c3bfb4"/>
+    <path d="M238 24Q238 18 244 18H434Q440 18 440 24V48H238Z" fill="#5b5850"/>
+    <text x="339" y="38" text-anchor="middle" fill="white" font-weight="650">U-Boot (C monolith)</text>
+
+    <rect x="250" y="62" width="178" height="54" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="260" y="81" font-weight="650">Kconfig + C driver model</text>
+    <text x="260" y="98" font-size="12" fill="#5b5850">Board init runs first;</text>
+    <text x="260" y="112" font-size="12" fill="#5b5850">linker lists bind drivers</text>
+
+    <rect x="250" y="142" width="178" height="54" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="260" y="161" font-family="monospace" font-size="12" font-weight="650" fill="#963208">efi_init_obj_list()</text>
+    <text x="260" y="179" font-size="12" fill="#5b5850">Wires disks, vars, GOP,</text>
+    <text x="260" y="193" font-size="12" fill="#5b5850">tables in one C function</text>
+
+    <rect x="250" y="222" width="178" height="54" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="260" y="241" font-family="monospace" font-size="12" font-weight="650">__efi_runtime</text>
+    <text x="260" y="259" font-size="12" fill="#5b5850">Linker sections inside the</text>
+    <text x="260" y="273" font-size="12" fill="#5b5850">same U-Boot ELF binary</text>
+
+    <text x="250" y="316" font-size="12" fill="#5b5850">One ELF for both boot and</text>
+    <text x="250" y="332" font-size="12" fill="#5b5850">runtime. SVAM relocates</text>
+    <text x="250" y="348" font-size="12" fill="#5b5850">the runtime slice in place</text>
+    <text x="250" y="364" font-size="12" fill="#5b5850">and requires one runtime</text>
+    <text x="250" y="380" font-size="12" fill="#5b5850">code descriptor.</text>
+
+    <g stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#cmp-tip)">
+      <path d="M339 116V140"/>
+      <path d="M339 196V220"/>
+    </g>
+
+    <!-- Column 3: CrabEFI -->
+    <rect x="458" y="18" width="204" height="394" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.5"/>
+    <path d="M458 24Q458 18 464 18H656Q662 18 662 24V48H458Z" fill="#963208"/>
+    <text x="560" y="38" text-anchor="middle" fill="white" font-weight="650">CrabEFI (Rust library)</text>
+
+    <rect x="470" y="62" width="180" height="54" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="480" y="81" font-family="monospace" font-size="12" font-weight="650" fill="#963208">PlatformConfig</text>
+    <text x="480" y="99" font-size="12" fill="#5b5850">Host injects traits + maps</text>
+    <text x="480" y="113" font-size="12" fill="#5b5850">Calls init_platform() -&gt; !</text>
+
+    <rect x="470" y="142" width="180" height="54" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="480" y="161" font-weight="650">Static boot crates</text>
+    <text x="480" y="179" font-size="12" fill="#5b5850">Cargo features + static</text>
+    <text x="480" y="193" font-size="12" fill="#5b5850">PCI_DRIVERS table</text>
+
+    <line x1="470" y1="214" x2="650" y2="214" stroke="#b83d0b" stroke-width="2" stroke-dasharray="5 4"/>
+    <rect x="515" y="205" width="90" height="17" rx="3" fill="white"/>
+    <text x="560" y="217" text-anchor="middle" font-size="10.5" font-weight="650" fill="#963208">SEPARATE ELF</text>
+
+    <rect x="470" y="229" width="180" height="54" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="480" y="248" font-family="monospace" font-size="12" font-weight="650" fill="#963208">crabefi-runtime-image</text>
+    <text x="480" y="266" font-size="12" fill="#5b5850">Normalized, SHA-256 pinned</text>
+    <text x="480" y="280" font-size="12" fill="#5b5850">No alloc, no boot symbols</text>
+
+    <text x="470" y="316" font-size="12" fill="#5b5850">Firmware is composed at</text>
+    <text x="470" y="332" font-size="12" fill="#5b5850">compile time. PE/COFF</text>
+    <text x="470" y="348" font-size="12" fill="#5b5850">loading is reserved for</text>
+    <text x="470" y="364" font-size="12" fill="#5b5850">guest UEFI applications</text>
+    <text x="470" y="380" font-size="12" fill="#5b5850">(shim, GRUB, Linux).</text>
+
+    <g stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#cmp-tip)">
+      <path d="M560 116V140"/>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 420" role="img" aria-labelledby="rw-title rw-desc">
+  <title id="rw-title">Comparing the ExitBootServices boundary in EDK2, U-Boot, and CrabEFI</title>
+  <desc id="rw-desc">EDK2 mixes boot and runtime allocations in a shared pool and relies on ConvertPointer callbacks. U-Boot places runtime code in linker sections inside one ELF. CrabEFI links Runtime Services as a separate no_std binary with no access to boot symbols or heap.</desc>
+  <rect width="680" height="420" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="13.5">
+    <!-- Column 1: EDK2 -->
+    <rect x="18" y="18" width="202" height="384" rx="6" fill="white" stroke="#c3bfb4"/>
+    <path d="M18 24Q18 18 24 18H214Q220 18 220 24V50H18Z" fill="#5b5850"/>
+    <text x="119" y="39" text-anchor="middle" fill="white" font-weight="650">EDK2</text>
+    <rect x="30" y="64" width="178" height="176" rx="5" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="40" y="84" font-weight="650">Shared DXE memory</text>
+    <rect x="40" y="96" width="158" height="36" rx="4" fill="white" stroke="#c3bfb4"/>
+    <text x="48" y="119" font-size="12.5">Boot drivers + pool</text>
+    <rect x="40" y="140" width="158" height="42" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="48" y="159" font-size="12.5" font-weight="600" fill="#963208">Runtime DXE drivers</text>
+    <text x="48" y="175" font-size="11.5" fill="#5b5850">Shared headers &amp; heap</text>
+    <rect x="40" y="190" width="158" height="38" rx="4" fill="white" stroke="#c3bfb4"/>
+    <text x="48" y="213" font-size="12">ConvertPointer() hooks</text>
+    <text x="30" y="264" font-weight="650" fill="#963208">Failure mode</text>
+    <text x="30" y="284" font-size="12.5" fill="#5b5850">A forgotten pointer into</text>
+    <text x="30" y="302" font-size="12.5" fill="#5b5850">boot pool or a missed</text>
+    <text x="30" y="320" font-size="12.5" fill="#5b5850">ConvertPointer compiles</text>
+    <text x="30" y="338" font-size="12.5" fill="#5b5850">cleanly and crashes the</text>
+    <text x="30" y="356" font-size="12.5" fill="#5b5850">OS after boot.</text>
+
+    <!-- Column 2: U-Boot -->
+    <rect x="238" y="18" width="202" height="384" rx="6" fill="white" stroke="#c3bfb4"/>
+    <path d="M238 24Q238 18 244 18H434Q440 18 440 24V50H238Z" fill="#5b5850"/>
+    <text x="339" y="39" text-anchor="middle" fill="white" font-weight="650">U-Boot (efi_loader)</text>
+    <rect x="250" y="64" width="178" height="176" rx="5" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="260" y="84" font-weight="650">One linked C binary</text>
+    <rect x="260" y="96" width="158" height="44" rx="4" fill="white" stroke="#c3bfb4"/>
+    <text x="268" y="116" font-size="12.5">Normal .text / .rodata</text>
+    <text x="268" y="132" font-size="11.5" fill="#5b5850">Reclaimed after EBS</text>
+    <rect x="260" y="148" width="158" height="50" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="268" y="168" font-size="12.5" font-family="monospace" fill="#963208">__efi_runtime</text>
+    <text x="268" y="186" font-size="11.5" fill="#5b5850">Carved out by section</text>
+    <text x="260" y="224" font-size="12" fill="#5b5850">Same symbol namespace</text>
+    <text x="250" y="264" font-weight="650" fill="#963208">Failure mode</text>
+    <text x="250" y="284" font-size="12.5" fill="#5b5850">A compiler helper, string</text>
+    <text x="250" y="302" font-size="12.5" fill="#5b5850">literal, or stray helper</text>
+    <text x="250" y="320" font-size="12.5" fill="#5b5850">outside __efi_runtime</text>
+    <text x="250" y="338" font-size="12.5" fill="#5b5850">links cleanly in the same</text>
+    <text x="250" y="356" font-size="12.5" fill="#5b5850">ELF and breaks at runtime.</text>
+
+    <!-- Column 3: CrabEFI -->
+    <rect x="458" y="18" width="204" height="384" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.5"/>
+    <path d="M458 24Q458 18 464 18H656Q662 18 662 24V50H458Z" fill="#963208"/>
+    <text x="560" y="39" text-anchor="middle" fill="white" font-weight="650">CrabEFI</text>
+    <rect x="470" y="64" width="180" height="68" rx="5" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="480" y="84" font-weight="650">Boot ELF (reclaimed)</text>
+    <text x="480" y="104" font-size="12" fill="#5b5850">Boot heap, drivers, logs,</text>
+    <text x="480" y="120" font-size="12" fill="#5b5850">protocols, Boot Services</text>
+
+    <line x1="470" y1="150" x2="650" y2="150" stroke="#b83d0b" stroke-width="2" stroke-dasharray="5 4"/>
+    <rect x="498" y="140" width="124" height="18" rx="3" fill="white"/>
+    <text x="560" y="153" text-anchor="middle" font-size="10.5" font-weight="650" fill="#963208">SEPARATE LINK UNIT</text>
+
+    <rect x="470" y="166" width="180" height="74" rx="5" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="480" y="186" font-weight="650" fill="#963208">Separate Runtime ELF</text>
+    <text x="480" y="205" font-size="12" font-family="monospace" fill="#5b5850">.text · .rodata · .bss</text>
+    <text x="480" y="222" font-size="12" fill="#5b5850">No .heap · No boot symbols</text>
+    <text x="480" y="236" font-size="12" fill="#5b5850">Per-section SVAM deltas</text>
+
+    <text x="470" y="264" font-weight="650" fill="#1b1a17">Guarantee</text>
+    <text x="470" y="284" font-size="12.5" fill="#5b5850">Calling boot code or</text>
+    <text x="470" y="302" font-size="12.5" fill="#5b5850">using the boot heap is a</text>
+    <text x="470" y="320" font-size="12.5" fill="#5b5850">link error. xtask audits</text>
+    <text x="470" y="338" font-size="12.5" fill="#5b5850">relocations and the 16K</text>
+    <text x="470" y="356" font-size="12.5" fill="#5b5850">stack budget every build.</text>
+  </g>
+</svg>

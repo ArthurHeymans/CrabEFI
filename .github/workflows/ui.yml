@@ -62,9 +62,11 @@ jobs:
       # taiki-e/install-action v2
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
         with:
-          tool: wasm-bindgen-cli@${{ steps.bindgen.outputs.version }}
-      - name: Build the site
-        run: bash ui-harness/build.sh
+          tool: wasm-bindgen-cli@${{ steps.bindgen.outputs.version }},mdbook
+      - name: Build the site and architecture book
+        run: |
+          bash ui-harness/build.sh
+          mdbook build docs/book -d "$PWD/target/ui-harness-site/book"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'

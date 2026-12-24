@@ -1,0 +1,32 @@
+/* Match the paper, ink and copper accent used in the fstart book. */
+.light {
+    --bg: #f6f5f2;
+    --fg: #1b1a17;
+    --sidebar-bg: #efede8;
+    --sidebar-fg: #5b5850;
+    --links: #b83d0b;
+    --sidebar-active: var(--links);
+}
+
+.coal {
+    --bg: #131312;
+    --fg: #ecebe6;
+    --sidebar-bg: #1b1b19;
+    --sidebar-fg: #a9a69c;
+    --links: #f08a4b;
+    --sidebar-active: var(--links);
+}
+
+body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+main {
+    max-width: 72ch;
+    line-height: 1.6;
+}
+
+main h1, main h2 {
+    letter-spacing: -0.025em;
+    line-height: 1.2;
+}
