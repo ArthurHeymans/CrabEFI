@@ -535,7 +535,7 @@ pub fn create_secure_boot_auth_disk(
     create_test_disk(output, Some(&signed.path().to_string_lossy()), arch)?;
     let image = mtools_esp_image(Path::new(output));
     copy_tree_to_esp(&image, &fixtures.join("esp"), "::")?;
-    // Opt-in Ubuntu shim from fetch_ubuntu_shim.py; not redistributed here.
+    // Opt-in Ubuntu shim from `./crabefi fetch-shim`; not redistributed here.
     if let Some(shim) = std::env::var_os("CRABEFI_SB_SHIM_DIR") {
         copy_tree_to_esp(&image, Path::new(&shim), "::/sbtest/ubuntu")?;
     }
