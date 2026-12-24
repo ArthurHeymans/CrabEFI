@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 370" role="img" aria-labelledby="li-title li-desc">
+  <title id="li-title">Three ways host firmware uses CrabEFI</title>
+  <desc id="li-desc">fstart links crabefi-core directly through Rust traits with no binary ABI. coreboot and u-root / LinuxBoot launch the standalone payload adapter over a coreboot handoff table. All three share the same crabefi-core library and UEFI-independent driver crates.</desc>
+  <defs>
+    <marker id="li-tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+  </defs>
+  <rect width="680" height="370" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="13">
+    <!-- Top row: 3 UEFI hosts -->
+    <rect x="20" y="18" width="200" height="82" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.5"/>
+    <path d="M20 24Q20 18 26 18H214Q220 18 220 24V46H20Z" fill="#963208"/>
+    <text x="120" y="37" text-anchor="middle" fill="white" font-weight="650">fstart</text>
+    <text x="120" y="68" text-anchor="middle" font-size="12" fill="#5b5850">Links as a Cargo crate</text>
+    <text x="120" y="86" text-anchor="middle" font-size="11.5" fill="#963208">Rust API, no binary ABI</text>
+
+    <rect x="240" y="18" width="200" height="82" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M240 24Q240 18 246 18H434Q440 18 440 24V46H240Z" fill="#34312b"/>
+    <text x="340" y="37" text-anchor="middle" fill="white" font-weight="650">coreboot</text>
+    <text x="340" y="68" text-anchor="middle" font-size="12" fill="#5b5850">32-bit payload entry</text>
+    <text x="340" y="86" text-anchor="middle" font-size="11.5" fill="#5b5850">Passes coreboot tables</text>
+
+    <rect x="460" y="18" width="200" height="82" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M460 24Q460 18 466 18H654Q660 18 660 24V46H460Z" fill="#34312b"/>
+    <text x="560" y="37" text-anchor="middle" fill="white" font-weight="650">u-root / LinuxBoot</text>
+    <text x="560" y="68" text-anchor="middle" font-size="12" fill="#5b5850">64-bit kexec chainload</text>
+    <text x="560" y="86" text-anchor="middle" font-size="11.5" fill="#5b5850">Synthesizes coreboot tables</text>
+
+    <!-- Middle wrapper for coreboot + u-root -->
+    <rect x="240" y="130" width="420" height="50" rx="5" fill="#efede8" stroke="#8a8578"/>
+    <text x="450" y="152" text-anchor="middle" font-weight="650">Standalone payload wrapper (<tspan font-family="monospace">crabefi-coreboot</tspan>)</text>
+    <text x="450" y="170" text-anchor="middle" font-size="12" fill="#5b5850">Parses coreboot tables and implements PlatformConfig</text>
+
+    <!-- Trait seam: crabefi-core -->
+    <rect x="20" y="210" width="640" height="62" rx="6" fill="#fbeee6" stroke="#b83d0b" stroke-width="1.5"/>
+    <text x="340" y="234" text-anchor="middle" font-family="monospace" font-weight="650" fill="#963208">crabefi-core (PlatformConfig API)</text>
+    <text x="340" y="254" text-anchor="middle" font-size="12" fill="#5b5850">UEFI Boot Services, Secure Boot, PE loader, Runtime Services image</text>
+
+    <!-- Bottom shared crates -->
+    <rect x="20" y="298" width="640" height="54" rx="6" fill="#34312b"/>
+    <text x="340" y="321" text-anchor="middle" fill="white" font-weight="650">UEFI-independent lower crates</text>
+    <text x="340" y="341" text-anchor="middle" font-family="monospace" font-size="12.5" fill="#d78a64">crabefi-drivers · crabefi-boot · crabefi-memmap · crabefi-ui</text>
+
+    <!-- Arrows -->
+    <g stroke="#b83d0b" stroke-width="2.5" fill="none" marker-end="url(#li-tip)">
+      <path d="M120 100V208"/>
+      <path d="M340 100V128"/>
+      <path d="M560 100V128"/>
+      <path d="M450 180V208"/>
+      <path d="M340 272V296"/>
+    </g>
+
+    <!-- Arrow label for fstart -->
+    <rect x="42" y="144" width="156" height="20" rx="3" fill="#efede8"/>
+    <text x="120" y="158" text-anchor="middle" font-size="11.5" font-weight="600" fill="#963208">Rust trait injection</text>
+  </g>
+</svg>

@@ -7,6 +7,7 @@ scratch allocation used on every architecture.
 
 ## Contents
 
+- [The CrabEFI Book](https://arthurheymans.github.io/CrabEFI/book/) ([source](book/src/introduction.md)) — architectural overview comparing CrabEFI to EDK2 and U-Boot (build locally with `mdbook build docs/book`)
 - [Building](BUILDING.md) — build and test commands; [workspace and build/test gotchas](BUILDING.md#repository-layout--buildtest-gotchas)
 - [UI Testing](UI_TESTING.md) — test and screenshot the setup UI without firmware
 - [Architecture](ARCHITECTURE.md) — workspace and component organization

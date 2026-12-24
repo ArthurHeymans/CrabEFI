@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 280" role="img" aria-labelledby="ab-title ab-desc">
+  <title id="ab-title">Sequential hardware bring-up versus cooperative async without interrupts</title>
+  <desc id="ab-desc">Sequential polling waits for NVMe, SATA ports, and USB ports one after another so delays add up. CrabEFI uses cooperative async futures on one CPU with no interrupts, overlapping hardware waits so total boot time is bounded by the slowest device.</desc>
+  <rect width="700" height="280" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12">
+    <!-- Top: Sequential polling -->
+    <rect x="18" y="18" width="664" height="106" rx="6" fill="white" stroke="#c3bfb4"/>
+    <text x="32" y="40" font-weight="700" fill="#5b5850">Sequential polling (waits add up back-to-back)</text>
+
+    <rect x="32" y="56" width="110" height="32" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="87" y="76" text-anchor="middle" font-weight="600">NVMe init</text>
+
+    <rect x="148" y="56" width="130" height="32" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="213" y="76" text-anchor="middle" font-weight="600">SATA port 0</text>
+
+    <rect x="284" y="56" width="130" height="32" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="349" y="76" text-anchor="middle" font-weight="600">SATA port 1</text>
+
+    <rect x="420" y="56" width="120" height="32" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="480" y="76" text-anchor="middle" font-weight="600">USB port 0</text>
+
+    <rect x="546" y="56" width="120" height="32" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="606" y="76" text-anchor="middle" font-weight="600">USB port 1</text>
+
+    <text x="666" y="108" text-anchor="end" font-size="11.5" fill="#963208" font-weight="650">Total time = sum of every device delay</text>
+
+    <!-- Bottom: Cooperative async -->
+    <rect x="18" y="140" width="664" height="122" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.5"/>
+    <text x="32" y="162" font-weight="700" fill="#963208">CrabEFI cooperative async (one CPU, no interrupts, waits overlap)</text>
+
+    <rect x="32" y="176" width="110" height="22" rx="4" fill="#fbeee6" stroke="#b83d0b"/>
+    <text x="87" y="191" text-anchor="middle" font-size="11.5" font-weight="600" fill="#963208">NVMe init</text>
+
+    <rect x="32" y="203" width="130" height="22" rx="4" fill="#fbeee6" stroke="#b83d0b"/>
+    <text x="97" y="218" text-anchor="middle" font-size="11.5" font-weight="600" fill="#963208">SATA ports 0 &amp; 1</text>
+
+    <rect x="32" y="230" width="160" height="22" rx="4" fill="#fbeee6" stroke="#b83d0b"/>
+    <text x="112" y="245" text-anchor="middle" font-size="11.5" font-weight="600" fill="#963208">USB ports 0 &amp; 1 (+ hubs)</text>
+
+    <!-- Done line -->
+    <line x1="202" y1="172" x2="202" y2="254" stroke="#34312b" stroke-width="2" stroke-dasharray="4 3"/>
+    <rect x="218" y="186" width="448" height="54" rx="5" fill="#34312b"/>
+    <text x="442" y="209" text-anchor="middle" fill="white" font-weight="650">All controllers ready in one longest-wait window</text>
+    <text x="442" y="228" text-anchor="middle" fill="#d78a64" font-size="11.5">Registered in deterministic PCI device order · Same tasks handle USB hotplug</text>
+  </g>
+</svg>

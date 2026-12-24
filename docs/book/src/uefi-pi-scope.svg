@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" role="img" aria-labelledby="pi-title pi-desc">
+  <title id="pi-title">Traditional UEFI Platform Initialization lifecycle</title>
+  <desc id="pi-desc">The seven phases of traditional UEFI firmware from power on to shutdown: SEC, PEI, DXE, BDS, TSL, RT, and AL, spanning hardware initialization, dynamic DXE driver dispatch, boot device selection, OS boot, and runtime services.</desc>
+  <defs>
+    <marker id="pi-tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#5b5850"/></marker>
+    <marker id="pi-tip-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+  </defs>
+  <rect width="720" height="340" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12">
+    <!-- Phase columns background -->
+    <g fill="white" stroke="#d5d1c7">
+      <rect x="16" y="18" width="84" height="266" rx="4"/>
+      <rect x="106" y="18" width="98" height="266" rx="4"/>
+      <rect x="210" y="18" width="136" height="266" rx="4"/>
+      <rect x="352" y="18" width="94" height="266" rx="4"/>
+      <rect x="452" y="18" width="104" height="266" rx="4"/>
+      <rect x="562" y="18" width="94" height="266" rx="4"/>
+      <rect x="662" y="18" width="42" height="266" rx="4"/>
+    </g>
+
+    <!-- Bottom phase headers -->
+    <g fill="#34312b">
+      <rect x="16" y="242" width="84" height="42" rx="3"/>
+      <rect x="106" y="242" width="98" height="42" rx="3"/>
+      <rect x="210" y="242" width="136" height="42" rx="3"/>
+      <rect x="352" y="242" width="94" height="42" rx="3"/>
+      <rect x="452" y="242" width="104" height="42" rx="3"/>
+      <rect x="562" y="242" width="94" height="42" rx="3"/>
+      <rect x="662" y="242" width="42" height="42" rx="3"/>
+    </g>
+    <g fill="white" text-anchor="middle" font-weight="650" font-size="11.5">
+      <text x="58" y="260">SEC</text>
+      <text x="58" y="275" font-weight="400" font-size="10" fill="#d5d1c7">Security</text>
+
+      <text x="155" y="260">PEI</text>
+      <text x="155" y="275" font-weight="400" font-size="10" fill="#d5d1c7">Pre-EFI Init</text>
+
+      <text x="278" y="260">DXE</text>
+      <text x="278" y="275" font-weight="400" font-size="10" fill="#d5d1c7">Driver Execution</text>
+
+      <text x="399" y="260">BDS</text>
+      <text x="399" y="275" font-weight="400" font-size="10" fill="#d5d1c7">Boot Select</text>
+
+      <text x="504" y="260">TSL</text>
+      <text x="504" y="275" font-weight="400" font-size="10" fill="#d5d1c7">Transient Load</text>
+
+      <text x="609" y="260">RT</text>
+      <text x="609" y="275" font-weight="400" font-size="10" fill="#d5d1c7">Run Time</text>
+
+      <text x="683" y="260">AL</text>
+      <text x="683" y="275" font-weight="400" font-size="9.5" fill="#d5d1c7">After</text>
+    </g>
+
+    <!-- SEC box -->
+    <rect x="24" y="34" width="68" height="38" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="58" y="50" text-anchor="middle" font-weight="600">Reset &amp;</text>
+    <text x="58" y="64" text-anchor="middle" font-size="11" fill="#5b5850">Verify</text>
+
+    <!-- PEI boxes -->
+    <rect x="116" y="48" width="78" height="28" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="155" y="66" text-anchor="middle" font-weight="600">CPU Init</text>
+    <rect x="116" y="84" width="78" height="28" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="155" y="102" text-anchor="middle" font-weight="600">Chipset Init</text>
+    <rect x="116" y="120" width="78" height="28" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="155" y="138" text-anchor="middle" font-weight="600">Board Init</text>
+
+    <!-- DXE stacked modular driver cards -->
+    <rect x="234" y="34" width="104" height="40" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <rect x="229" y="39" width="104" height="40" rx="4" fill="#f7e6dc" stroke="#d78a64"/>
+    <rect x="224" y="44" width="104" height="42" rx="4" fill="#fbeee6" stroke="#b83d0b"/>
+    <text x="276" y="61" text-anchor="middle" font-weight="650" fill="#963208">PE/COFF Driver</text>
+    <text x="276" y="76" text-anchor="middle" font-size="11" fill="#963208">Modules (many)</text>
+
+    <rect x="220" y="104" width="116" height="32" rx="16" fill="#34312b"/>
+    <text x="278" y="124" text-anchor="middle" fill="white" font-weight="600" font-size="11.5">DXE Dispatcher</text>
+
+    <rect x="220" y="154" width="116" height="58" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="278" y="172" text-anchor="middle" font-weight="600" font-size="11.5">Boot Services</text>
+    <text x="278" y="188" text-anchor="middle" font-weight="600" font-size="11.5">Runtime Services</text>
+    <text x="278" y="204" text-anchor="middle" font-size="11" fill="#5b5850">DXE Services</text>
+
+    <!-- BDS box -->
+    <rect x="360" y="104" width="78" height="44" rx="16" fill="#fbeee6" stroke="#b83d0b"/>
+    <text x="399" y="124" text-anchor="middle" font-weight="650" fill="#963208">Boot</text>
+    <text x="399" y="139" text-anchor="middle" font-weight="650" fill="#963208">Manager</text>
+
+    <!-- TSL boxes -->
+    <rect x="462" y="48" width="84" height="34" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="504" y="63" text-anchor="middle" font-size="11" font-weight="600">EFI Apps</text>
+    <text x="504" y="76" text-anchor="middle" font-size="10.5" fill="#5b5850">(shim, GRUB)</text>
+
+    <rect x="462" y="158" width="84" height="44" rx="4" fill="#fbeee6" stroke="#b83d0b"/>
+    <text x="504" y="177" text-anchor="middle" font-size="11" font-weight="650" fill="#963208">Final OS</text>
+    <text x="504" y="192" text-anchor="middle" font-size="11" font-weight="650" fill="#963208">Boot Loader</text>
+
+    <!-- RT box -->
+    <rect x="572" y="158" width="74" height="44" rx="4" fill="#34312b"/>
+    <text x="609" y="177" text-anchor="middle" fill="white" font-size="11.5" font-weight="650">Final OS</text>
+    <text x="609" y="192" text-anchor="middle" fill="#d78a64" font-size="10.5">+ Runtime</text>
+
+    <!-- AL box -->
+    <rect x="669" y="164" width="28" height="32" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="683" y="184" text-anchor="middle" font-weight="600" fill="#5b5850">Off</text>
+
+    <!-- Connecting arrows -->
+    <g stroke="#5b5850" stroke-width="1.8" fill="none" marker-end="url(#pi-tip)">
+      <path d="M92 53H114"/>
+      <path d="M155 148V180H218"/>
+      <path d="M278 104V88"/>
+      <path d="M278 136V152"/>
+      <path d="M336 120H358"/>
+      <path d="M438 118L460 72"/>
+      <path d="M438 134L460 176"/>
+      <path d="M546 180H570"/>
+      <path d="M646 180H667"/>
+    </g>
+
+    <!-- Bottom timeline -->
+    <text x="16" y="308" font-size="12" font-weight="650" fill="#5b5850">Power on</text>
+    <text x="275" y="308" text-anchor="middle" font-size="12" fill="#5b5850">Modular: independent drivers dispatched at boot</text>
+    <text x="530" y="308" text-anchor="middle" font-size="12" fill="#963208" font-weight="600">OS boot &amp; runtime</text>
+    <text x="704" y="308" text-anchor="end" font-size="12" font-weight="650" fill="#5b5850">Shutdown</text>
+    <line x1="80" y1="322" x2="640" y2="322" stroke="#b83d0b" stroke-width="2" marker-end="url(#pi-tip-c)"/>
+  </g>
+</svg>

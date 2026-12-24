@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 410" role="img" aria-labelledby="vf-title vf-desc">
+  <title id="vf-title">Variable and Secure Boot flow across Boot Time and Runtime</title>
+  <desc id="vf-desc">Bootloaders or the OS call SetVariable on crabefi-runtime-image, which verifies authenticated writes with stack-only crabefi-pkcs7 and updates its .bss variable arena. Persistence then routes through the injected StorageBackend trait during Boot Time, or at Runtime through either a warm-reset RAM journal or a privileged monitor such as coreboot SMM today or ARM BL31 in the future.</desc>
+  <defs>
+    <marker id="tip-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+    <marker id="tip-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#5b5850"/></marker>
+  </defs>
+  <rect width="700" height="410" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12.5">
+    <!-- Top: Caller -->
+    <rect x="170" y="16" width="360" height="44" rx="5" fill="white" stroke="#8a8578"/>
+    <text x="350" y="36" text-anchor="middle" font-weight="650">Caller: Bootloader (Boot Time) or OS (Runtime)</text>
+    <text x="350" y="52" text-anchor="middle" font-family="monospace" font-size="11.5" fill="#963208">GetVariable() / SetVariable()</text>
+
+    <!-- Middle: Runtime Image authority -->
+    <rect x="90" y="84" width="520" height="86" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.6"/>
+    <path d="M90 90Q90 84 96 84H604Q610 84 610 90V112H90Z" fill="#963208"/>
+    <text x="350" y="103" text-anchor="middle" fill="white" font-weight="650">crabefi-runtime-image (sole variable authority, no heap)</text>
+    <rect x="106" y="122" width="234" height="36" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="223" y="138" text-anchor="middle" font-weight="650" fill="#963208">1. Verify signature</text>
+    <text x="223" y="152" text-anchor="middle" font-size="11" fill="#5b5850">stack-only crabefi-pkcs7 (RSA/PKCS#7)</text>
+    <rect x="360" y="122" width="234" height="36" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="477" y="138" text-anchor="middle" font-weight="650">2. Update .bss arena</text>
+    <text x="477" y="152" text-anchor="middle" font-size="11" fill="#5b5850">single authority for boot &amp; runtime</text>
+    <path d="M340 140 H358" stroke="#b83d0b" stroke-width="2" fill="none" marker-end="url(#tip-r)"/>
+
+    <!-- Arrow Caller -> Runtime -->
+    <path d="M350 60 V82" stroke="#b83d0b" stroke-width="2.4" fill="none" marker-end="url(#tip-r)"/>
+
+    <!-- Three persistence flows -->
+    <!-- Branch arrows -->
+    <path d="M210 170 V192 H120 V214" stroke="#b83d0b" stroke-width="2.2" fill="none" marker-end="url(#tip-r)"/>
+    <path d="M350 170 V214" stroke="#b83d0b" stroke-width="2.2" fill="none" marker-end="url(#tip-r)"/>
+    <path d="M490 170 V192 H580 V214" stroke="#b83d0b" stroke-width="2.2" fill="none" marker-end="url(#tip-r)"/>
+
+    <!-- Box 1: Boot Time StorageBackend trait -->
+    <rect x="18" y="216" width="204" height="176" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M18 222Q18 216 24 216H216Q222 216 222 222V244H18Z" fill="#34312b"/>
+    <text x="120" y="235" text-anchor="middle" fill="white" font-weight="650">Boot Time: trait bridge</text>
+    <rect x="30" y="256" width="180" height="44" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="120" y="274" text-anchor="middle" font-family="monospace" font-size="12" font-weight="650" fill="#963208">StorageBackend</text>
+    <text x="120" y="291" text-anchor="middle" font-size="11" fill="#5b5850">Injected by fstart / coreboot</text>
+    <text x="120" y="320" text-anchor="middle" font-size="11.5" fill="#5b5850">Region-only read/write/erase</text>
+    <text x="120" y="338" text-anchor="middle" font-size="11.5" fill="#5b5850">Directly commits to flash.</text>
+    <text x="120" y="368" text-anchor="middle" font-size="11.5" font-weight="650" fill="#963208">Erased at ExitBootServices</text>
+
+    <!-- Box 2: Runtime deferred journal -->
+    <rect x="248" y="216" width="204" height="176" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M248 222Q248 216 254 216H446Q452 216 452 222V244H248Z" fill="#5b5850"/>
+    <text x="350" y="235" text-anchor="middle" fill="white" font-weight="650">Runtime: RAM journal</text>
+    <rect x="260" y="256" width="180" height="44" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="350" y="274" text-anchor="middle" font-weight="650">Retained RAM buffer</text>
+    <text x="350" y="291" text-anchor="middle" font-size="11" fill="#5b5850">No privileged monitor needed</text>
+    <text x="350" y="320" text-anchor="middle" font-size="11.5" fill="#5b5850">Stages writes across warm</text>
+    <text x="350" y="338" text-anchor="middle" font-size="11.5" fill="#5b5850">reset; replayed via</text>
+    <text x="350" y="356" text-anchor="middle" font-size="11.5" fill="#5b5850">StorageBackend on next boot.</text>
+
+    <!-- Box 3: Runtime privileged monitor -->
+    <rect x="478" y="216" width="204" height="176" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.4"/>
+    <path d="M478 222Q478 216 484 216H676Q682 216 682 222V244H478Z" fill="#963208"/>
+    <text x="580" y="235" text-anchor="middle" fill="white" font-weight="650">Runtime: isolated monitor</text>
+    <rect x="490" y="256" width="180" height="44" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="580" y="274" text-anchor="middle" font-weight="650" fill="#963208">x86 SMM (today)</text>
+    <text x="580" y="291" text-anchor="middle" font-size="11" fill="#5b5850">coreboot payload MM image</text>
+    <rect x="490" y="310" width="180" height="40" rx="4" fill="#efede8" stroke="#c3bfb4" stroke-dasharray="4 3"/>
+    <text x="580" y="328" text-anchor="middle" font-weight="600" fill="#5b5850">ARM BL31 / StandaloneMM</text>
+    <text x="580" y="343" text-anchor="middle" font-size="11" fill="#5b5850">Same proxy boundary (future)</text>
+    <text x="580" y="374" text-anchor="middle" font-size="11" fill="#963208">Direct flash writes from OS</text>
+  </g>
+</svg>

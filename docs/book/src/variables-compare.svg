@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 320" role="img" aria-labelledby="vc-title vc-desc">
+  <title id="vc-title">How EDK2, U-Boot, and CrabEFI handle runtime SetVariable and Secure Boot</title>
+  <desc id="vc-desc">EDK2 traps into SMM or VariableRuntimeDxe with OpenSSL and a heap to verify signatures and write flash. U-Boot stores variables in a FAT file or flash during boot and usually returns EFI_UNSUPPORTED at runtime. CrabEFI verifies signatures on the stack with no heap and routes persistence through a Boot Time trait, a warm-reset RAM journal, or an isolated monitor.</desc>
+  <rect width="700" height="320" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12.5">
+    <!-- Column 1: EDK2 -->
+    <rect x="18" y="18" width="208" height="284" rx="6" fill="white" stroke="#c3bfb4"/>
+    <path d="M18 24Q18 18 24 18H220Q226 18 226 24V48H18Z" fill="#5b5850"/>
+    <text x="122" y="38" text-anchor="middle" fill="white" font-weight="650">EDK2</text>
+
+    <rect x="30" y="62" width="184" height="54" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="122" y="83" text-anchor="middle" font-weight="650" fill="#963208">SMM / Runtime DXE</text>
+    <text x="122" y="102" text-anchor="middle" font-size="11.5" fill="#5b5850">Links OpenSSL + heap</text>
+
+    <rect x="30" y="128" width="184" height="44" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="122" y="148" text-anchor="middle" font-weight="600">FVB / SPI in SMM</text>
+    <text x="122" y="164" text-anchor="middle" font-size="11" fill="#5b5850">Direct flash write on SMI</text>
+
+    <text x="30" y="198" font-weight="650" fill="#963208">Trade-off</text>
+    <text x="30" y="218" font-size="12" fill="#5b5850">Full runtime persistence,</text>
+    <text x="30" y="236" font-size="12" fill="#5b5850">but puts OpenSSL and a</text>
+    <text x="30" y="254" font-size="12" fill="#5b5850">C heap inside SMM (the</text>
+    <text x="30" y="272" font-size="12" fill="#5b5850">most privileged mode).</text>
+
+    <!-- Column 2: U-Boot -->
+    <rect x="246" y="18" width="208" height="284" rx="6" fill="white" stroke="#c3bfb4"/>
+    <path d="M246 24Q246 18 252 18H448Q454 18 454 24V48H246Z" fill="#5b5850"/>
+    <text x="350" y="38" text-anchor="middle" fill="white" font-weight="650">U-Boot (efi_loader)</text>
+
+    <rect x="258" y="62" width="184" height="54" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="350" y="83" text-anchor="middle" font-weight="650">Boot Time stores</text>
+    <text x="350" y="102" text-anchor="middle" font-size="11.5" fill="#5b5850">ESP file / flash / RPMB</text>
+
+    <rect x="258" y="128" width="184" height="44" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="350" y="148" text-anchor="middle" font-weight="650" fill="#963208">Runtime SetVariable</text>
+    <text x="350" y="164" text-anchor="middle" font-size="11" fill="#5b5850">Usually EFI_UNSUPPORTED</text>
+
+    <text x="258" y="198" font-weight="650" fill="#963208">Trade-off</text>
+    <text x="258" y="218" font-size="12" fill="#5b5850">Simple during boot, but</text>
+    <text x="258" y="236" font-size="12" fill="#5b5850">once Linux owns disks</text>
+    <text x="258" y="254" font-size="12" fill="#5b5850">and flash, runtime writes</text>
+    <text x="258" y="272" font-size="12" fill="#5b5850">cannot safely run.</text>
+
+    <!-- Column 3: CrabEFI -->
+    <rect x="474" y="18" width="208" height="284" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.6"/>
+    <path d="M474 24Q474 18 480 18H676Q682 18 682 24V48H474Z" fill="#963208"/>
+    <text x="578" y="38" text-anchor="middle" fill="white" font-weight="650">CrabEFI</text>
+
+    <rect x="486" y="62" width="184" height="54" rx="4" fill="#fbeee6" stroke="#b83d0b"/>
+    <text x="578" y="83" text-anchor="middle" font-weight="650" fill="#963208">Stack-only verifier</text>
+    <text x="578" y="102" text-anchor="middle" font-size="11.5" fill="#5b5850">crabefi-pkcs7, no heap</text>
+
+    <rect x="486" y="128" width="184" height="44" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="578" y="148" text-anchor="middle" font-weight="650">Pluggable persistence</text>
+    <text x="578" y="164" text-anchor="middle" font-size="11" fill="#5b5850">Trait · RAM journal · MM</text>
+
+    <text x="486" y="198" font-weight="650">Design</text>
+    <text x="486" y="218" font-size="12" fill="#5b5850">Zero-heap Rust crypto.</text>
+    <text x="486" y="236" font-size="12" fill="#5b5850">Uses host flash trait at</text>
+    <text x="486" y="254" font-size="12" fill="#5b5850">boot, and journal or SMM</text>
+    <text x="486" y="272" font-size="12" fill="#5b5850">/ BL31 proxy at runtime.</text>
+  </g>
+</svg>

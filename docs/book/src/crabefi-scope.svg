@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 340" role="img" aria-labelledby="cs-title cs-desc">
+  <title id="cs-title">The scope CrabEFI takes on</title>
+  <desc id="cs-desc">Three host environments feed into CrabEFI: coreboot runs it as a payload, fstart links it as a Rust library, and u-root / LinuxBoot chainloads it via kexec. CrabEFI is a monolithic static boot image rather than modular DXE drivers, paired with a separate Runtime Services image, and hands off to standard UEFI bootloaders and operating systems.</desc>
+  <defs>
+    <marker id="cs-tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+  </defs>
+  <rect width="720" height="340" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="13">
+    <!-- Column 1: Host environments (3 separate boxes) -->
+    <rect x="16" y="18" width="204" height="270" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M16 24Q16 18 22 18H214Q220 18 220 24V50H16Z" fill="#5b5850"/>
+    <text x="118" y="39" text-anchor="middle" fill="white" font-weight="650">Host environment</text>
+    <text x="118" y="70" text-anchor="middle" font-size="11.5" fill="#5b5850">Handles hardware init (SEC + PEI)</text>
+
+    <rect x="28" y="84" width="180" height="54" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="118" y="106" text-anchor="middle" font-weight="650">coreboot</text>
+    <text x="118" y="124" text-anchor="middle" font-size="11.5" fill="#5b5850">Runs CrabEFI as a payload</text>
+
+    <rect x="28" y="148" width="180" height="54" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="118" y="170" text-anchor="middle" font-weight="650" fill="#963208">fstart</text>
+    <text x="118" y="188" text-anchor="middle" font-size="11.5" fill="#5b5850">Links CrabEFI as a Rust library</text>
+
+    <rect x="28" y="212" width="180" height="62" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="118" y="233" text-anchor="middle" font-weight="650">u-root / LinuxBoot</text>
+    <text x="118" y="250" text-anchor="middle" font-size="11.5" fill="#5b5850">Chainloads CrabEFI via kexec</text>
+    <text x="118" y="265" text-anchor="middle" font-size="11" fill="#5b5850">to boot UEFI operating systems</text>
+
+    <!-- Column 2: CrabEFI (Monolithic boot + Separate Runtime) -->
+    <rect x="244" y="18" width="262" height="270" rx="6" fill="white" stroke="#b83d0b" stroke-width="1.8"/>
+    <path d="M244 24Q244 18 250 18H500Q506 18 506 24V50H244Z" fill="#963208"/>
+    <text x="375" y="39" text-anchor="middle" fill="white" font-weight="650">CrabEFI (monolithic, not DXE)</text>
+    <text x="375" y="70" text-anchor="middle" font-size="11.5" fill="#963208" font-weight="600">Boot Services, BDS, and Runtime</text>
+
+    <rect x="258" y="84" width="234" height="86" rx="4" fill="#fbeee6" stroke="#d78a64"/>
+    <text x="375" y="106" text-anchor="middle" font-weight="650" fill="#963208">Single Static Boot Image</text>
+    <text x="375" y="126" text-anchor="middle" font-size="12" fill="#5b5850">Built-in drivers, filesystems,</text>
+    <text x="375" y="143" text-anchor="middle" font-size="12" fill="#5b5850">boot manager, setup UI</text>
+    <text x="375" y="161" text-anchor="middle" font-size="11.5" fill="#963208">No runtime DXE module dispatch</text>
+
+    <line x1="258" y1="188" x2="492" y2="188" stroke="#b83d0b" stroke-width="1.8" stroke-dasharray="5 4"/>
+    <rect x="318" y="179" width="114" height="17" rx="3" fill="white"/>
+    <text x="375" y="191" text-anchor="middle" font-size="10.5" font-weight="650" fill="#963208">SEPARATE IMAGE</text>
+
+    <rect x="258" y="204" width="234" height="70" rx="4" fill="#efede8" stroke="#8a8578"/>
+    <text x="375" y="226" text-anchor="middle" font-weight="650">Runtime Services Image</text>
+    <text x="375" y="246" text-anchor="middle" font-size="12" fill="#5b5850">Variables, Secure Boot, time, reset</text>
+    <text x="375" y="264" text-anchor="middle" font-size="11.5" fill="#5b5850">Survives ExitBootServices</text>
+
+    <!-- Column 3: OS boot & runtime (TSL + RT) -->
+    <rect x="530" y="18" width="174" height="270" rx="6" fill="white" stroke="#8a8578"/>
+    <path d="M530 24Q530 18 536 18H698Q704 18 704 24V50H530Z" fill="#34312b"/>
+    <text x="617" y="39" text-anchor="middle" fill="white" font-weight="650">Bootloader &amp; OS</text>
+    <text x="617" y="70" text-anchor="middle" font-size="11.5" fill="#5b5850">Standard TSL + RT</text>
+
+    <rect x="542" y="84" width="150" height="58" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="617" y="108" text-anchor="middle" font-weight="650">shim / GRUB2</text>
+    <text x="617" y="128" text-anchor="middle" font-size="11.5" fill="#5b5850">systemd-boot</text>
+
+    <rect x="542" y="204" width="150" height="70" rx="4" fill="#34312b"/>
+    <text x="617" y="233" text-anchor="middle" fill="white" font-weight="650">Linux / Windows</text>
+    <text x="617" y="254" text-anchor="middle" fill="#d78a64" font-size="11.5">Calls Runtime Image</text>
+
+    <!-- Arrows between columns -->
+    <g stroke="#b83d0b" stroke-width="2.5" fill="none" marker-end="url(#cs-tip)">
+      <path d="M220 111H242"/>
+      <path d="M220 175H242"/>
+      <path d="M220 243H242"/>
+      <path d="M506 113H528"/>
+      <path d="M506 239H528"/>
+    </g>
+
+    <!-- Bottom caption -->
+    <text x="360" y="316" text-anchor="middle" font-size="12" fill="#5b5850">EDK2 assembles firmware from dynamic modules at boot. CrabEFI links boot code statically and isolates Runtime Services.</text>
+  </g>
+</svg>

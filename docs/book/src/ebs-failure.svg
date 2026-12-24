@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 350" role="img" aria-labelledby="ef-title ef-desc">
+  <title id="ef-title">What happens across ExitBootServices and SetVirtualAddressMap</title>
+  <desc id="ef-desc">Before ExitBootServices, BootServices memory and RuntimeServices memory each hold .text, .data/.bss, and .heap at physical addresses. After ExitBootServices, the OS reclaims BootServices memory for kernel and user RAM and remaps RuntimeServices to virtual addresses. When the OS calls Runtime .text, a stray pointer into reclaimed boot memory corrupts OS RAM and an unconverted pointer causes a page fault.</desc>
+  <defs>
+    <marker id="tip-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#5b5850"/></marker>
+    <marker id="tip-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#b83d0b"/></marker>
+    <marker id="tip-k" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5 0 10Z" fill="#34312b"/></marker>
+  </defs>
+  <rect width="720" height="350" rx="8" fill="#efede8"/>
+  <g font-family="system-ui,sans-serif" fill="#1b1a17" font-size="12.5">
+    <!-- Top: Boot Time -->
+    <text x="20" y="28" font-weight="700">Boot Time (before ExitBootServices — physical RAM in UEFI memory map)</text>
+
+    <!-- BootServices group -->
+    <rect x="20" y="38" width="330" height="72" rx="5" fill="white" stroke="#8a8578"/>
+    <text x="30" y="55" font-size="11.5" font-weight="650" fill="#5b5850">Boot Time memory (BootServicesCode / Data)</text>
+    <rect x="28" y="63" width="96" height="38" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="76" y="86" text-anchor="middle" font-family="monospace" font-weight="650">.text</text>
+    <rect x="130" y="63" width="106" height="38" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="183" y="86" text-anchor="middle" font-family="monospace" font-weight="650">.data/.bss</text>
+    <rect x="242" y="63" width="100" height="38" rx="4" fill="#efede8" stroke="#c3bfb4"/>
+    <text x="292" y="86" text-anchor="middle" font-family="monospace" font-weight="650">.heap</text>
+
+    <!-- RuntimeServices group -->
+    <rect x="370" y="38" width="330" height="72" rx="5" fill="#fbeee6" stroke="#b83d0b" stroke-width="1.5"/>
+    <text x="380" y="55" font-size="11.5" font-weight="650" fill="#963208">Runtime memory (RuntimeServicesCode / Data)</text>
+    <rect x="378" y="63" width="96" height="38" rx="4" fill="white" stroke="#d78a64"/>
+    <text x="426" y="86" text-anchor="middle" font-family="monospace" font-weight="650" fill="#963208">.text</text>
+    <rect x="480" y="63" width="106" height="38" rx="4" fill="white" stroke="#d78a64"/>
+    <text x="533" y="86" text-anchor="middle" font-family="monospace" font-weight="650" fill="#963208">.data/.bss</text>
+    <rect x="592" y="63" width="100" height="38" rx="4" fill="white" stroke="#d78a64"/>
+    <text x="642" y="86" text-anchor="middle" font-family="monospace" font-weight="650" fill="#963208">.heap</text>
+
+    <!-- Stray boot pointer during boot -->
+    <path d="M426 101 C410 132, 315 132, 296 105" stroke="#5b5850" stroke-width="2" fill="none" marker-end="url(#tip-g)"/>
+    <text x="360" y="138" text-anchor="middle" font-size="11.5" fill="#5b5850">stray pointer into boot .heap works during boot</text>
+
+    <line x1="20" y1="154" x2="700" y2="154" stroke="#c3bfb4" stroke-dasharray="5 4"/>
+
+    <!-- Bottom: Runtime -->
+    <text x="20" y="178" font-weight="700" fill="#963208">Runtime (after ExitBootServices + SetVirtualAddressMap)</text>
+
+    <!-- OS Kernel box -->
+    <rect x="20" y="216" width="330" height="72" rx="5" fill="#34312b"/>
+    <text x="185" y="236" text-anchor="middle" fill="white" font-weight="700">Operating System (Linux / Windows)</text>
+    <text x="185" y="253" text-anchor="middle" font-size="11.5" fill="#d5d1c7">Reclaimed Boot Time pages as normal RAM</text>
+    <text x="185" y="269" text-anchor="middle" font-size="11" fill="#f08a4b">Former .text, .data/.bss, and .heap overwritten</text>
+
+    <!-- Remapped RuntimeServices group -->
+    <rect x="370" y="216" width="330" height="72" rx="5" fill="#fbeee6" stroke="#b83d0b" stroke-width="1.5"/>
+    <text x="586" y="232" text-anchor="middle" font-size="11" font-weight="650" fill="#963208">Remapped to 0xffff...</text>
+    <rect x="378" y="240" width="96" height="38" rx="4" fill="white" stroke="#b83d0b"/>
+    <text x="426" y="263" text-anchor="middle" font-family="monospace" font-weight="650" fill="#963208">.text</text>
+    <rect x="480" y="240" width="106" height="38" rx="4" fill="white" stroke="#b83d0b"/>
+    <text x="533" y="263" text-anchor="middle" font-family="monospace" font-weight="650" fill="#963208">.data/.bss</text>
+    <rect x="592" y="240" width="100" height="38" rx="4" fill="white" stroke="#b83d0b"/>
+    <text x="642" y="263" text-anchor="middle" font-family="monospace" font-weight="650" fill="#963208">.heap</text>
+
+    <!-- Clean call arrow: OS -> Runtime .text -->
+    <path d="M260 216 V196 H426 V236" stroke="#34312b" stroke-width="2.4" fill="none" marker-end="url(#tip-k)"/>
+    <rect x="278" y="185" width="136" height="22" rx="4" fill="#34312b"/>
+    <text x="346" y="200" text-anchor="middle" fill="white" font-size="11.5" font-weight="650">OS calls GetVariable()</text>
+
+    <!-- Bad pointer 1: Runtime .text -> reclaimed OS RAM -->
+    <path d="M426 278 C400 314, 315 314, 286 286" stroke="#b83d0b" stroke-width="2.5" stroke-dasharray="4 3" fill="none" marker-end="url(#tip-r)"/>
+    <g transform="translate(282,282)">
+      <polygon points="14.0,0.0 5.5,2.3 9.9,9.9 2.3,5.5 0.0,14.0 -2.3,5.5 -9.9,9.9 -5.5,2.3 -14.0,0.0 -5.5,-2.3 -9.9,-9.9 -2.3,-5.5 0.0,-14.0 2.3,-5.5 9.9,-9.9 5.5,-2.3" fill="#b83d0b" stroke="#f08a4b" stroke-width="1.5"/>
+      <circle r="3.2" fill="#fff6eb"/>
+    </g>
+    <text x="240" y="330" text-anchor="middle" font-size="12" font-weight="650" fill="#963208">Dangling boot ptr corrupts OS RAM</text>
+
+    <!-- Bad pointer 2: Runtime .data -> unconverted physical addr -->
+    <path d="M533 278 V304" stroke="#b83d0b" stroke-width="2.5" stroke-dasharray="4 3" fill="none"/>
+    <g transform="translate(533,306)">
+      <polygon points="14.0,0.0 5.5,2.3 9.9,9.9 2.3,5.5 0.0,14.0 -2.3,5.5 -9.9,9.9 -5.5,2.3 -14.0,0.0 -5.5,-2.3 -9.9,-9.9 -2.3,-5.5 0.0,-14.0 2.3,-5.5 9.9,-9.9 5.5,-2.3" fill="#b83d0b" stroke="#f08a4b" stroke-width="1.5"/>
+      <circle r="3.2" fill="#fff6eb"/>
+    </g>
+    <text x="533" y="336" text-anchor="middle" font-size="12" font-weight="650" fill="#963208">Unconverted physical ptr faults</text>
+  </g>
+</svg>

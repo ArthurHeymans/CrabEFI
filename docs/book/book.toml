@@ -1,0 +1,15 @@
+[book]
+title = "The CrabEFI Book"
+authors = ["Arthur Heymans"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "coal"
+additional-css = ["theme/crabefi.css"]
+git-repository-url = "https://github.com/ArthurHeymans/CrabEFI"
+edit-url-template = "https://github.com/ArthurHeymans/CrabEFI/edit/master/docs/book/{path}"
