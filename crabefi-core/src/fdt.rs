@@ -6,6 +6,8 @@
 //! Uses the `fdt` crate for parsing on aarch64; the module is a no-op on x86.
 
 use crate::efi::dma::DmaDomain;
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+use crate::platform::EcamReadWidth;
 use crate::platform::PciEcamRegion;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use zerocopy::{
@@ -341,6 +343,8 @@ fn extract_pcie(dt: &fdt::Fdt, info: &mut PlatformInfo) {
             segment,
             bus_start,
             bus_end,
+            // The "pci-host-ecam-generic" binding is for compliant bridges.
+            read_width: EcamReadWidth::Native,
         };
         if !region
             .byte_len()

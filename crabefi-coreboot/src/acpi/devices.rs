@@ -13,13 +13,13 @@ use acpi::{AcpiTables, Handle, Handler, PciAddress, PhysicalMapping};
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 use core::ptr::NonNull;
-use crabefi::PciEcamRegion;
+use crabefi::drivers::pci::access::{EcamAccess, PciAccess};
 #[cfg(target_arch = "aarch64")]
 use crabefi::fdt::PciDmaDomain;
-use crabefi::fdt::{DsdtDevice, MAX_ECAM_REGIONS, PlatformInfo};
+use crabefi::fdt::{DsdtDevice, PlatformInfo};
 use crabefi::peripheral::Peripheral;
+use crabefi::platform::{EcamReadWidth, PciEcamRegion};
 
 mod connections;
 mod peripherals;
@@ -37,54 +37,10 @@ pub struct Discovery {
 // ---------------------------------------------------------------------------
 
 /// ACPI handler for a firmware environment with identity-mapped physical memory.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct CrabEfiHandler {
-    ecam_regions: Rc<RefCell<heapless::Vec<PciEcamRegion, MAX_ECAM_REGIONS>>>,
-}
-
-impl CrabEfiHandler {
-    fn new() -> Self {
-        Self {
-            ecam_regions: Rc::new(RefCell::new(heapless::Vec::new())),
-        }
-    }
-
-    fn set_ecam_regions(&self, regions: &[PciEcamRegion]) {
-        let mut owned = self.ecam_regions.borrow_mut();
-        owned.clear();
-        for region in regions {
-            if owned.push(*region).is_err() {
-                log::warn!("ACPI AML: ECAM region capacity exhausted");
-                break;
-            }
-        }
-    }
-
-    fn ecam_address(&self, address: PciAddress, offset: u16, width: u16) -> Option<usize> {
-        if width == 0
-            || !width.is_power_of_two()
-            || !offset.is_multiple_of(width)
-            || offset.checked_add(width - 1)? > 4095
-        {
-            return None;
-        }
-        self.ecam_regions.borrow().iter().find_map(|region| {
-            if address.segment() != region.segment
-                || address.bus() < region.bus_start
-                || address.bus() > region.bus_end
-            {
-                return None;
-            }
-            let relative = ((address.bus() - region.bus_start) as u64) << 20
-                | (address.device() as u64) << 15
-                | (address.function() as u64) << 12
-                | offset as u64;
-            region
-                .base
-                .checked_add(relative)
-                .and_then(|value| usize::try_from(value).ok())
-        })
-    }
+    /// PCI configuration space, once MCFG has been parsed.
+    ecam: Option<Rc<EcamAccess>>,
 }
 
 #[expect(
@@ -205,33 +161,39 @@ impl Handler for CrabEfiHandler {
         }
     }
 
-    // --- PCI configuration space (ECAM on aarch64, I/O CAM on x86) ---
+    // --- PCI configuration space (ECAM) ---
 
     fn read_pci_u8(&self, address: PciAddress, offset: u16) -> u8 {
-        self.ecam_address(address, offset, 1)
-            .map_or(u8::MAX, |address| self.read_u8(address))
+        self.ecam
+            .as_ref()
+            .and_then(|ecam| ecam.try_read8(address, offset).ok())
+            .unwrap_or(u8::MAX)
     }
     fn read_pci_u16(&self, address: PciAddress, offset: u16) -> u16 {
-        self.ecam_address(address, offset, 2)
-            .map_or(u16::MAX, |address| self.read_u16(address))
+        self.ecam
+            .as_ref()
+            .and_then(|ecam| ecam.try_read16(address, offset).ok())
+            .unwrap_or(u16::MAX)
     }
     fn read_pci_u32(&self, address: PciAddress, offset: u16) -> u32 {
-        self.ecam_address(address, offset, 4)
-            .map_or(u32::MAX, |address| self.read_u32(address))
+        self.ecam
+            .as_ref()
+            .and_then(|ecam| ecam.try_read32(address, offset).ok())
+            .unwrap_or(u32::MAX)
     }
     fn write_pci_u8(&self, address: PciAddress, offset: u16, value: u8) {
-        if let Some(address) = self.ecam_address(address, offset, 1) {
-            self.write_u8(address, value);
+        if let Some(ecam) = &self.ecam {
+            let _ = ecam.try_write8(address, offset, value);
         }
     }
     fn write_pci_u16(&self, address: PciAddress, offset: u16, value: u16) {
-        if let Some(address) = self.ecam_address(address, offset, 2) {
-            self.write_u16(address, value);
+        if let Some(ecam) = &self.ecam {
+            let _ = ecam.try_write16(address, offset, value);
         }
     }
     fn write_pci_u32(&self, address: PciAddress, offset: u16, value: u32) {
-        if let Some(address) = self.ecam_address(address, offset, 4) {
-            self.write_u32(address, value);
+        if let Some(ecam) = &self.ecam {
+            let _ = ecam.try_write32(address, offset, value);
         }
     }
 
@@ -296,19 +258,18 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
     let mut info = PlatformInfo::new();
     let mut connections = Vec::new();
     let mut mmio = Vec::new();
-    let handler = CrabEfiHandler::new();
-
     // 1. Parse the RSDP → XSDT/RSDT table chain.
-    let tables = match unsafe { AcpiTables::from_rsdp(handler.clone(), rsdp_addr as usize) } {
-        Ok(t) => t,
-        Err(e) => {
-            log::error!("ACPI: failed to parse tables: {:?}", e);
-            return Discovery {
-                info,
-                peripherals: Vec::new(),
-            };
-        }
-    };
+    let tables =
+        match unsafe { AcpiTables::from_rsdp(CrabEfiHandler::default(), rsdp_addr as usize) } {
+            Ok(t) => t,
+            Err(e) => {
+                log::error!("ACPI: failed to parse tables: {:?}", e);
+                return Discovery {
+                    info,
+                    peripherals: Vec::new(),
+                };
+            }
+        };
 
     // 2. Extract info from individual tables (before AcpiPlatform takes ownership).
     parse_madt(&tables, &mut info);
@@ -338,8 +299,10 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
         }
     }
 
-    // Give the AML handler owned access to every validated MCFG allocation.
-    handler.set_ecam_regions(info.ecam_regions());
+    // AML reaches PCI configuration space through the MCFG allocations.
+    let handler = CrabEfiHandler {
+        ecam: EcamAccess::new(info.ecam_regions()).map(Rc::new),
+    };
 
     // 3. Only build the full AML interpreter when a DSDT or SSDT mentions at
     // least one device ID CrabEFI has a driver for (or a TIS TPM when the TPM2
@@ -451,6 +414,15 @@ fn parse_madt(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
 // MCFG — PCIe ECAM
 // ---------------------------------------------------------------------------
 
+/// MCFG cannot say that a bridge departs from the specification, so go by the
+/// SoC its OEM fields name, as Linux does.
+fn ecam_read_width(oem_id: &[u8; 6], oem_table_id: &[u8; 8]) -> EcamReadWidth {
+    match (oem_id, oem_table_id) {
+        (b"Ampere", b"Altra   ") => EcamReadWidth::Dword,
+        _ => EcamReadWidth::Native,
+    }
+}
+
 fn parse_mcfg(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
     use acpi::sdt::mcfg::Mcfg;
 
@@ -458,12 +430,14 @@ fn parse_mcfg(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
         return;
     };
 
+    let read_width = ecam_read_width(&mcfg.header.oem_id, &mcfg.header.oem_table_id);
     for entry in mcfg.entries() {
         let region = PciEcamRegion {
             base: entry.base_address,
             segment: entry.pci_segment_group,
             bus_start: entry.bus_number_start,
             bus_end: entry.bus_number_end,
+            read_width,
         };
         if info.push_ecam_region(region) {
             log::debug!(

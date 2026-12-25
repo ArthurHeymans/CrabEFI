@@ -94,10 +94,10 @@ pub use crabefi_runtime_abi::{
 pub use platform::PlatformConfigBuilder;
 pub use platform::{
     BlockDevice, BlockDeviceInfo, BlockError, CapsuleBackend, CapsuleDelivery, CapsuleRegion,
-    ConsoleInput, CrbStart, DebugOutput, DeferredBufferConfig, FirmwareInfo, FirmwareSlots,
-    FmapRegion, FramebufferConfig, Key, KeyState, MemoryRegion, MemoryType, PciEcamRegion,
-    PlatformConfig, PlatformEventLog, PlatformHooks, ResetHandler, ResetType, Rng, RngError,
-    RuntimeImageSource, RuntimePlatformConfig, StorageBackend, StorageError, Timer,
+    ConsoleInput, CrbStart, DebugOutput, DeferredBufferConfig, EcamReadWidth, FirmwareInfo,
+    FirmwareSlots, FmapRegion, FramebufferConfig, Key, KeyState, MemoryRegion, MemoryType,
+    PciEcamRegion, PlatformConfig, PlatformEventLog, PlatformHooks, ResetHandler, ResetType, Rng,
+    RngError, RuntimeImageSource, RuntimePlatformConfig, StorageBackend, StorageError, Timer,
     TimestampRecorder, Tpm2Device, Tpm2DeviceConfig, TpmDigest, TpmError, TpmEventLogConfig,
     TpmLogFormat, TpmPcrBanks, VariableStorage,
 };
