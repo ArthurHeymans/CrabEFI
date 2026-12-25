@@ -8,7 +8,7 @@ use alloc::{boxed::Box, string::ToString, sync::Arc, vec};
 use core::str::FromStr;
 
 fn interpreter() -> Interpreter<CrabEfiHandler> {
-    let handler = CrabEfiHandler::new();
+    let handler = CrabEfiHandler::default();
     let memory = Box::leak(Box::new([0u64; 512]));
     let gas = GenericAddress {
         address_space: AddressSpace::SystemMemory,
@@ -166,4 +166,20 @@ fn absent_or_powered_down_mmio_devices_are_not_described() {
         );
         assert!(mmio.is_empty(), "{method}");
     }
+}
+
+#[test]
+fn mcfg_oem_ids_select_dword_reads_only_on_the_altra() {
+    assert_eq!(
+        ecam_read_width(b"Ampere", b"Altra   "),
+        EcamReadWidth::Dword
+    );
+    assert_eq!(
+        ecam_read_width(b"Ampere", b"Other   "),
+        EcamReadWidth::Native
+    );
+    assert_eq!(
+        ecam_read_width(b"COREv4", b"COREBOOT"),
+        EcamReadWidth::Native
+    );
 }

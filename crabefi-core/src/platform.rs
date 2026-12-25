@@ -1055,8 +1055,8 @@ pub struct RuntimePlatformConfig<'a> {
     pub mm_proxy: crabefi_runtime_abi::MmProxyConfig,
 }
 
-/// One standards-compliant PCIe ECAM allocation.
-pub use crabefi_drivers::platform::PciEcamRegion;
+/// One PCIe ECAM allocation and the read widths it supports.
+pub use crabefi_drivers::platform::{EcamReadWidth, PciEcamRegion};
 
 /// Platform configuration for CrabEFI.
 ///
