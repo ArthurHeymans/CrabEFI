@@ -60,7 +60,7 @@ use super::header::CapsuleError;
 
 /// Parsed FMP capsule header.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FmpCapsuleHeader {
+pub struct FmpCapsuleHeader<'a> {
     /// Header version (must be 1).
     pub version: u32,
     /// Number of embedded EFI drivers in the capsule.
@@ -69,7 +69,7 @@ pub struct FmpCapsuleHeader {
     pub payload_item_count: u16,
     /// Offsets to each item (drivers first, then payloads).
     /// Offsets are relative to the start of the FMP capsule header.
-    pub item_offsets: alloc::vec::Vec<u64>,
+    pub item_offsets: &'a [U64],
 }
 
 /// Minimum FMP capsule header size (version + counts, no offsets).
@@ -179,7 +179,7 @@ pub const EFI_CERT_TYPE_PKCS7_GUID: Guid = Guid::from_fields(
 /// Parse the FMP capsule header from the capsule payload (after EFI_CAPSULE_HEADER).
 ///
 /// `data` should start at the first byte after the `EFI_CAPSULE_HEADER`.
-pub fn parse_fmp_capsule_header(data: &[u8]) -> Result<FmpCapsuleHeader, CapsuleError> {
+pub fn parse_fmp_capsule_header(data: &[u8]) -> Result<FmpCapsuleHeader<'_>, CapsuleError> {
     let (raw, rest) =
         RawFmpCapsuleHeader::ref_from_prefix(data).map_err(|_| CapsuleError::InvalidFmpHeader)?;
 
@@ -193,7 +193,7 @@ pub fn parse_fmp_capsule_header(data: &[u8]) -> Result<FmpCapsuleHeader, Capsule
     let payload_item_count = raw.payload_item_count.get();
     let total_items = embedded_driver_count as usize + payload_item_count as usize;
 
-    let (raw_offsets, _) =
+    let (item_offsets, _) =
         <[U64]>::ref_from_prefix_with_elems(rest, total_items).map_err(|_| {
             let required_size = FMP_CAPSULE_HEADER_MIN_SIZE.saturating_add(total_items * 8);
             log::warn!(
@@ -204,8 +204,6 @@ pub fn parse_fmp_capsule_header(data: &[u8]) -> Result<FmpCapsuleHeader, Capsule
             );
             CapsuleError::InvalidFmpHeader
         })?;
-
-    let item_offsets = raw_offsets.iter().copied().map(U64::get).collect();
 
     log::info!(
         "FMP capsule: {} embedded drivers, {} payload items",

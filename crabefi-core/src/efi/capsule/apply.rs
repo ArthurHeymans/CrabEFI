@@ -134,23 +134,17 @@ fn apply_fmp_capsule(
         return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
     }
 
+    if !items_ascend(&fmp_hdr, fmp_data) {
+        log::error!("FMP payload items repeat, overlap or start outside the capsule");
+        return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
+    }
+
     // Process each payload item
     let driver_count = fmp_hdr.embedded_driver_count as usize;
     let mut last_result = CapsuleResult::success(0);
 
     for i in 0..fmp_hdr.payload_item_count as usize {
-        let item_index = driver_count + i;
-        if item_index >= fmp_hdr.item_offsets.len() {
-            log::error!("Payload index {} out of bounds", item_index);
-            return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
-        }
-
-        let item_offset = fmp_hdr.item_offsets[item_index] as usize;
-        if item_offset >= fmp_data.len() {
-            log::error!("Payload offset {:#x} out of bounds", item_offset);
-            return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
-        }
-
+        let item_offset = fmp_hdr.item_offsets[driver_count + i].get() as usize;
         let item_data = &fmp_data[item_offset..];
         last_result = apply_fmp_payload_item(item_data, i, backend);
 
@@ -161,6 +155,26 @@ fn apply_fmp_capsule(
     }
 
     last_result
+}
+
+/// Whether each payload item starts after the one before it, as EDK2 requires.
+/// The list of items is not signed and could repeat a signed one.
+fn items_ascend(header: &fmp::FmpCapsuleHeader<'_>, data: &[u8]) -> bool {
+    let payloads = &header.item_offsets[usize::from(header.embedded_driver_count)..];
+    let mut end = 0;
+    payloads.iter().all(|offset| {
+        let offset = offset.get();
+        let item = usize::try_from(offset).ok().and_then(|at| data.get(at..));
+        let Some(Ok(image)) = item.map(fmp::parse_fmp_image_header) else {
+            return false;
+        };
+        let ascends = offset >= end;
+        end = offset
+            + fmp::fmp_image_header_size(image.version) as u64
+            + u64::from(image.update_image_size)
+            + u64::from(image.update_vendor_code_size);
+        ascends
+    })
 }
 
 /// Apply a single FMP payload item (one firmware image).
