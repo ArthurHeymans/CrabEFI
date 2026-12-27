@@ -1,7 +1,5 @@
 //! Reset-based firmware-UI regression, using the runtime test's real SMMSTORE.
 use super::*;
-use std::io::Write;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -56,9 +54,7 @@ impl Vm {
     }
     /// Inject a keyboard event through QEMU's monitor.
     fn key(&self, key: &str) -> Result<()> {
-        let mut monitor = UnixStream::connect(&self.monitor)?;
-        monitor.write_all(format!("sendkey {key}\n").as_bytes())?;
-        Ok(())
+        monitor_command(&self.monitor, &format!("sendkey {key}"))
     }
     /// Prove an accepted request stays in setup beyond the normal boot timeout.
     fn stays_in_setup(&mut self, request_number: usize) -> Result<()> {

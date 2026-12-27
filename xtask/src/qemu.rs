@@ -884,6 +884,37 @@ pub fn run_screenshot(
     result
 }
 
+/// Run one human monitor command and wait until QEMU has finished it.
+///
+/// QEMU 8.2 drops a command when the client disconnects right after sending it.
+fn monitor_command(socket: &Path, command: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let mut monitor =
+        UnixStream::connect(socket).context("failed to connect QEMU monitor socket")?;
+    monitor.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    wait_for_monitor_prompt(&mut monitor)?;
+    writeln!(monitor, "{command}")?;
+    wait_for_monitor_prompt(&mut monitor)
+        .with_context(|| format!("QEMU monitor command {command:?} did not complete"))
+}
+
+fn wait_for_monitor_prompt(monitor: &mut impl std::io::Read) -> Result<()> {
+    let mut response = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    while !response.ends_with(b"(qemu) ") {
+        match monitor
+            .read(&mut buffer)
+            .context("failed to read the QEMU monitor prompt")?
+        {
+            0 => bail!("QEMU monitor closed before its prompt"),
+            count => response.extend_from_slice(&buffer[..count]),
+        }
+    }
+    Ok(())
+}
+
 /// Wait for the UI marker on serial, then trigger `screendump` via the
 /// monitor socket and move the result to `out`.
 fn capture_when_ready(
@@ -894,8 +925,6 @@ fn capture_when_ready(
     out: &Path,
     timeout: std::time::Duration,
 ) -> Result<()> {
-    use std::io::{ErrorKind, Read, Write};
-    use std::os::unix::net::UnixStream;
     use std::time::Instant;
 
     let deadline = Instant::now() + timeout;
@@ -920,36 +949,7 @@ fn capture_when_ready(
     // countdown by default, so don't dawdle).
     std::thread::sleep(std::time::Duration::from_millis(700));
 
-    let mut mon = UnixStream::connect(mon_sock).context("failed to connect QEMU monitor socket")?;
-    mon.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-
-    let mut response = Vec::new();
-    let mut buffer = [0_u8; 1024];
-    while !response.ends_with(b"(qemu) ") {
-        match mon.read(&mut buffer) {
-            Ok(0) => bail!("QEMU monitor closed before becoming ready"),
-            Ok(count) => response.extend_from_slice(&buffer[..count]),
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                bail!("timed out waiting for the QEMU monitor prompt")
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-
-    writeln!(mon, "screendump {}", ppm.display())?;
-    mon.flush()?;
-
-    response.clear();
-    while !response.ends_with(b"(qemu) ") {
-        match mon.read(&mut buffer) {
-            Ok(0) => bail!("QEMU monitor closed before screendump completed"),
-            Ok(count) => response.extend_from_slice(&buffer[..count]),
-            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                bail!("timed out waiting for screendump to complete")
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
+    monitor_command(mon_sock, &format!("screendump {}", ppm.display()))?;
     if !ppm.is_file() || ppm.metadata()?.len() == 0 {
         bail!("screendump produced no image data");
     }
