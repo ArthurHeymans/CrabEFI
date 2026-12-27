@@ -62,7 +62,7 @@ struct EcamRam {
 }
 
 impl EcamRam {
-    fn new() -> Self {
+    fn new(read_width: EcamReadWidth) -> Self {
         let layout = alloc::alloc::Layout::from_size_align(1 << 20, 1 << 20).unwrap();
         // A real, aligned CPU allocation backs exactly one ECAM bus. No
         // production physical-address limits or region checks are bypassed.
@@ -73,6 +73,7 @@ impl EcamRam {
             segment: 7,
             bus_start: 0x40,
             bus_end: 0x40,
+            read_width,
         };
         Self {
             access: AnyPciAccess::Ecam(EcamAccess::new(&[region]).unwrap()),
@@ -126,8 +127,13 @@ fn legacy_subwords_reject_invalid_requests_before_port_io() {
 }
 
 #[test]
-fn ecam_native_subwords_preserve_every_neighboring_lane() {
-    let fixture = EcamRam::new();
+fn ecam_subwords_preserve_every_neighboring_lane() {
+    for read_width in [EcamReadWidth::Native, EcamReadWidth::Dword] {
+        check_every_lane(&EcamRam::new(read_width));
+    }
+}
+
+fn check_every_lane(fixture: &EcamRam) {
     let access = &fixture.access;
     let address = PciAddress::new(7, 0x40, 1, 2);
     for lane in 0..4 {
@@ -154,7 +160,12 @@ fn ecam_native_subwords_preserve_every_neighboring_lane() {
 
 #[test]
 fn ecam_subwords_obey_last_byte_alignment_segment_and_bus_bounds() {
-    let fixture = EcamRam::new();
+    for read_width in [EcamReadWidth::Native, EcamReadWidth::Dword] {
+        check_bounds(&EcamRam::new(read_width));
+    }
+}
+
+fn check_bounds(fixture: &EcamRam) {
     let access = &fixture.access;
     let last = PciAddress::new(7, 0x40, 31, 7);
     access.try_write16(last, 4094, 0x1234).unwrap();

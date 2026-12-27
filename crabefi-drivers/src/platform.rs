@@ -123,7 +123,18 @@ pub trait ConsoleInput {
     fn poll(&mut self) {}
 }
 
-/// One standards-compliant PCIe ECAM allocation.
+/// Read widths an ECAM allocation supports. Writes always use their own
+/// width: widening one would clear neighbouring write-one-to-clear bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcamReadWidth {
+    /// 8, 16 and 32 bits, as the PCIe specification requires.
+    Native,
+    /// 32 bits only, as on the Ampere Altra. Narrower reads take their
+    /// bytes from the dword around them.
+    Dword,
+}
+
+/// One PCIe ECAM allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PciEcamRegion {
     /// Physical base corresponding to `bus_start`.
@@ -134,6 +145,8 @@ pub struct PciEcamRegion {
     pub bus_start: u8,
     /// Last bus represented by this allocation (inclusive).
     pub bus_end: u8,
+    /// Read widths the host bridge supports.
+    pub read_width: EcamReadWidth,
 }
 
 impl PciEcamRegion {

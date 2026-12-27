@@ -3,8 +3,7 @@
 use super::PciAddress;
 use super::access_rules::{ecam_offset, valid_config_access};
 use crate::drivers::mmio::MmioRegion;
-use crate::platform::MAX_ECAM_REGIONS;
-use crate::platform::PciEcamRegion;
+use crate::platform::{EcamReadWidth, MAX_ECAM_REGIONS, PciEcamRegion};
 use pci_types::ConfigRegionAccess;
 
 /// Checked PCI configuration access failure.
@@ -80,11 +79,7 @@ pub trait PciAccess: ConfigRegionAccess {
 
     /// Read a checked 16-bit value.
     fn try_read16(&self, addr: PciAddress, offset: u16) -> Result<u16, ConfigAccessError> {
-        if !valid_config_access(self.max_offset(), offset, 2) || !self.contains_address(addr) {
-            return Err(ConfigAccessError::OutOfRange);
-        }
-        let value = self.try_read32(addr, offset & !0x3)?;
-        Ok(((value >> ((offset & 0x02) * 8)) & 0xffff) as u16)
+        read_lanes(self, addr, offset, 2).map(|value| value as u16)
     }
 
     /// Write a checked 16-bit value.
@@ -115,11 +110,7 @@ pub trait PciAccess: ConfigRegionAccess {
 
     /// Read a checked 8-bit value.
     fn try_read8(&self, addr: PciAddress, offset: u16) -> Result<u8, ConfigAccessError> {
-        if !valid_config_access(self.max_offset(), offset, 1) || !self.contains_address(addr) {
-            return Err(ConfigAccessError::OutOfRange);
-        }
-        let value = self.try_read32(addr, offset & !0x3)?;
-        Ok(((value >> ((offset & 0x03) * 8)) & 0xff) as u8)
+        read_lanes(self, addr, offset, 1).map(|value| value as u8)
     }
 
     /// Write a checked 8-bit value.
@@ -146,6 +137,20 @@ pub trait PciAccess: ConfigRegionAccess {
     fn write8(&self, addr: PciAddress, offset: u16, value: u8) {
         let _ = self.try_write8(addr, offset, value);
     }
+}
+
+/// Read the dword around a one or two byte value, shifted so that the value is
+/// in its low bits.
+fn read_lanes<A: PciAccess + ?Sized>(
+    access: &A,
+    addr: PciAddress,
+    offset: u16,
+    width: u16,
+) -> Result<u32, ConfigAccessError> {
+    if !valid_config_access(access.max_offset(), offset, width) || !access.contains_address(addr) {
+        return Err(ConfigAccessError::OutOfRange);
+    }
+    Ok(access.try_read32(addr, offset & !3)? >> ((offset & 3) * 8))
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -326,12 +331,16 @@ impl EcamAccess {
         self.regions.as_slice()
     }
 
-    fn register(&self, addr: PciAddress, offset: u16, width: u16) -> Option<MmioRegion> {
-        let region = self.regions.iter().find(|region| {
+    fn region(&self, addr: PciAddress) -> Option<&PciEcamRegion> {
+        self.regions.iter().find(|region| {
             region.segment == addr.segment()
                 && region.bus_start <= addr.bus()
                 && addr.bus() <= region.bus_end
-        })?;
+        })
+    }
+
+    fn register(&self, addr: PciAddress, offset: u16, width: u16) -> Option<MmioRegion> {
+        let region = self.region(addr)?;
         let relative = ecam_offset(
             region.segment,
             region.bus_start,
@@ -365,15 +374,25 @@ impl ConfigRegionAccess for EcamAccess {
 
 impl PciAccess for EcamAccess {
     fn try_read8(&self, addr: PciAddress, offset: u16) -> Result<u8, ConfigAccessError> {
-        self.register(addr, offset, 1)
-            .map(|register| register.read8(0))
-            .ok_or(ConfigAccessError::OutOfRange)
+        let region = self.region(addr).ok_or(ConfigAccessError::OutOfRange)?;
+        match region.read_width {
+            EcamReadWidth::Native => self
+                .register(addr, offset, 1)
+                .map(|register| register.read8(0))
+                .ok_or(ConfigAccessError::OutOfRange),
+            EcamReadWidth::Dword => read_lanes(self, addr, offset, 1).map(|value| value as u8),
+        }
     }
 
     fn try_read16(&self, addr: PciAddress, offset: u16) -> Result<u16, ConfigAccessError> {
-        self.register(addr, offset, 2)
-            .map(|register| register.read16(0))
-            .ok_or(ConfigAccessError::OutOfRange)
+        let region = self.region(addr).ok_or(ConfigAccessError::OutOfRange)?;
+        match region.read_width {
+            EcamReadWidth::Native => self
+                .register(addr, offset, 2)
+                .map(|register| register.read16(0))
+                .ok_or(ConfigAccessError::OutOfRange),
+            EcamReadWidth::Dword => read_lanes(self, addr, offset, 2).map(|value| value as u16),
+        }
     }
 
     fn try_write8(
@@ -409,21 +428,14 @@ impl PciAccess for EcamAccess {
     }
 
     fn contains_address(&self, addr: PciAddress) -> bool {
-        self.regions.iter().any(|region| {
-            region.segment == addr.segment()
-                && region.bus_start <= addr.bus()
-                && addr.bus() <= region.bus_end
-        })
+        self.region(addr).is_some()
     }
 }
 
 /// Runtime-selected PCI configuration backend.
-#[cfg_attr(
-    target_pointer_width = "64",
-    expect(
-        clippy::large_enum_variant,
-        reason = "single PCI access handle held per controller"
-    )
+#[expect(
+    clippy::large_enum_variant,
+    reason = "single PCI access handle held per controller"
 )]
 pub enum AnyPciAccess {
     /// PCI is not described on this platform.
