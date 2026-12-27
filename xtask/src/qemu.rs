@@ -1040,7 +1040,7 @@ fn early_stop_markers(app_name: &str) -> &'static [StopMarker<'static>] {
             StopMarker::Substring("All capsule tests passed!"),
             StopMarker::Substring("Some capsule tests failed!"),
         ],
-        "grub-linux" => &[StopMarker::Substring("UROOT_BOOT_SUCCESS")],
+        "grub-linux" => &[StopMarker::Substring("Run /bbin/echo as init process")],
         app if crate::ext_linux_filesystem(app).is_some() => {
             &[StopMarker::ExactLine(crate::disk::EXT_BOOT_SUCCESS)]
         }

@@ -281,7 +281,7 @@ else
 fi
 
 # ── Build GRUB EFI binary ────────────────────────────────────────────
-if [ -f "$OUTPUT_DIR/$GRUB_OUTPUT" ]; then
+if grep -qs GRUB_EFI_STARTED "$OUTPUT_DIR/$GRUB_OUTPUT"; then
     echo "==> $GRUB_OUTPUT already exists, skipping GRUB build"
 else
     echo "==> Building GRUB EFI binary ($GRUB_FORMAT, grub-mkimage)..."
@@ -340,12 +340,15 @@ else
     # behaviour tries to load .mod files from disk/memdisk.  Without
     # 'normal' GRUB runs the embedded config as a flat command script,
     # which is exactly what we want for an automated boot test.
+    # Only this copy prints GRUB_EFI_STARTED: the grub.cfg on the disk below
+    # boots the same kernel when CrabEFI starts Linux itself.
     GRUB_CFG="$(mktemp)"
     {
         if [ -n "$GRUB_SERIAL_CFG" ]; then
             echo "$GRUB_SERIAL_CFG"
         fi
         cat <<GRUBCFG
+echo GRUB_EFI_STARTED
 search --no-floppy --set=root --file /vmlinuz
 linux /vmlinuz console=${CONSOLE} ${EARLYCON} nokaslr panic=5 rdinit=/bbin/echo UROOT_BOOT_SUCCESS
 initrd /initramfs.cpio
