@@ -454,7 +454,7 @@ fn test_payload_features(app: &str) -> Vec<&'static str> {
         "boot-events-test" => vec!["boot-event-log"],
         "native-only-linux" => vec!["native-only", "ext4"],
         "native-only-fat-linux" => vec!["native-only"],
-        app if ext_linux_filesystem(app).is_some() => vec!["ext4"],
+        app if ext_linux_filesystem(app).is_some() => vec!["ext4", "direct-linux-autoboot"],
         _ => Vec::new(),
     };
     if capsule_on_disk_only() {

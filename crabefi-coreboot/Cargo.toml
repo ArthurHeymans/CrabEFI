@@ -42,6 +42,9 @@ usb-on-demand = []
 external-boot-menu-only = []
 # Never boot USB or removable media; takes precedence over menu-only.
 external-boot-deny = []
+# Let the menu timeout start a loader.conf or grub.cfg default directly, without
+# the EFI loader on the disk. Linux then has no EFI runtime services.
+direct-linux-autoboot = []
 # Count SATA ports the controller reports as hot-plug capable as internal, for
 # boards that mark every connector hot-plug capable.
 internal-hot-plug-sata = []

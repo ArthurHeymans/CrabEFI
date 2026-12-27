@@ -155,12 +155,19 @@ const PROTOCOL_NOTIFY: &[Marker] = &[
 ];
 
 const GRUB_LINUX: &[Marker] = &[
-    ("linux_started", "Linux version", "Linux kernel started"),
-    // u-root prints this from its -uinitcmd.
+    // Direct Linux boot reaches userspace too, but never runs GRUB.
     (
-        "userspace",
-        "UROOT_BOOT_SUCCESS",
-        "u-root init reached userspace",
+        "grub_started",
+        "GRUB_EFI_STARTED",
+        "GRUB ran as an EFI application",
+    ),
+    ("linux_started", "Linux version", "Linux kernel started"),
+    // Not UROOT_BOOT_SUCCESS: the kernel prints that with its command line, and
+    // on AArch64 and RISC-V init itself cannot print with these test kernels.
+    (
+        "init_started",
+        "Run /bbin/echo as init process",
+        "the kernel unpacked the initramfs and started init",
     ),
 ];
 

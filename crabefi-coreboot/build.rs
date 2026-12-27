@@ -70,6 +70,7 @@ fn main() {
                 ),
                 ("UI", "ui"),
                 ("USB_ON_DEMAND", "usb-on-demand"),
+                ("DIRECT_LINUX_AUTOBOOT", "direct-linux-autoboot"),
             ] {
                 assert!(
                     std::env::var_os(format!("CARGO_FEATURE_{env}")).is_none(),
