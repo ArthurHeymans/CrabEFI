@@ -18,6 +18,7 @@ use crate::drivers;
 use crate::drivers::pci::PciDevice;
 use crate::drivers::storage::{StorageDevice, StorageId};
 use crate::efi;
+use crate::firmware_phase::{FirmwareLock, ReadyToBoot};
 use crate::menu;
 use crate::timestamp;
 
@@ -171,7 +172,9 @@ fn menu_configuration(
 /// 4. **BootOrder** — iterate Boot#### entries in order, try each active one
 /// 5. **Fallback** — discover boot entries from ESPs (removable media path)
 /// 6. Show interactive boot menu if nothing booted automatically
-pub(crate) fn run(boot_var_state: boot_vars::BootVarState, firmware_ui_requested: bool) {
+pub(crate) fn run(ready: ReadyToBoot) {
+    let firmware_ui_requested = ready.firmware_ui_requested();
+    let boot_var_state = boot_vars::read_boot_var_state();
     // Apply timeout from the Timeout variable (if set) to the boot menu default
     let timeout_seconds = boot_var_state.timeout.unwrap_or(5) as u32;
 
@@ -192,7 +195,7 @@ pub(crate) fn run(boot_var_state: boot_vars::BootVarState, firmware_ui_requested
 }
 
 /// Start the native menu directly; there are no EFI variables or load options.
-pub(crate) fn run_native() {
+pub(crate) fn run_native(_lock: FirmwareLock) {
     // With no BootNext/BootOrder phase, the menu is the first boot path
     // and needs USB storage and keyboards from the start.
     init_storage_subsystem::<true>(true);

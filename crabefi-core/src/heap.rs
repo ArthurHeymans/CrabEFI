@@ -99,6 +99,21 @@ pub fn init() -> Result<(), HeapInitError> {
     Ok(())
 }
 
+/// Proof that the heap accepts allocations.
+pub(crate) struct HeapReady(());
+
+/// Initialize the heap unless the platform already did.
+pub(crate) fn ensure(state: &mut crate::platform::HeapInit) -> HeapReady {
+    use crate::platform::HeapInit;
+
+    if *state == HeapInit::Managed {
+        init().unwrap_or_else(|e| panic!("Failed to initialize heap allocator: {e}"));
+        *state = HeapInit::PreInitialized;
+    }
+    assert!(is_initialized(), "the platform did not initialize the heap");
+    HeapReady(())
+}
+
 /// Check if the allocator is initialized.
 pub fn is_initialized() -> bool {
     HEAP_INITIALIZED.load(Ordering::Acquire)

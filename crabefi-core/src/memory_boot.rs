@@ -9,6 +9,7 @@ use crate::efi::{
     boot_services,
     protocols::device_path::{self, DEVICE_PATH_PROTOCOL_GUID},
 };
+use crate::firmware_phase::ReadyToBoot;
 
 /// An EFI application the platform staged in memory for the whole boot, with
 /// its load options.
@@ -48,12 +49,8 @@ impl<'a> StagedImage<'a> {
     }
 }
 
-pub(crate) fn run(image: StagedImage<'_>) -> ! {
+pub(crate) fn run(image: StagedImage<'_>, _ready: ReadyToBoot) -> ! {
     log::info!("Memory boot: no disk, USB or network drivers initialized");
-    crate::efi::runtime_image::installed()
-        .expect("runtime image missing before memory boot")
-        .complete_import()
-        .expect("runtime image rejected variable import completion");
     // The one-shot request is this call alone: if the app returns or fails,
     // do not repeat it, start any other image, or change BootNext in flash.
     match start(image) {
