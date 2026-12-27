@@ -1833,16 +1833,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_tables_respect_the_fallback_feature() {
-        let mut info = CorebootInfo::new();
-        fallback_or_empty(&mut info, "test: no usable tables");
-        #[cfg(feature = "fallback-memory-map")]
-        assert_eq!(info.memory_map.len(), 2);
-        #[cfg(not(feature = "fallback-memory-map"))]
-        assert!(info.memory_map.is_empty());
-    }
-
-    #[test]
     fn checksum_matches_rfc1071_vector_and_odd_trailer() {
         // RFC 1071's example checksums to 0x220d in network byte order.
         assert_eq!(

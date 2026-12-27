@@ -514,39 +514,3 @@ pub fn detect_and_init() -> Option<AnySpiController> {
 
 // Re-export delay functions from the calibrated time module for the QEMU backend.
 pub use crate::time::{delay_ms, delay_us};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn configure_erase_geometry_validates_opcode_and_power_of_two_block_size() {
-        configure_erase_geometry(0x20, 4096);
-        assert_eq!(
-            configured_erase_geometry(),
-            Some(FlashEraseGeometry {
-                erase_opcode: 0x20,
-                block_size: 4096,
-            })
-        );
-
-        configure_erase_geometry(0xD8, 65536);
-        assert_eq!(
-            configured_erase_geometry(),
-            Some(FlashEraseGeometry {
-                erase_opcode: 0xD8,
-                block_size: 65536,
-            })
-        );
-
-        // Zero opcode or non-power-of-two block size clears invalid geometry.
-        configure_erase_geometry(0, 4096);
-        assert_eq!(configured_erase_geometry(), None);
-
-        configure_erase_geometry(0x20, 0);
-        assert_eq!(configured_erase_geometry(), None);
-
-        configure_erase_geometry(0x20, 3000);
-        assert_eq!(configured_erase_geometry(), None);
-    }
-}

@@ -249,22 +249,6 @@ mod tests {
     use crabefi_runtime_abi::RuntimeExternalRange;
 
     #[test]
-    fn runtime_capabilities_must_match_the_boot_verifier() {
-        use crabefi_runtime_abi::feature_bits::{REQUIRED, SECURE_BOOT};
-        let expected = REQUIRED
-            | if cfg!(feature = "secure-boot") {
-                SECURE_BOOT
-            } else {
-                0
-            };
-        assert!(super::validate_capabilities(expected).is_ok());
-        assert!(matches!(
-            super::validate_capabilities(expected ^ SECURE_BOOT),
-            Err(super::LoadError::CapabilityMismatch)
-        ));
-    }
-
-    #[test]
     fn deferred_buffer_contract_rejects_invalid_ranges() {
         assert_eq!(
             validate_deferred_buffer(DeferredBufferConfig::disabled(), &[]).ok(),

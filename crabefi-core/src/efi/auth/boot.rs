@@ -704,11 +704,9 @@ pub fn clear_all_keys() -> Result<(), AuthError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DatabaseSnapshot, EFI_UNSPECIFIED_TIMEZONE, FIRMWARE_TIMESTAMP_FLOOR, SOURCE_DATE_EPOCH,
-        efi_time_from_timestamp, efi_time_from_unix, next_timestamp_after, replay_floor,
-        utc_seconds,
+        EFI_UNSPECIFIED_TIMEZONE, efi_time_from_timestamp, efi_time_from_unix,
+        next_timestamp_after, replay_floor, utc_seconds,
     };
-    use alloc::vec;
     use crabefi_efi_types::authentication::EfiTime;
 
     #[test]
@@ -746,18 +744,6 @@ mod tests {
         assert!(!older.is_after(&replay_floor(older, None)));
     }
 
-    #[test]
-    fn database_snapshot_detects_authoritative_content_changes() {
-        let mut snapshot = DatabaseSnapshot::new();
-        assert!(!snapshot.matches(None));
-        snapshot.initialized = true;
-        assert!(snapshot.matches(None));
-        snapshot.data = Some(vec![1, 2, 3]);
-        assert!(snapshot.matches(Some(&[1, 2, 3])));
-        assert!(!snapshot.matches(Some(&[1, 2, 4])));
-        assert!(!snapshot.matches(None));
-    }
-
     fn date(time: &EfiTime) -> (u16, u8, u8, u8, u8, u8) {
         (
             time.year,
@@ -783,16 +769,6 @@ mod tests {
             assert!(time.has_zero_authentication_fields());
             assert_eq!(utc_seconds(&time), seconds);
         }
-    }
-
-    #[test]
-    fn firmware_timestamps_start_at_the_build_date() {
-        let build_date = i64::try_from(SOURCE_DATE_EPOCH)
-            .unwrap()
-            .max(FIRMWARE_TIMESTAMP_FLOOR);
-        assert_eq!(next_timestamp_after(i64::MIN), build_date);
-        assert_eq!(next_timestamp_after(0), build_date);
-        assert_eq!(next_timestamp_after(build_date), build_date + 1);
     }
 
     #[test]

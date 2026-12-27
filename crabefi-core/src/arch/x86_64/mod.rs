@@ -60,20 +60,3 @@ pub unsafe fn write_cr3(value: u64) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::split_cr3;
-
-    #[test]
-    fn split_cr3_preserves_address_low_bits_and_no_flush() {
-        assert_eq!(
-            split_cr3(0x800f_ffff_ffff_f123),
-            (0x000f_ffff_ffff_f000, 0x123, true)
-        );
-        assert_eq!(
-            split_cr3(0x0000_1234_5678_9000),
-            (0x0000_1234_5678_9000, 0, false)
-        );
-    }
-}

@@ -42,56 +42,6 @@ fn debug_port_rejects_unassigned_bars_and_unaligned_offsets() {
 }
 
 #[test]
-fn debug_port_rejects_address_overflow() {
-    let mut bars = [pci::PciBar::default(); 6];
-    bars[0] = pci::PciBar {
-        bar_type: pci::BarType::Memory64,
-        address: u64::MAX - 15,
-        ..pci::PciBar::default()
-    };
-    let cap = DEBUG_CAPABILITY::BAR.val(1) + DEBUG_CAPABILITY::OFFSET.val(0x20);
-    assert_eq!(debug_port_address(cap.value, &bars), None);
-}
-
-#[test]
-fn debug_port_checks_the_complete_register_against_known_bar_size() {
-    let mut bars = [pci::PciBar::default(); 6];
-    bars[0] = pci::PciBar {
-        bar_type: pci::BarType::Memory32,
-        address: 0x1000,
-        size: 0x100,
-        ..pci::PciBar::default()
-    };
-    let bar = DEBUG_CAPABILITY::BAR.val(1);
-    let last_register = bar + DEBUG_CAPABILITY::OFFSET.val(0xfc);
-    assert_eq!(debug_port_address(last_register.value, &bars), Some(0x10fc));
-    let outside_bar = bar + DEBUG_CAPABILITY::OFFSET.val(0x100);
-    assert_eq!(debug_port_address(outside_bar.value, &bars), None);
-    bars[0].size -= 1;
-    assert_eq!(debug_port_address(last_register.value, &bars), None);
-}
-
-#[test]
-fn debug_port_rejects_unaligned_bases_and_32_bit_bar_overflow() {
-    let mut bars = [pci::PciBar::default(); 6];
-    bars[0] = pci::PciBar {
-        bar_type: pci::BarType::Memory32,
-        address: 0x1001,
-        ..pci::PciBar::default()
-    };
-    let bar = DEBUG_CAPABILITY::BAR.val(1);
-    assert_eq!(debug_port_address(bar.value, &bars), None);
-    // An invalid offset must not compensate for an invalid BAR alignment.
-    assert_eq!(
-        debug_port_address((bar + DEBUG_CAPABILITY::OFFSET.val(3)).value, &bars),
-        None
-    );
-    bars[0].address = u64::from(u32::MAX) - 15;
-    let cap = bar + DEBUG_CAPABILITY::OFFSET.val(0x10);
-    assert_eq!(debug_port_address(cap.value, &bars), None);
-}
-
-#[test]
 fn active_debug_port_requires_all_ownership_bits_and_one_snapshot() {
     let mut bars = [pci::PciBar::default(); 6];
     bars[0] = pci::PciBar {

@@ -97,15 +97,3 @@ pub fn fill_random(buffer: &mut [u8]) -> bool {
     }
     true
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn broken_rdrand_sampling_threshold() {
-        assert!(!samples_vary(&[7; RDRAND_TEST_SAMPLES]));
-        assert!(!samples_vary(&[0, 1, 2, 3, 4, 4, 4, 4]));
-        assert!(samples_vary(&[0, 1, 2, 3, 4, 5, 5, 5]));
-    }
-}

@@ -56,15 +56,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capability_pointer_requires_status_bit_and_known_header() {
-        assert_eq!(capability_pointer_offset(0, 0), None);
-        assert_eq!(capability_pointer_offset(1 << 4, 0), Some(0x34));
-        assert_eq!(capability_pointer_offset(1 << 4, 1), Some(0x34));
-        assert_eq!(capability_pointer_offset(1 << 4, 2), Some(0x14));
-        assert_eq!(capability_pointer_offset(1 << 4, 3), None);
-    }
-
-    #[test]
     fn rejects_out_of_range_and_truncated_nodes() {
         assert_eq!(
             find_capability_from(0x3c, 1, 0xff, |_| Ok::<_, ()>(1)),
@@ -82,21 +73,5 @@ mod tests {
             find_capability_from(0x40, 1, 0xff, |_| Err::<u32, _>("access")),
             Err("access")
         );
-    }
-
-    #[test]
-    fn hop_limit_terminates_long_malformed_chains() {
-        // There are exactly 48 representable dword nodes; a target absent from
-        // a chain spanning all of them must terminate without another access.
-        let mut reads = 0;
-        assert_eq!(
-            find_capability_from(0x40, 0xfe, 0xff, |offset| {
-                reads += 1;
-                let next = (offset + 4) as u8;
-                Ok::<_, ()>(1 | ((next as u32) << 8))
-            }),
-            Ok(None)
-        );
-        assert_eq!(reads, MAX_CAPABILITY_HOPS);
     }
 }

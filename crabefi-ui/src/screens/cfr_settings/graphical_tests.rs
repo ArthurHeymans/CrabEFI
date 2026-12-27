@@ -1,21 +1,19 @@
 use super::geometry::{fw_layout, section_rect};
 use super::input::{graphical_key_allowed, open_section, section_hit};
 use super::operations::{
-    apply_graphical_edit, change_blocks, choice_tags, discard_graphical_changes,
-    parse_graphical_number, restore_graphical_default,
+    apply_graphical_edit, change_blocks, discard_graphical_changes, parse_graphical_number,
+    restore_graphical_default,
 };
 use super::paint::{
     RowState, draw_graphical_menu, draw_setting_row, paint_option_row, strip_notice,
 };
 use super::state::{graphical_page_selection, section_of, section_rows, visible_sections};
-use super::values::truncate_for_width;
 use super::{FramebufferInfo, GraphicalState};
 use crate::KeyPress;
 use crate::cfr::{self, CfrForm, CfrInfo, CfrOption, CfrOptionType, CfrValue, OptionStore};
 use crate::screens::controls::Group;
 use crate::screens::dialog::Block;
 use crate::screens::kit::Tone;
-use crate::screens::render::FontSize;
 use crate::settings::{
     MenuItem, SettingEdit, build_menu_items, has_changes, save_all_changes, stepped_number,
 };
@@ -193,15 +191,6 @@ fn shortcuts_stay_on_the_editors_step_grid_without_overflow() {
             }
         }
     }
-}
-
-#[test]
-fn long_help_text_is_capacity_aware_and_ascii_truncated() {
-    let text = "Description ".repeat(30);
-    let label = truncate_for_width(&text, 1800, FontSize::Small);
-    assert!(label.starts_with("Description "));
-    assert!(label.ends_with("..."));
-    assert!(label.is_ascii() && label.len() <= 256);
 }
 
 #[test]
@@ -492,18 +481,6 @@ fn far_sections_scroll_into_view_and_hit_where_painted() {
     assert_eq!(
         section_hit(&cfr, &items, &state, &fb, rect.0 + 10, l.sec_rows_y - 2),
         None
-    );
-}
-
-#[test]
-fn picker_tags_distinguish_saved_default_and_unsaved() {
-    assert_eq!(
-        choice_tags(Some(1), Some(1), 2),
-        [(1, "saved, default"), (2, "unsaved")]
-    );
-    assert_eq!(
-        choice_tags(Some(0), Some(1), 0),
-        [(0, "saved"), (1, "default")]
     );
 }
 

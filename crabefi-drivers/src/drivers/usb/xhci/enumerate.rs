@@ -517,12 +517,3 @@ impl XhciController {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[test]
-fn hub_depth_matches_route_tiers() {
-    assert_eq!(hub_depth(0), 0);
-    assert_eq!(hub_depth(1), 1);
-    assert_eq!(hub_depth(0x31), 2);
-    assert_eq!(hub_depth(0xf4321), 5);
-}

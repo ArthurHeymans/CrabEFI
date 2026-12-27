@@ -364,7 +364,7 @@ fn selected_anchor(
     row_rect(&l, fb, pos, state.scroll_offset, rows.len())
 }
 
-pub(super) fn choice_tags(
+fn choice_tags(
     saved: Option<usize>,
     default: Option<usize>,
     current: usize,

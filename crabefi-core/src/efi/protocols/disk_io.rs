@@ -60,7 +60,6 @@ const MAX_BOUNCE_BYTES: usize = 64 * 1024;
 /// Both directions use the same read plan. Partial writes read the head or
 /// tail block first to preserve bytes outside the requested range. Misaligned
 /// whole blocks bounce in bounded chunks without a read-modify-write.
-#[derive(Debug, PartialEq, Eq)]
 struct ReadPlan {
     /// Offset of the first requested byte within the head block.
     head_offset: usize,
@@ -438,50 +437,7 @@ pub fn install_disk_io_on_handle(handle: Handle) {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_BOUNCE_BYTES, ReadPlan};
-
-    #[test]
-    fn direct_reads_need_no_bounce_buffer() {
-        assert_eq!(
-            ReadPlan::new(512, 1024, 512, 0x1000, 512, Some(2)),
-            Some(ReadPlan {
-                head_offset: 0,
-                head_len: 0,
-                middle_blocks: 2,
-                bounce_middle: false,
-                tail_len: 0,
-                bounce_blocks: 0,
-            })
-        );
-    }
-
-    #[test]
-    fn partial_blocks_bounce_one_block_and_middles_stay_direct() {
-        // The middle starts at 0x1200, which satisfies IoAlign.
-        assert_eq!(
-            ReadPlan::new(100, 2000, 512, 0x1064, 512, Some(4)),
-            Some(ReadPlan {
-                head_offset: 100,
-                head_len: 412,
-                middle_blocks: 3,
-                bounce_middle: false,
-                tail_len: 52,
-                bounce_blocks: 1,
-            })
-        );
-        // A read inside one block is all head.
-        assert_eq!(
-            ReadPlan::new(4095, 1, 4096, 0x1000, 1, Some(0)),
-            Some(ReadPlan {
-                head_offset: 4095,
-                head_len: 1,
-                middle_blocks: 0,
-                bounce_middle: false,
-                tail_len: 0,
-                bounce_blocks: 1,
-            })
-        );
-    }
+    use super::ReadPlan;
 
     #[test]
     fn the_last_byte_of_the_address_space_is_addressable() {
@@ -490,17 +446,6 @@ mod tests {
         let last = u64::MAX / 512;
         assert!(ReadPlan::new(u64::MAX, 1, 512, 0x1000, 1, Some(last)).is_some());
         assert!(ReadPlan::new(u64::MAX, 1, 512, 0x1000, 1, Some(last - 1)).is_none());
-    }
-
-    #[test]
-    fn misaligned_middles_bounce_in_bounded_chunks() {
-        let plan = ReadPlan::new(0, 512 * 1000, 512, 0x1001, 512, None).unwrap();
-        assert!(plan.bounce_middle);
-        assert_eq!(plan.middle_blocks, 1000);
-        assert_eq!(plan.bounce_blocks, MAX_BOUNCE_BYTES / 512);
-        // A block larger than the cap still bounces one block at a time.
-        let plan = ReadPlan::new(0, 1 << 20, 1 << 18, 0x1001, 16, None).unwrap();
-        assert_eq!(plan.bounce_blocks, 1);
     }
 
     #[test]

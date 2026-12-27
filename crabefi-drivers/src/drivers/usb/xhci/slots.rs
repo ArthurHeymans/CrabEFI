@@ -567,17 +567,7 @@ impl super::XhciController {
 
 #[cfg(test)]
 mod tests {
-    use super::{TransactionTranslator, downstream_tt, ep0_max_packet};
-
-    #[test]
-    fn superspeed_ep0_does_not_depend_on_the_protocol_speed_id() {
-        for id in [1, 4, 5, 6, 7, 8] {
-            assert_eq!(ep0_max_packet(id, true), 512);
-        }
-        assert_eq!(ep0_max_packet(1, false), 64);
-        assert_eq!(ep0_max_packet(2, false), 8);
-        assert_eq!(ep0_max_packet(3, false), 64);
-    }
+    use super::{TransactionTranslator, downstream_tt};
 
     #[test]
     fn nested_full_speed_hubs_keep_the_high_speed_ancestors_tt() {

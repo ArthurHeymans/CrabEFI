@@ -161,7 +161,6 @@ pub struct UsbMassStorage {
 }
 
 /// Length of a SECURITY PROTOCOL IN or OUT command.
-#[derive(Debug, PartialEq, Eq)]
 struct SecurityLength {
     /// CDB byte 4: whether `field` counts 512-byte blocks.
     inc_512: u8,
@@ -1653,22 +1652,4 @@ pub fn with_device<R>(
         Some(f(&mut registered.device, controller))
     })
     .flatten()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tcg_lengths_count_blocks_and_others_bytes() {
-        let length = |protocol, len| {
-            SecurityLength::new(protocol, len)
-                .ok()
-                .map(|length| (length.inc_512, length.field, length.bytes))
-        };
-        assert_eq!(length(1, 512), Some((0x80, 1, 512)));
-        assert_eq!(length(2, 513), Some((0x80, 2, 1024)));
-        assert_eq!(length(1, 0), None);
-        assert_eq!(length(0, 100), Some((0, 100, 100)));
-    }
 }

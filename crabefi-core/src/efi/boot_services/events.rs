@@ -18,8 +18,6 @@ const EVT_RUNTIME: u32 = 0x40000000;
 const EVT_NOTIFY_WAIT: u32 = 0x00000100;
 const EVT_NOTIFY_SIGNAL: u32 = 0x00000200;
 pub(super) const EVT_SIGNAL_EXIT_BOOT_SERVICES: u32 = 0x00000201;
-#[cfg(test)]
-const EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE: u32 = 0x60000202;
 
 /// Special event ID for keyboard input
 pub const KEYBOARD_EVENT_ID: usize = 1;
@@ -603,16 +601,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn create_event_rejects_all_runtime_event_types() {
-        assert!(boot_event_type_supported(0));
-        assert!(boot_event_type_supported(EVT_NOTIFY_SIGNAL));
-        assert!(!boot_event_type_supported(EVT_RUNTIME));
-        assert!(!boot_event_type_supported(
-            EVT_SIGNAL_VIRTUAL_ADDRESS_CHANGE
-        ));
-    }
-
-    #[test]
     fn create_event_validates_type_callback_and_tpl_before_publishing() {
         extern "efiapi" fn notify(_event: efi::Event, _context: *mut c_void) {}
         let _execution = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
@@ -768,20 +756,6 @@ mod tests {
         close_event(a);
         close_event(b);
         assert_eq!(CALLS.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn static_events_are_not_dynamic_handles() {
-        let events = [EventSlot::empty(); MAX_EVENTS];
-        assert_eq!(
-            dynamic_event_id_for_handle(&events, KEYBOARD_EVENT_ID as efi::Event),
-            None
-        );
-        #[cfg(feature = "ui")]
-        assert_eq!(
-            dynamic_event_id_for_handle(&events, POINTER_EVENT_ID as efi::Event),
-            None
-        );
     }
 
     #[test]

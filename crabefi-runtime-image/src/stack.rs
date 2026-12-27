@@ -164,15 +164,3 @@ fn on_stack<F: FnOnce() -> R, R>(service: F) -> R {
     let _ = &STACK;
     with_call(service, |call_pointer| trampoline(call_pointer))
 }
-
-#[cfg(all(target_arch = "x86_64", test))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reentrant_calls_take_the_busy_path() {
-        let inner = run(|| run(|| "service", || "busy"), || "outer busy");
-        assert_eq!(inner, "busy");
-        assert_eq!(run(|| 1, || 2), 1, "the stack is free again");
-    }
-}

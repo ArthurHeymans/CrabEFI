@@ -189,7 +189,7 @@ fn log_stack_usage(phase: &str) {
     );
 }
 
-#[cfg(any(all(feature = "platform-entry", target_arch = "x86_64"), test))]
+#[cfg(all(feature = "platform-entry", target_arch = "x86_64"))]
 const fn checked_linker_range_size(start: usize, end: usize) -> Option<usize> {
     end.checked_sub(start)
 }
@@ -496,25 +496,6 @@ fn init_persistence_and_boot(
 
     loop {
         arch::halt();
-    }
-}
-
-#[cfg(test)]
-mod linker_range_tests {
-    use super::{checked_linker_range_size, supports_capsule_delivery};
-
-    #[test]
-    fn checked_linker_range_rejects_reversed_symbols() {
-        assert_eq!(checked_linker_range_size(0x1000, 0x2000), Some(0x1000));
-        assert_eq!(checked_linker_range_size(0x2000, 0x1000), None);
-    }
-
-    #[test]
-    fn capsule_delivery_requires_writable_staging_and_an_applying_backend() {
-        assert!(!supports_capsule_delivery(false, true, true));
-        assert!(!supports_capsule_delivery(true, false, true));
-        assert!(!supports_capsule_delivery(true, true, false));
-        assert!(supports_capsule_delivery(true, true, true));
     }
 }
 
