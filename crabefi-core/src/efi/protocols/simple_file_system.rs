@@ -10,7 +10,7 @@ use r_efi::protocols::file as efi_file;
 use r_efi::protocols::simple_file_system as efi_sfs;
 use spin::Mutex;
 
-use crate::cell::{LocalCell, StaticMut};
+use super::instance::Registry;
 use crate::drivers::storage::{self, StorageId};
 use crate::fs::fat::{FatError, FatFilesystem, FatGeometry, FatVolumeState};
 
@@ -20,7 +20,7 @@ mod path;
 use handles::{FilePool, HandleId, Snapshot};
 use path::{build_full_path, path_str, strip_device_path_prefix, utf16_to_utf8};
 
-/// A single mounted boot volume. Media IDs are checked when supported by the
+/// The mounted volume behind one published protocol instance. Media IDs are checked when supported by the
 /// device; removable devices also reread the BPB. Same-geometry replacements
 /// cannot be detected when a driver does not advance its media ID.
 #[derive(Clone, Copy)]
@@ -44,7 +44,30 @@ pub struct FilesystemState {
     volume: FatVolumeState,
 }
 
-static FILESYSTEM: LocalCell<Option<FilesystemState>> = LocalCell::new(None);
+/// A published volume, named by the address of its protocol instance. The
+/// address is only ever compared.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Volume(usize);
+
+impl Volume {
+    fn of(protocol: *mut efi_sfs::Protocol) -> Self {
+        Self(protocol.addr())
+    }
+
+    fn state(self) -> Option<FilesystemState> {
+        VOLUMES
+            .get(core::ptr::without_provenance_mut(self.0))
+            .flatten()
+    }
+
+    fn set_state(self, state: Option<FilesystemState>) {
+        VOLUMES.set(core::ptr::without_provenance_mut(self.0), state);
+    }
+}
+
+/// `None` once the volume was withdrawn; its protocol stays allocated because
+/// an image may still hold the pointer.
+static VOLUMES: Registry<efi_sfs::Protocol, Option<FilesystemState>> = Registry::new();
 pub const SIMPLE_FILE_SYSTEM_GUID: Guid = efi_sfs::PROTOCOL_GUID;
 pub const FILE_INFO_GUID: Guid = efi_file::INFO_ID;
 pub const FILE_SYSTEM_INFO_GUID: Guid = efi_file::SYSTEM_INFO_ID;
@@ -65,24 +88,13 @@ pub const FILE_DIRECTORY: u64 = efi_file::DIRECTORY;
 // Protocol addresses are stable for the lifetime of the firmware. The file-pool
 // lock is released before FAT/device I/O; storage owns its exclusive device borrow.
 static FILES: Mutex<FilePool> = Mutex::new(FilePool::new());
-static SFS_PROTOCOL: StaticMut<efi_sfs::Protocol> = StaticMut::new(efi_sfs::Protocol {
-    revision: efi_sfs::REVISION,
-    open_volume: sfs_open_volume,
-});
 
-/// Mount a volume when no independent partition extent is available.
-pub fn init(storage: StorageId, partition_start: u64) -> *mut efi_sfs::Protocol {
-    let blocks = storage::with_disk(storage, |disk| {
-        disk.info().num_blocks.checked_sub(partition_start)
-    });
-    match blocks {
-        Ok(Some(blocks)) => init_partition(storage, partition_start, blocks),
-        _ => core::ptr::null_mut(),
-    }
-}
-
-/// Mount a boot partition using its GPT/MBR bounds, not its untrusted BPB size.
-pub fn init_partition(
+/// Mount the FAT volume of a partition, using the partition's GPT/MBR bounds
+/// rather than its untrusted BPB size.
+///
+/// Reads the boot sector only. Returns null when the partition holds no FAT
+/// volume CrabEFI can read.
+pub fn create_protocol(
     storage: StorageId,
     partition_start: u64,
     partition_blocks: u64,
@@ -107,10 +119,7 @@ pub fn init_partition(
     let state = match mounted {
         Ok(Ok(state)) => state,
         Ok(Err(error)) => {
-            log::error!(
-                "SimpleFileSystem: failed to mount FAT filesystem: {:?}",
-                error
-            );
+            log::debug!("SimpleFileSystem: no FAT volume at LBA {partition_start}: {error:?}");
             return core::ptr::null_mut();
         }
         Err(error) => {
@@ -122,28 +131,63 @@ pub fn init_partition(
             return core::ptr::null_mut();
         }
     };
-    FILES.lock().reset();
-    FILESYSTEM.set(Some(state));
-    SFS_PROTOCOL.get()
+    VOLUMES.allocate(
+        "SimpleFileSystemProtocol",
+        Some(state),
+        efi_sfs::Protocol {
+            revision: efi_sfs::REVISION,
+            open_volume: sfs_open_volume,
+        },
+    )
+}
+
+/// Free an instance that could not be installed on a handle.
+pub fn discard_unpublished(volume: *mut efi_sfs::Protocol) {
+    VOLUMES.remove(volume);
+}
+
+/// Finish what an exited image left on a volume, and refuse later calls.
+pub fn retire(volume: *mut efi_sfs::Protocol) {
+    let volume = Volume::of(volume);
+    if volume.state().is_none() {
+        return;
+    }
+    if let Err(status) = with_fat(volume, |fat| fat.flush().map_err(fat_status)) {
+        log::warn!("Cannot flush a withdrawn volume: {status:?}");
+    }
+    FILES.lock().close_volume(volume);
+    volume.set_state(None);
 }
 
 fn snapshot(this: *mut efi_file::Protocol) -> Result<(HandleId, Snapshot), Status> {
-    let state = FILESYSTEM.get().ok_or(Status::NOT_READY)?;
-    let snapshot = FILES.lock().snapshot(this)?;
+    let (index, snapshot) = FILES.lock().snapshot(this)?;
+    let state = snapshot.volume.state().ok_or(Status::NOT_READY)?;
     if state.volume.failed() {
         return Err(Status::VOLUME_CORRUPTED);
     }
-    Ok(snapshot)
+    Ok((index, snapshot))
+}
+
+fn is_read_only(volume: Volume) -> bool {
+    volume.state().is_none_or(|state| state.read_only)
+}
+
+/// The slot and volume of an open file, even when its volume failed.
+fn open_handle(this: *mut efi_file::Protocol) -> Option<(HandleId, Volume)> {
+    let files = FILES.lock();
+    let index = files.index(this)?;
+    Some((index, files.volume(index)?))
 }
 
 extern "efiapi" fn sfs_open_volume(
-    _this: *mut efi_sfs::Protocol,
+    this: *mut efi_sfs::Protocol,
     root: *mut *mut efi_file::Protocol,
 ) -> Status {
-    if root.is_null() {
+    let volume = Volume::of(this);
+    if root.is_null() || volume.state().is_none() {
         return Status::INVALID_PARAMETER;
     }
-    let file = match with_fat(|fat| fat.open_file("").map_err(fat_status)) {
+    let file = match with_fat(volume, |fat| fat.open_file("").map_err(fat_status)) {
         Ok(file) => file,
         Err(status) => return status,
     };
@@ -152,7 +196,7 @@ extern "efiapi" fn sfs_open_volume(
         Ok(index) => index,
         Err(status) => return status,
     };
-    match files.attach(index, file, "", FILE_MODE_READ_WRITE) {
+    match files.attach(index, volume, file, "", FILE_MODE_READ_WRITE) {
         Ok(protocol) => {
             unsafe {
                 *root = protocol;
@@ -207,7 +251,7 @@ extern "efiapi" fn file_open(
         Err(status) => return status,
     };
     let path = path_str(&path, path_len);
-    if writable && FILESYSTEM.get().is_none_or(|state| state.read_only) {
+    if writable && is_read_only(parent.volume) {
         return Status::WRITE_PROTECTED;
     }
     // Reserve a handle before creating anything on disk.
@@ -215,7 +259,7 @@ extern "efiapi" fn file_open(
         Ok(index) => index,
         Err(status) => return status,
     };
-    let result = with_fat(|fat| {
+    let result = with_fat(parent.volume, |fat| {
         if writable && fat.is_read_only() {
             return Err(Status::WRITE_PROTECTED);
         }
@@ -237,7 +281,7 @@ extern "efiapi" fn file_open(
         Ok(file)
     });
     let mut files = FILES.lock();
-    let result = result.and_then(|file| files.attach(index, file, path, open_mode));
+    let result = result.and_then(|file| files.attach(index, parent.volume, file, path, open_mode));
     match result {
         Ok(protocol) => {
             unsafe {
@@ -253,11 +297,10 @@ extern "efiapi" fn file_open(
 }
 
 extern "efiapi" fn file_close(this: *mut efi_file::Protocol) -> Status {
-    let index = match FILES.lock().index(this) {
-        Some(index) => index,
-        None => return Status::INVALID_PARAMETER,
+    let Some((index, volume)) = open_handle(this) else {
+        return Status::INVALID_PARAMETER;
     };
-    let result = with_fat(|fat| fat.flush().map_err(fat_status));
+    let result = with_fat(volume, |fat| fat.flush().map_err(fat_status));
     // Even a failed flush must not leak a handle. A poisoned volume remains
     // dirty and rejects later access; Close must never disguise that failure.
     FILES.lock().release(index);
@@ -265,22 +308,23 @@ extern "efiapi" fn file_close(this: *mut efi_file::Protocol) -> Status {
 }
 
 extern "efiapi" fn file_delete(this: *mut efi_file::Protocol) -> Status {
-    let index = match FILES.lock().index(this) {
-        Some(index) => index,
-        None => return Status::INVALID_PARAMETER,
+    let Some((index, volume)) = open_handle(this) else {
+        return Status::INVALID_PARAMETER;
     };
     let result = snapshot(this).and_then(|(_, handle)| {
         if handle.mode & FILE_MODE_WRITE == 0 {
             return Err(Status::ACCESS_DENIED);
         }
-        with_fat(|fat| fat.delete_file(&handle.file).map_err(fat_status))?;
+        with_fat(volume, |fat| {
+            fat.delete_file(&handle.file).map_err(fat_status)
+        })?;
         FILES.lock().mark_deleted(index);
         Ok(())
     });
     // Delete closes the handle even when deletion fails. Finalize pending
     // mutations as Close does; a successful unlink alone does not mark the
     // volume clean. Aliases are invalidated before a final flush can fail.
-    let flushed = with_fat(|fat| fat.flush().map_err(fat_status));
+    let flushed = with_fat(volume, |fat| fat.flush().map_err(fat_status));
     FILES.lock().release(index);
     if result.is_ok() && flushed.is_ok() {
         Status::SUCCESS
@@ -324,7 +368,7 @@ extern "efiapi" fn file_read(
     let count = requested.min((size - handle.position) as usize);
     let output = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
     let mut hint = handle.hint;
-    match with_fat(|fat| {
+    match with_fat(handle.volume, |fat| {
         fat.read_file_with_hint(
             &handle.file.entry(),
             handle.position as u32,
@@ -374,7 +418,7 @@ extern "efiapi" fn file_write(
     if handle.mode & FILE_MODE_WRITE == 0 {
         return Status::ACCESS_DENIED;
     }
-    if FILESYSTEM.get().is_none_or(|state| state.read_only)
+    if is_read_only(handle.volume)
         || handle.file.entry().attributes() & efi_file::READ_ONLY as u8 != 0
     {
         return Status::WRITE_PROTECTED;
@@ -388,14 +432,16 @@ extern "efiapi" fn file_write(
     let data = unsafe { core::slice::from_raw_parts(buffer.cast::<u8>(), requested) };
     let mut file = handle.file;
     let mut written = 0;
-    let result = with_fat(|fat| match fat.write_file(&mut file, offset, data) {
-        Ok(count) => {
-            written = count;
-            Ok(())
-        }
-        Err(error) => {
-            written = error.written;
-            Err(fat_status(error.error))
+    let result = with_fat(handle.volume, |fat| {
+        match fat.write_file(&mut file, offset, data) {
+            Ok(count) => {
+                written = count;
+                Ok(())
+            }
+            Err(error) => {
+                written = error.written;
+                Err(fat_status(error.error))
+            }
         }
     });
     FILES.lock().finish_write(index, file, written);
@@ -462,7 +508,7 @@ extern "efiapi" fn file_get_info(
         return fill_file_info(handle.file.entry(), name, buffer_size, buffer);
     }
     if guid == FILE_SYSTEM_VOLUME_LABEL_GUID {
-        if let Err(status) = with_fat(|_| Ok(())) {
+        if let Err(status) = with_fat(handle.volume, |_| Ok(())) {
             return status;
         }
         return unsafe { info::write_volume_label(buffer, buffer_size, VOLUME_LABEL) };
@@ -481,12 +527,15 @@ extern "efiapi" fn file_get_info(
     if buffer.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    let (volume_size, free_space) =
-        match with_fat(|fat| Ok((fat.volume_size(), fat.free_space().map_err(fat_status)?))) {
-            Ok(value) => value,
-            Err(status) => return status,
-        };
-    let state = FILESYSTEM.get().unwrap();
+    let (volume_size, free_space) = match with_fat(handle.volume, |fat| {
+        Ok((fat.volume_size(), fat.free_space().map_err(fat_status)?))
+    }) {
+        Ok(value) => value,
+        Err(status) => return status,
+    };
+    let Some(state) = handle.volume.state() else {
+        return Status::NOT_READY;
+    };
     unsafe {
         info::write_system_info(
             buffer,
@@ -546,7 +595,7 @@ extern "efiapi" fn file_set_info(
         return Status::ACCESS_DENIED;
     }
     let mut file = handle.file;
-    let result = with_fat(|fat| {
+    let result = with_fat(handle.volume, |fat| {
         if size != entry.file_size() {
             fat.truncate_file(&mut file, size).map_err(fat_status)?;
         }
@@ -569,12 +618,12 @@ extern "efiapi" fn file_flush(this: *mut efi_file::Protocol) -> Status {
     if handle.mode & FILE_MODE_WRITE == 0 {
         return Status::ACCESS_DENIED;
     }
-    if FILESYSTEM.get().is_none_or(|state| state.read_only)
+    if is_read_only(handle.volume)
         || handle.file.entry().attributes() & efi_file::READ_ONLY as u8 != 0
     {
         return Status::WRITE_PROTECTED;
     }
-    with_fat(|fat| fat.flush().map_err(fat_status))
+    with_fat(handle.volume, |fat| fat.flush().map_err(fat_status))
         .map_or_else(|status| status, |()| Status::SUCCESS)
 }
 
@@ -607,10 +656,13 @@ extern "efiapi" fn file_flush_ex(
     Status::UNSUPPORTED
 }
 
-fn with_fat<R>(f: impl FnOnce(&mut FatFilesystem) -> Result<R, Status>) -> Result<R, Status> {
+fn with_fat<R>(
+    volume: Volume,
+    f: impl FnOnce(&mut FatFilesystem) -> Result<R, Status>,
+) -> Result<R, Status> {
     let mut f = Some(f);
     let mut result = Err(Status::DEVICE_ERROR);
-    with_fat_dyn(&mut |fat| {
+    with_fat_dyn(volume, &mut |fat| {
         if let Some(f) = f.take() {
             result = f(fat);
         }
@@ -619,8 +671,8 @@ fn with_fat<R>(f: impl FnOnce(&mut FatFilesystem) -> Result<R, Status>) -> Resul
 }
 
 #[inline(never)]
-fn with_fat_dyn(f: &mut dyn FnMut(&mut FatFilesystem)) -> Result<(), Status> {
-    let mut state = FILESYSTEM.get().ok_or(Status::NOT_READY)?;
+fn with_fat_dyn(volume: Volume, f: &mut dyn FnMut(&mut FatFilesystem)) -> Result<(), Status> {
+    let mut state = volume.state().ok_or(Status::NOT_READY)?;
     storage::with_disk(state.storage, |device| {
         let info = device.info();
         if info.media_id != state.media_id || info.block_size != state.device_block_size {
@@ -645,7 +697,7 @@ fn with_fat_dyn(f: &mut dyn FnMut(&mut FatFilesystem)) -> Result<(), Status> {
         f(&mut fat);
         state.volume = fat.volume_state();
         state.read_only = fat.is_read_only();
-        FILESYSTEM.set(Some(state));
+        volume.set_state(Some(state));
         Ok(())
     })
     .map_err(|error| match error {
@@ -694,7 +746,7 @@ fn read_directory(
     index: HandleId,
     handle: Snapshot,
 ) -> Status {
-    let result = with_fat(|fat| {
+    let result = with_fat(handle.volume, |fat| {
         fat.get_directory_entry_at_position(
             handle.file.entry().first_cluster(),
             handle.position as usize,

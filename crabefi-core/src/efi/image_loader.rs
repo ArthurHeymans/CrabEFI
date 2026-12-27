@@ -17,10 +17,16 @@ use super::protocols::device_path_to_text::format_path;
 use super::protocols::device_path_view::{DevicePath, Node};
 use super::protocols::loaded_image::LOADED_IMAGE_PROTOCOL_GUID;
 use super::protocols::simple_file_system::SIMPLE_FILE_SYSTEM_GUID;
+use crate::boot_vars::PartitionTarget;
 
 /// Whether `node` names a file on the device the nodes before it lead to.
 fn is_file_path(node: &Node) -> bool {
     (node.kind(), node.subtype()) == (TYPE_MEDIA, Media::SUBTYPE_FILE_PATH)
+}
+
+/// Whether `node` names a partition, as a short-form path starts.
+fn is_hard_drive(node: &Node) -> bool {
+    (node.kind(), node.subtype()) == (TYPE_MEDIA, Media::SUBTYPE_HARDDRIVE)
 }
 
 /// The nodes that lead to the device in the first instance of `path`.
@@ -67,15 +73,17 @@ fn get_protocol_on_handle(handle: Handle, guid: &Guid) -> Option<*mut c_void> {
 ///
 /// # Arguments
 /// * `device_path` - The device path containing a file path node
+/// * `parent` - The calling image, whose volume a path without a device means
 ///
 /// # Returns
 /// A tuple of (buffer_ptr, buffer_size, device_handle) on success, or an error status
 pub(crate) fn load_image_from_device_path(
     device_path: *mut DevicePathProtocol,
+    parent: Handle,
 ) -> Result<(*mut c_void, usize, Handle), Status> {
     // Filesystem methods may belong to an image. Exit must not abandon our
     // open files or pool buffer while one of those methods is on the stack.
-    boot_services::with_image_callback(|| read_image_file(device_path))
+    boot_services::with_image_callback(|| read_image_file(device_path, parent))
 }
 
 /// Call a filesystem method. It may belong to an image and call any Boot
@@ -97,6 +105,7 @@ fn close_both(file: *mut FileProtocol, root: *mut FileProtocol) {
 /// Read through the selected filesystem inside a protected callback boundary.
 fn read_image_file(
     device_path: *mut DevicePathProtocol,
+    parent: Handle,
 ) -> Result<(*mut c_void, usize, Handle), Status> {
     // SAFETY: LoadImage's caller passes null or a complete device path.
     let path = unsafe { DevicePath::from_raw(device_path) };
@@ -111,16 +120,10 @@ fn read_image_file(
         format_path(path, true).as_str()
     );
 
-    // The handle whose device path shares the most leading nodes with this one.
-    let sfs_handle = find_best_sfs_handle_for_device_path(path)
-        .or_else(|| {
-            log::warn!("BS.LoadImage: No device path match, falling back to first SFS handle");
-            find_handle_with_protocol(&SIMPLE_FILE_SYSTEM_GUID)
-        })
-        .ok_or_else(|| {
-            log::error!("BS.LoadImage: No SimpleFileSystem handle found");
-            Status::NOT_FOUND
-        })?;
+    let sfs_handle = find_volume(path, parent).ok_or_else(|| {
+        log::error!("BS.LoadImage: no file system matches the device path");
+        Status::NOT_FOUND
+    })?;
 
     // Get the SimpleFileSystem protocol
     let sfs_interface =
@@ -223,48 +226,45 @@ fn read_image_file(
     Ok((buffer as *mut c_void, read_size, sfs_handle))
 }
 
-/// Find a handle that has a specific protocol installed
-pub(crate) fn find_handle_with_protocol(protocol_guid: &Guid) -> Option<Handle> {
-    let efi_state = super::tables::tables();
-
-    efi_state
-        .handles
-        .iter()
-        .find(|e| e.protocols.iter().any(|p| p.guid == *protocol_guid))
-        .map(|e| e.handle)
-}
-
-/// Find the SFS handle whose device path best matches the input device path.
-/// Returns the first handle with the most matching prefix nodes, or None.
-fn find_best_sfs_handle_for_device_path(path: DevicePath) -> Option<Handle> {
-    let dp_guid = device_path::PROTOCOL_GUID;
-    let mut best: Option<(Handle, usize)> = None;
-
-    for entry in &super::tables::tables().handles {
+/// Find the volume a file's device path names.
+///
+/// That is the one whose whole path starts `path`. A short-form path starts at
+/// the partition's hard drive node (UEFI 3.1.2) and names the partition as a
+/// load option does. A path without any device node means the volume `parent`
+/// came from.
+fn find_volume(path: DevicePath, parent: Handle) -> Option<Handle> {
+    let Some(first) = device_nodes(path).next() else {
+        let device = get_device_handle_from_parent(parent);
+        return get_protocol_on_handle(device, &SIMPLE_FILE_SYSTEM_GUID).map(|_| device);
+    };
+    let tables = super::tables::tables();
+    let volumes = tables.handles.iter().filter_map(|entry| {
         let interface = |guid| {
             let protocol = entry.protocols.iter().find(|p| p.guid == guid)?;
             Some(protocol.interface)
         };
-        if interface(SIMPLE_FILE_SYSTEM_GUID).is_none() {
-            continue;
-        }
-        let handle_path = interface(dp_guid).unwrap_or(core::ptr::null_mut());
+        interface(SIMPLE_FILE_SYSTEM_GUID)?;
         // SAFETY: an installed device path interface is a complete path.
-        let Some(handle_path) = (unsafe { DevicePath::from_raw(handle_path.cast()) }) else {
-            continue;
-        };
-        let score = device_nodes(path)
-            .zip(device_nodes(handle_path))
-            .take_while(|(wanted, node)| wanted == node)
-            .count();
-        if score > best.map_or(0, |(_, score)| score) {
-            best = Some((entry.handle, score));
+        let path = unsafe { DevicePath::from_raw(interface(device_path::PROTOCOL_GUID)?.cast()) }?;
+        Some((entry.handle, path))
+    });
+    if is_hard_drive(&first) {
+        let wanted = PartitionTarget::from_node(first.as_bytes());
+        if wanted == PartitionTarget::Unsupported {
+            return None;
         }
+        return { volumes }
+            .find(|(_, volume)| {
+                device_nodes(*volume).last().is_some_and(|node| {
+                    is_hard_drive(&node) && PartitionTarget::from_node(node.as_bytes()) == wanted
+                })
+            })
+            .map(|(handle, _)| handle);
     }
-
-    let (handle, score) = best?;
-    log::info!("BS.LoadImage: Best SFS handle {handle:?} matched {score} device path nodes");
-    Some(handle)
+    volumes
+        .filter_map(|(handle, volume)| Some((handle, path.strip_prefix(volume)?)))
+        .max_by_key(|&(_, matched)| matched)
+        .map(|(handle, _)| handle)
 }
 
 /// Get the device handle from a parent image's LoadedImageProtocol

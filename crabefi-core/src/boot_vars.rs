@@ -474,6 +474,30 @@ pub enum PartitionTarget {
     Unsupported,
 }
 
+impl PartitionTarget {
+    /// The partition a whole Media/HardDrive node names.
+    pub(crate) fn from_node(node: &[u8]) -> Self {
+        let Ok(node) = RawHardDriveMedia::ref_from_bytes(node) else {
+            return Self::Unsupported;
+        };
+        let signature = node.partition_signature;
+        let disk_signature = U32::ref_from_prefix(&signature)
+            .expect("16-byte signature holds 4-byte disk signature")
+            .0
+            .get();
+        match node.signature_type {
+            // MBR partitions have an all-zero GUID: it names nothing.
+            0x02 if signature != [0; 16] => Self::Gpt(signature),
+            0x01 if disk_signature != 0 => Self::Mbr {
+                number: node.partition_number.get(),
+                disk_signature,
+                start_lba: node.partition_start.get(),
+            },
+            _ => Self::Unsupported,
+        }
+    }
+}
+
 pub fn partition_target(load_option: &LoadOption) -> PartitionTarget {
     let mut rest: &[u8] = &load_option.file_path;
     let mut file_only = true;
@@ -487,24 +511,7 @@ pub fn partition_target(load_option: &LoadOption) -> PartitionTarget {
             break;
         }
         if node_type == 4 && subtype == 1 {
-            let Ok(node) = RawHardDriveMedia::ref_from_bytes(&rest[..length]) else {
-                return PartitionTarget::Unsupported;
-            };
-            let signature = node.partition_signature;
-            let disk_signature = U32::ref_from_prefix(&signature)
-                .expect("16-byte signature holds 4-byte disk signature")
-                .0
-                .get();
-            return match node.signature_type {
-                // MBR partitions have an all-zero GUID: it names nothing.
-                0x02 if signature != [0; 16] => PartitionTarget::Gpt(signature),
-                0x01 if disk_signature != 0 => PartitionTarget::Mbr {
-                    number: node.partition_number.get(),
-                    disk_signature,
-                    start_lba: node.partition_start.get(),
-                },
-                _ => PartitionTarget::Unsupported,
-            };
+            return PartitionTarget::from_node(&rest[..length]);
         }
         // Media/FilePath nodes are the file; any other node names hardware.
         if !(node_type == 4 && subtype == 4) {

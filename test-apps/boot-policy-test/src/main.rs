@@ -13,7 +13,7 @@ use core::panic::PanicInfo;
 use core::ptr;
 use qemu::{exit, serial};
 use r_efi::efi::{self, BootServices, Guid, Handle, RuntimeServices, Status, SystemTable};
-use r_efi::protocols::{device_path, loaded_image};
+use r_efi::protocols::{device_path, file, loaded_image, simple_file_system};
 
 const GLOBAL: Guid = Guid::from_fields(
     0x8be4df61,
@@ -248,13 +248,63 @@ fn path_of(bs: &BootServices, handle: Handle) -> &'static [u8] {
         return &[];
     }
     let path = interface.cast::<u8>().cast_const();
+    unsafe { core::slice::from_raw_parts(path, path_length(path)) }
+}
+
+/// Length of a device path up to its end node.
+///
+/// # Safety
+/// `path` must be a complete device path.
+unsafe fn path_length(path: *const u8) -> usize {
     let mut len = 0;
     unsafe {
         while *path.add(len) != 0x7f {
             len += usize::from(u16::from_le_bytes([*path.add(len + 2), *path.add(len + 3)]));
         }
-        core::slice::from_raw_parts(path, len)
     }
+    len
+}
+
+fn loaded_image(bs: &BootServices, image: Handle) -> &'static loaded_image::Protocol {
+    let mut interface = ptr::null_mut();
+    let mut guid = loaded_image::PROTOCOL_GUID;
+    let status = unsafe { (bs.handle_protocol)(image, &mut guid, &mut interface) };
+    check(status == Status::SUCCESS, "no LoadedImage protocol");
+    unsafe { &*interface.cast() }
+}
+
+/// Load this app again by the short form of its own path: from the partition
+/// node on, recorded before the partition was resized. The other disk holds
+/// the same file, so the device must match too.
+fn loads_by_short_form(bs: &BootServices, image: Handle) -> bool {
+    let own = loaded_image(bs, image);
+    let device = path_of(bs, own.device_handle);
+    const HARD_DRIVE: usize = 42;
+    const SIZE_FIELD: usize = 16;
+    let partition = &device[device.len() - HARD_DRIVE..];
+    // The file nodes and the end node.
+    let file = unsafe {
+        let start = own.file_path.cast::<u8>().cast_const();
+        core::slice::from_raw_parts(start, path_length(start) + 4)
+    };
+    let mut path = [0u8; 256];
+    path[..HARD_DRIVE].copy_from_slice(partition);
+    path[SIZE_FIELD] ^= 1;
+    path[HARD_DRIVE..HARD_DRIVE + file.len()].copy_from_slice(file);
+    let mut loaded = ptr::null_mut();
+    let status = unsafe {
+        (bs.load_image)(
+            efi::Boolean::FALSE,
+            image,
+            path.as_mut_ptr().cast(),
+            ptr::null_mut(),
+            0,
+            &mut loaded,
+        )
+    };
+    status == Status::SUCCESS
+        && loaded_image(bs, loaded).device_handle == own.device_handle
+        && unsafe { (bs.unload_image)(loaded) } == Status::SUCCESS
 }
 
 /// Whether every handle with a device path has its own.
@@ -282,6 +332,60 @@ fn paths_are_unique(bs: &BootServices) -> bool {
     });
     unsafe { (bs.free_pool)(handles.cast()) };
     unique
+}
+
+/// How many volumes hold `name`, each opened through its own file system.
+/// All roots stay open at once: volumes must not share state.
+fn volumes_with(bs: &BootServices, name: &str) -> usize {
+    let mut count = 0;
+    let mut handles = ptr::null_mut();
+    let mut guid = simple_file_system::PROTOCOL_GUID;
+    let status = unsafe {
+        (bs.locate_handle_buffer)(
+            efi::BY_PROTOCOL,
+            &mut guid,
+            ptr::null_mut(),
+            &mut count,
+            &mut handles,
+        )
+    };
+    check(status == Status::SUCCESS, "no file system handles");
+    let mut roots = [ptr::null_mut::<file::Protocol>(); 8];
+    check(count <= roots.len(), "too many file systems");
+    let handles_slice = unsafe { core::slice::from_raw_parts(handles, count) };
+    for (&handle, root) in handles_slice.iter().zip(&mut roots) {
+        let mut interface = ptr::null_mut();
+        let mut guid = simple_file_system::PROTOCOL_GUID;
+        let status = unsafe { (bs.handle_protocol)(handle, &mut guid, &mut interface) };
+        check(
+            status == Status::SUCCESS,
+            "HandleProtocol for a file system",
+        );
+        let volume = interface.cast::<simple_file_system::Protocol>();
+        let status = unsafe { ((*volume).open_volume)(volume, root) };
+        check(status == Status::SUCCESS, "OpenVolume");
+    }
+    unsafe { (bs.free_pool)(handles.cast()) };
+    let mut path = [0u16; 64];
+    for (unit, value) in path.iter_mut().zip(name.encode_utf16()) {
+        *unit = value;
+    }
+    let found = roots[..count]
+        .iter()
+        .filter(|&&root| {
+            let mut file = ptr::null_mut();
+            let status =
+                unsafe { ((*root).open)(root, &mut file, path.as_mut_ptr(), file::MODE_READ, 0) };
+            if status == Status::SUCCESS {
+                unsafe { ((*file).close)(file) };
+            }
+            status == Status::SUCCESS
+        })
+        .count();
+    for &root in &roots[..count] {
+        unsafe { ((*root).close)(root) };
+    }
+    found
 }
 
 /// Report an assertion failure to the host and terminate the guest.
@@ -394,6 +498,11 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                 media == Media::Nvme,
                 "MenuOnly policy booted external media",
             );
+            check(usb, "USB is down despite the MokManager request");
+            check(
+                volumes_with(bs, "\\EFI\\POLICY\\USB.EFI") == 0,
+                "MenuOnly showed the USB volume to an internal image",
+            );
             // Each boot is a new QEMU process, so the deferred journal of
             // runtime writes does not survive: move on before ExitBootServices.
             set(rt, &TEST, "BootPolicyTestPhase", NV_BS_RT, &[5]);
@@ -470,6 +579,15 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
             };
             check(media == expected, "a retry started from the wrong disk");
             check(paths_are_unique(bs), "two handles share a device path");
+            check(
+                volumes_with(bs, "\\EFI\\POLICY\\BROKEN.EFI") == 1
+                    && volumes_with(bs, "\\EFI\\POLICY\\USB.EFI") == usize::from(usb),
+                "a volume is missing or shows another volume's files",
+            );
+            check(
+                loads_by_short_form(bs, image),
+                "LoadImage by a short-form device path",
+            );
             if attempt < 2 {
                 set(rt, &TEST, "BootPolicyTestAttempt", BS, &[attempt + 1]);
                 return Status::DEVICE_ERROR;

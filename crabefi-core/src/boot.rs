@@ -2,8 +2,7 @@
 //!
 //! Storage-agnostic boot logic shared by every [`StorageId`]:
 //!
-//! - `install_block_io_protocols()` — install BlockIO, DiskIO and DevicePath
-//!   protocols for a disk and all its partitions
+//! - `publish_disks()`: give disks, partitions and FAT volumes their EFI handles
 
 #[cfg(feature = "tpm")]
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -90,90 +89,155 @@ pub(crate) fn retire_block_devices() {
         if !has_security {
             guids.push(DEVICE_PATH_PROTOCOL_GUID);
         }
+        let volume = boot_services::get_protocol_on_handle(handle, &SIMPLE_FILE_SYSTEM_GUID);
         let status = boot_services::uninstall_protocols(handle, &guids);
-        if status != Status::SUCCESS {
+        if status == Status::SUCCESS {
+            simple_file_system::retire(volume.cast());
+        } else {
             log::warn!("Block device handle {handle:?} is still in use: {status:?}");
         }
     }
 }
 
-/// Install BlockIO, DiskIO and DevicePath protocols for a disk and all its partitions
+/// Publish the disk about to be booted, then every other disk that is up.
 ///
-/// # Arguments
-/// * `storage` - Disk to read the partition table from
-/// * `info` - Geometry of the disk
-/// * `path_info` - Device-specific info for constructing device paths
-/// * `boot_partition` - Partition about to be booted
+/// Loaders look for their files on other disks too. Only the boot disk's GPT is
+/// measured. Another external disk is published only if the policy lets it boot
+/// automatically, so that a loader cannot start from media the policy withholds.
 ///
 /// # Returns
-/// The new handle of `boot_partition`. `None` when it is not in the partition
-/// table, as for an El Torito image, or could not be published.
-pub fn install_block_io_protocols(
-    storage: StorageId,
+/// The handle of `boot_partition`, or `None` if it could not be published.
+pub(crate) fn publish_disks(
+    boot_disk: StorageId,
     info: BlockDeviceInfo,
     path_info: &DevicePathInfo,
     boot_partition: &fs::gpt::Partition,
 ) -> Option<r_efi::efi::Handle> {
-    // Share the Storage Security handle, which has the same device path.
-    publish_block_device(
-        "whole disk",
-        efi::protocols::storage_security::disk_handle(storage),
-        || block_io::create_disk_block_io(storage, info.num_blocks, info.block_size),
-        || device_path::create_disk_device_path(path_info),
-    );
-
-    let partitions = match storage::with_disk(storage, scan_partitions) {
-        Ok(Ok(partitions)) => partitions,
-        Ok(Err(fs::gpt::GptError::OutOfMemory)) => {
-            log::error!("Out of heap scanning partitions on {:?}", storage);
-            return None;
+    let boot_handle = publish_disk(boot_disk, info, path_info, scan_partitions)
+        .into_iter()
+        // By start: a load option may name the MBR entry of a hybrid disk whose
+        // GPT was published, and one volume must not be mounted twice.
+        .find(|(partition, _)| partition.first_lba == boot_partition.first_lba)
+        .map(|(_, handle)| handle)
+        // An El Torito image is in no partition table.
+        .or_else(|| publish_partition(boot_disk, info.block_size, path_info, boot_partition));
+    for device in storage::devices() {
+        if device.id == boot_disk || !crate::boot_policy::secondary_disk_allowed(&device) {
+            continue;
         }
-        Ok(Err(error)) => {
-            log::debug!("Failed to read partition table: {:?}", error);
-            return None;
-        }
-        Err(error) => {
-            log::debug!("Failed to access {:?}: {}", storage, error);
-            return None;
-        }
-    };
-
-    let mut boot_handle = None;
-    for partition in &partitions {
-        let blocks = partition.size_sectors();
-        let handle = publish_block_device(
-            "partition",
-            None,
-            || {
-                block_io::create_partition_block_io(
-                    storage,
-                    partition.number,
-                    partition.first_lba,
-                    blocks,
-                    info.block_size,
-                )
-            },
-            || {
-                device_path::create_partition_device_path(
-                    path_info,
-                    partition.number,
-                    partition.first_lba,
-                    blocks,
-                    partition.signature(),
-                )
-            },
-        );
-        // The device path holds the number, extent and signature, so another
-        // handle for this partition would repeat it.
-        if partition.number == boot_partition.number
-            && partition.first_lba == boot_partition.first_lba
-            && partition.last_lba == boot_partition.last_lba
-            && partition.signature() == boot_partition.signature()
-        {
-            boot_handle = handle;
+        if let Some(path_info) = DevicePathInfo::for_disk(device.id, device.pci) {
+            publish_disk(
+                device.id,
+                device.info,
+                &path_info,
+                fs::gpt::read_partitions_auto,
+            );
         }
     }
     boot_handle
+}
+
+/// Publish a disk and its partitions; returns the partitions' handles.
+fn publish_disk(
+    storage: StorageId,
+    info: BlockDeviceInfo,
+    path_info: &DevicePathInfo,
+    scan: fn(
+        &mut dyn BlockDevice,
+    ) -> Result<alloc::vec::Vec<fs::gpt::Partition>, fs::gpt::GptError>,
+) -> alloc::vec::Vec<(fs::gpt::Partition, r_efi::efi::Handle)> {
+    // Share the Storage Security handle, which has the same device path.
+    publish_block_device(
+        "whole disk",
+        held_handle(storage, 0, info.num_blocks)
+            .or_else(|| efi::protocols::storage_security::disk_handle(storage)),
+        || block_io::create_disk_block_io(storage, info.num_blocks, info.block_size),
+        || device_path::create_disk_device_path(path_info),
+    );
+    let partitions = match storage::with_disk(storage, scan) {
+        Ok(Ok(partitions)) => partitions,
+        Ok(Err(fs::gpt::GptError::OutOfMemory)) => {
+            log::error!("Out of heap scanning partitions on {:?}", storage);
+            return alloc::vec::Vec::new();
+        }
+        Ok(Err(error)) => {
+            log::debug!("No partition table on {storage:?}: {error:?}");
+            return alloc::vec::Vec::new();
+        }
+        Err(error) => {
+            log::debug!("Failed to access {:?}: {}", storage, error);
+            return alloc::vec::Vec::new();
+        }
+    };
+    partitions
+        .into_iter()
+        .filter_map(|partition| {
+            let handle = publish_partition(storage, info.block_size, path_info, &partition)?;
+            Some((partition, handle))
+        })
+        .collect()
+}
+
+/// The handle that already shows these blocks, because a resident driver kept
+/// it from being withdrawn. A second one would repeat its device path.
+fn held_handle(storage: StorageId, start: u64, blocks: u64) -> Option<r_efi::efi::Handle> {
+    efi::tables::tables()
+        .handles
+        .iter()
+        .find(|entry| {
+            entry.protocols.iter().any(|protocol| {
+                protocol.guid == BLOCK_IO_PROTOCOL_GUID
+                    && block_io::is_view_of(protocol.interface.cast(), storage, start, blocks)
+            })
+        })
+        .map(|entry| entry.handle)
+}
+
+/// Publish one partition, with its file system if it holds a FAT volume.
+fn publish_partition(
+    storage: StorageId,
+    block_size: u32,
+    path_info: &DevicePathInfo,
+    partition: &fs::gpt::Partition,
+) -> Option<r_efi::efi::Handle> {
+    let blocks = partition.size_sectors();
+    let handle = publish_block_device(
+        "partition",
+        held_handle(storage, partition.first_lba, blocks),
+        || {
+            block_io::create_partition_block_io(
+                storage,
+                partition.number,
+                partition.first_lba,
+                blocks,
+                block_size,
+            )
+        },
+        || {
+            device_path::create_partition_device_path(
+                path_info,
+                partition.number,
+                partition.first_lba,
+                blocks,
+                partition.signature(),
+            )
+        },
+    )?;
+    if !boot_services::get_protocol_on_handle(handle, &SIMPLE_FILE_SYSTEM_GUID).is_null() {
+        return Some(handle);
+    }
+    let volume = simple_file_system::create_protocol(storage, partition.first_lba, blocks);
+    if !volume.is_null()
+        && !efi::install(
+            "SimpleFileSystem",
+            handle,
+            &SIMPLE_FILE_SYSTEM_GUID,
+            volume.cast(),
+        )
+    {
+        simple_file_system::discard_unpublished(volume);
+    }
+    Some(handle)
 }
 
 /// Give a disk or partition a handle with BlockIO, DiskIO and its device path.
@@ -240,64 +304,18 @@ fn scan_partitions(
 
 /// Honor the selected entry's path rather than silently loading the fallback.
 ///
-/// `published` is the partition's handle from [`install_block_io_protocols`].
+/// `device_handle` is the partition's handle from [`publish_disks`].
 /// `load_options` become the image's `LoadedImage.LoadOptions`, for example a
 /// Boot#### option's OptionalData; empty means none.
 pub(crate) fn try_boot_path_from_esp(
-    published: Option<r_efi::efi::Handle>,
+    device_handle: r_efi::efi::Handle,
     esp: &fs::gpt::Partition,
-    path_info: &DevicePathInfo,
     storage: StorageId,
-    block_size: u32,
     boot_path: &str,
     load_options: &[u8],
 ) -> bool {
-    // Mounting the SimpleFileSystem also validates the FAT filesystem.
-    let sfs_protocol =
-        simple_file_system::init_partition(storage, esp.first_lba, esp.size_sectors());
-    if sfs_protocol.is_null() {
-        log::error!("Failed to initialize SimpleFileSystem protocol");
-        return false;
-    }
-    log::info!("FAT filesystem mounted on ESP");
-
-    // One handle carries all of the partition's protocols: a second one would
-    // repeat its device path. Partitions without a handle yet, such as an
-    // El Torito image, get theirs here.
-    let Some(device_handle) = published.or_else(|| {
-        let blocks = esp.size_sectors();
-        publish_block_device(
-            "boot partition",
-            None,
-            || {
-                block_io::create_partition_block_io(
-                    storage,
-                    esp.number,
-                    esp.first_lba,
-                    blocks,
-                    block_size,
-                )
-            },
-            || {
-                device_path::create_partition_device_path(
-                    path_info,
-                    esp.number,
-                    esp.first_lba,
-                    blocks,
-                    esp.signature(),
-                )
-            },
-        )
-    }) else {
-        log::error!("Failed to create device handle");
-        return false;
-    };
-    if !efi::install(
-        "SimpleFileSystem",
-        device_handle,
-        &SIMPLE_FILE_SYSTEM_GUID,
-        sfs_protocol.cast(),
-    ) {
+    if boot_services::get_protocol_on_handle(device_handle, &SIMPLE_FILE_SYSTEM_GUID).is_null() {
+        log::error!("The boot partition has no readable FAT file system");
         return false;
     }
 

@@ -322,6 +322,18 @@ pub fn is_instance(protocol: *mut BlockIoProtocol) -> bool {
     INSTANCES.get(protocol).is_some()
 }
 
+/// Whether `protocol` is the firmware's view of `storage` from `start_lba` on.
+pub fn is_view_of(
+    protocol: *mut BlockIoProtocol,
+    storage: StorageId,
+    start_lba: u64,
+    num_blocks: u64,
+) -> bool {
+    INSTANCES.get(protocol).is_some_and(|ctx| {
+        (ctx.storage, ctx.start_lba, ctx.num_blocks) == (storage, start_lba, num_blocks)
+    })
+}
+
 /// Invalidate every handle for this attachment, including partition handles.
 pub fn mark_usb_removed(controller_id: usize, device_addr: u8, removed: core::num::NonZeroU64) {
     INSTANCES.for_each(|protocol, ctx| {

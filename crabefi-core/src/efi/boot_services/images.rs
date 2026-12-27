@@ -175,7 +175,7 @@ pub(super) extern "efiapi" fn load_image(
             data_size: source_size,
         }
     } else if !device_path.is_null() {
-        match image_loader::load_image_from_device_path(device_path) {
+        match image_loader::load_image_from_device_path(device_path, parent_image_handle) {
             Ok((ptr, size, dev_handle)) => ImageSource::DevicePath {
                 data_ptr: ptr,
                 data_size: size,

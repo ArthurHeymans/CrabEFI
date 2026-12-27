@@ -227,6 +227,11 @@ pub(crate) fn automatic_boot_allowed(device: &StorageDevice) -> bool {
     allowed
 }
 
+/// May an image see `device` when it started from another disk?
+pub(crate) fn secondary_disk_allowed(device: &StorageDevice) -> bool {
+    automatic_allowed(get().external_boot, device_is_external(device))
+}
+
 /// May the boot menu offer `device`?
 pub(crate) fn menu_boot_allowed(device: &StorageDevice) -> bool {
     let allowed = menu_allowed(get().external_boot, device_is_external(device));
