@@ -186,6 +186,8 @@ jobs:
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
         with:
+          # The capsule file tests make their ESP with sfdisk and mkfs.fat.
+          packages: dosfstools fdisk
           cache-targets: "true"
           shared-key: host-test
           save-cache: "true"

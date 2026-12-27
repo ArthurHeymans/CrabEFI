@@ -17,6 +17,8 @@ pub mod apply;
 #[cfg(feature = "capsule-update")]
 pub mod auth;
 pub mod disk;
+#[cfg(feature = "capsule-update")]
+mod file_present;
 pub mod fmp;
 pub mod header;
 pub mod result;
@@ -31,22 +33,24 @@ use crabefi_runtime_abi::capsule::{
 };
 
 #[cfg(feature = "capsule-update")]
-use crate::platform::{CapsuleBackend, CapsuleDelivery};
+use crate::platform::{CapsuleBackend, CapsuleDelivery, CapsuleFileTrigger};
 
 pub use header::{CapsuleError, CapsuleType};
 pub use result::{CapsuleResult, CapsuleResultStatus};
 
-/// Whether this boot started with a capsule-on-disk request, before capsule
-/// processing cleared it. Backends whose slots may only change in a
-/// capsule-update boot can ask this. Set by [`latch_update_boot`].
+/// Whether this boot may update the firmware: it started with a capsule-on-disk
+/// request, before capsule processing cleared it, or it needs none
+/// ([`FilePresent`](crate::platform::CapsuleFileTrigger::FilePresent)). Backends
+/// whose slots may only change in a capsule-update boot can ask this. Set by
+/// [`latch_update_boot`].
 static UPDATE_BOOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Record whether this is a capsule-update boot; call once before
 /// [`trial::check`] and [`process_pending_capsules`].
 #[cfg(feature = "capsule-update")]
-pub fn latch_update_boot() {
+pub fn latch_update_boot(trigger: CapsuleFileTrigger) {
     UPDATE_BOOT.store(
-        disk::is_file_capsule_delivery_requested(),
+        trigger == CapsuleFileTrigger::FilePresent || disk::is_file_capsule_delivery_requested(),
         core::sync::atomic::Ordering::Release,
     );
 }
@@ -56,12 +60,13 @@ pub fn update_boot() -> bool {
     UPDATE_BOOT.load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// Apply platform-coalesced capsules and requested ESP files. The caller
-/// must reset before booting an OS if any update succeeded.
+/// Apply platform-coalesced capsules and the ESP files `trigger` allows. The
+/// caller must reset before booting an OS if any update succeeded.
 #[cfg(feature = "capsule-update")]
 pub fn process_pending_capsules(
     backend: &mut dyn CapsuleBackend,
     delivery: CapsuleDelivery<'_>,
+    trigger: CapsuleFileTrigger,
 ) -> usize {
     let mut applied_count = 0;
     let platform_capsules = match delivery {
@@ -101,13 +106,22 @@ pub fn process_pending_capsules(
     }
 
     // Source 2: ESP capsule files (capsule-on-disk)
+    // Without slots a power cut would destroy the running firmware.
+    if trigger == CapsuleFileTrigger::FilePresent && backend.firmware_slots().is_some() {
+        // One update per boot: the files wait for the next one.
+        let installed =
+            applied_count == 0 && file_present::process(backend, platform_capsule_count);
+        return applied_count + usize::from(installed);
+    }
     let mut disk_capsule_count = 0;
     let file_capsule_delivery_requested = disk::is_file_capsule_delivery_requested();
     if file_capsule_delivery_requested {
         log::info!("File-based capsule delivery requested via OsIndications");
 
         let budget = disk::ReadBudget::default();
-        let files = disk::find_capsule_files(&budget, |_| true);
+        let files = disk::find_capsule_files(&budget, |disk| {
+            trigger == CapsuleFileTrigger::OsIndications || file_present::may_start_update(disk)
+        });
 
         // Clear the OsIndications bits *before* applying anything: if
         // processing crashes or power is lost part-way, the next boot must
