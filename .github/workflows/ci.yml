@@ -495,6 +495,33 @@ jobs:
           ELF=target/x86_64-unknown-none/release/crabefi
           ./crabefi test --elf "$ELF" --app hello --virtio --disable-kvm --timeout 120
           ./crabefi test --elf "$ELF" --app directory-test --virtio --disable-kvm --timeout 180
+
+  test-x86-ui:
+    name: Test x86_64 (Firmware UI and USB hotplug)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Builds its own payloads, so it does not wait for the build job.
+    env:
+      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask/target/release/crabefi-xtask
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain and test dependencies
+        uses: ./.github/actions/setup-rust
+        with:
+          packages: qemu-system-x86 mtools dosfstools zstd coreboot-utils
+      - name: Build xtask
+        run: cargo build --locked --release --manifest-path xtask/Cargo.toml
+      - name: Validate one-shot firmware UI requests across reset
+        run: ./crabefi test --app fwui-test --disable-kvm --timeout 120
+      - name: Preserve reset regression logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fwui-reset-reports
+          path: target/fwui-reports/
+          if-no-files-found: ignore
       - name: QMP USB hotplug and input (UI build)
         run: ./crabefi test --app usb-hotplug-test --disable-kvm --timeout 120
 
@@ -557,9 +584,9 @@ jobs:
     name: Test x86_64 (Runtime image and debug assertions)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    needs: build
+    # Builds its own payloads, so it does not wait for the build job.
     env:
-      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask-bin/crabefi-xtask
+      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask/target/release/crabefi-xtask
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -568,20 +595,10 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           packages: qemu-system-x86 mtools dosfstools zstd coreboot-utils
-      - name: Download xtask binary
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: xtask-bin
-          path: xtask-bin
-      - name: Download CrabEFI ELF
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: crabefi-elf
-          path: target
-      - name: Prepare xtask binary
-        run: chmod +x "$CRABEFI_XTASK_BIN"
+      - name: Build xtask
+        run: cargo build --locked --release --manifest-path xtask/Cargo.toml
       - name: Validate runtime image boundary and variable services
-        run: ./crabefi test --elf target/x86_64-unknown-none/release/crabefi --app runtime-image-test --disable-kvm --timeout 120
+        run: ./crabefi test --app runtime-image-test --disable-kvm --timeout 120
       - name: Replay applies an interrupted authenticated append once
         run: ./crabefi test --app runtime-replay-interrupt-test --disable-kvm --timeout 180
       - name: Test on-demand USB and the external boot policy
@@ -598,12 +615,12 @@ jobs:
     name: Test x86_64 (payload MM)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    needs: build
+    # Builds its own payloads, so it does not wait for the build job.
     env:
       # Variables and firmware writes go through crabefi-mm in SMM; the flash
       # only accepts writes from SMM (firmware/coreboot-qemu-q35-payload-mm).
       CRABEFI_PAYLOAD_MM: "1"
-      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask-bin/crabefi-xtask
+      CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask/target/release/crabefi-xtask
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -612,13 +629,8 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           packages: qemu-system-x86 mtools dosfstools zstd coreboot-utils openssl
-      - name: Download xtask binary
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: xtask-bin
-          path: xtask-bin
-      - name: Prepare xtask binary
-        run: chmod +x "$CRABEFI_XTASK_BIN"
+      - name: Build xtask
+        run: cargo build --locked --release --manifest-path xtask/Cargo.toml
       - name: Check the mandatory payload MM ELF audit
         run: cargo test --locked --manifest-path xtask/Cargo.toml --test payload_mm_audit -- --ignored
       - name: Clippy on the payload MM build
