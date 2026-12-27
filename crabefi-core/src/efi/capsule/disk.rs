@@ -5,19 +5,28 @@
 //!
 //! # Flow
 //!
-//! 1. Check `OsIndications` for `EFI_OS_INDICATIONS_FILE_CAPSULE_DELIVERY_SUPPORTED`
+//! 1. Check `OsIndications` for `EFI_OS_INDICATIONS_FILE_CAPSULE_DELIVERY_SUPPORTED`,
+//!    unless the platform lets the files alone start an update
 //! 2. Locate the EFI System Partition
-//! 3. Read all files from `\EFI\UpdateCapsule\`
-//! 4. Return capsule data buffers for processing
+//! 3. List the files in `\EFI\UpdateCapsule\`, within limits
+//! 4. Load them one at a time for processing
 //!
 //! # References
 //!
 //! - UEFI Specification 2.10, Section 8.5.5 — Delivery of Capsules via file on Mass Storage device
 
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use crabefi_efi_types::secure_boot::EFI_GLOBAL_VARIABLE_GUID;
 use r_efi::efi::Guid;
+use zerocopy::IntoBytes;
+
+use crate::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
+use crate::drivers::storage::{self, StorageDevice, StorageId};
+use crate::fs::fat::{DirectoryEntry, FatError, FatFilesystem};
+use crate::fs::gpt::{self, GptError};
 
 /// The directory on the ESP where capsule files are placed.
 pub const CAPSULE_FILE_DIRECTORY: &str = "EFI\\UpdateCapsule";
@@ -29,19 +38,18 @@ pub const CAPSULE_FILE_DIRECTORY: &str = "EFI\\UpdateCapsule";
 /// allocation before any capsule validation has run.
 pub const MAX_CAPSULE_FILE_SIZE: u32 = 64 * 1024 * 1024;
 
+/// Most ESPs and files a boot looks at, bytes of files it reads, and read
+/// commands it sends to the ESPs. A server can have an ESP on every disk.
+pub(super) const MAX_ESPS: usize = 32;
+pub(super) const MAX_CAPSULE_FILES: usize = 16;
+const MAX_CAPSULE_BYTES: u64 = 2 * MAX_CAPSULE_FILE_SIZE as u64;
+pub(super) const MAX_READS: u32 = 8192;
+
 /// `OsIndications` bit for FMP capsule support.
 pub const EFI_OS_INDICATIONS_FMP_CAPSULE_SUPPORTED: u64 = 0x0000_0000_0000_0008;
 
 /// `OsIndications` bit for file-based capsule delivery support.
 pub const EFI_OS_INDICATIONS_FILE_CAPSULE_DELIVERY_SUPPORTED: u64 = 0x0000_0000_0000_0004;
-
-/// Capsule data loaded from the ESP.
-pub struct DiskCapsule {
-    /// File name (for logging).
-    pub filename: heapless::String<256>,
-    /// Raw capsule file contents.
-    pub data: PageBuffer,
-}
 
 /// Boot-services pages holding a capsule file. Firmware images are larger
 /// than the global heap, so they get their own pages, freed on drop.
@@ -120,138 +128,217 @@ pub fn is_file_capsule_delivery_requested() -> bool {
     .is_some_and(|value| value & EFI_OS_INDICATIONS_FILE_CAPSULE_DELIVERY_SUPPORTED != 0)
 }
 
-/// Scan the ESP for capsule files and return their contents.
-///
-/// This uses CrabEFI's existing filesystem infrastructure (FAT/GPT)
-/// to read files from `\EFI\UpdateCapsule\` on the ESP.
-///
-/// Returns an empty vec if no capsules are found or if the ESP is not
-/// accessible.
-pub fn scan_esp_for_capsules() -> Vec<DiskCapsule> {
-    log::info!(
-        "Scanning ESP for capsule files in {}",
-        CAPSULE_FILE_DIRECTORY
-    );
+/// The read commands a boot may still send to find and load capsule files. A
+/// crafted disk could otherwise keep the boot busy.
+pub struct ReadBudget(Cell<u32>);
 
-    let mut capsules = Vec::new();
-
-    // Use the auth module's disk search infrastructure to find block devices
-    // and scan for the ESP.
-    crate::efi::auth::search_all_disks(|block_dev, dev_type| {
-        scan_device_for_capsules(block_dev, dev_type, &mut capsules)
-    });
-
-    if capsules.is_empty() {
-        log::info!("No capsule files found on ESP");
-    } else {
-        log::info!("Found {} capsule file(s) on ESP", capsules.len());
+impl Default for ReadBudget {
+    /// Enough for a 64 MiB image on each of two ESPs with 512-byte clusters.
+    fn default() -> Self {
+        Self(Cell::new(MAX_READS))
     }
-
-    capsules
 }
 
-/// Scan a single block device for capsule files on the ESP.
-fn scan_device_for_capsules(
-    block_dev: &mut dyn crate::drivers::block::BlockDevice,
-    dev_type: &'static str,
-    capsules: &mut Vec<DiskCapsule>,
-) -> Option<()> {
-    use crate::fs::fat::FatFilesystem;
-    use crate::fs::gpt;
+impl ReadBudget {
+    pub fn is_spent(&self) -> bool {
+        self.0.get() == 0
+    }
+}
 
-    // Parse GPT header
-    let header = match gpt::read_gpt_header(block_dev) {
-        Ok(h) => h,
-        Err(_) => return None,
-    };
+struct MeteredDisk<'a> {
+    disk: &'a mut dyn BlockDevice,
+    budget: &'a ReadBudget,
+}
 
-    // Read partition table
-    let partitions = match gpt::read_partitions(block_dev, &header) {
-        Ok(p) => p,
-        Err(_) => return None,
-    };
-
-    for part in &partitions {
-        if !part.is_esp {
-            continue;
-        }
-
-        log::info!(
-            "Found ESP on {} at LBA {}..{}",
-            dev_type,
-            part.first_lba,
-            part.last_lba
-        );
-
-        // Mount the FAT filesystem on the ESP
-        let mut fat_fs = match FatFilesystem::new(block_dev, part.first_lba) {
-            Ok(fs) => fs,
-            Err(e) => {
-                log::warn!("Failed to mount FAT filesystem on ESP: {:?}", e);
-                continue;
-            }
-        };
-
-        // List capsule files in the UpdateCapsule directory
-        // Look for all file types (.cap, .bin, or any other)
-        let file_names = match fat_fs.list_directory_files(CAPSULE_FILE_DIRECTORY, "") {
-            Ok(names) => names,
-            Err(_) => {
-                log::debug!("No {} directory on this ESP", CAPSULE_FILE_DIRECTORY);
-                continue;
-            }
-        };
-
-        for name in &file_names {
-            let path = alloc::format!("{}\\{}", CAPSULE_FILE_DIRECTORY, name);
-
-            // Get file size
-            let file_size = match fat_fs.file_size(&path) {
-                Ok(s) => s,
-                Err(e) => {
-                    log::warn!("Failed to get size of {}: {:?}", path, e);
-                    continue;
-                }
-            };
-
-            if file_size == 0 {
-                continue;
-            }
-
-            if file_size > MAX_CAPSULE_FILE_SIZE {
-                log::error!(
-                    "Capsule file {} is {} bytes (limit {}); skipping",
-                    path,
-                    file_size,
-                    MAX_CAPSULE_FILE_SIZE
-                );
-                continue;
-            }
-
-            // Read the file
-            let Some(mut buffer) = PageBuffer::new(file_size as usize) else {
-                log::error!("Out of memory loading capsule file {}", path);
-                continue;
-            };
-            match fat_fs.read_file_all(&path, &mut buffer) {
-                Ok(bytes_read) => {
-                    buffer.truncate(bytes_read);
-                    log::info!("Loaded capsule file: {} ({} bytes)", name, bytes_read);
-
-                    capsules.push(DiskCapsule {
-                        filename: name.clone(),
-                        data: buffer,
-                    });
-                }
-                Err(e) => {
-                    log::warn!("Failed to read capsule file {}: {:?}", path, e);
-                }
-            }
-        }
+impl BlockDevice for MeteredDisk<'_> {
+    fn info(&self) -> BlockDeviceInfo {
+        self.disk.info()
     }
 
-    // Return None to keep searching other devices
-    None
+    fn read_blocks(&mut self, lba: u64, count: u32, buffer: &mut [u8]) -> Result<(), BlockError> {
+        let left = self.budget.0.get().checked_sub(1);
+        self.budget.0.set(left.ok_or(BlockError::DeviceError)?);
+        self.disk.read_blocks(lba, count, buffer)
+    }
+
+    fn write_blocks(&mut self, lba: u64, count: u32, buffer: &[u8]) -> Result<(), BlockError> {
+        self.disk.write_blocks(lba, count, buffer)
+    }
+
+    fn flush(&mut self) -> Result<(), BlockError> {
+        self.disk.flush()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Esp {
+    disk: StorageId,
+    first_lba: u64,
+    blocks: u64,
+}
+
+impl Esp {
+    fn with_fat<R>(
+        self,
+        budget: &ReadBudget,
+        f: impl FnOnce(&mut FatFilesystem<'_>) -> Result<R, FatError>,
+    ) -> Result<R, FatError> {
+        storage::with_disk(self.disk, |disk| {
+            let mut disk = MeteredDisk { disk, budget };
+            f(&mut FatFilesystem::new_partition(
+                &mut disk,
+                self.first_lba,
+                self.blocks,
+            )?)
+        })
+        .unwrap_or(Err(FatError::ReadError))
+    }
+}
+
+/// A file in the capsule directory of an ESP.
+pub struct CapsuleFile {
+    esp: Esp,
+    path: String,
+    entry: DirectoryEntry,
+}
+
+impl core::fmt::Display for CapsuleFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} on {}", self.path, self.esp.disk.description())
+    }
+}
+
+/// Find the files in `\EFI\UpdateCapsule\` on the ESPs of the disks that
+/// `use_disk` accepts. An ESP that cannot be read is skipped. Returns `None`
+/// if there is more than a boot may read.
+pub fn find_capsule_files(
+    budget: &ReadBudget,
+    use_disk: impl Fn(&StorageDevice) -> bool,
+) -> Option<Vec<CapsuleFile>> {
+    let mut esps = Vec::new();
+    let mut files = Vec::new();
+    let (mut found, mut bytes) = (0, 0);
+    for device in storage::devices().iter().filter(|device| use_disk(device)) {
+        for partition in read_partitions(device) {
+            // A partition table can list one ESP twice.
+            let id = (device.id, partition.first_lba);
+            if !partition.is_esp || esps.contains(&id) {
+                continue;
+            }
+            esps.push(id);
+            let esp = Esp {
+                disk: device.id,
+                first_lba: partition.first_lba,
+                blocks: partition.size_sectors(),
+            };
+            let listed = match esp.with_fat(budget, |fat| list_files(esp, fat)) {
+                Ok(listed) => listed,
+                Err(FatError::NotFound) => Vec::new(),
+                Err(error) => {
+                    log::warn!("No capsule files from {}: {:?}", device.label, error);
+                    Vec::new()
+                }
+            };
+            for file in listed {
+                found += 1;
+                let size = file.entry.file_size();
+                if (1..=MAX_CAPSULE_FILE_SIZE).contains(&size) {
+                    bytes += u64::from(size);
+                    files.push(file);
+                } else {
+                    log::warn!("Skipping capsule file {file}: {size} bytes");
+                }
+            }
+            if esps.len() > MAX_ESPS || found > MAX_CAPSULE_FILES {
+                break;
+            }
+        }
+        if esps.len() > MAX_ESPS
+            || found > MAX_CAPSULE_FILES
+            || bytes > MAX_CAPSULE_BYTES
+            || budget.is_spent()
+        {
+            log::error!(
+                "Ignoring all capsule files: too much to read, last on {}",
+                device.label
+            );
+            return None;
+        }
+    }
+    Some(files)
+}
+
+/// Not counted in the [`ReadBudget`]: a partition table has its own size limit,
+/// and many disks must not use up what the files need.
+fn read_partitions(device: &StorageDevice) -> Vec<gpt::Partition> {
+    let partitions = storage::with_disk(device.id, |disk| {
+        let (header, is_hybrid) = gpt::read_gpt_layout(disk)?;
+        gpt::read_partitions_with(disk, &header, is_hybrid)
+    });
+    partitions
+        .unwrap_or(Err(GptError::ReadError))
+        .unwrap_or_else(|error| {
+            match error {
+                GptError::InvalidHeader | GptError::NoPartitions => {
+                    log::debug!("No GPT partitions on {}: {}", device.label, error);
+                }
+                _ => log::warn!("No capsule files from {}: {}", device.label, error),
+            }
+            Vec::new()
+        })
+}
+
+/// The capsule files of `esp`, at most one more than a boot may read.
+fn list_files(esp: Esp, fat: &mut FatFilesystem<'_>) -> Result<Vec<CapsuleFile>, FatError> {
+    let listed = fat.list_directory_entries(CAPSULE_FILE_DIRECTORY, MAX_CAPSULE_FILES + 1)?;
+    Ok(listed
+        .into_iter()
+        .map(|(name, entry)| CapsuleFile {
+            esp,
+            path: alloc::format!("{CAPSULE_FILE_DIRECTORY}\\{name}"),
+            entry,
+        })
+        .collect())
+}
+
+impl CapsuleFile {
+    /// Load the file. A failure is logged.
+    pub fn read(&self, budget: &ReadBudget) -> Option<PageBuffer> {
+        self.esp
+            .with_fat(budget, |fat| {
+                let size = self.entry.file_size() as usize;
+                let mut data = PageBuffer::new(size).ok_or(FatError::OutOfMemory)?;
+                let read = fat.read_file(&self.entry, 0, &mut data)?;
+                data.truncate(read);
+                Ok(data)
+            })
+            .inspect_err(|error| log::warn!("Cannot read capsule file {self}: {error:?}"))
+            .ok()
+    }
+
+    /// Whether [`delete`](Self::delete) can delete this file. It goes by name,
+    /// which can lead to another file on a crafted ESP or if it was too long to
+    /// list.
+    pub fn is_deletable(&self, budget: &ReadBudget) -> bool {
+        self.esp
+            .with_fat(budget, |fat| {
+                let found = fat.find_file(&self.path)?;
+                Ok(found.as_bytes() == self.entry.as_bytes() && fat.is_deletable(&found))
+            })
+            .unwrap_or(false)
+    }
+
+    /// Delete the file and check that the medium really dropped it.
+    pub fn delete(&self) -> Result<(), FatError> {
+        self.esp.with_fat(&ReadBudget(Cell::new(u32::MAX)), |fat| {
+            fat.delete_path(&self.path)?;
+            fat.flush()?;
+            match fat.find_file(&self.path) {
+                Err(FatError::NotFound) => Ok(()),
+                _ => Err(FatError::WriteError),
+            }
+        })
+    }
 }
 
 const fn supported_capsule_indications(capsule_delivery_usable: bool) -> u64 {

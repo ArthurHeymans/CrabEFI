@@ -106,8 +106,8 @@ pub fn process_pending_capsules(
     if file_capsule_delivery_requested {
         log::info!("File-based capsule delivery requested via OsIndications");
 
-        let disk_capsules = disk::scan_esp_for_capsules();
-        disk_capsule_count = disk_capsules.len();
+        let budget = disk::ReadBudget::default();
+        let files = disk::find_capsule_files(&budget, |_| true);
 
         // Clear the OsIndications bits *before* applying anything: if
         // processing crashes or power is lost part-way, the next boot must
@@ -115,22 +115,30 @@ pub fn process_pending_capsules(
         // re-requests delivery if no capsule result reports success. If the
         // request cannot be cleared, applying would repeat on every boot,
         // since a successful update resets: apply nothing.
-        let disk_capsules = if disk::clear_os_indications_capsule_bits() {
-            disk_capsules
-        } else {
+        if !disk::clear_os_indications_capsule_bits() {
             log::error!("Not applying ESP capsules: the request could not be cleared");
-            alloc::vec::Vec::new()
-        };
+            return applied_count;
+        }
+        let too_much = CapsuleResult::report_only(CapsuleResultStatus::Error);
+        if files.is_none() {
+            result::record_capsule_result(platform_capsule_count, &too_much);
+        }
 
-        for (i, capsule) in disk_capsules.iter().enumerate() {
-            log::info!(
-                "Processing ESP capsule '{}' ({} bytes)",
-                capsule.filename,
-                capsule.data.len()
-            );
-
-            let result_index = platform_capsule_count + i;
-            let result = apply::apply_capsule(&capsule.data, backend);
+        for file in files.unwrap_or_default() {
+            let result_index = platform_capsule_count + disk_capsule_count;
+            let result = match file.read(&budget) {
+                Some(data) => {
+                    log::info!("Processing ESP capsule {} ({} bytes)", file, data.len());
+                    apply::apply_capsule(&data, backend)
+                }
+                None if budget.is_spent() => {
+                    log::error!("Ignoring the remaining capsule files: too much to read");
+                    result::record_capsule_result(result_index, &too_much);
+                    break;
+                }
+                None => continue,
+            };
+            disk_capsule_count += 1;
             result::record_capsule_result(result_index, &result);
 
             if result.status == CapsuleResultStatus::Success && result.updates_esrt {

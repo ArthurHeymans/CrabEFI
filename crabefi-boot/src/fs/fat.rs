@@ -1913,6 +1913,23 @@ impl<'a> FatFilesystem<'a> {
         Ok(entry.file_size)
     }
 
+    /// Unlike `chain_end`, this walks no further than the size of the file.
+    fn check_file_chain(&mut self, file: &DirectoryEntry) -> Result<(), FatError> {
+        let mut cluster = file.first_cluster();
+        if cluster == 0 && file.file_size() == 0 {
+            return Ok(());
+        }
+        for _ in 1..file.file_size().div_ceil(self.cluster_size() as u32) {
+            cluster = self
+                .next_cluster(cluster)?
+                .ok_or(FatError::InvalidCluster)?;
+        }
+        match self.next_cluster(cluster)? {
+            None => Ok(()),
+            Some(_) => Err(FatError::InvalidCluster),
+        }
+    }
+
     /// Get root directory cluster
     pub fn root_cluster(&self) -> u32 {
         self.root_cluster
@@ -1945,6 +1962,43 @@ impl<'a> FatFilesystem<'a> {
             !entry.is_directory() && suffix_matches(name, suffix)
         })
         .inspect_err(|error| log_dir_listing_error(dir_path, error))
+    }
+
+    /// The first `limit` files in a directory, with their directory entries.
+    pub fn list_directory_entries(
+        &mut self,
+        dir_path: &str,
+        limit: usize,
+    ) -> Result<Vec<(heapless::String<256>, DirectoryEntry)>, FatError> {
+        use core::ops::ControlFlow;
+
+        let directory = self.resolve_dir_cluster(dir_path)?;
+        let mut files = Vec::new();
+        files
+            .try_reserve_exact(limit)
+            .map_err(|_| FatError::OutOfMemory)?;
+        let _ = self.for_each_dir_record(directory, |record, lfn_buf| {
+            if files.len() == limit {
+                return ControlFlow::Break(());
+            }
+            if !record.entry.is_directory() {
+                files.push((
+                    Self::entry_display_name(&record.entry, lfn_buf),
+                    record.entry,
+                ));
+            }
+            ControlFlow::Continue(())
+        })?;
+        Ok(files)
+    }
+
+    /// Whether [`delete_path`](Self::delete_path) can delete `file`: the volume
+    /// and the file take writes, and the cluster chain ends where the size
+    /// says. A longer chain may loop.
+    pub fn is_deletable(&mut self, file: &DirectoryEntry) -> bool {
+        !self.is_read_only()
+            && file.attributes() & ATTR_READ_ONLY == 0
+            && self.check_file_chain(file).is_ok()
     }
 
     /// Extract the display name from a directory entry, preferring LFN over short name
