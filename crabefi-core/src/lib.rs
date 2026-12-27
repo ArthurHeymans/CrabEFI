@@ -38,6 +38,7 @@ pub use crabefi_drivers::exec;
 #[cfg(feature = "fb-log")]
 pub(crate) mod fb_log;
 pub mod fdt;
+mod firmware_phase;
 pub(crate) mod framebuffer_console;
 pub use crabefi_boot::fs;
 #[cfg(feature = "fuzzing")]
@@ -68,6 +69,8 @@ pub use crabefi_drivers::{serial_print, serial_println};
 pub mod timestamp;
 #[cfg(feature = "ui")]
 pub mod ui;
+
+use firmware_phase::{FirmwareLock, ReadyToBoot};
 
 /// Perform a system reset using the platform handler when available.
 pub fn reset_system() -> ! {
@@ -194,311 +197,6 @@ const fn checked_linker_range_size(start: usize, end: usize) -> Option<usize> {
     end.checked_sub(start)
 }
 
-/// Failure to replay previously acknowledged OS writes must block updates.
-/// Having no journal in the first place does not block boot-service requests.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Journal {
-    Unavailable,
-    Ready,
-    ReplayFailed,
-}
-
-const fn supports_capsule_delivery(
-    writable_persistence: bool,
-    retained_staging_ready: bool,
-    backend_available: bool,
-) -> bool {
-    writable_persistence && retained_staging_ready && backend_available
-}
-
-/// Consume the last boot-time writer, including on paths that skip updates.
-fn lock_firmware(backend: Option<&mut dyn CapsuleBackend>) {
-    if let Some(backend) = backend
-        && let Err(error) = backend.lock_firmware()
-    {
-        log::error!("Firmware lock failed: {:?}; halting", error);
-        loop {
-            arch::halt();
-        }
-    }
-}
-
-/// What this boot can do with persistent variables.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum StoreAccess {
-    /// No usable store: variables last until reset
-    Volatile,
-    /// Stored variables were loaded, but the store takes no writes
-    ReadOnly,
-    /// Stored variables were loaded and changes persist
-    Writable,
-}
-
-/// Open the configured variable store.
-///
-/// The runtime never receives a borrowed backend's vtable: it uses the boot
-/// bridge only until it is sealed, including for the deferred replay, erases
-/// that bridge on seal, and ExitBootServices then detaches this boot-owned
-/// reference.
-///
-/// A configured but unusable store (corrupted contents, protected media, I/O
-/// errors) never halts the boot: log the failure and continue with volatile
-/// variables. With `mm_variables` the local store does not matter, so its
-/// absence is not reported.
-fn open_variable_store(
-    variable_storage: platform::VariableStorage<'static>,
-    mm_variables: bool,
-) -> StoreAccess {
-    match variable_storage {
-        platform::VariableStorage::None => {
-            if !mm_variables {
-                log::info!("No persistent variable store configured; variables will be volatile");
-            }
-            StoreAccess::Volatile
-        }
-        #[cfg(feature = "variable-store")]
-        storage => match efi::varstore::init_persistence(storage) {
-            Ok(()) => {
-                log::info!("Variable store persistence initialized");
-                if efi::varstore::is_varstore_writable() {
-                    StoreAccess::Writable
-                } else {
-                    StoreAccess::ReadOnly
-                }
-            }
-            Err(e) => {
-                if !mm_variables {
-                    log::error!(
-                        "Variable persistence unavailable ({:?}); variables will be volatile",
-                        e
-                    );
-                }
-                StoreAccess::Volatile
-            }
-        },
-    }
-}
-
-/// Common boot tail: variable persistence, Secure Boot, and boot manager.
-///
-/// [`init_platform()`] ends here, once the EFI environment, PCI and platform
-/// block devices are up. Native and staged boots have their own tails.
-fn init_persistence_and_boot(
-    variable_storage: platform::VariableStorage<'static>,
-    capsule_backend: Option<&mut dyn platform::CapsuleBackend>,
-    retained_staging: bool,
-    mm_variables: bool,
-    delivery: CapsuleDelivery<'_>,
-) -> ! {
-    // ---- Variable persistence ----
-    let mut store = open_variable_store(variable_storage, mm_variables);
-    if mm_variables {
-        // Payload MM owns a writable store: everything below (retained capsule
-        // staging, Secure Boot, capsules) persists through it.
-        store = StoreAccess::Writable;
-    }
-    if store == StoreAccess::ReadOnly {
-        log::warn!("Variable store is preserved read-only; capsule updates are disabled");
-    }
-
-    let runtime = crate::efi::runtime_image::installed()
-        .expect("runtime image missing before deferred replay");
-    let capsule_backend_available = cfg!(feature = "capsule-update") && capsule_backend.is_some();
-    let journal = if store == StoreAccess::Writable && retained_staging {
-        // Disk-only platforms retain the variable journal themselves. Only a
-        // platform that coalesces capsules needs the reservation descriptor.
-        let prepared = match delivery {
-            CapsuleDelivery::DiskOnly => Journal::Ready,
-            CapsuleDelivery::RuntimeAndDisk(_) => match runtime.prepare_retained_staging() {
-                Ok(()) => Journal::Ready,
-                Err(status) => {
-                    log::warn!("Runtime image retained staging setup failed: {:?}", status);
-                    Journal::Unavailable
-                }
-            },
-        };
-        // With payload MM the local store never imported MM's variables, so
-        // replaying against it could acknowledge a record that did nothing:
-        // leave any journal untouched.
-        #[cfg(target_arch = "x86_64")]
-        let mm_owns_variables = efi::payload_mm::active();
-        #[cfg(not(target_arch = "x86_64"))]
-        let mm_owns_variables = false;
-        if mm_owns_variables {
-            log::info!("Payload MM owns the variables; the retained journal is not replayed");
-            prepared
-        } else if let Err(status) = runtime.replay_deferred() {
-            log::warn!("Runtime image deferred replay failed: {:?}", status);
-            Journal::ReplayFailed
-        } else {
-            prepared
-        }
-    } else {
-        Journal::Unavailable
-    };
-    let advertised = match delivery {
-        CapsuleDelivery::DiskOnly => {
-            if store == StoreAccess::Writable {
-                efi::capsule::delete_capsule_update_data();
-            }
-            // Boot services can also request delivery before a reset.
-            let files = store == StoreAccess::Writable
-                && journal != Journal::ReplayFailed
-                && capsule_backend_available;
-            files.then_some(delivery)
-        }
-        CapsuleDelivery::RuntimeAndDisk(_)
-            if supports_capsule_delivery(
-                store == StoreAccess::Writable,
-                journal == Journal::Ready,
-                capsule_backend_available,
-            ) =>
-        {
-            match runtime.enable_capsule_delivery() {
-                Ok(()) => Some(delivery),
-                Err(status) => {
-                    log::warn!("Runtime capsule delivery setup failed: {:?}", status);
-                    None
-                }
-            }
-        }
-        CapsuleDelivery::RuntimeAndDisk(_) => None,
-    };
-
-    if store != StoreAccess::Volatile {
-        logger::apply_persisted_level();
-    }
-    // Also record boots that apply a capsule and reset below.
-    if cfg!(feature = "boot-event-log") && store == StoreAccess::Writable {
-        boot_event_log::record_boot();
-    }
-
-    // Bring up storage (and input devices, before any indefinite setup session)
-    // before Secure Boot init and capsule-on-disk look for files on the ESP.
-    boot_policy::apply_variable();
-    let usb_init = boot_policy::get().usb_init;
-    boot_manager::init_storage_subsystem::<false>(usb_init == boot_policy::UsbInit::Always);
-
-    if store != StoreAccess::Volatile {
-        #[cfg(feature = "secure-boot")]
-        match efi::auth::boot::init_secure_boot_default() {
-            Ok(status) => log::info!(
-                "Secure Boot: mode={}, enabled={}",
-                if status.setup_mode { "Setup" } else { "User" },
-                status.secure_boot_enabled
-            ),
-            Err(e) => log::warn!("Secure Boot init failed: {:?}", e),
-        }
-    }
-
-    // A firmware update must not run before the journal was replayed: the
-    // new firmware may not replay it (payload MM does not), and the OS was
-    // told those writes succeeded.
-    #[cfg(feature = "capsule-update")]
-    let mut capsule_backend = capsule_backend;
-    #[cfg(feature = "capsule-update")]
-    if journal == Journal::ReplayFailed {
-        log::error!("Skipping pending capsules: the runtime variable journal was not replayed");
-    } else if store == StoreAccess::Writable {
-        if let Some(backend) = capsule_backend.as_deref_mut() {
-            efi::capsule::latch_update_boot();
-            // Before any capsule: a rollback boot must not re-apply one.
-            if efi::capsule::trial::check(backend) {
-                reset_system();
-            }
-            // A capsule file may sit on a USB ESP; scanning without USB would
-            // consume the request without finding it.
-            if !boot_manager::usb_ready()
-                && efi::capsule::disk::is_file_capsule_delivery_requested()
-            {
-                boot_manager::ensure_usb("capsule-on-disk request pending");
-            }
-            let applied = efi::capsule::process_pending_capsules(backend, delivery);
-            if applied != 0 {
-                log::info!("Applied {} pending firmware capsule(s)", applied);
-                // Run the new firmware; the OS must not boot on the old one.
-                reset_system();
-            }
-        }
-    } else if capsule_backend_available {
-        log::warn!("Skipping pending capsules because writable result persistence is unavailable");
-    }
-
-    lock_firmware(capsule_backend);
-
-    // Reinstall ESRT after persistent variables and this boot's capsule attempts
-    // are visible so its last-attempt fields are authoritative across reboots.
-    let firmware_info = handoff::get().efi_fw_info;
-    if let Some(firmware) = firmware_info {
-        efi::esrt::install_esrt(
-            &firmware,
-            matches!(advertised, Some(CapsuleDelivery::RuntimeAndDisk(_))),
-        );
-    }
-    // Persistent records and firmware-created status values have now been
-    // copied into the authoritative Runtime Services store.
-    runtime
-        .complete_import()
-        .expect("runtime image rejected variable import completion");
-    timestamp::record(timestamp::TS_CRABEFI_VARSTORE_INIT);
-
-    // TCG protocols are installed during EFI initialization, but initial
-    // measurements must wait until persistent variables and Secure Boot state
-    // have been loaded so PCR7 reflects the actual PK/KEK/db/dbx contents.
-    #[cfg(feature = "tpm")]
-    efi::measure_initial_boot();
-
-    // ---- Boot manager ----
-    #[cfg(all(feature = "platform-entry", target_arch = "x86_64"))]
-    log_stack_usage("before_boot_manager");
-
-    let firmware_ui_pending = os_indications::firmware_ui_request_pending();
-    if !boot_manager::usb_ready() && firmware_ui_pending {
-        boot_manager::ensure_usb("firmware UI requested");
-    }
-    #[cfg(feature = "ui")]
-    let graphical_pointer =
-        drivers::mouse_cursor::is_initialized() && drivers::pointer::is_available();
-    #[cfg(not(feature = "ui"))]
-    let graphical_pointer = false;
-    if firmware_ui_pending
-        && handoff::framebuffer().is_some()
-        && !drivers::serial::supports_console_input()
-        && !graphical_pointer
-        && !drivers::keyboard_common::is_available()
-    {
-        drivers::keyboard_common::wait_until_settled();
-    }
-    let firmware_ui_supported = os_indications::firmware_ui_supported(
-        store == StoreAccess::Writable,
-        // Payload MM persists OS runtime writes without the retained journal.
-        journal == Journal::Ready || mm_variables,
-        handoff::framebuffer().is_some(),
-        // Deferred USB and pending PS/2 BAT settle before a requested setup session.
-        drivers::keyboard_common::is_available()
-            || drivers::keyboard_common::is_pending()
-            || boot_manager::usb_deferred(),
-        graphical_pointer,
-        drivers::serial::supports_console_input(),
-    );
-    efi::capsule::disk::install_os_indications_supported(
-        advertised.is_some(),
-        firmware_ui_supported,
-    );
-    let boot_var_state = boot_vars::read_boot_var_state();
-    let firmware_ui_requested = os_indications::take_firmware_ui_request(firmware_ui_supported);
-    boot_manager::run(boot_var_state, firmware_ui_requested);
-
-    #[cfg(all(feature = "platform-entry", target_arch = "x86_64"))]
-    log_stack_usage("after_boot_manager");
-
-    log::info!("Boot manager finished — halting");
-
-    loop {
-        arch::halt();
-    }
-}
-
 /// Initialize CrabEFI with a platform configuration.
 ///
 /// This is the primary entry point for the CrabEFI library. External firmware
@@ -573,8 +271,7 @@ impl<const NATIVE: bool> BootTail for BootManager<NATIVE> {
 impl BootTail for StagedImage<'_> {
     const MODE: Mode = Mode::Staged;
     fn run(self, config: PlatformConfig<'static>) -> ! {
-        lock_firmware(config.capsule_backend);
-        memory_boot::run(self)
+        memory_boot::run(self, ReadyToBoot::for_staged_image(config.capsule_backend))
     }
 }
 
@@ -605,7 +302,7 @@ pub fn prepare_native_memory(config: &mut PlatformConfig<'_>) {
     prepare_native_memory_inner(config);
 }
 
-fn prepare_native_memory_inner(config: &mut PlatformConfig<'_>) {
+fn prepare_native_memory_inner(config: &mut PlatformConfig<'_>) -> heap::HeapReady {
     efi::allocator::init_from_platform(config.memory_map);
     crabefi_drivers::hooks::set_internal_hot_plug_sata(config.boot_policy.internal_hot_plug_sata);
     if let Some(rsdp) = config.acpi_rsdp {
@@ -613,14 +310,7 @@ fn prepare_native_memory_inner(config: &mut PlatformConfig<'_>) {
     }
     #[cfg(feature = "platform-entry")]
     efi::allocator::reserve_native_boot_image();
-    if config.heap_init == platform::HeapInit::Managed {
-        heap::init().unwrap_or_else(|e| panic!("Failed to initialize heap allocator: {e}"));
-        config.heap_init = platform::HeapInit::PreInitialized;
-    }
-    assert!(
-        heap::is_initialized(),
-        "Failed to initialize heap allocator"
-    );
+    heap::ensure(&mut config.heap_init)
 }
 
 /// Extend the borrows in `config` to the rest of the firmware's life, so the
@@ -634,6 +324,20 @@ fn prepare_native_memory_inner(config: &mut PlatformConfig<'_>) {
 unsafe fn assume_static(config: PlatformConfig<'_>) -> PlatformConfig<'static> {
     // SAFETY: only the lifetime changes; the caller upholds it.
     unsafe { core::mem::transmute::<PlatformConfig<'_>, PlatformConfig<'static>>(config) }
+}
+
+/// Register the PS/2 keyboard and the platform's console input. The keyboard
+/// list is on the heap.
+fn register_keyboards(
+    console_input: Option<&'static mut dyn ConsoleInput>,
+    _heap: &heap::HeapReady,
+) {
+    drivers::keyboard_common::init();
+    if let Some(input) = console_input {
+        drivers::keyboard_common::register(alloc::boxed::Box::new(
+            drivers::keyboard_common::PlatformKeyboard(input),
+        ));
+    }
 }
 
 fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
@@ -686,7 +390,7 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
 
     // ---- 5. Parse FDT if provided ----
     //
-    // Must happen before efi::init_from_platform() which uses fdt_info for
+    // Must happen before efi::prepare_memory() which uses fdt_info for
     // MMIO regions on aarch64 (GIC, PCIe windows, UART).
     if let Some(fdt_bytes) = config.fdt {
         let fdt_addr = fdt_bytes.as_ptr() as u64;
@@ -750,19 +454,16 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
 
     boot_policy::configure(config.boot_policy);
 
-    // Native keyboard registration allocates, even without a platform keyboard.
-    if T::MODE == Mode::Native {
-        prepare_native_memory_inner(&mut config);
-    }
+    // Everything from here on may allocate.
+    let heap = if T::MODE == Mode::Native {
+        prepare_native_memory_inner(&mut config)
+    } else {
+        efi::prepare_memory(&mut config)
+    };
 
     // ---- 8. Initialize keyboard subsystem ----
     if T::MODE != Mode::Staged {
-        drivers::keyboard_common::init();
-    }
-    if let Some(input) = config.console_input.take() {
-        drivers::keyboard_common::register(alloc::boxed::Box::new(
-            drivers::keyboard_common::PlatformKeyboard(input),
-        ));
+        register_keyboards(config.console_input.take(), &heap);
     }
 
     // ---- 9. Initialize the boot environment ----
@@ -774,7 +475,7 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
         }
         peripheral::bind(core::mem::take(&mut config.peripherals));
     } else {
-        efi::init_from_platform(&mut config);
+        efi::init_from_platform(&mut config, &heap);
         timestamp::record(timestamp::TS_CRABEFI_EFI_INIT);
     }
 
@@ -855,8 +556,7 @@ fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'static>) -> 
 
     if NATIVE {
         log::info!("Native-only boot: UEFI services are disabled");
-        lock_firmware(config.capsule_backend);
-        boot_manager::run_native();
+        boot_manager::run_native(FirmwareLock::take(config.capsule_backend));
         log::info!("Boot manager finished — halting");
         loop {
             arch::halt();
@@ -864,23 +564,29 @@ fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'static>) -> 
     }
 
     // ---- 16. Variable persistence, Secure Boot, and boot manager ----
-    // With payload MM the SMM image owns the flash store; boot code only
-    // forwards variable services to it.
-    let mm_variables = config.runtime.mm_proxy.enabled != 0;
-    if mm_variables {
-        log::info!("Variables are served by payload MM");
-        #[cfg(target_arch = "x86_64")]
-        efi::payload_mm::configure(config.runtime.mm_proxy);
-    }
-    init_persistence_and_boot(
-        if mm_variables {
-            platform::VariableStorage::None
-        } else {
-            config.variable_storage
-        },
+    let ready = firmware_phase::Variables::load(
+        config.runtime,
+        config.variable_storage,
         config.capsule_backend,
-        config.runtime.deferred_buffer.size != 0,
-        mm_variables,
         config.capsule_delivery,
-    );
+    )
+    .start_storage()
+    .update_firmware()
+    .finish();
+
+    #[cfg(all(feature = "platform-entry", target_arch = "x86_64"))]
+    log_stack_usage("before_boot_manager");
+    boot_manager::run(ready);
+    #[cfg(all(feature = "platform-entry", target_arch = "x86_64"))]
+    log_stack_usage("after_boot_manager");
+
+    log::info!("Boot manager finished — halting");
+    loop {
+        arch::halt();
+    }
+}
+
+/// The runtime image, which every EFI boot loads during setup.
+fn installed_runtime() -> efi::runtime_image::client::RuntimeImageClient {
+    efi::runtime_image::installed().expect("EFI setup loads the runtime image")
 }

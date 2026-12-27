@@ -35,10 +35,11 @@ fn poll_idle() {
     boot_services::poll_signal_timers();
 }
 
-/// Initialize the EFI environment from platform configuration.
-pub fn init_from_platform(config: &mut crate::platform::PlatformConfig) {
-    log::info!("Initializing EFI environment (platform path)...");
-
+/// Bring up the page allocator, reserve the firmware's own memory and start
+/// the heap.
+pub(crate) fn prepare_memory(
+    config: &mut crate::platform::PlatformConfig,
+) -> crate::heap::HeapReady {
     // Initialize the memory allocator from the platform memory map
     allocator::init_from_platform(config.memory_map);
     dma::register_efi_hooks();
@@ -76,15 +77,17 @@ pub fn init_from_platform(config: &mut crate::platform::PlatformConfig) {
     #[cfg(feature = "platform-entry")]
     allocator::reserve_boot_image_region();
 
-    // The EFI state tables are heap-backed, so initialize the heap after the
-    // page allocator and runtime regions are ready but before system-table and
-    // protocol setup starts using them.
-    if config.heap_init == crate::platform::HeapInit::Managed {
-        crate::heap::init().unwrap_or_else(|e| panic!("Failed to initialize heap allocator: {e}"));
-    }
-    if !crate::heap::is_initialized() {
-        panic!("Failed to initialize heap allocator");
-    }
+    // Last: the heap must not land in memory reserved above.
+    crate::heap::ensure(&mut config.heap_init)
+}
+
+/// Initialize the EFI environment from platform configuration.
+pub(crate) fn init_from_platform(
+    config: &mut crate::platform::PlatformConfig,
+    _heap: &crate::heap::HeapReady,
+) {
+    log::info!("Initializing EFI environment (platform path)...");
+
     let (heap_before, heap_total) = crate::heap::stats();
     tables::init_caches().unwrap_or_else(|e| panic!("Failed to initialize EFI state tables: {e}"));
     let (heap_after, _) = crate::heap::stats();
