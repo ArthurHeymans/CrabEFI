@@ -571,7 +571,7 @@ pub fn read_partitions_with(
 
             if let Err(e) = device.read_block(lba, &mut block_buf[..block_size]) {
                 if !partitions.is_empty() {
-                    log::debug!(
+                    log::warn!(
                         "Stopping partition scan at LBA {} (read error after finding {} partitions): {:?}",
                         lba,
                         partitions.len(),

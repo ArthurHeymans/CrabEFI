@@ -477,6 +477,13 @@ impl FatFilesystem<'_> {
         if let ControlFlow::Continue(mut last) = scan
             && slots.offsets.len() < count
         {
+            // A larger directory could not be read back.
+            let clusters = self.chain_end(directory)?.1 as usize;
+            let missing = (count - slots.offsets.len()) * SLOT;
+            let grown = clusters * self.cluster_size() + missing;
+            if grown > super::MAX_DIRECTORY_SIZE {
+                return Err(FatError::NoSpace);
+            }
             slots.old_last = Some(last);
             let result = (|| {
                 while slots.offsets.len() < count {

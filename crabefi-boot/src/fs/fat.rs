@@ -25,6 +25,10 @@ pub const SECTOR_SIZE: usize = 512;
 /// Maximum block size we support (4KB - handles CD-ROMs with 2048-byte blocks)
 const MAX_BLOCK_SIZE: usize = 4096;
 
+/// Largest directory FAT allows: 65536 records of 32 bytes. The limit also
+/// ends the walk of a directory whose cluster chain loops.
+const MAX_DIRECTORY_SIZE: usize = 65536 * 32;
+
 /// FAT Boot Parameter Block (BPB) - common fields
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
@@ -1548,7 +1552,7 @@ impl<'a> FatFilesystem<'a> {
         let chunk_size = MAX_BLOCK_SIZE.min(cluster_size);
         let mut data = [0u8; MAX_BLOCK_SIZE];
         let mut cluster = directory;
-        for _ in 0..self.data_clusters {
+        for _ in 0..MAX_DIRECTORY_SIZE.div_ceil(cluster_size) {
             let base = self.cluster_byte_offset(cluster)?;
             for chunk_start in (0..cluster_size).step_by(chunk_size) {
                 self.partition_read(base + chunk_start as u64, &mut data[..chunk_size])?;
