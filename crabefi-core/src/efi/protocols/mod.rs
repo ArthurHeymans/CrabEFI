@@ -16,7 +16,6 @@ pub mod graphics_output;
 pub mod hii;
 mod instance;
 pub mod loaded_image;
-pub mod memory_attribute;
 pub mod nvme_pass_thru;
 pub mod pass_thru_init;
 pub mod rng;
