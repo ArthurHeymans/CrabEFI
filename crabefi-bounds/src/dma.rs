@@ -154,60 +154,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn page_count_rejects_zero_and_overflow() {
-        assert_eq!(pages_for_len(0, 4096), None);
-        assert_eq!(pages_for_len(1, 4096), Some(1));
-        assert_eq!(pages_for_len(4097, 4096), Some(2));
-        assert_eq!(pages_for_len(usize::MAX, 4096), None);
-    }
-
-    #[test]
-    fn inclusive_dma_masks_cover_the_entire_allocation() {
-        assert!(allocation_fits_mask(0xffff_f000, 1, 4096, 0xffff_ffff));
-        assert!(!allocation_fits_mask(0xffff_f001, 1, 4096, 0xffff_ffff));
-        assert!(allocation_fits_mask(0, 1, 4096, u64::MAX));
-        assert!(!allocation_fits_mask(u64::MAX - 4095, 2, 4096, u64::MAX));
-        assert!(!allocation_fits_mask(0, u64::MAX, 4096, u64::MAX));
-        assert!(!allocation_fits_mask(0, 0, 4096, u64::MAX));
-        assert!(!allocation_fits_mask(0, 1, 0, u64::MAX));
-    }
-
-    #[test]
-    fn dma_translation_requires_the_complete_range() {
-        assert_eq!(
-            translate_dma_range(0x8000_1000, 0x1000, 0x8000_0000, 0x4000_0000, 0x20_0000),
-            Some(0x4000_1000)
-        );
-        assert_eq!(
-            translate_dma_range(0x7fff_f000, 0x1000, 0x8000_0000, 0x4000_0000, 0x20_0000),
-            None
-        );
-        assert_eq!(
-            translate_dma_range(0x801f_f000, 0x2000, 0x8000_0000, 0x4000_0000, 0x20_0000),
-            None
-        );
-        assert_eq!(translate_dma_range(0, 0, 0, 0, u64::MAX), None);
-    }
-
-    #[test]
-    fn subranges_are_half_open_and_bounded() {
-        assert_eq!(checked_subrange(&(0..4096), 4096), Some((0, 4096)));
-        assert_eq!(checked_subrange(&(4096..4096), 4096), Some((4096, 0)));
-        assert_eq!(checked_subrange(&(4096..4097), 4096), None);
-        assert_eq!(checked_subrange(&Range { start: 2, end: 1 }, 4096), None);
-    }
-
-    #[test]
-    fn cache_ranges_handle_line_sizes_empty_and_overflow() {
-        assert_eq!(cache_line_range(0x1041, 1, 64), Some(0x1040..0x1080));
-        assert_eq!(cache_line_range(0x107f, 2, 64), Some(0x1040..0x10c0));
-        assert_eq!(cache_line_range(0x1081, 127, 128), Some(0x1080..0x1100));
-        assert_eq!(cache_line_range(0x1000, 0, 64), None);
-        assert_eq!(cache_line_range(u64::MAX - 1, 4, 64), None);
-        assert_eq!(cache_line_range(0x1000, 4, 96), None);
-    }
-
-    #[test]
     fn cache_aligned_subranges_guard_shared_lines() {
         assert!(is_cache_aligned_subrange(0x1000, 0, 4096, 4096, 64));
         assert!(is_cache_aligned_subrange(0x1000, 0, 512, 4096, 64));

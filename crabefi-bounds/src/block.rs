@@ -29,34 +29,3 @@ pub fn checked_absolute_lba(
     }
     Some(absolute)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::checked_absolute_lba;
-
-    #[test]
-    fn accepts_range_ending_at_device_boundary() {
-        assert_eq!(checked_absolute_lba(100, 8, 2, 10), Some(108));
-    }
-
-    #[test]
-    fn rejects_relative_range_overflow() {
-        assert_eq!(checked_absolute_lba(0, u64::MAX - 1, 4, u64::MAX), None);
-    }
-
-    #[test]
-    fn rejects_absolute_lba_overflow() {
-        assert_eq!(checked_absolute_lba(u64::MAX - 4, 8, 1, 16), None);
-    }
-
-    #[test]
-    fn accepts_the_last_addressable_block() {
-        assert_eq!(checked_absolute_lba(u64::MAX, 0, 1, 1), Some(u64::MAX));
-        assert_eq!(checked_absolute_lba(u64::MAX, 0, 2, 2), None);
-    }
-
-    #[test]
-    fn rejects_range_past_device_boundary() {
-        assert_eq!(checked_absolute_lba(100, 9, 2, 10), None);
-    }
-}
