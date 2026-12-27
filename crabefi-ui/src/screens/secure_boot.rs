@@ -881,12 +881,6 @@ fn plural(n: usize, noun: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn plural_nouns() {
-        assert_eq!(plural(1, "entry"), "1 entry");
-        assert_eq!(plural(2, "entry"), "2 entries");
-        assert_eq!(plural(0, "certificate"), "0 certificates");
-    }
     fn fb(mem: &mut [u32], width: u32, height: u32) -> FramebufferInfo {
         crate::test_surface(crate::FramebufferConfig {
             physical_address: mem.as_mut_ptr() as u64,

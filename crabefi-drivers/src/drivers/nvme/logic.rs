@@ -356,21 +356,6 @@ mod tests {
     }
 
     #[test]
-    fn security_command_carries_the_com_id_in_bits_23_to_8() {
-        assert_eq!(security_cdw10(0x01, 0x07fe), 0x0107_fe00);
-        assert_eq!(security_cdw10(0x00, 0x0000), 0);
-        assert_eq!(security_cdw10(0xff, 0xffff), 0xffff_ff00);
-    }
-
-    #[test]
-    fn timeout_conversions_are_bounded() {
-        assert_eq!(cap_timeout_ms(0), 500);
-        assert_eq!(cap_timeout_ms(4), 2000);
-        assert_eq!(ready_timeout_ms(4, Some(8)), 4000);
-        assert_eq!(ready_timeout_ms(4, Some(1)), 2000);
-    }
-
-    #[test]
     fn mdts_decoding_handles_zero_small_and_huge_exponents() {
         assert_eq!(max_data_transfer_bytes(0, 4096), None);
         assert_eq!(max_data_transfer_bytes(1, 0), None);

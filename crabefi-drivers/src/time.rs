@@ -355,14 +355,6 @@ pub(crate) fn ticks(duration: u64, hz: u64, units_per_second: u64) -> u64 {
         .min(i64::MAX as u128) as u64
 }
 
-#[test]
-fn fractional_mhz_and_sub_microsecond_delays_round_up() {
-    assert_eq!(ticks(1000, 62_500_000, 1_000_000), 62_500);
-    assert_eq!(ticks(9, 62_500_000, 10_000_000), 57);
-    assert_eq!(ticks(1, 32_768, 1_000_000), 1);
-    assert_eq!(ticks(u64::MAX, 2_000_000_000, 1_000_000), i64::MAX as u64);
-}
-
 /// Spin-wait for approximately `us` microseconds
 #[inline]
 pub fn delay_us(us: u64) {

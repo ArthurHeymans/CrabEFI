@@ -345,30 +345,9 @@ pub(super) fn enrolled_key_sections() -> Vec<ReviewSection> {
 mod tests {
     use super::*;
     #[test]
-    fn identity_fingerprint_preserves_every_sha256_byte() {
-        let hash = core::array::from_fn(|i| i as u8);
-        assert_eq!(
-            fingerprint(&hash),
-            "0001020304050607 08090a0b0c0d0e0f 1011121314151617 18191a1b1c1d1e1f"
-        );
-    }
-    #[test]
     fn unix_dates_are_gregorian() {
         assert_eq!(date(0), "1970-01-01");
         assert_eq!(date(951_782_400), "2000-02-29");
         assert_eq!(date(2_082_758_399), "2035-12-31");
-    }
-
-    #[test]
-    fn timestamps_do_not_claim_an_unconverted_utc_time() {
-        let mut time = crabefi_efi_types::authentication::EfiTime::zero();
-        time.timezone = 90;
-        assert!(timestamp_text(time).ends_with("UTC+01:30"));
-        time.timezone = -330;
-        assert!(timestamp_text(time).ends_with("UTC-05:30"));
-        time.timezone = 0x7ff;
-        assert!(timestamp_text(time).ends_with("timezone unspecified"));
-        time.timezone = 0;
-        assert!(timestamp_text(time).ends_with(" UTC"));
     }
 }

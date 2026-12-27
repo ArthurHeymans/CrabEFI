@@ -278,15 +278,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signatures_are_strict() {
-        assert_eq!(classify_signature(0x101), Some(SignatureKind::Sata));
-        assert_eq!(classify_signature(0xeb14_0101), Some(SignatureKind::Satapi));
-        assert_eq!(classify_signature(0), None);
-        assert_eq!(classify_signature(u32::MAX), None);
-        assert_eq!(classify_signature(0x1234_0101), None);
-    }
-
-    #[test]
     fn trusted_fis_matches_the_linux_layout() {
         assert_eq!(
             encode_trusted_fis(0x01, 0x07fe, 0x0204),

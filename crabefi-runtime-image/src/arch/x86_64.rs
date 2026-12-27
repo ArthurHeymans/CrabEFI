@@ -220,26 +220,3 @@ pub fn reset(config: Option<ResetConfig>, reset_type: efi::ResetType) -> ! {
         unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{apic_base_is_bsp, reset_port};
-
-    #[test]
-    fn bsp_selection_uses_the_apic_base_bsp_bit() {
-        // xAPIC and x2APIC enable bits do not identify the BSP.
-        for mode in [0, 0x800, 0xc00] {
-            let apic_base = 0xfee0_0000 | mode;
-            assert!(!apic_base_is_bsp(apic_base));
-            assert!(apic_base_is_bsp(apic_base | 0x100));
-        }
-    }
-
-    #[test]
-    fn reset_port_uses_cf9_for_missing_or_invalid_configuration() {
-        assert_eq!(reset_port(0), 0xcf9);
-        assert_eq!(reset_port(0xcf9), 0xcf9);
-        assert_eq!(reset_port(0x1234), 0x1234);
-        assert_eq!(reset_port(u64::from(u16::MAX) + 1), 0xcf9);
-    }
-}

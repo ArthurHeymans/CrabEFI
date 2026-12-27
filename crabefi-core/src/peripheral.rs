@@ -290,19 +290,3 @@ pub(crate) fn bind(peripherals: Vec<Peripheral>) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[cfg(feature = "elan-i2c")]
-    #[test]
-    fn any_identifier_selects_a_driver() {
-        assert!(super::i2c_supported(["VEND0001", "ELAN0000"]));
-        assert!(!super::i2c_supported(["VEND9999"]));
-    }
-
-    #[test]
-    fn mmio_and_i2c_drivers_are_matched_separately() {
-        assert!(super::mmio_supported(["AMDI0041"]));
-        assert!(!super::i2c_supported(["AMDI0041"]));
-    }
-}

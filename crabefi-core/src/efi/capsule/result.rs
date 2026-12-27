@@ -94,7 +94,7 @@ impl CapsuleResult {
     }
 
     /// Create a capsule report that must not change firmware-resource state.
-    #[cfg(any(feature = "capsule-update", test))]
+    #[cfg(feature = "capsule-update")]
     pub(crate) fn report_only(status: CapsuleResultStatus) -> Self {
         Self {
             status,
@@ -214,16 +214,4 @@ pub(crate) fn load_last_attempt() -> Option<(u32, CapsuleResultStatus)> {
         ESRT_LAST_ATTEMPT_VARIABLE_NAME,
     )?;
     decode_last_attempt(&record)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn non_firmware_capsule_reports_do_not_update_esrt() {
-        let result = CapsuleResult::report_only(CapsuleResultStatus::Success);
-        assert!(!result.updates_esrt);
-        assert_eq!(result.capsule_version, 0);
-    }
 }

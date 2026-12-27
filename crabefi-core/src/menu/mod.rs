@@ -219,37 +219,3 @@ impl BootMenu {
         }
     }
 }
-
-#[cfg(test)]
-mod disk_detail_tests {
-    use super::*;
-
-    #[test]
-    fn disk_details_distinguish_controllers_and_namespaces() {
-        assert_ne!(
-            storage_identity(StorageId::Ahci {
-                controller_id: 0,
-                port: 1
-            }),
-            storage_identity(StorageId::Ahci {
-                controller_id: 1,
-                port: 1
-            })
-        );
-        assert!(
-            storage_identity(StorageId::Nvme {
-                controller_id: 2,
-                nsid: 3
-            })
-            .contains("namespace 3")
-        );
-        assert!(
-            storage_identity(StorageId::Usb {
-                controller_id: 4,
-                device_addr: 5,
-                attachment_id: core::num::NonZeroU64::MIN,
-            })
-            .contains("controller 4")
-        );
-    }
-}

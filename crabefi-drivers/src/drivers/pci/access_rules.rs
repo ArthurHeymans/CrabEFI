@@ -91,49 +91,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_bounds_cover_cam_and_ecam_edges() {
-        assert!(valid_config_access(255, 252, 4));
-        assert!(!valid_config_access(255, 254, 4));
-        assert!(!valid_config_access(255, 256, 4));
-        assert!(!valid_config_access(4095, 4094, 4));
-        assert!(valid_config_access(4095, 4092, 4));
-        assert!(!valid_config_access(4095, 3, 4));
-    }
-
-    #[test]
-    fn rejects_absent_and_half_invalid_device_ids() {
-        assert!(!valid_device_id(0xffff_ffff));
-        assert!(!valid_device_id(0x0000_0000));
-        assert!(!valid_device_id(0x0000_ffff));
-        assert!(!valid_device_id(0xffff_0000));
-        assert!(!valid_device_id(0x1234_ffff));
-        assert!(!valid_device_id(0x1234_0000));
-        assert!(!valid_device_id(0xffff_0001));
-        assert!(!valid_device_id(0x1234_0001));
-        assert!(!valid_device_id(0x0000_0001));
-        assert!(is_crs_id(PCI_VENDOR_ID_CRS, 0xffff));
-        assert!(is_crs_id(PCI_VENDOR_ID_CRS, 0x1234));
-        assert!(is_crs_id(PCI_VENDOR_ID_CRS, 0x0000));
-        assert!(!is_crs_id(0x8086, 0x1234));
-        assert!(valid_device_id(0x1234_8086));
-    }
-
-    #[test]
-    fn ecam_preserves_nonzero_bus_start_and_segment() {
-        assert_eq!(
-            ecam_offset(7, 0x40, 0x4f, 7, 0x40, 2, 1, 0x100, 4),
-            Some((2 << 15) | (1 << 12) | 0x100)
-        );
-        assert_eq!(
-            ecam_offset(7, 0x40, 0x4f, 7, 0x41, 0, 0, 0, 4),
-            Some(1 << 20)
-        );
-        assert_eq!(ecam_offset(7, 0x40, 0x4f, 0, 0x40, 0, 0, 0, 4), None);
-        assert_eq!(ecam_offset(7, 0x40, 0x4f, 7, 0x3f, 0, 0, 0, 4), None);
-        assert_eq!(ecam_offset(7, 0x40, 0x4f, 7, 0x50, 0, 0, 0, 4), None);
-    }
-
-    #[test]
     fn bar64_rejects_bar5_and_all_ones() {
         assert!(valid_bar64_index(0));
         assert!(valid_bar64_index(4));

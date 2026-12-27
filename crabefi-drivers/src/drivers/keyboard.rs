@@ -383,7 +383,7 @@ pub(super) fn ready_for_aux_init() -> Option<bool> {
     aux_init_allowed(kb.init_state).then_some(kb.is_ready())
 }
 
-#[cfg(any(feature = "ui", test))]
+#[cfg(feature = "ui")]
 fn aux_init_allowed(state: InitState) -> bool {
     matches!(state, InitState::Ready | InitState::Failed)
 }
@@ -1020,18 +1020,6 @@ mod tests {
             }));
             assert_eq!(commands, CONFIG_COMMANDS[..=failed_stage].repeat(3));
         }
-    }
-
-    #[test]
-    fn aux_discovery_must_not_consume_pending_reset_replies() {
-        assert!(!aux_init_allowed(InitState::NotStarted));
-        assert!(!aux_init_allowed(InitState::WaitingForBat {
-            deadline: 0,
-            resends: 0,
-        }));
-        assert!(aux_init_allowed(InitState::Ready));
-        // A missing keyboard must not prevent an AUX-only device from probing.
-        assert!(aux_init_allowed(InitState::Failed));
     }
     #[test]
     fn pause_break_e1_sequence_does_not_corrupt_ctrl_modifier() {

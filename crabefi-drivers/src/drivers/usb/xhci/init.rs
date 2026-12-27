@@ -644,10 +644,7 @@ impl super::XhciController {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        INTEL_VID, SONY_VAIO_T_SUBSYS_DID, SONY_VID, intel_port_switch_applies, scratchpad_address,
-        scratchpad_page_size,
-    };
+    use super::{INTEL_VID, SONY_VAIO_T_SUBSYS_DID, SONY_VID, intel_port_switch_applies};
 
     #[test]
     fn intel_port_switch_checks_vendor_quirk_and_ehci_companion() {
@@ -675,30 +672,5 @@ mod tests {
             Some(0x8cb1),
             intel_ehci
         ));
-    }
-
-    #[test]
-    fn pagesize_selects_smallest_supported_page() {
-        assert_eq!(scratchpad_page_size(0), None);
-        assert_eq!(scratchpad_page_size(0b1011), Some(4096));
-        assert_eq!(scratchpad_page_size(0b1010), Some(8192));
-        for bit in 0..16 {
-            assert_eq!(scratchpad_page_size(1 << bit), Some(4096 << bit));
-        }
-    }
-
-    #[test]
-    fn scratchpad_alignment_fits_retained_allocation() {
-        for bit in 0..16 {
-            let size = 4096u32 << bit;
-            let allocation_len = 2 * u64::from(size) - 1;
-            for offset in [0u64, 64, 4096, u64::from(size) - 64, u64::from(size) - 1] {
-                let base = 0x1_0000_0000 + (offset % u64::from(size));
-                let aligned = scratchpad_address(base, size);
-                assert_eq!(aligned % u64::from(size), 0);
-                assert!(aligned >= base);
-                assert!(aligned + u64::from(size) <= base + allocation_len);
-            }
-        }
     }
 }

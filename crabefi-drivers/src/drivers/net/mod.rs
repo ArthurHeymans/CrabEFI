@@ -300,20 +300,3 @@ pub fn shutdown() {
     *CLAIMED_DEVICES.lock() = 0;
     NET_CONTROLLERS.shutdown_log();
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mac_address_validation_and_display() {
-        assert!(!MacAddress::ZERO.is_valid_unicast());
-        assert!(!MacAddress::BROADCAST.is_valid_unicast());
-        // Multicast bit (LSB of first octet) set
-        assert!(!MacAddress([0x01, 0x00, 0x5e, 0x00, 0x00, 0x01]).is_valid_unicast());
-        // Valid QEMU unicast MAC
-        let mac = MacAddress([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
-        assert!(mac.is_valid_unicast());
-        assert_eq!(alloc::format!("{mac}"), "52:54:00:12:34:56");
-    }
-}

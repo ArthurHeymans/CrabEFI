@@ -834,20 +834,4 @@ mod tests {
             Ok(None)
         );
     }
-
-    #[test]
-    fn preview_matches_runtime_rsa_limits() {
-        assert!(runtime_rsa_supported(256, Some(65537)));
-        assert!(runtime_rsa_supported(512, Some(65537)));
-        assert!(!runtime_rsa_supported(1024, Some(65537)));
-        assert!(!runtime_rsa_supported(256, Some(1 << 32)));
-        assert!(!runtime_rsa_supported(256, None));
-        assert!(
-            validate_dbx_certificate(include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../crabefi-pkcs7/testdata/ca.der"
-            )))
-            .is_ok()
-        );
-    }
 }

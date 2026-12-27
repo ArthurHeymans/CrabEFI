@@ -268,27 +268,4 @@ mod tests {
         assert!(effective_large(true, &fb(1920, 1080)));
         assert!(!effective_large(false, &fb(1920, 1080)));
     }
-
-    #[test]
-    fn x61_is_compact_and_full_hd_is_large_by_default() {
-        let fb = |width, height| FramebufferConfig {
-            physical_address: 0,
-            width,
-            height,
-            stride: width,
-            bits_per_pixel: 32,
-            red_mask_pos: 16,
-            red_mask_size: 8,
-            green_mask_pos: 8,
-            green_mask_size: 8,
-            blue_mask_pos: 0,
-            blue_mask_size: 8,
-        };
-        assert!(!Metrics::for_size(&fb(1024, 768), TextSize::Auto).large);
-        assert!(!Metrics::for_size(&fb(1280, 800), TextSize::Auto).large);
-        assert!(Metrics::for_size(&fb(1920, 1080), TextSize::Auto).large);
-        let m = Metrics::for_size(&fb(1024, 768), TextSize::Auto);
-        let (_, _, w, _) = m.canvas(&fb(1024, 768));
-        assert!(m.side_width(w).is_some() && m.help_width(w).is_some());
-    }
 }

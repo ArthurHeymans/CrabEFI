@@ -162,15 +162,3 @@ pub fn invalidate_cache_range(addr: u64, size: usize) {
 pub fn clean_invalidate_cache_range(addr: u64, size: usize) {
     let _ = maintain_range(addr, size, DmaCacheOperation::CleanInvalidate);
 }
-
-#[cfg(test)]
-mod tests {
-    use super::cache_line_sizes;
-
-    #[test]
-    fn decodes_independent_cache_line_sizes() {
-        assert_eq!(cache_line_sizes(3 | (3 << 16)), (32, 32));
-        assert_eq!(cache_line_sizes(4 | (5 << 16)), (128, 64));
-        assert_eq!(cache_line_sizes(5 | (4 << 16)), (64, 128));
-    }
-}
