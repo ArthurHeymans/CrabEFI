@@ -958,29 +958,6 @@ jobs:
           ./crabefi test --app native-only-fat-linux --disable-kvm --timeout 180
 
   # ── aarch64 ───────────────────────────────────────────────────────────
-  clippy-aarch64:
-    name: Clippy (aarch64)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-      - name: Run clippy
-        run: |
-          ./crabefi audit-runtime --arch aarch64
-          RUNTIME_IMAGE_PATH="$PWD/target/runtime/aarch64/runtime.img" \
-          RUNTIME_IMAGE_SHA256="$(tr -d '\n' < target/runtime/aarch64/sha256)" \
-          cargo -Z build-std=core,compiler_builtins,alloc \
-            -Z build-std-features=compiler-builtins-mem \
-            clippy --workspace --release --target aarch64-unknown-none -- -D warnings
-          cd "$GITHUB_WORKSPACE/crabefi-runtime-image"
-          cargo -Z build-std=core,compiler_builtins,alloc \
-            -Z build-std-features=compiler-builtins-mem \
-            clippy --release --target aarch64-unknown-none -- -D warnings
-
   build-aarch64:
     name: Build (aarch64)
     runs-on: ubuntu-latest
@@ -1010,7 +987,8 @@ jobs:
           retention-days: 7
 
   build-aarch64-virt:
-    name: Build (aarch64/virt)
+    # Also runs clippy for aarch64: it is the shorter of the two builds.
+    name: Build (aarch64/virt) and Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -1029,6 +1007,18 @@ jobs:
             target/aarch64-unknown-none/release/crabefi
             target/runtime/aarch64/
           retention-days: 7
+      - name: Run clippy
+        run: |
+          ./crabefi audit-runtime --arch aarch64
+          RUNTIME_IMAGE_PATH="$PWD/target/runtime/aarch64/runtime.img" \
+          RUNTIME_IMAGE_SHA256="$(tr -d '\n' < target/runtime/aarch64/sha256)" \
+          cargo -Z build-std=core,compiler_builtins,alloc \
+            -Z build-std-features=compiler-builtins-mem \
+            clippy --workspace --release --target aarch64-unknown-none -- -D warnings
+          cd "$GITHUB_WORKSPACE/crabefi-runtime-image"
+          cargo -Z build-std=core,compiler_builtins,alloc \
+            -Z build-std-features=compiler-builtins-mem \
+            clippy --release --target aarch64-unknown-none -- -D warnings
 
   test-aarch64:
     name: Test aarch64 (SBSA and virt)
@@ -1072,31 +1062,8 @@ jobs:
             --arch aarch64 --machine virt --app hello --virtio --disable-kvm --timeout 120
 
   # ── riscv64 ──────────────────────────────────────────────────────────
-  clippy-riscv64:
-    name: Clippy (riscv64)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-      - name: Run clippy
-        run: |
-          ./crabefi audit-runtime --arch riscv64
-          RUNTIME_IMAGE_PATH="$PWD/target/runtime/riscv64/runtime.img" \
-          RUNTIME_IMAGE_SHA256="$(tr -d '\n' < target/runtime/riscv64/sha256)" \
-          cargo -Z build-std=core,compiler_builtins,alloc \
-            -Z build-std-features=compiler-builtins-mem \
-            clippy --workspace --release --target riscv64gc-unknown-none-elf -- -D warnings
-          cd "$GITHUB_WORKSPACE/crabefi-runtime-image"
-          cargo -Z build-std=core,compiler_builtins,alloc \
-            -Z build-std-features=compiler-builtins-mem \
-            clippy --release --target riscv64gc-unknown-none-elf -- -D warnings
-
   build-riscv64:
-    name: Build (riscv64)
+    name: Build (riscv64) and Clippy
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -1152,6 +1119,18 @@ jobs:
             target/riscv64gc-unknown-none-elf/release/crabefi
             target/runtime/riscv64/
           retention-days: 7
+      - name: Run clippy
+        run: |
+          ./crabefi audit-runtime --arch riscv64
+          RUNTIME_IMAGE_PATH="$PWD/target/runtime/riscv64/runtime.img" \
+          RUNTIME_IMAGE_SHA256="$(tr -d '\n' < target/runtime/riscv64/sha256)" \
+          cargo -Z build-std=core,compiler_builtins,alloc \
+            -Z build-std-features=compiler-builtins-mem \
+            clippy --workspace --release --target riscv64gc-unknown-none-elf -- -D warnings
+          cd "$GITHUB_WORKSPACE/crabefi-runtime-image"
+          cargo -Z build-std=core,compiler_builtins,alloc \
+            -Z build-std-features=compiler-builtins-mem \
+            clippy --release --target riscv64gc-unknown-none-elf -- -D warnings
 
   # riscv64 boot and GRUB + Linux tests with QEMU
   test-riscv64:
