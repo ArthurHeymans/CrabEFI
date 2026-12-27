@@ -323,10 +323,16 @@ impl EcamAccess {
                 return None;
             }
         }
-        (!stored.is_empty()).then_some(Self { regions: stored })
+        if stored.is_empty() {
+            return None;
+        }
+        stored
+            .as_mut_slice()
+            .sort_unstable_by_key(|region| (region.segment, region.bus_start));
+        Some(Self { regions: stored })
     }
 
-    /// Return represented regions for bounded enumeration.
+    /// Return represented regions in segment and ascending bus order.
     pub fn regions(&self) -> &[PciEcamRegion] {
         self.regions.as_slice()
     }
