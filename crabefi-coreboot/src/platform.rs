@@ -20,6 +20,11 @@ pub(crate) fn boot_policy() -> crabefi::BootPolicy {
         } else {
             crabefi::ExternalBoot::Allow
         },
+        direct_linux: if cfg!(feature = "direct-linux-autoboot") {
+            crabefi::DirectLinux::Automatic
+        } else {
+            crabefi::DirectLinux::MenuOnly
+        },
         internal_hot_plug_sata: cfg!(feature = "internal-hot-plug-sata"),
     }
 }

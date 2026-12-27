@@ -90,7 +90,15 @@ capable build with `internal-hot-plug-sata`
 BootNext, BootOrder and menu timeouts; the menu lists them after internal
 entries and waits for the user when its default entry is external. Any key in
 the menu stops its countdown. `external-boot-deny` (`ExternalBoot::Deny`) never
-boots them and hides them in the menu. CrabEFI has no network boot.
+boots them and hides them in the menu.
+
+The menu also lists kernels it can start without an EFI loader, from Boot Loader
+Specification entries and `grub.cfg`. A kernel started that way has no EFI
+runtime services, so the menu timeout starts the disk's EFI loader or a unified
+kernel image instead, even when `loader.conf` or `grub.cfg` names such an entry as
+the default. If the default's disk has neither, the menu waits for the user.
+`direct-linux-autoboot` (`DirectLinux::Automatic`) lets the timeout start such
+entries. Native-only builds always do.
 
 The variable `CrabEFIExternalBoot` (GUID `9e80634c-cdc7-41d5-a345-4a297f9c7d1a`,
 attributes NV+BS, one byte: 0 allow, 1 menu-only, 2 deny) tightens the build

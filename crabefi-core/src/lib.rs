@@ -83,7 +83,7 @@ pub fn reset_system() -> ! {
 }
 
 // Re-export the public platform API at the crate root for ergonomic access.
-pub use boot_policy::{BootPolicy, ExternalBoot, UsbInit};
+pub use boot_policy::{BootPolicy, DirectLinux, ExternalBoot, UsbInit};
 #[cfg(feature = "bundled-runtime-image")]
 pub use bundled_runtime::BUNDLED_RUNTIME_IMAGE;
 pub use crabefi_runtime_abi::{

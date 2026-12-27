@@ -33,11 +33,26 @@ pub enum ExternalBoot {
     Deny,
 }
 
+/// Whether a menu timeout may start a Linux kernel that CrabEFI loads itself.
+///
+/// Such a kernel (a BLS Type #1 or `grub.cfg` entry) gets no EFI runtime
+/// services, and the loader installed on the disk never runs. Native-only boot
+/// has no other way to start Linux and ignores this.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DirectLinux {
+    /// Only when the user selects the entry.
+    #[default]
+    MenuOnly,
+    /// Also when the entry is the menu default.
+    Automatic,
+}
+
 /// Boot device policy selected by the platform.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BootPolicy {
     pub usb_init: UsbInit,
     pub external_boot: ExternalBoot,
+    pub direct_linux: DirectLinux,
     /// Treat SATA ports the controller reports as hot-plug capable as
     /// internal. Hot-plug ports are usually drive bays and count as external
     /// media, but some desktop boards mark every connector hot-plug capable;
@@ -49,6 +64,7 @@ pub struct BootPolicy {
 static POLICY: LocalCell<BootPolicy> = LocalCell::new(BootPolicy {
     usb_init: UsbInit::Always,
     external_boot: ExternalBoot::Allow,
+    direct_linux: DirectLinux::MenuOnly,
     internal_hot_plug_sata: false,
 });
 
@@ -127,9 +143,10 @@ pub(crate) fn apply_variable() {
     }
     POLICY.set(policy);
     log::info!(
-        "Boot policy: USB {:?}, external boot {:?}",
+        "Boot policy: USB {:?}, external boot {:?}, direct Linux {:?}",
         policy.usb_init,
-        policy.external_boot
+        policy.external_boot,
+        policy.direct_linux
     );
 }
 
@@ -229,6 +246,11 @@ pub(crate) fn dispatch_allowed(id: StorageId, automatic: bool) -> bool {
     } else {
         menu_allowed(policy, external)
     }
+}
+
+/// May a menu timeout start a kernel without its EFI loader?
+pub(crate) fn direct_linux_autoboot() -> bool {
+    get().direct_linux == DirectLinux::Automatic
 }
 
 /// May automatic boot use external media at all?

@@ -363,6 +363,32 @@ fn countdown_after_rebuild(configured: Option<u32>, outcome: MenuOutcome) -> Opt
     }
 }
 
+/// May a menu timeout start `entry`?
+fn may_start_automatically<const NATIVE: bool>(entry: &menu::BootEntry) -> bool {
+    (NATIVE || !entry.is_linux_boot() || boot_policy::direct_linux_autoboot())
+        && boot_policy::dispatch_allowed(entry.storage, true)
+}
+
+/// The entry a menu timeout starts: the default if it may. Otherwise the first
+/// one on its disk that may, preferably from the same partition, whose loader
+/// reads the same configuration. Only a default on a disk that must not boot
+/// automatically gives way to another disk.
+fn automatic_entry<const NATIVE: bool>(boot_menu: &menu::BootMenu) -> Option<usize> {
+    let default = boot_menu.get_entry(boot_menu.selected)?;
+    if may_start_automatically::<NATIVE>(default) {
+        return Some(boot_menu.selected);
+    }
+    let keep_disk = boot_policy::dispatch_allowed(default.storage, true);
+    boot_menu
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !keep_disk || entry.storage == default.storage)
+        .filter(|(_, entry)| may_start_automatically::<NATIVE>(entry))
+        .min_by_key(|(_, entry)| entry.partition.first_lba != default.partition.first_lba)
+        .map(|(index, _)| index)
+}
+
 /// `countdown` is the configured timeout, or `None` to wait for the user.
 fn show_boot_menu_once<const NATIVE: bool>(
     countdown: Option<u32>,
@@ -427,25 +453,17 @@ fn show_boot_menu_once<const NATIVE: bool>(
         }
     };
     boot_menu.set_timeout(timeout_seconds);
-    // A timeout is an automatic boot: default to an entry it may start (a
-    // BLS default can point at external media), or make the user pick.
-    if timeout_seconds != 0
-        && !boot_policy::automatic_external_allowed()
-        && boot_menu
-            .get_entry(boot_menu.selected)
-            .is_some_and(|entry| boot_policy::storage_is_external(entry.storage))
-    {
-        match boot_menu
-            .entries
-            .iter()
-            .position(|entry| !boot_policy::storage_is_external(entry.storage))
-        {
-            Some(internal) => {
-                log::info!("Boot policy: default entry is external; defaulting to an internal one");
-                boot_menu.selected = internal;
+    // A timeout is an automatic boot: default to an entry it may start, or
+    // make the user pick.
+    if timeout_seconds != 0 && boot_menu.entry_count() != 0 {
+        match automatic_entry::<NATIVE>(&boot_menu) {
+            Some(index) if index == boot_menu.selected => {}
+            Some(index) => {
+                log::info!("Boot policy: the default entry needs the user; defaulting to another");
+                boot_menu.selected = index;
             }
             None => {
-                log::info!("Boot policy: every entry is external; disabling the menu timeout");
+                log::info!("Boot policy: every entry needs the user; disabling the menu timeout");
                 boot_menu.set_timeout(0);
             }
         }
@@ -503,9 +521,14 @@ fn show_boot_menu_once<const NATIVE: bool>(
             // means the countdown chose this entry. Check the live policy:
             // setup may have tightened it while the menu was open.
             let automatic = boot_menu.timeout_seconds != 0;
-            if !boot_policy::dispatch_allowed(entry.storage, automatic) {
+            let allowed = if automatic {
+                may_start_automatically::<NATIVE>(&entry)
+            } else {
+                boot_policy::dispatch_allowed(entry.storage, false)
+            };
+            if !allowed {
                 log::warn!(
-                    "Boot policy: refusing external entry '{}'{}",
+                    "Boot policy: refusing entry '{}'{}",
                     entry.name,
                     if automatic { " on timeout" } else { "" }
                 );
