@@ -184,7 +184,6 @@ pub fn init_from_platform(config: &mut crate::platform::PlatformConfig) {
 fn install_standard_protocols_and_finalize() {
     init_hii();
     init_unicode_collation();
-    init_memory_attribute();
     init_serial_io();
     init_rng();
     init_console_control();
@@ -555,20 +554,6 @@ fn init_unicode_collation() {
             handle,
             &UNICODE_COLLATION_PROTOCOL2_GUID,
             get_protocol2_void(),
-        );
-    }
-}
-
-/// Initialize Memory Attribute protocol
-fn init_memory_attribute() {
-    use protocols::memory_attribute::{MEMORY_ATTRIBUTE_PROTOCOL_GUID, create_protocol};
-
-    if let Some(handle) = new_handle("Memory Attribute") {
-        install(
-            "Memory Attribute",
-            handle,
-            &MEMORY_ATTRIBUTE_PROTOCOL_GUID,
-            create_protocol().cast(),
         );
     }
 }

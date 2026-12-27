@@ -63,6 +63,8 @@ keys repeating after release; xHCI reads interrupt endpoints and is unaffected.
 - IDE/ATA
 - OCSP
 - Power-loss-safe variable-store compaction
+- `EFI_MEMORY_ATTRIBUTE_PROTOCOL`: boot memory is mapped writable and executable.
+  The Memory Attributes Table for runtime memory is published.
 
 Runtime NV writes through the deferred buffer are warm-reset staging, not a
 power-loss durability guarantee. See [capabilities](capabilities.md) for the
