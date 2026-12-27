@@ -655,12 +655,12 @@ impl VarStore {
         Ok(())
     }
 
-    /// Whether `len` erased bytes follow the last record.
+    /// Whether `len` erased bytes follow the last record. The store may end
+    /// before its region: payload MM keeps it in the first half.
     fn has_room(&mut self, len: u32) -> Result<bool, VarStoreError> {
         let offset = self.write_offset;
-        Ok(offset
-            .checked_add(len)
-            .is_some_and(|end| end <= self.storage.size())
+        let store_end = edk2::VARIABLE_DATA_OFFSET + self.data_size;
+        Ok(offset.checked_add(len).is_some_and(|end| end <= store_end)
             && self.storage.is_erased(offset, len)?)
     }
 
@@ -713,6 +713,8 @@ impl VarStore {
                 .ok_or(VarStoreError::StorageFailure)?;
         }
         self.write_offset = offset;
+        // The new headers span the whole region.
+        self.data_size = storage_size - edk2::VARIABLE_DATA_OFFSET;
         log::info!(
             "Compacted variable store; retained {} live records",
             active.len()
