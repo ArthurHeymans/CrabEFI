@@ -667,42 +667,103 @@ jobs:
       - name: A/B firmware updates, rollback and confirmation
         run: ./crabefi test --app ab-update-test --disable-kvm --timeout 180
 
-  # ── UEFI SCT ──────────────────────────────────────────────────────────
-  build-sct-assets-x86_64:
-    name: Build SCT Assets x86_64
+  # ── Test assets (cached: SCT package, GRUB, Linux and u-root) ─────────
+  build-test-assets:
+    name: Build Test Assets (SCT, GRUB + Linux)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - name: Restore cached SCT assets
-        id: cache
+        id: sct
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: sct-assets/x86_64
           key: sct-assets-x86_64-${{ hashFiles('ci/build-sct-assets.sh') }}
-      - name: Install SCT asset dependencies
-        if: steps.cache.outputs.cache-hit != 'true'
+      - name: Restore cached boot assets (x86_64)
+        id: boot-x86_64
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: boot-assets/x86_64
+          key: boot-assets-x86_64-${{ hashFiles('ci/build-boot-assets.sh') }}
+      - name: Restore cached boot assets (aarch64)
+        id: boot-aarch64
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: boot-assets/aarch64
+          key: boot-assets-aarch64-${{ hashFiles('ci/build-boot-assets.sh') }}
+      - name: Restore cached boot assets (riscv64)
+        id: boot-riscv64
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: boot-assets/riscv64
+          key: boot-assets-riscv64-${{ hashFiles('ci/build-boot-assets.sh') }}
+      - name: Build SCT assets
+        if: steps.sct.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends curl p7zip-full
-      - name: Build SCT assets
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: ci/build-sct-assets.sh --arch x86_64
+          ci/build-sct-assets.sh --arch x86_64
+      - name: Set up Go (for u-root)
+        if: >-
+          steps.boot-x86_64.outputs.cache-hit != 'true' ||
+          steps.boot-aarch64.outputs.cache-hit != 'true' ||
+          steps.boot-riscv64.outputs.cache-hit != 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "stable"
+      - name: Install kernel build dependencies
+        if: >-
+          steps.boot-x86_64.outputs.cache-hit != 'true' ||
+          steps.boot-aarch64.outputs.cache-hit != 'true' ||
+          steps.boot-riscv64.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential bc flex bison libelf-dev \
+              curl xz-utils grub-common grub-efi-amd64-bin gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu
+      - name: Build boot assets (x86_64)
+        if: steps.boot-x86_64.outputs.cache-hit != 'true'
+        run: ci/build-boot-assets.sh --arch x86_64
+      - name: Build boot assets (aarch64)
+        if: steps.boot-aarch64.outputs.cache-hit != 'true'
+        run: ci/build-boot-assets.sh --arch aarch64
+      - name: Build boot assets (riscv64)
+        if: steps.boot-riscv64.outputs.cache-hit != 'true'
+        run: ci/build-boot-assets.sh --arch riscv64
       - name: Upload SCT assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sct-assets-x86_64
           path: sct-assets/x86_64/
           retention-days: 7
+      - name: Upload boot assets (x86_64)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: boot-assets-x86_64
+          path: boot-assets/x86_64/
+          retention-days: 7
+      - name: Upload boot assets (aarch64)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: boot-assets-aarch64
+          path: boot-assets/aarch64/
+          retention-days: 7
+      - name: Upload boot assets (riscv64)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: boot-assets-riscv64
+          path: boot-assets/riscv64/
+          retention-days: 7
 
+  # ── UEFI SCT ──────────────────────────────────────────────────────────
   # Selected passing cases, not full protocol compliance. Required gaps remain
   # documented in docs/UEFI_CONFORMANCE.md and characterization sequences.
   test-uefi-sct:
     name: Test x86_64 (UEFI SCT ${{ matrix.shard }})
     runs-on: ubuntu-24.04
-    needs: [build, build-sct-assets-x86_64]
+    needs: [build, build-test-assets]
     timeout-minutes: 30
     env:
       CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask-bin/crabefi-xtask
@@ -846,81 +907,11 @@ jobs:
         run: rm -rf "$RUNNER_TEMP/winpe-media" "$RUNNER_TEMP/winpe-media.tar.gz"
 
   # ── GRUB + Linux boot-chain ─────────────────────────────────────────
-  build-boot-assets-x86_64:
-    name: Build Boot Assets x86_64 (GRUB + Linux)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Restore cached boot assets
-        id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: boot-assets/x86_64
-          key: boot-assets-x86_64-${{ hashFiles('ci/build-boot-assets.sh') }}
-      - name: Set up Go (for u-root)
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version: "stable"
-      - name: Install kernel build dependencies
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential bc flex bison libelf-dev \
-              curl xz-utils grub-common grub-efi-amd64-bin
-      - name: Build boot assets
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: ci/build-boot-assets.sh --arch x86_64
-      - name: Upload boot assets
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: boot-assets-x86_64
-          path: boot-assets/x86_64/
-          retention-days: 7
-
-  build-boot-assets-aarch64:
-    name: Build Boot Assets aarch64 (GRUB + Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Restore cached boot assets
-        id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: boot-assets/aarch64
-          key: boot-assets-aarch64-${{ hashFiles('ci/build-boot-assets.sh') }}
-      - name: Set up Go (for u-root)
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version: "stable"
-      - name: Install kernel build dependencies
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential bc flex bison libelf-dev \
-              curl xz-utils grub-common gcc-aarch64-linux-gnu
-      - name: Build boot assets
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: ci/build-boot-assets.sh --arch aarch64
-      - name: Upload boot assets
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: boot-assets-aarch64
-          path: boot-assets/aarch64/
-          retention-days: 7
-
   test-grub-linux:
     name: Test x86_64 (GRUB + Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    needs: [build, build-boot-assets-x86_64]
+    needs: [build, build-test-assets]
     env:
       CRABEFI_XTASK_BIN: ${{ github.workspace }}/xtask-bin/crabefi-xtask
     steps:
@@ -1043,7 +1034,7 @@ jobs:
     name: Test aarch64 (SBSA and virt)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: [build-aarch64, build-aarch64-virt, build-boot-assets-aarch64]
+    needs: [build-aarch64, build-aarch64-virt, build-test-assets]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1162,47 +1153,12 @@ jobs:
             target/runtime/riscv64/
           retention-days: 7
 
-  build-boot-assets-riscv64:
-    name: Build Boot Assets riscv64 (GRUB + Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - name: Restore cached boot assets
-        id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: boot-assets/riscv64
-          key: boot-assets-riscv64-${{ hashFiles('ci/build-boot-assets.sh') }}
-      - name: Set up Go (for u-root)
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version: "stable"
-      - name: Install kernel build dependencies
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential bc flex bison libelf-dev \
-              curl xz-utils grub-common gcc-riscv64-linux-gnu
-      - name: Build boot assets
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: ci/build-boot-assets.sh --arch riscv64
-      - name: Upload boot assets
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: boot-assets-riscv64
-          path: boot-assets/riscv64/
-          retention-days: 7
-
   # riscv64 boot and GRUB + Linux tests with QEMU
   test-riscv64:
     name: Test riscv64 (Boot and GRUB + Linux)
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    needs: [build-riscv64, build-boot-assets-riscv64]
+    needs: [build-riscv64, build-test-assets]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
