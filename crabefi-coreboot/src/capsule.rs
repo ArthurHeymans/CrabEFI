@@ -6,7 +6,7 @@ use crate::amd_ab;
 use crate::payload_mm;
 use crate::{fmap, tables};
 #[cfg(feature = "ab-test-slots")]
-mod ab_test;
+pub(crate) mod ab_test;
 
 /// Coreboot SPI/FMAP implementation of the platform capsule backend.
 pub(crate) struct CorebootCapsuleBackend {

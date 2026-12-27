@@ -9,7 +9,9 @@
 //! 4. [`ReadyToBoot`]: the variable import is closed. Other code may run now.
 
 use crate::efi::runtime_image::client::RuntimeImageClient;
-use crate::platform::{CapsuleBackend, CapsuleDelivery, RuntimePlatformConfig, VariableStorage};
+use crate::platform::{
+    CapsuleBackend, CapsuleDelivery, CapsuleFileTrigger, RuntimePlatformConfig, VariableStorage,
+};
 use crate::{
     arch, boot_event_log, boot_manager, boot_policy, drivers, efi, handoff, logger, os_indications,
     timestamp,
@@ -253,13 +255,20 @@ pub(crate) struct Storage {
 
 impl Storage {
     /// Apply pending capsules, then give up the firmware writer.
-    pub(crate) fn update_firmware(self) -> LockedFirmware {
+    pub(crate) fn update_firmware(
+        self,
+        #[cfg_attr(
+            not(feature = "capsule-update"),
+            expect(unused_variables, reason = "only capsule updates read it")
+        )]
+        file_trigger: CapsuleFileTrigger,
+    ) -> LockedFirmware {
         let Self {
             context,
             mut backend,
         } = self;
         #[cfg(feature = "capsule-update")]
-        apply_capsules(&context, backend.as_deref_mut());
+        apply_capsules(&context, backend.as_deref_mut(), file_trigger);
         LockedFirmware {
             context,
             lock: FirmwareLock::take(backend.take()),
@@ -273,7 +282,11 @@ impl Storage {
 /// firmware may not replay it (payload MM does not), and the OS was told those
 /// writes succeeded.
 #[cfg(feature = "capsule-update")]
-fn apply_capsules(context: &Context, backend: Option<&mut (dyn CapsuleBackend + 'static)>) {
+fn apply_capsules(
+    context: &Context,
+    backend: Option<&mut (dyn CapsuleBackend + 'static)>,
+    file_trigger: CapsuleFileTrigger,
+) {
     if context.journal == Journal::ReplayFailed {
         log::error!("Skipping pending capsules: the runtime variable journal was not replayed");
         return;
@@ -283,7 +296,7 @@ fn apply_capsules(context: &Context, backend: Option<&mut (dyn CapsuleBackend + 
         log::warn!("Skipping pending capsules because writable result persistence is unavailable");
         return;
     }
-    efi::capsule::latch_update_boot();
+    efi::capsule::latch_update_boot(file_trigger);
     // Before any capsule: a rollback boot must not re-apply one.
     if efi::capsule::trial::check(backend) {
         crate::reset_system();
@@ -293,7 +306,7 @@ fn apply_capsules(context: &Context, backend: Option<&mut (dyn CapsuleBackend + 
     if !boot_manager::usb_ready() && efi::capsule::disk::is_file_capsule_delivery_requested() {
         boot_manager::ensure_usb("capsule-on-disk request pending");
     }
-    let applied = efi::capsule::process_pending_capsules(backend, context.delivery);
+    let applied = efi::capsule::process_pending_capsules(backend, context.delivery, file_trigger);
     if applied != 0 {
         log::info!("Applied {} pending firmware capsule(s)", applied);
         // Run the new firmware; the OS must not boot on the old one.

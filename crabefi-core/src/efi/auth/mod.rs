@@ -65,6 +65,7 @@ use r_efi::efi::Guid;
 /// Call `f` on every storage device until it returns `Some`.
 ///
 /// `f` receives the disk and a short description of its type.
+#[cfg(feature = "secure-boot")]
 pub(crate) fn search_all_disks<T>(
     mut f: impl FnMut(&mut dyn crate::drivers::block::BlockDevice, &'static str) -> Option<T>,
 ) -> Option<T> {

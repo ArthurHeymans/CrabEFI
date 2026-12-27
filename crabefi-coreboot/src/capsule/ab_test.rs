@@ -16,6 +16,9 @@ const SLOT_SIZE: u32 = 0x10_0000;
 /// One erase block; byte 0 is 0x01 when slot B boots.
 const SELECTOR: u32 = 0x30_0000;
 const SELECTOR_SIZE: u64 = 0x1000;
+/// 0x01 when a capsule file alone starts an update; the test sets it between
+/// boots.
+const FILE_TRIGGER: u32 = 0x30_1000;
 
 fn region((name, offset): (&str, u32)) -> crabefi::FmapRegion {
     let mut region_name = heapless::String::new();
@@ -24,6 +27,19 @@ fn region((name, offset): (&str, u32)) -> crabefi::FmapRegion {
         name: region_name,
         offset,
         size: SLOT_SIZE,
+    }
+}
+
+pub fn file_trigger(
+    boot_media: Option<super::tables::BootMediaInfo>,
+) -> crabefi::CapsuleFileTrigger {
+    let mut byte = [0u8; 1];
+    let read = boot_media
+        .is_some_and(|media| super::payload_mm::read_flash(media, FILE_TRIGGER, &mut byte));
+    if read && byte[0] == 0x01 {
+        crabefi::CapsuleFileTrigger::FilePresent
+    } else {
+        crabefi::CapsuleFileTrigger::OsIndications
     }
 }
 

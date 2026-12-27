@@ -102,6 +102,10 @@ pub(crate) fn boot(
         config.capsule_delivery =
             crabefi::CapsuleDelivery::RuntimeAndDisk(&capsule_regions[..capsule_count]);
     }
+    #[cfg(feature = "ab-test-slots")]
+    {
+        config.capsule_file_trigger = crate::capsule::ab_test::file_trigger(cb_info.boot_media);
+    }
     config.capsule_backend = Some(&mut capsule_backend);
     config.hooks = Some(&hooks);
     config.tpm_event_log = Some(crate::measured_boot::event_log(cb_info));

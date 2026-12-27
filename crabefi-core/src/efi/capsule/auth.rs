@@ -17,6 +17,12 @@
 use super::fmp::{EFI_CERT_TYPE_PKCS7_GUID, FirmwareImageAuth};
 use super::header::CapsuleError;
 
+/// Largest PKCS#7 blob to parse; a signature with its certificates takes a few
+/// KiB. The parser collects all signers and certificates on the heap before it
+/// trusts any. The limit is here, not in the parser: Secure Boot must not take
+/// an error for a signature that is not revoked.
+const MAX_PKCS7_SIZE: usize = 64 * 1024;
+
 /// Verify the PKCS#7 signature on a firmware update image.
 ///
 /// # Arguments
@@ -46,6 +52,11 @@ pub fn verify_capsule_signature(
 
     if auth.cert_data.is_empty() {
         log::error!("Capsule has no PKCS#7 signature data");
+        return Err(CapsuleError::AuthenticationFailed);
+    }
+
+    if auth.cert_data.len() > MAX_PKCS7_SIZE {
+        log::error!("Capsule PKCS#7 signature is larger than {MAX_PKCS7_SIZE} bytes");
         return Err(CapsuleError::AuthenticationFailed);
     }
 

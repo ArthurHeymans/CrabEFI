@@ -96,13 +96,13 @@ pub use crabefi_runtime_abi::{
 #[expect(deprecated, reason = "existing integrations still use the builder")]
 pub use platform::PlatformConfigBuilder;
 pub use platform::{
-    BlockDevice, BlockDeviceInfo, BlockError, CapsuleBackend, CapsuleDelivery, CapsuleRegion,
-    ConsoleInput, CrbStart, DebugOutput, DeferredBufferConfig, EcamReadWidth, FirmwareInfo,
-    FirmwareSlots, FmapRegion, FramebufferConfig, Key, KeyState, MemoryRegion, MemoryType,
-    PciEcamRegion, PlatformConfig, PlatformEventLog, PlatformHooks, ResetHandler, ResetType, Rng,
-    RngError, RuntimeImageSource, RuntimePlatformConfig, StorageBackend, StorageError, Timer,
-    TimestampRecorder, Tpm2Device, Tpm2DeviceConfig, TpmDigest, TpmError, TpmEventLogConfig,
-    TpmLogFormat, TpmPcrBanks, VariableStorage,
+    BlockDevice, BlockDeviceInfo, BlockError, CapsuleBackend, CapsuleDelivery, CapsuleFileTrigger,
+    CapsuleRegion, ConsoleInput, CrbStart, DebugOutput, DeferredBufferConfig, EcamReadWidth,
+    FirmwareInfo, FirmwareSlots, FmapRegion, FramebufferConfig, Key, KeyState, MemoryRegion,
+    MemoryType, PciEcamRegion, PlatformConfig, PlatformEventLog, PlatformHooks, ResetHandler,
+    ResetType, Rng, RngError, RuntimeImageSource, RuntimePlatformConfig, StorageBackend,
+    StorageError, Timer, TimestampRecorder, Tpm2Device, Tpm2DeviceConfig, TpmDigest, TpmError,
+    TpmEventLogConfig, TpmLogFormat, TpmPcrBanks, VariableStorage,
 };
 #[cfg(feature = "spi-flash")]
 pub use platform::{
@@ -571,7 +571,7 @@ fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'static>) -> 
         config.capsule_delivery,
     )
     .start_storage()
-    .update_firmware()
+    .update_firmware(config.capsule_file_trigger)
     .finish();
 
     #[cfg(all(feature = "platform-entry", target_arch = "x86_64"))]

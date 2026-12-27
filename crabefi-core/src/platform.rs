@@ -412,6 +412,27 @@ pub enum CapsuleDelivery<'a> {
     RuntimeAndDisk(&'a [CapsuleRegion]),
 }
 
+/// What makes CrabEFI look for capsule files on the ESP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CapsuleFileTrigger {
+    /// The OS asked for it in `OsIndications`.
+    #[default]
+    OsIndications,
+    /// A file in `\EFI\UpdateCapsule` with a newer release is enough. For
+    /// platforms where `OsIndications` does not survive the reset that reopens
+    /// the flash. Every boot must then be able to update the firmware until
+    /// [`CapsuleBackend::lock_firmware`].
+    ///
+    /// Needs [`CapsuleBackend::firmware_slots`]. In a boot that has none, only
+    /// `OsIndications` starts an update.
+    ///
+    /// CrabEFI deletes the file before it installs it, and does not install a
+    /// file it cannot delete. External disks count only if
+    /// [`BootPolicy::external_boot`](crate::BootPolicy::external_boot) lets
+    /// them boot automatically.
+    FilePresent,
+}
+
 /// An FMAP region descriptor.
 ///
 /// Represents a named region within the SPI flash layout. Used by the
@@ -491,6 +512,9 @@ pub trait CapsuleBackend {
     /// length, and cryptographically verify `signed_image` together with
     /// `monotonic_count` before returning `true`. Defaults to `false`
     /// (fail-closed).
+    ///
+    /// CrabEFI may verify several images in a boot. Those it writes are always
+    /// from the image it verified last.
     fn verify_vendor_capsule_auth(
         &self,
         _cert_type: &[u8; 16],
@@ -1141,6 +1165,9 @@ pub struct PlatformConfig<'a> {
     /// Capsule transports supported by this platform.
     pub capsule_delivery: CapsuleDelivery<'a>,
 
+    /// What starts an update from a capsule file on the ESP.
+    pub capsule_file_trigger: CapsuleFileTrigger,
+
     /// Backend used to validate and apply pending firmware capsules.
     pub capsule_backend: Option<&'a mut dyn CapsuleBackend>,
 
@@ -1259,6 +1286,7 @@ impl<'a> PlatformConfig<'a> {
             firmware_info: None,
             // Runtime delivery requires a platform coalescer on the next boot.
             capsule_delivery: CapsuleDelivery::DiskOnly,
+            capsule_file_trigger: CapsuleFileTrigger::OsIndications,
             capsule_backend: None,
             boot_events: None,
             hooks: None,

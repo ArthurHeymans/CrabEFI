@@ -1,6 +1,7 @@
 //! A/B firmware updates on payload MM: signed capsule-on-disk into the
 //! inactive slot, unconfirmed trial boots and the rollback, an OS
-//! confirmation, and a capsule that reaches outside the slots. Every boot is a
+//! confirmation, a capsule that reaches outside the slots, and capsule files
+//! that start an update without a request from the OS. Every boot is a
 //! separate QEMU process on one persistent flash and ESP; ab-update-test
 //! reports the trial and ESRT state and acts on marker files placed here.
 use super::*;
@@ -16,7 +17,8 @@ const SLOT_B: (&str, usize) = ("AB_TEST_B", 0x20_0000);
 const SLOT_SIZE: usize = 0x10_0000;
 /// Byte 0 == 0x01 selects slot B.
 const SELECTOR: usize = 0x30_0000;
-const SELECTOR_SIZE: usize = 0x1000;
+/// 0x01 when a capsule file alone starts an update.
+const FILE_TRIGGER: usize = 0x30_1000;
 /// An FMAP region outside both slots that RMAP validation approves. The
 /// capsule carries its current bytes, so a wrong write would not change it.
 const OUTSIDE_REGION: &str = "FMAP";
@@ -31,6 +33,8 @@ const CURRENT_VERSION: u32 = 0x0001_0000;
 const V1: u32 = 0x0001_0001;
 const V2: u32 = 0x0001_0002;
 const V3: u32 = 0x0001_0003;
+const V4: u32 = 0x0001_0004;
+const V5: u32 = 0x0001_0005;
 /// Unconfirmed boots of a new slot before the firmware rolls back.
 const MAX_TRIALS: usize = 3;
 
@@ -158,6 +162,37 @@ impl Esp {
         if !status.success() {
             bail!("mcopy {dest} failed");
         }
+        Ok(())
+    }
+
+    /// Set the read-only attribute: CrabEFI then cannot delete the file.
+    fn protect(&self, dest: &str) -> Result<()> {
+        let status = Command::new("mattrib")
+            .args(["+r", "-i", &self.image])
+            .arg(format!("::{dest}"))
+            .status()
+            .context("failed to run mattrib")?;
+        if !status.success() {
+            bail!("mattrib {dest} failed");
+        }
+        Ok(())
+    }
+
+    /// Check the number of files in the capsule directory.
+    fn check_capsules(&self, label: &str, expected: usize) -> Result<()> {
+        let output = Command::new("mdir")
+            .args(["-a", "-i", &self.image, "::/EFI/UpdateCapsule"])
+            .output()
+            .context("failed to run mdir")?;
+        if !output.status.success() {
+            bail!("mdir failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        let listing = String::from_utf8(output.stdout)?;
+        let found = listing.lines().filter(|l| l.contains(" CAP ")).count();
+        if found != expected {
+            bail!("{label}: expected {expected} capsule files on the ESP:\n{listing}");
+        }
+        println!("[PASS] {label}: {expected} capsule file(s) left on the ESP");
         Ok(())
     }
 
@@ -375,6 +410,15 @@ fn check_flash(flash: &Path, label: &str, b: &[u8], selected_b: bool) -> Result<
     bail!("{label}: flash check failed: {}", problems.join("; "));
 }
 
+/// Check that `slot` holds `image`.
+fn check_slot(flash: &Path, label: &str, slot: (&str, usize), image: &[u8]) -> Result<()> {
+    if fs::read(flash)?[slot.1..slot.1 + SLOT_SIZE] != *image {
+        bail!("{label}: {} does not hold the capsule's image", slot.0);
+    }
+    println!("[PASS] {label}: {} holds the capsule's image", slot.0);
+    Ok(())
+}
+
 pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
     if !matches!(config.arch, Arch::X86_64) {
         bail!("ab-update-test currently requires x86-64 QEMU");
@@ -389,15 +433,15 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
 
     let flash = prepare_runtime_test_flash(Path::new(&config.coreboot_rom))?;
     let rom = fs::read(flash.path())?;
-    if rom.len() < SELECTOR + SELECTOR_SIZE
-        || rom[SLOT_A.1..SELECTOR + SELECTOR_SIZE]
+    if rom.len() <= FILE_TRIGGER
+        || rom[SLOT_A.1..=FILE_TRIGGER]
             .iter()
             .any(|byte| *byte != 0xff)
     {
         bail!("the test ROM's A/B slot range is not blank; use the 8 MiB payload MM fixture");
     }
     let (fmap_offset, fmap_size) = Fmap::parse(&rom)?.require_area(OUTSIDE_REGION)?;
-    if (SLOT_A.1..SELECTOR + SELECTOR_SIZE).contains(&fmap_offset) {
+    if (SLOT_A.1..=FILE_TRIGGER).contains(&fmap_offset) {
         bail!("FMAP area {OUTSIDE_REGION} overlaps the test slots");
     }
     let outside = rom[fmap_offset..fmap_offset + fmap_size].to_vec();
@@ -634,6 +678,200 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
 
     // e. Slot A was running during both updates and was never written.
     check_flash(flash.path(), "final", &b2, true)?;
+
+    // f. The platform now takes a file alone as the request. Slot A is the
+    // inactive one.
+    let mut bytes = fs::read(flash.path())?;
+    bytes[FILE_TRIGGER] = 0x01;
+    fs::write(flash.path(), &bytes)?;
+    let v4_regions = slots(V4);
+    let v4 = build_capsule(V4, &v4_regions, &report)?;
+    esp.put(&v4, &capsule_path(V4))?;
+    esp.put(&v4, "/EFI/UpdateCapsule/COPY.CAP")?;
+    esp.put(b"1\n", CONFIRM)?;
+    let log = boot("file-v4")?;
+    check(
+        &log,
+        "file-v4",
+        "v4 written to slot A without a request, then reset",
+        &Expect {
+            present: &["Capsule applied successfully", "to region 'AB_TEST_A'"],
+            absent: &["requested via OsIndications", "to region 'AB_TEST_B'"],
+            ..Default::default()
+        },
+    )?;
+    check_slot(flash.path(), "file-v4", SLOT_A, &v4_regions[0].1)?;
+    esp.check_capsules("file-v4", 0)?;
+    let log = boot("file-trial-v4")?;
+    check(
+        &log,
+        "file-trial-v4",
+        "trial boot of v4 in slot A; the OS confirms it",
+        &Expect {
+            app: true,
+            running: Some(SLOT_A.0),
+            trial: Some(true),
+            esrt: Some((V4, true)),
+            present: &["ABTEST CONFIRM"],
+            ..Default::default()
+        },
+    )?;
+    esp.remove(CONFIRM)?;
+
+    // g. Files that must not install, and leave the ESRT result of v4 alone:
+    // too many, then garbage, v3 of above and the running release.
+    let extra: Vec<String> = (0..17)
+        .map(|number| format!("/EFI/UpdateCapsule/X{number}.CAP"))
+        .collect();
+    for path in &extra {
+        esp.put(b"not a capsule\n", path)?;
+    }
+    let same_regions = slots(CURRENT_VERSION);
+    let same = build_capsule(CURRENT_VERSION, &same_regions, &report)?;
+    esp.put(&same, &capsule_path(CURRENT_VERSION))?;
+    let not_installed = |label: &str, what: &str, present: &[&str]| -> Result<()> {
+        check(
+            &boot(label)?,
+            label,
+            what,
+            &Expect {
+                app: true,
+                running: Some(SLOT_A.0),
+                trial: Some(false),
+                esrt: Some((V4, true)),
+                present,
+                absent: &["bytes to region '", "Deleting capsule file"],
+            },
+        )
+    };
+    not_installed(
+        "file-too-many",
+        "18 files are not read and the OS boots",
+        &["Ignoring all capsule files: too much to read"],
+    )?;
+    for path in &extra[1..] {
+        esp.remove(path)?;
+    }
+    esp.put(&v3, &capsule_path(V3))?;
+    esp.put(b"1\n", DELIVER)?;
+    not_installed(
+        "file-ignored",
+        "garbage, a refused and the running release are ignored; request delivery",
+        &[&rejection, "is not newer than", "ABTEST DELIVER"],
+    )?;
+    esp.remove(DELIVER)?;
+    esp.check_capsules("file-ignored", 3)?;
+
+    // h. The request allows the running release.
+    let log = boot("file-requested")?;
+    check(
+        &log,
+        "file-requested",
+        "the running release written to slot B on request, then reset",
+        &Expect {
+            present: &["Capsule applied successfully", "to region 'AB_TEST_B'"],
+            absent: &["to region 'AB_TEST_A'"],
+            ..Default::default()
+        },
+    )?;
+    check_slot(flash.path(), "file-requested", SLOT_B, &same_regions[1].1)?;
+    esp.check_capsules("file-requested", 2)?;
+    esp.remove(&extra[0])?;
+    esp.remove(&capsule_path(V3))?;
+
+    // i. v5 cannot be deleted, so it must not install.
+    let v5_regions = slots(V5);
+    let v5 = build_capsule(V5, &v5_regions, &report)?;
+    esp.put(b"1\n", CONFIRM)?;
+    let log = boot("file-trial-requested")?;
+    check(
+        &log,
+        "file-trial-requested",
+        "trial boot in slot B; the OS confirms it",
+        &Expect {
+            app: true,
+            running: Some(SLOT_B.0),
+            trial: Some(true),
+            present: &["ABTEST CONFIRM"],
+            ..Default::default()
+        },
+    )?;
+    esp.remove(CONFIRM)?;
+    esp.put(&v5, &capsule_path(V5))?;
+    esp.protect(&capsule_path(V5))?;
+    let log = boot("file-read-only")?;
+    check(
+        &log,
+        "file-read-only",
+        "v5 not installed, because its file cannot be deleted",
+        &Expect {
+            app: true,
+            running: Some(SLOT_B.0),
+            trial: Some(false),
+            esrt: Some((CURRENT_VERSION, true)),
+            present: &["it cannot be deleted"],
+            absent: &["bytes to region '"],
+        },
+    )?;
+    check_slot(flash.path(), "file-read-only", SLOT_A, &v4_regions[0].1)?;
+    esp.check_capsules("file-read-only", 1)?;
+
+    // j. A second copy can be deleted and installs. It is never confirmed. The
+    // first must not bring it back after the rollback.
+    esp.put(&v5, "/EFI/UpdateCapsule/COPY.CAP")?;
+    let log = boot("file-v5")?;
+    check(
+        &log,
+        "file-v5",
+        "v5 written to slot A, then reset",
+        &Expect {
+            present: &["Capsule applied successfully", "to region 'AB_TEST_A'"],
+            absent: &["to region 'AB_TEST_B'"],
+            ..Default::default()
+        },
+    )?;
+    check_slot(flash.path(), "file-v5", SLOT_A, &v5_regions[0].1)?;
+    esp.check_capsules("file-v5", 1)?;
+    for trial in 1..=MAX_TRIALS {
+        let label = format!("file-trial-v5-{trial}");
+        let marker = format!("Trial boot {trial} of {MAX_TRIALS} of firmware ");
+        check(
+            &boot(&label)?,
+            &label,
+            "unconfirmed trial boot of v5 in slot A",
+            &Expect {
+                app: true,
+                running: Some(SLOT_A.0),
+                trial: Some(true),
+                present: &[&marker],
+                ..Default::default()
+            },
+        )?;
+    }
+    check(
+        &boot("file-rollback")?,
+        "file-rollback",
+        "slot B is activated again without a second reset",
+        &Expect {
+            present: &["slot 'AB_TEST_B' boots again"],
+            absent: &["bytes to region '"],
+            ..Default::default()
+        },
+    )?;
+    check(
+        &boot("file-rolled-back")?,
+        "file-rolled-back",
+        "slot B runs and the failed v5 is not installed again",
+        &Expect {
+            app: true,
+            running: Some(SLOT_B.0),
+            trial: Some(false),
+            esrt: Some((V5, false)),
+            absent: &["bytes to region '", "Trial boot"],
+            ..Default::default()
+        },
+    )?;
+    crate::disk::check_test_filesystem(disk)?;
     println!("\nA/B update test passed; logs in {}", report.display());
     Ok(())
 }

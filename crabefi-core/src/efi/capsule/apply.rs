@@ -33,13 +33,50 @@ use super::rmap;
 /// exhaust the boot stack.
 const MAX_CAPSULE_WRAPPERS: usize = 8;
 
+/// The release in a capsule that passed every check.
+pub(super) struct Release {
+    pub(super) version: u32,
+    /// Of the signed payload, whatever envelope it came in.
+    pub(super) digest: [u8; 32],
+}
+
+/// What to do with a capsule.
+enum Mode {
+    Apply,
+    /// Stop before the first write and keep what the capsule holds.
+    Check(Option<Release>),
+}
+
+/// Run every check of [`apply_capsule`] without a write to flash or variables.
+/// The capsule must hold one payload item and nothing else: the list of items
+/// is not signed.
+pub(super) fn check_capsule(
+    data: &[u8],
+    backend: &mut dyn CapsuleBackend,
+) -> Result<Release, CapsuleResult> {
+    let mut mode = Mode::Check(None);
+    let result = process_capsule(data, backend, &mut mode);
+    match mode {
+        Mode::Check(Some(release)) if result.status == CapsuleResultStatus::Success => Ok(release),
+        _ => Err(result),
+    }
+}
+
 /// Apply a single capsule from a raw byte buffer.
 ///
 /// `data` must contain the entire capsule image starting from the
 /// `EFI_CAPSULE_HEADER`.
 ///
 /// Returns a `CapsuleResult` describing the outcome (success or failure).
-pub fn apply_capsule(mut data: &[u8], backend: &mut dyn CapsuleBackend) -> CapsuleResult {
+pub fn apply_capsule(data: &[u8], backend: &mut dyn CapsuleBackend) -> CapsuleResult {
+    process_capsule(data, backend, &mut Mode::Apply)
+}
+
+fn process_capsule(
+    mut data: &[u8],
+    backend: &mut dyn CapsuleBackend,
+    mode: &mut Mode,
+) -> CapsuleResult {
     let mut wrappers = 0;
     loop {
         let hdr = match header::parse_capsule_header(data) {
@@ -68,7 +105,7 @@ pub fn apply_capsule(mut data: &[u8], backend: &mut dyn CapsuleBackend) -> Capsu
         );
 
         match capsule_type {
-            CapsuleType::Fmp => return apply_fmp_capsule(&hdr, data, backend),
+            CapsuleType::Fmp => return apply_fmp_capsule(&hdr, data, backend, mode),
             CapsuleType::WindowsUx => {
                 log::info!("Skipping Windows UX capsule (informational only)");
                 return CapsuleResult::report_only(CapsuleResultStatus::Success);
@@ -104,6 +141,7 @@ fn apply_fmp_capsule(
     outer_hdr: &CapsuleHeader,
     data: &[u8],
     backend: &mut dyn CapsuleBackend,
+    mode: &mut Mode,
 ) -> CapsuleResult {
     let fmp_payload_offset = outer_hdr.header_size as usize;
     let fmp_data = &data[fmp_payload_offset..outer_hdr.capsule_image_size as usize];
@@ -134,25 +172,24 @@ fn apply_fmp_capsule(
         return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
     }
 
+    let checking = matches!(mode, Mode::Check(_));
+    if checking && fmp_hdr.item_offsets.len() != 1 {
+        log::error!("The capsule must hold one payload item and no drivers");
+        return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
+    }
+    if !items_ascend(&fmp_hdr, fmp_data) {
+        log::error!("FMP payload items repeat, overlap or start outside the capsule");
+        return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
+    }
+
     // Process each payload item
     let driver_count = fmp_hdr.embedded_driver_count as usize;
     let mut last_result = CapsuleResult::success(0);
 
     for i in 0..fmp_hdr.payload_item_count as usize {
-        let item_index = driver_count + i;
-        if item_index >= fmp_hdr.item_offsets.len() {
-            log::error!("Payload index {} out of bounds", item_index);
-            return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
-        }
-
-        let item_offset = fmp_hdr.item_offsets[item_index] as usize;
-        if item_offset >= fmp_data.len() {
-            log::error!("Payload offset {:#x} out of bounds", item_offset);
-            return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
-        }
-
+        let item_offset = fmp_hdr.item_offsets[driver_count + i].get() as usize;
         let item_data = &fmp_data[item_offset..];
-        last_result = apply_fmp_payload_item(item_data, i, backend);
+        last_result = apply_fmp_payload_item(item_data, i, backend, mode);
 
         if last_result.status != CapsuleResultStatus::Success {
             log::error!("FMP payload item {} failed", i);
@@ -163,11 +200,32 @@ fn apply_fmp_capsule(
     last_result
 }
 
+/// Whether each payload item starts after the one before it, as EDK2 requires.
+/// The list of items is not signed and could repeat a signed one.
+fn items_ascend(header: &fmp::FmpCapsuleHeader<'_>, data: &[u8]) -> bool {
+    let payloads = &header.item_offsets[usize::from(header.embedded_driver_count)..];
+    let mut end = 0;
+    payloads.iter().all(|offset| {
+        let offset = offset.get();
+        let item = usize::try_from(offset).ok().and_then(|at| data.get(at..));
+        let Some(Ok(image)) = item.map(fmp::parse_fmp_image_header) else {
+            return false;
+        };
+        let ascends = offset >= end;
+        end = offset
+            + fmp::fmp_image_header_size(image.version) as u64
+            + u64::from(image.update_image_size)
+            + u64::from(image.update_vendor_code_size);
+        ascends
+    })
+}
+
 /// Apply a single FMP payload item (one firmware image).
 fn apply_fmp_payload_item(
     data: &[u8],
     item_index: usize,
     backend: &mut dyn CapsuleBackend,
+    mode: &mut Mode,
 ) -> CapsuleResult {
     // Parse the FMP image header
     let img_hdr = match fmp::parse_fmp_image_header(data) {
@@ -300,6 +358,12 @@ fn apply_fmp_payload_item(
         return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, attempted_version);
     }
 
+    if let Mode::Check(release) = mode {
+        *release = Some(Release {
+            version: attempted_version,
+            digest: crate::efi::auth::sha256(signed_firmware_image),
+        });
+    }
     if let Some(slots) = backend.firmware_slots() {
         return apply_to_inactive_slot(
             backend,
@@ -307,6 +371,7 @@ fn apply_fmp_payload_item(
             &approved_regions,
             clean_image,
             attempted_version,
+            mode,
         );
     }
     if backend.firmware_slots_expected() {
@@ -317,13 +382,7 @@ fn apply_fmp_payload_item(
         );
     }
 
-    // Write firmware image to approved flash regions.
-    // The signed image is laid out as the concatenation of the approved regions
-    // in manifest order; never truncate a region silently.
-    let mut total_written = 0usize;
-    let mut regions_written = 0usize;
-    for (index, write_start) in write_order(&approved_regions, backend.running_firmware_offset()) {
-        let region = &approved_regions[index];
+    for region in &approved_regions {
         if region.offset.checked_add(region.size).is_none() {
             log::error!(
                 "RMAP region '{}' overflows flash address space: offset={:#x}, size={:#x}",
@@ -336,7 +395,18 @@ fn apply_fmp_payload_item(
                 attempted_version,
             );
         }
+    }
+    if matches!(mode, Mode::Check(_)) {
+        return CapsuleResult::success(attempted_version);
+    }
 
+    // Write firmware image to approved flash regions.
+    // The signed image is laid out as the concatenation of the approved regions
+    // in manifest order; never truncate a region silently.
+    let mut total_written = 0usize;
+    let mut regions_written = 0usize;
+    for (index, write_start) in write_order(&approved_regions, backend.running_firmware_offset()) {
+        let region = &approved_regions[index];
         let write_size = region.size as usize;
         let region_data = &clean_image[write_start..write_start + write_size];
 
@@ -390,6 +460,7 @@ fn apply_to_inactive_slot(
     regions: &[rmap::ApprovedRegion],
     image: &[u8],
     version: u32,
+    mode: &Mode,
 ) -> CapsuleResult {
     let fail = |status| CapsuleResult::failure(status, version);
     if !backend.platform_owns_trial() && super::trial::pending() {
@@ -416,6 +487,9 @@ fn apply_to_inactive_slot(
             slots.inactive.name
         );
         return fail(CapsuleResultStatus::ErrorInvalidImage);
+    }
+    if matches!(mode, Mode::Check(_)) {
+        return CapsuleResult::success(version);
     }
 
     for &(region, start) in &writes {

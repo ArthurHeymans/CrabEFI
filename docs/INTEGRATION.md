@@ -176,6 +176,28 @@ Choose the capsule transport in `PlatformConfig::capsule_delivery`:
   and publishes its descriptor address in `CapsuleUpdateData`. Runtime
   `UpdateCapsule()` requires `PERSIST_ACROSS_RESET` and a working backend.
 
+Set `PlatformConfig::capsule_file_trigger` to `CapsuleFileTrigger::FilePresent`
+if `OsIndications` does not survive the reset that reopens the flash. A file in
+`\EFI\UpdateCapsule` then starts an update, with the same checks as before.
+
+- It needs A/B slots. In a boot where `CapsuleBackend::firmware_slots` returns
+  `None`, files wait and only `OsIndications` starts an update. CrabEFI then
+  does not delete the files.
+- Only a release newer than the running one installs. The running or an older
+  release still needs a request in `OsIndications`.
+- CrabEFI installs the newest release it finds. It first deletes that file and
+  its copies on other ESPs. To repeat an update, also one that failed its
+  trial or that a power cut stopped, copy the file again.
+- A file that cannot be deleted is ignored, also with a request. CrabEFI cannot
+  delete from FAT12, FAT16, read-only media, or an ESP that was not cleanly
+  unmounted.
+- Files on external disks count only if `BootPolicy::external_boot` is `Allow`,
+  also with a request. CrabEFI does not start deferred USB without one.
+
+A boot reads at most 32 ESPs, 16 capsule files and 128 MiB of them, with 8192
+read commands to find and load them. Beyond that it logs an error and reads no
+more. This also holds for files that `OsIndications` requests.
+
 `CapsuleBackend::lock_firmware` ends the platform's update window before
 CrabEFI enters the boot manager or a staged image, even if persistence or
 capsule processing failed. A lock error stops boot. Keep EFI variable storage
