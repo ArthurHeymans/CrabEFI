@@ -440,6 +440,26 @@ fn a_damaged_record_hides_only_itself() {
     detach_backend();
 }
 
+/// Payload MM keeps its store in the first half of the region. A build without
+/// it must not append past that store's end, where no reader looks.
+#[test]
+fn writes_stay_inside_a_store_smaller_than_its_region() {
+    let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut region = vec![0xff; SIZE];
+    let headers = edk2::build_fv_headers(SIZE as u32 / 2);
+    region[..headers.len()].copy_from_slice(&headers);
+    let mut media = boot(region, None);
+    for n in 1..=8 {
+        set(n, &[n; 1500]).unwrap();
+        media = boot(bytes(&media), None);
+        let expected: Vec<_> = (1..=n).map(|n| plain(n, &[n; 1500])).collect();
+        assert_eq!(visible(), expected, "after write {n}");
+    }
+    detach_backend();
+}
+
 /// A second backend whose contents are not a store must not leave the first
 /// one open.
 #[test]
