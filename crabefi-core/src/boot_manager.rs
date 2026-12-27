@@ -867,18 +867,10 @@ fn boot_uefi_path(entry: &menu::BootEntry, path: &str, load_options: &[u8]) -> b
     };
     boot::retire_block_devices();
     efi::protocols::pass_thru_init::update_usb_pass_thru();
-    let published =
-        boot::install_block_io_protocols(entry.storage, info, &path_info, &entry.partition);
-
-    if boot::try_boot_path_from_esp(
-        published,
-        &entry.partition,
-        &path_info,
-        entry.storage,
-        info.block_size,
-        path,
-        load_options,
-    ) {
+    let device = boot::publish_disks(entry.storage, info, &path_info, &entry.partition);
+    if device.is_some_and(|device| {
+        boot::try_boot_path_from_esp(device, &entry.partition, entry.storage, path, load_options)
+    }) {
         return true;
     }
     log::error!("Failed to boot UEFI entry");

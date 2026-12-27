@@ -13,7 +13,9 @@ use core::panic::PanicInfo;
 use core::ptr;
 use qemu::{exit, serial};
 use r_efi::efi::{self, BootServices, Guid, Handle, RuntimeServices, Status, SystemTable};
-use r_efi::protocols::{device_path, loaded_image};
+use r_efi::protocols::{
+    block_io, device_path, device_path_from_text, file, loaded_image, simple_file_system,
+};
 
 const GLOBAL: Guid = Guid::from_fields(
     0x8be4df61,
@@ -248,13 +250,173 @@ fn path_of(bs: &BootServices, handle: Handle) -> &'static [u8] {
         return &[];
     }
     let path = interface.cast::<u8>().cast_const();
+    unsafe { core::slice::from_raw_parts(path, path_length(path)) }
+}
+
+/// Length of a device path up to its end node.
+///
+/// # Safety
+/// `path` must be a complete device path.
+unsafe fn path_length(path: *const u8) -> usize {
     let mut len = 0;
     unsafe {
         while *path.add(len) != 0x7f {
             len += usize::from(u16::from_le_bytes([*path.add(len + 2), *path.add(len + 3)]));
         }
-        core::slice::from_raw_parts(path, len)
     }
+    len
+}
+
+fn loaded_image(bs: &BootServices, image: Handle) -> &'static loaded_image::Protocol {
+    let mut interface = ptr::null_mut();
+    let mut guid = loaded_image::PROTOCOL_GUID;
+    let status = unsafe { (bs.handle_protocol)(image, &mut guid, &mut interface) };
+    check(status == Status::SUCCESS, "no LoadedImage protocol");
+    unsafe { &*interface.cast() }
+}
+
+/// Load this app again by its own full path, and by the short form: from the
+/// partition node on, recorded before the partition was resized. The other disk
+/// holds the same file, so the device must match too.
+///
+/// The test disks have the same partition GUID, and the first one published wins:
+/// the boot disk, unless `held` keeps the other one's handle from before.
+fn loads_from_own_disk(bs: &BootServices, image: Handle, held: bool) -> bool {
+    let own = loaded_image(bs, image);
+    let device = path_of(bs, own.device_handle);
+    const HARD_DRIVE: usize = 42;
+    const SIZE_FIELD: usize = 16;
+    // The file nodes and the end node.
+    let file = unsafe {
+        let start = own.file_path.cast::<u8>().cast_const();
+        core::slice::from_raw_parts(start, path_length(start) + 4)
+    };
+    let loads = |device: &[u8], resized: bool| {
+        let mut path = [0u8; 256];
+        path[..device.len()].copy_from_slice(device);
+        path[SIZE_FIELD] ^= u8::from(resized);
+        path[device.len()..device.len() + file.len()].copy_from_slice(file);
+        let mut loaded = ptr::null_mut();
+        let status = unsafe {
+            (bs.load_image)(
+                efi::Boolean::FALSE,
+                image,
+                path.as_mut_ptr().cast(),
+                ptr::null_mut(),
+                0,
+                &mut loaded,
+            )
+        };
+        status == Status::SUCCESS
+            && loaded_image(bs, loaded).device_handle == own.device_handle
+            && unsafe { (bs.unload_image)(loaded) } == Status::SUCCESS
+    };
+    loads(device, false) && (held || loads(&device[device.len() - HARD_DRIVE..], true))
+}
+
+/// Load a file that only the image's own disk has, by its full path. The device
+/// handle alone does not show which disk the bytes came from.
+fn loads_unique_file(bs: &BootServices, image: Handle, file: &str) -> bool {
+    let mut interface = ptr::null_mut();
+    let mut guid = device_path_from_text::PROTOCOL_GUID;
+    let status = unsafe { (bs.locate_protocol)(&mut guid, ptr::null_mut(), &mut interface) };
+    check(status == Status::SUCCESS, "no DevicePathFromText protocol");
+    let from_text = interface.cast::<device_path_from_text::Protocol>();
+    let mut text = name(file);
+    let node = unsafe { ((*from_text).convert_text_to_device_path)(text.as_mut_ptr()) };
+    check(!node.is_null(), "ConvertTextToDevicePath");
+    let node = node.cast::<u8>().cast_const();
+    let node = unsafe { core::slice::from_raw_parts(node, path_length(node) + 4) };
+    let device = path_of(bs, loaded_image(bs, image).device_handle);
+    let mut path = [0u8; 256];
+    path[..device.len()].copy_from_slice(device);
+    path[device.len()..device.len() + node.len()].copy_from_slice(node);
+    let mut loaded = ptr::null_mut();
+    let status = unsafe {
+        (bs.load_image)(
+            efi::Boolean::FALSE,
+            image,
+            path.as_mut_ptr().cast(),
+            ptr::null_mut(),
+            0,
+            &mut loaded,
+        )
+    };
+    status == Status::SUCCESS && unsafe { (bs.unload_image)(loaded) } == Status::SUCCESS
+}
+
+fn own_volume(bs: &BootServices, image: Handle) -> *mut simple_file_system::Protocol {
+    let mut interface = ptr::null_mut();
+    let mut guid = simple_file_system::PROTOCOL_GUID;
+    let device = loaded_image(bs, image).device_handle;
+    let status = unsafe { (bs.handle_protocol)(device, &mut guid, &mut interface) };
+    check(
+        status == Status::SUCCESS,
+        "no file system on the boot device",
+    );
+    interface.cast()
+}
+
+/// Open the file the first attempt leaves behind.
+fn open_left_file(volume: *mut simple_file_system::Protocol, mode: u64) -> *mut file::Protocol {
+    let mut root = ptr::null_mut();
+    let mut left = ptr::null_mut();
+    let status = unsafe { ((*volume).open_volume)(volume, &mut root) };
+    check(status == Status::SUCCESS, "OpenVolume of the boot device");
+    let mut path = name("\\EFI\\POLICY\\LEFT.TXT");
+    let status = unsafe { ((*root).open)(root, &mut left, path.as_mut_ptr(), mode, 0) };
+    check(status == Status::SUCCESS, "a file on the boot device");
+    left
+}
+
+/// Exit with a written file still open, and note the volume's address.
+fn leave_file_open(bs: &BootServices, rt: *mut RuntimeServices, image: Handle) {
+    let volume = own_volume(bs, image);
+    let mode = file::MODE_READ | file::MODE_WRITE | file::MODE_CREATE;
+    let left = open_left_file(volume, mode);
+    let mut size = LEFT.len();
+    let status = unsafe { ((*left).write)(left, &mut size, LEFT.as_ptr().cast_mut().cast()) };
+    check(status == Status::SUCCESS, "write to the boot device");
+    let address = (volume as u64).to_le_bytes();
+    set(rt, &TEST, "BootPolicyTestVolume", BS, &address);
+}
+
+const LEFT: &[u8] = b"left";
+
+/// The firmware finished the file, left the volume writable, and refuses the
+/// volume's old address.
+fn left_file_was_finished(bs: &BootServices, rt: *mut RuntimeServices, image: Handle) -> bool {
+    let old = get(rt, &TEST, "BootPolicyTestVolume").map_or(0, u64::from_le_bytes);
+    let old = old as *mut simple_file_system::Protocol;
+    let mut root = ptr::null_mut();
+    // SAFETY: CrabEFI keeps withdrawn protocol instances allocated.
+    let refused = unsafe { ((*old).open_volume)(old, &mut root) } != Status::SUCCESS;
+    let mode = file::MODE_READ | file::MODE_WRITE;
+    let left = open_left_file(own_volume(bs, image), mode);
+    let mut data = [0u8; 8];
+    let mut size = data.len();
+    let status = unsafe { ((*left).read)(left, &mut size, data.as_mut_ptr().cast()) };
+    unsafe { ((*left).close)(left) };
+    refused && status == Status::SUCCESS && data[..size] == *LEFT
+}
+
+/// Keep the boot partition in use after this image exits, as a resident driver
+/// does. The partition stands in for the driver's own handle.
+fn hold_boot_partition(bs: &BootServices, image: Handle) {
+    let device = loaded_image(bs, image).device_handle;
+    let mut interface = ptr::null_mut();
+    let mut guid = block_io::PROTOCOL_GUID;
+    let status = unsafe {
+        (bs.open_protocol)(
+            device,
+            &mut guid,
+            &mut interface,
+            device,
+            device,
+            efi::OPEN_PROTOCOL_BY_DRIVER,
+        )
+    };
+    check(status == Status::SUCCESS, "OpenProtocol BY_DRIVER");
 }
 
 /// Whether every handle with a device path has its own.
@@ -282,6 +444,60 @@ fn paths_are_unique(bs: &BootServices) -> bool {
     });
     unsafe { (bs.free_pool)(handles.cast()) };
     unique
+}
+
+/// How many volumes hold `name`, each opened through its own file system.
+/// All roots stay open at once: volumes must not share state.
+fn volumes_with(bs: &BootServices, name: &str) -> usize {
+    let mut count = 0;
+    let mut handles = ptr::null_mut();
+    let mut guid = simple_file_system::PROTOCOL_GUID;
+    let status = unsafe {
+        (bs.locate_handle_buffer)(
+            efi::BY_PROTOCOL,
+            &mut guid,
+            ptr::null_mut(),
+            &mut count,
+            &mut handles,
+        )
+    };
+    check(status == Status::SUCCESS, "no file system handles");
+    let mut roots = [ptr::null_mut::<file::Protocol>(); 8];
+    check(count <= roots.len(), "too many file systems");
+    let handles_slice = unsafe { core::slice::from_raw_parts(handles, count) };
+    for (&handle, root) in handles_slice.iter().zip(&mut roots) {
+        let mut interface = ptr::null_mut();
+        let mut guid = simple_file_system::PROTOCOL_GUID;
+        let status = unsafe { (bs.handle_protocol)(handle, &mut guid, &mut interface) };
+        check(
+            status == Status::SUCCESS,
+            "HandleProtocol for a file system",
+        );
+        let volume = interface.cast::<simple_file_system::Protocol>();
+        let status = unsafe { ((*volume).open_volume)(volume, root) };
+        check(status == Status::SUCCESS, "OpenVolume");
+    }
+    unsafe { (bs.free_pool)(handles.cast()) };
+    let mut path = [0u16; 64];
+    for (unit, value) in path.iter_mut().zip(name.encode_utf16()) {
+        *unit = value;
+    }
+    let found = roots[..count]
+        .iter()
+        .filter(|&&root| {
+            let mut file = ptr::null_mut();
+            let status =
+                unsafe { ((*root).open)(root, &mut file, path.as_mut_ptr(), file::MODE_READ, 0) };
+            if status == Status::SUCCESS {
+                unsafe { ((*file).close)(file) };
+            }
+            status == Status::SUCCESS
+        })
+        .count();
+    for &root in &roots[..count] {
+        unsafe { ((*root).close)(root) };
+    }
+    found
 }
 
 /// Report an assertion failure to the host and terminate the guest.
@@ -394,6 +610,11 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                 media == Media::Nvme,
                 "MenuOnly policy booted external media",
             );
+            check(usb, "USB is down despite the MokManager request");
+            check(
+                volumes_with(bs, "\\EFI\\POLICY\\USB.EFI") == 0,
+                "MenuOnly showed the USB volume to an internal image",
+            );
             // Each boot is a new QEMU process, so the deferred journal of
             // runtime writes does not survive: move on before ExitBootServices.
             set(rt, &TEST, "BootPolicyTestPhase", NV_BS_RT, &[5]);
@@ -470,6 +691,29 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
             };
             check(media == expected, "a retry started from the wrong disk");
             check(paths_are_unique(bs), "two handles share a device path");
+            check(
+                volumes_with(bs, "\\EFI\\POLICY\\BROKEN.EFI") == 1
+                    && volumes_with(bs, "\\EFI\\POLICY\\USB.EFI") == usize::from(usb),
+                "a volume is missing or shows another volume's files",
+            );
+            check(
+                loads_from_own_disk(bs, image, attempt == 2),
+                "LoadImage by a full or short-form device path",
+            );
+            match attempt {
+                0 => leave_file_open(bs, rt, image),
+                1 => {
+                    check(
+                        loads_unique_file(bs, image, "\\EFI\\POLICY\\USB.EFI"),
+                        "LoadImage read another disk",
+                    );
+                    hold_boot_partition(bs, image);
+                }
+                _ => check(
+                    left_file_was_finished(bs, rt, image),
+                    "an exited image's volume was not finished",
+                ),
+            }
             if attempt < 2 {
                 set(rt, &TEST, "BootPolicyTestAttempt", BS, &[attempt + 1]);
                 return Status::DEVICE_ERROR;

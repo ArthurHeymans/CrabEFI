@@ -54,25 +54,6 @@ fn released_reservations_are_reused_without_growth_or_stale_cursors() {
 }
 
 #[test]
-fn reset_releases_reservations_but_keeps_protocol_storage_alive() {
-    let mut pool = FilePool::new();
-    for _ in 0..65 {
-        pool.reserve().unwrap();
-    }
-    let pointer = pool.handles.protocol(0);
-    let slots = pool.handles.len();
-    pool.reset();
-    assert!(pool.handles.iter().all(|handle| !handle.in_use));
-    assert!(pool.nodes.iter().all(|node| node.references == 0));
-    let index = pool.reserve().unwrap();
-    assert_eq!(index.0, 0);
-    assert_eq!(pointer, pool.handles.protocol(0));
-    assert_eq!(pool.handles.len(), slots);
-    // The representation stays initialized and allocated until pool teardown.
-    assert_eq!(unsafe { (*pointer).revision }, efi_file::REVISION);
-}
-
-#[test]
 fn denied_growth_preserves_existing_storage_and_can_reuse_a_freed_slot() {
     let mut pool = FilePool::new();
     pool.budget = 0;

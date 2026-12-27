@@ -68,6 +68,22 @@ impl<Proto, Ctx: Copy> Registry<Proto, Ctx> {
         None
     }
 
+    /// Replace the context of a registered instance, found by address as in
+    /// [`Self::get`].
+    pub fn set(&self, protocol: *mut Proto, value: Ctx) {
+        let mut cursor = *self.head.borrow();
+        while !cursor.is_null() {
+            if cursor.cast::<Proto>() == protocol {
+                // SAFETY: as in `get`; this touches only the context, which no
+                // reference outlives a registry call.
+                unsafe { (*cursor).ctx = value };
+                return;
+            }
+            // SAFETY: as in `get`.
+            cursor = unsafe { (*cursor).next };
+        }
+    }
+
     /// Visit every registered instance without unlinking any entries.
     pub fn for_each(&self, mut f: impl FnMut(&Proto, &mut Ctx)) {
         let mut cursor = *self.head.borrow();

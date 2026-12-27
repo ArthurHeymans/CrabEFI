@@ -11,7 +11,7 @@ use r_efi::protocols::file as efi_file;
 
 use super::path::path_str;
 use super::{
-    FILE_MODE_CREATE, MAX_PATH_LEN, file_close, file_delete, file_flush, file_flush_ex,
+    FILE_MODE_CREATE, MAX_PATH_LEN, Volume, file_close, file_delete, file_flush, file_flush_ex,
     file_get_info, file_get_position, file_open, file_open_ex, file_read, file_read_ex,
     file_set_info, file_set_position, file_write, file_write_ex,
 };
@@ -24,7 +24,8 @@ pub(super) struct HandleId(usize);
 
 #[derive(Clone, Copy)]
 struct OpenFile {
-    file: Option<FatFile>,
+    /// The volume and record; `None` in a free node.
+    file: Option<(Volume, FatFile)>,
     references: usize,
     deleted: bool,
 }
@@ -91,6 +92,7 @@ impl FileHandle {
 /// no reference into the pool is held across FAT/device I/O.
 #[derive(Clone, Copy)]
 pub(super) struct Snapshot {
+    pub(super) volume: Volume,
     pub(super) file: FatFile,
     pub(super) position: u64,
     pub(super) mode: u64,
@@ -115,7 +117,7 @@ const SLOT_COST: usize = core::mem::size_of::<FileHandle>()
     .div_ceil(SLOTS_PER_SLAB);
 
 /// Inner buffers never resize or move after insertion. Growing the outer Vec
-/// moves only Vec headers, never published EFI protocol objects. Closing/reset
+/// moves only Vec headers, never published EFI protocol objects. Closing
 /// reuses slots; it does not deallocate their published addresses.
 struct StableHandles {
     slabs: Vec<Vec<FileHandle>>,
@@ -252,10 +254,12 @@ impl FilePool {
         if node.deleted {
             return Err(Status::DEVICE_ERROR);
         }
+        let (volume, file) = node.file.ok_or(Status::INVALID_PARAMETER)?;
         Ok((
             index,
             Snapshot {
-                file: node.file.ok_or(Status::INVALID_PARAMETER)?,
+                volume,
+                file,
                 position: handle.position,
                 mode: handle.open_mode,
                 hint: handle.cluster_hint,
@@ -281,10 +285,18 @@ impl FilePool {
         handle.cluster_hint = FileClusterHint::new(0);
     }
 
-    pub(super) fn reset(&mut self) {
-        for index in 0..self.handles.len() {
-            if self.handles[index].in_use {
-                self.release(HandleId(index));
+    /// The volume of an open handle, deleted files included.
+    pub(super) fn volume(&self, index: HandleId) -> Option<Volume> {
+        let (volume, _) = self.nodes[self.handles[index.0].node].file?;
+        Some(volume)
+    }
+
+    /// Close every handle on `volume`.
+    pub(super) fn close_volume(&mut self, volume: Volume) {
+        for index in (0..self.handles.len()).map(HandleId) {
+            let handle = &self.handles[index.0];
+            if handle.in_use && handle.open_mode != 0 && self.volume(index) == Some(volume) {
+                self.release(index);
             }
         }
     }
@@ -292,6 +304,7 @@ impl FilePool {
     pub(super) fn attach(
         &mut self,
         index: HandleId,
+        volume: Volume,
         file: FatFile,
         path: &str,
         mode: u64,
@@ -308,12 +321,14 @@ impl FilePool {
             .find(|handle| {
                 let node = &self.nodes[handle.node];
                 !node.deleted
-                    && node.file.is_some_and(|old| match (old.id(), file.id()) {
-                        (Some(a), Some(b)) => a == b,
-                        (None, None) => {
-                            path_str(&handle.path, handle.path_len).eq_ignore_ascii_case(path)
-                        }
-                        _ => false,
+                    && node.file.is_some_and(|(old_volume, old)| {
+                        old_volume == volume
+                            && match (old.id(), file.id()) {
+                                (Some(a), Some(b)) => a == b,
+                                (None, None) => path_str(&handle.path, handle.path_len)
+                                    .eq_ignore_ascii_case(path),
+                                _ => false,
+                            }
                     })
             })
             .map(|handle| handle.node);
@@ -326,7 +341,7 @@ impl FilePool {
                     .position(|node| node.references == 0)
                     .ok_or(Status::OUT_OF_RESOURCES)?;
                 self.nodes[node] = OpenFile {
-                    file: Some(file),
+                    file: Some((volume, file)),
                     references: 0,
                     deleted: false,
                 };
@@ -340,13 +355,15 @@ impl FilePool {
         handle.path_len = path.len();
         handle.position = 0;
         handle.cluster_hint =
-            FileClusterHint::new(self.nodes[node].file.unwrap().entry().first_cluster());
+            FileClusterHint::new(self.nodes[node].file.unwrap().1.entry().first_cluster());
         handle.open_mode = mode & !FILE_MODE_CREATE;
         Ok(self.handles.protocol(index.0))
     }
 
     pub(super) fn update_file(&mut self, index: HandleId, file: FatFile) {
-        self.nodes[self.handles[index.0].node].file = Some(file);
+        if let Some((_, old)) = &mut self.nodes[self.handles[index.0].node].file {
+            *old = file;
+        }
     }
 
     pub(super) fn mark_deleted(&mut self, index: HandleId) {
