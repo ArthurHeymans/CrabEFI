@@ -726,10 +726,12 @@ fn add_storage_args_aarch64(cmd: &mut Command, config: &QemuConfig, disk_path: &
 
 /// Check if KVM is available
 fn is_kvm_available() -> bool {
-    Path::new("/dev/kvm").exists()
-        && std::fs::metadata("/dev/kvm")
-            .map(|m| !m.permissions().readonly())
-            .unwrap_or(false)
+    // The mode bits do not say whether this user may open it.
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok()
 }
 
 /// Run QEMU interactively (for `xtask run`)

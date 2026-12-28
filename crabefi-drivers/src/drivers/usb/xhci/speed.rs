@@ -2,11 +2,27 @@
 
 use super::XhciError;
 use alloc::vec::Vec;
-use xhci::extended_capabilities::xhci_supported_protocol::{ProtocolSpeedId, PsiType};
+use tock_registers::{LocalRegisterCopy, register_bitfields};
 use zerocopy::byteorder::{LittleEndian, U16, U32};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
 pub(super) const BOS_DESCRIPTOR_TYPE: u8 = 0x0f;
+
+register_bitfields![u32,
+    /// Protocol Speed ID (xHCI 1.2, 7.2.1). `ProtocolSpeedId` of the `xhci`
+    /// crate cannot be made from a dword, and panics on the reserved type.
+    SPEED_ID [
+        ID OFFSET(0) NUMBITS(4) [],
+        /// The rate is the mantissa times 1000 to this power, in bit/s.
+        EXPONENT OFFSET(4) NUMBITS(2) [],
+        TYPE OFFSET(6) NUMBITS(2) [
+            Symmetric = 0,
+            Receive = 2,
+            Transmit = 3,
+        ],
+        MANTISSA OFFSET(16) NUMBITS(16) [],
+    ],
+];
 
 #[repr(C)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
@@ -116,7 +132,7 @@ impl SublinkSpeeds {
                     return None;
                 }
                 let exponent = (attribute >> 4) & 3;
-                let mantissa = (attribute >> 16) & 0xff;
+                let mantissa = attribute >> 16;
                 let rate = u64::from(mantissa) * 1000u64.pow(exponent);
                 (rate != 0 && (attribute >> 14) & 3 <= 1).then_some(rate)
             })
@@ -159,10 +175,12 @@ impl Usb3Protocol {
         port >= self.first_port && port - self.first_port < self.port_count
     }
 
-    pub fn add_psi(&mut self, psi: ProtocolSpeedId) {
-        let id = psi.protocol_speed_id_value();
-        let rate = u64::from(psi.protocol_speed_id_mantissa())
-            * 1000u64.pow(psi.protocol_speed_id_exponent() as u32);
+    /// Add a Protocol Speed ID dword of the controller.
+    pub fn add_speed_id(&mut self, dword: u32) {
+        let speed_id = LocalRegisterCopy::<u32, SPEED_ID::Register>::new(dword);
+        let id = speed_id.read(SPEED_ID::ID) as u8;
+        let rate = u64::from(speed_id.read(SPEED_ID::MANTISSA))
+            * 1000u64.pow(speed_id.read(SPEED_ID::EXPONENT));
         let index = self
             .speeds
             .iter()
@@ -175,13 +193,15 @@ impl Usb3Protocol {
                 self.speeds.len() - 1
             });
         let speed = &mut self.speeds[index];
-        match psi.psi_type() {
-            PsiType::Symmetric => {
+        match speed_id.read_as_enum(SPEED_ID::TYPE) {
+            Some(SPEED_ID::TYPE::Value::Symmetric) => {
                 speed.rx_bps = rate;
                 speed.tx_bps = rate;
             }
-            PsiType::AsymmetricRx => speed.rx_bps = rate,
-            PsiType::AsymmetricTx => speed.tx_bps = rate,
+            Some(SPEED_ID::TYPE::Value::Receive) => speed.rx_bps = rate,
+            Some(SPEED_ID::TYPE::Value::Transmit) => speed.tx_bps = rate,
+            // Reserved
+            None => {}
         }
     }
 

@@ -631,6 +631,24 @@ mod tests {
         }
 
         #[test]
+        #[cfg(target_arch = "x86_64")]
+        fn data_directories_outside_the_optional_header_are_rejected() {
+            // Leave 16 directories, but end the optional header before the
+            // first. No sections, as their headers would move too.
+            let mut image = DUAL.to_vec();
+            let headers = parse_headers(DUAL).unwrap();
+            let optional_header = headers.opt_header_offset;
+            let size = optional_header - 4;
+            let sections = optional_header - 18;
+            assert_eq!((image[size], image[sections]), (0xf0, 1));
+            image[size] = 0x70;
+            image[sections] = 0;
+            let layout = crate::pe::image_layout(&image).unwrap();
+            let mut memory = alloc::vec![0; layout.image_size() as usize];
+            assert!(layout.build(&mut memory, 0x10_0000).is_err());
+        }
+
+        #[test]
         fn any_signature_verifying_against_db_authorizes_the_image() {
             for image in [DUAL, REVERSED] {
                 assert_eq!(
