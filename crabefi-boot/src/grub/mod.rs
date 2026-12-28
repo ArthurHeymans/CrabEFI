@@ -330,6 +330,26 @@ impl ParseEnv {
     fn clear_target(&mut self, var: &str) {
         self.fs_targets.retain(|(k, _)| k != var);
     }
+
+    /// Expand the variables in one word, cut off at [`MAX_METADATA_LEN`].
+    fn expand_word(&self, raw: &str) -> String {
+        let mut word = String::new();
+        let _ = expand_word_into(
+            raw,
+            &|k| self.get_var(k),
+            &mut word,
+            MAX_METADATA_LEN,
+            ExpandMode::Truncate,
+        );
+        word
+    }
+
+    fn assign_search(&mut self, SearchAssignment { var, target }: SearchAssignment) {
+        match target {
+            Some(target) => self.set_target(&var, target),
+            None => self.clear_target(&var),
+        }
+    }
 }
 
 struct MenuEntryFrame {
@@ -363,10 +383,22 @@ enum SearchKind {
     Label,
 }
 
-enum SearchOutcome {
-    Bind(String, SearchTarget),
-    /// Unsupported search mode (e.g. `--file`): clear any prior binding on `var`.
-    Clear(String),
+impl SearchKind {
+    fn target(self, value: String) -> SearchTarget {
+        match self {
+            Self::FsUuid => SearchTarget::FsUuid(value),
+            Self::Label => SearchTarget::Label(value),
+        }
+    }
+}
+
+/// What a `search` command does to the variable it names. A `search` that
+/// names none only prints the device, so it has no assignment.
+struct SearchAssignment {
+    var: String,
+    /// `None` for an unsupported search mode (e.g. `--file`), which clears any
+    /// prior binding on `var`.
+    target: Option<SearchTarget>,
 }
 
 /// Parse GRUB configuration content.
@@ -539,14 +571,7 @@ fn process_statement(
         let Some(&raw_cmd) = words.first() else {
             return;
         };
-        let mut cmd = String::new();
-        let _ = expand_word_into(
-            raw_cmd,
-            &|k| env.get_var(k),
-            &mut cmd,
-            MAX_METADATA_LEN,
-            ExpandMode::Truncate,
-        );
+        let cmd = env.expand_word(raw_cmd);
         let args = words.get(1..).unwrap_or(&[]);
         if let Some(active) = entry.as_mut()
             && parse_menuentry_statement(&cmd, raw_cmd, args, env, active).is_err()
@@ -567,14 +592,7 @@ fn process_statement(
     let Some(&raw_cmd) = words.first() else {
         return;
     };
-    let mut cmd = String::new();
-    let _ = expand_word_into(
-        raw_cmd,
-        &|k| global_env.get_var(k),
-        &mut cmd,
-        MAX_METADATA_LEN,
-        ExpandMode::Truncate,
-    );
+    let cmd = global_env.expand_word(raw_cmd);
     let args = words.get(1..).unwrap_or(&[]);
 
     match cmd.as_str() {
@@ -598,21 +616,9 @@ fn process_statement(
                 handle_assignment(assign, global_env, config);
             }
         }
-        "search" => match parse_search_args(args, global_env) {
-            SearchOutcome::Bind(var, target) => global_env.set_target(&var, target),
-            SearchOutcome::Clear(var) => global_env.clear_target(&var),
-        },
-        "search.fs_uuid" => {
-            if let Some((var, target)) =
-                parse_search_shorthand(args, global_env, SearchKind::FsUuid)
-            {
-                global_env.set_target(&var, target);
-            }
-        }
-        "search.fs_label" => {
-            if let Some((var, target)) = parse_search_shorthand(args, global_env, SearchKind::Label)
-            {
-                global_env.set_target(&var, target);
+        "search" | "search.fs_uuid" | "search.fs_label" => {
+            if let Some(assignment) = parse_search(&cmd, args, global_env) {
+                global_env.assign_search(assignment);
             }
         }
         "configfile" | "source" | "." => {
@@ -748,51 +754,26 @@ fn handle_menuentry_assignment(raw_assign: &str, env: &mut ParseEnv) {
 fn parse_menuentry_header(args: &[&str], env: &ParseEnv) -> Option<GrubEntry> {
     let &raw_title = args.first()?;
     let mut entry = GrubEntry::new();
-    let _ = expand_word_into(
-        raw_title,
-        &|k| env.get_var(k),
-        &mut entry.title,
-        MAX_METADATA_LEN,
-        ExpandMode::Truncate,
-    );
+    entry.title = env.expand_word(raw_title);
     if entry.title.is_empty() {
         return None;
     }
 
     let mut i = 1usize;
     while let Some(&arg) = args.get(i) {
-        let mut expanded = String::new();
-        let _ = expand_word_into(
-            arg,
-            &|k| env.get_var(k),
-            &mut expanded,
-            MAX_METADATA_LEN,
-            ExpandMode::Truncate,
-        );
+        let expanded = env.expand_word(arg);
         if expanded == "--class"
             && let Some(&next) = args.get(i.saturating_add(1))
         {
             if entry.class.is_empty() {
-                let _ = expand_word_into(
-                    next,
-                    &|k| env.get_var(k),
-                    &mut entry.class,
-                    MAX_METADATA_LEN,
-                    ExpandMode::Truncate,
-                );
+                entry.class = env.expand_word(next);
             }
             i = i.saturating_add(2);
             continue;
         } else if (expanded == "--id" || arg == "$menuentry_id_option")
             && let Some(&next) = args.get(i.saturating_add(1))
         {
-            let _ = expand_word_into(
-                next,
-                &|k| env.get_var(k),
-                &mut entry.id,
-                MAX_METADATA_LEN,
-                ExpandMode::Truncate,
-            );
+            entry.id = env.expand_word(next);
             i = i.saturating_add(2);
             continue;
         }
@@ -802,95 +783,78 @@ fn parse_menuentry_header(args: &[&str], env: &ParseEnv) -> Option<GrubEntry> {
     Some(entry)
 }
 
-/// Parse `search.fs_uuid <uuid> [var]` or `search.fs_label <label> [var]`.
-fn parse_search_shorthand(
-    args: &[&str],
-    env: &ParseEnv,
-    kind: SearchKind,
-) -> Option<(String, SearchTarget)> {
-    let &raw_val = args.first()?;
-    let mut val = String::new();
-    let _ = expand_word_into(
-        raw_val,
-        &|k| env.get_var(k),
-        &mut val,
-        MAX_METADATA_LEN,
-        ExpandMode::Truncate,
-    );
-    if val.is_empty() {
+/// Parse `search`, `search.fs_uuid` or `search.fs_label`. `None` if the
+/// command assigns no variable.
+fn parse_search(cmd: &str, args: &[&str], env: &ParseEnv) -> Option<SearchAssignment> {
+    let kind = match cmd {
+        "search.fs_uuid" => SearchKind::FsUuid,
+        "search.fs_label" => SearchKind::Label,
+        _ => return parse_search_args(args, env),
+    };
+    // `<value> <var> [hints]`
+    let &[value, var, ..] = args else {
         return None;
-    }
-    let var = if let Some(&raw_var) = args.get(1) {
-        let mut v = String::new();
-        let _ = expand_word_into(
-            raw_var,
-            &|k| env.get_var(k),
-            &mut v,
-            MAX_METADATA_LEN,
-            ExpandMode::Truncate,
-        );
-        if v.is_empty() {
-            String::from("root")
-        } else {
-            v
-        }
-    } else {
-        String::from("root")
     };
-    let target = match kind {
-        SearchKind::FsUuid => SearchTarget::FsUuid(val),
-        SearchKind::Label => SearchTarget::Label(val),
-    };
-    Some((var, target))
+    let value = env.expand_word(value);
+    let var = env.expand_word(var);
+    (!value.is_empty() && !var.is_empty()).then(|| SearchAssignment {
+        var,
+        target: Some(kind.target(value)),
+    })
 }
 
-/// Parse `search [--no-floppy] [--fs-uuid|--label|--file] [--set[=var]] <value>`.
-fn parse_search_args(args: &[&str], env: &ParseEnv) -> SearchOutcome {
+/// Parse `[--no-floppy] [--fs-uuid|--label|--file] [--set[=var]] <value>` with
+/// GRUB's option rules: short options can be grouped, and the argument of
+/// `--set` is optional.
+fn parse_search_args(args: &[&str], env: &ParseEnv) -> Option<SearchAssignment> {
     let mut kind: Option<SearchKind> = None;
-    let mut target_var = String::from("root");
+    // `Some(None)` is `--set` without an argument.
+    let mut set: Option<Option<String>> = None;
     let mut value: Option<String> = None;
 
-    let mut i = 0usize;
-    while let Some(&raw) = args.get(i) {
-        let mut arg = String::new();
-        let _ = expand_word_into(
-            raw,
-            &|k| env.get_var(k),
-            &mut arg,
-            MAX_METADATA_LEN,
-            ExpandMode::Truncate,
-        );
-        if arg == "--fs-uuid" || arg == "-u" {
-            kind = Some(SearchKind::FsUuid);
-        } else if arg == "--label" || arg == "-l" {
-            kind = Some(SearchKind::Label);
-        } else if let Some(var) = arg.strip_prefix("--set=") {
-            if !var.is_empty() {
-                target_var = String::from(var);
+    let mut words = args.iter().map(|raw| env.expand_word(raw)).peekable();
+    while let Some(word) = words.next() {
+        let mut argument = || words.next_if(|next| !next.starts_with('-'));
+        if let Some(long) = word.strip_prefix("--") {
+            match long.split_once('=') {
+                Some(("set", name)) => set = Some(Some(String::from(name))),
+                Some(_) => {}
+                None => match long {
+                    "fs-uuid" => kind = Some(SearchKind::FsUuid),
+                    "label" => kind = Some(SearchKind::Label),
+                    "set" => set = Some(argument()),
+                    hint if hint.starts_with("hint") => drop(argument()),
+                    _ => {}
+                },
             }
-        } else if arg == "--set" || arg == "-s" {
-            target_var = String::from("root");
-        } else if arg.starts_with("--hint") {
-            if !arg.contains('=') {
-                i = i.saturating_add(1);
+        } else if let Some(short) = word.strip_prefix('-') {
+            for option in short.chars() {
+                match option {
+                    'u' => kind = Some(SearchKind::FsUuid),
+                    'l' => kind = Some(SearchKind::Label),
+                    's' => set = Some(argument()),
+                    'h' => drop(argument()),
+                    _ => {}
+                }
             }
-        } else if !arg.starts_with('-') && value.is_none() {
-            value = Some(arg);
+        } else {
+            value = value.or(Some(word));
         }
-        i = i.saturating_add(1);
     }
 
-    if let (Some(kind), Some(val)) = (kind, value)
-        && !val.is_empty()
-    {
-        let target = match kind {
-            SearchKind::FsUuid => SearchTarget::FsUuid(val),
-            SearchKind::Label => SearchTarget::Label(val),
-        };
-        SearchOutcome::Bind(target_var, target)
-    } else {
-        SearchOutcome::Clear(target_var)
-    }
+    let root = || String::from("root");
+    let (var, value) = match (set?, value) {
+        (Some(var), Some(value)) => (var, Some(value)),
+        // `--set <value>`: the only word is what to search for.
+        (Some(value), None) => (root(), Some(value)),
+        (None, value) => (root(), value),
+    };
+    Some(SearchAssignment {
+        var,
+        target: kind
+            .zip(value.filter(|value| !value.is_empty()))
+            .map(|(kind, value)| kind.target(value)),
+    })
 }
 
 /// Resolve which [`Volume`] applies to a raw path like `($drive1)//kernels/vmlinuz`,
@@ -947,18 +911,9 @@ fn parse_menuentry_statement(
                 handle_menuentry_assignment(assign, env);
             }
         }
-        "search" => match parse_search_args(args, env) {
-            SearchOutcome::Bind(var, target) => env.set_target(&var, target),
-            SearchOutcome::Clear(var) => env.clear_target(&var),
-        },
-        "search.fs_uuid" => {
-            if let Some((var, target)) = parse_search_shorthand(args, env, SearchKind::FsUuid) {
-                env.set_target(&var, target);
-            }
-        }
-        "search.fs_label" => {
-            if let Some((var, target)) = parse_search_shorthand(args, env, SearchKind::Label) {
-                env.set_target(&var, target);
+        "search" | "search.fs_uuid" | "search.fs_label" => {
+            if let Some(assignment) = parse_search(cmd, args, env) {
+                env.assign_search(assignment);
             }
         }
         "linux" | "linuxefi" | "linux16" => {
@@ -1222,17 +1177,51 @@ menuentry 'SearchFileClearsRoot' {
   search --file --set=root /boot/marker
   linux /vmlinuz-f
 }
+menuentry 'SearchWithoutSet' {
+  search --fs-uuid BBBB
+  search.fs_uuid CCCC
+  linux /vmlinuz-g
+}
+menuentry 'GroupedOptions' {
+  search -nus DDDD
+  linux /vmlinuz-h
+}
+menuentry 'SetWithArgument' {
+  search --set drive --fs-uuid EEEE
+  linux ($drive)/vmlinuz-i
+}
 ";
         let config = parse_grub_content(cfg).unwrap();
         let titles: Vec<&str> = config.entries.iter().map(|e| e.title.as_str()).collect();
         // LiteralDev is dropped because `(hd0,gpt1)` is an unresolved explicit device.
-        assert_eq!(titles, ["UnquotedVar", "LocalSet", "SearchFileClearsRoot"]);
+        assert_eq!(
+            titles,
+            [
+                "UnquotedVar",
+                "LocalSet",
+                "SearchFileClearsRoot",
+                "SearchWithoutSet",
+                "GroupedOptions",
+                "SetWithArgument"
+            ]
+        );
         assert_eq!(
             config.entries[0].options,
             "quiet splash myarg=\"two words\" foo#bar"
         );
         assert_eq!(config.entries[1].linux, "vmlinuz-c");
         assert_eq!(config.entries[2].volume, Volume::Current);
+        // Only prints the device in GRUB: `root` stays what it was.
+        assert_eq!(
+            config.entries[3].volume,
+            Volume::Search(SearchTarget::FsUuid(String::from("AAAA")))
+        );
+        for (entry, uuid) in config.entries[4..].iter().zip(["DDDD", "EEEE"]) {
+            assert_eq!(
+                entry.volume,
+                Volume::Search(SearchTarget::FsUuid(String::from(uuid)))
+            );
+        }
     }
 
     #[test]
