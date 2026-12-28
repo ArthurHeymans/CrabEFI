@@ -3,6 +3,7 @@
 //!
 //! - `\AB\DELIVER`: request capsule-on-disk delivery (OsIndications bit 2).
 //! - `\AB\CONFIRM`: confirm the firmware on trial (`CrabEFIFirmwareConfirm`).
+//! - `\AB\ODDATTR`: recreate OsIndications without runtime access.
 //!
 //! Each boot ends with `ABTEST DONE` and a cold reset; the host runs QEMU with
 //! -no-reboot and places capsules and markers between boots.
@@ -53,6 +54,7 @@ const FW_CLASS: Guid = Guid::from_fields(
     0x99,
     &[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
 );
+const NV_BS: u32 = 3;
 const NV_BS_RT: u32 = 7;
 const FILE_CAPSULE_DELIVERY: u64 = 0x4;
 /// Info: shows the firmware's slot, trial and capsule decisions.
@@ -233,6 +235,13 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
     if marker(bs, image, "\\AB\\CONFIRM") {
         set(rt, &SETTINGS, "CrabEFIFirmwareConfirm", NV_BS_RT, &[1]);
         serial("ABTEST CONFIRM\r\n");
+    }
+    if marker(bs, image, "\\AB\\ODDATTR") {
+        if get(rt, &GLOBAL, "OsIndications").0 == Status::SUCCESS {
+            set(rt, &GLOBAL, "OsIndications", NV_BS_RT, &[]);
+        }
+        set(rt, &GLOBAL, "OsIndications", NV_BS, &[0; 8]);
+        serial("ABTEST ODDATTR\r\n");
     }
     if marker(bs, image, "\\AB\\DELIVER") {
         let value = indications | FILE_CAPSULE_DELIVERY;

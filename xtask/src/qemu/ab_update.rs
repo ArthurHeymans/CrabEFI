@@ -211,6 +211,7 @@ impl Esp {
 
 const DELIVER: &str = "/AB/DELIVER";
 const CONFIRM: &str = "/AB/CONFIRM";
+const ODD_ATTRIBUTES: &str = "/AB/ODDATTR";
 
 fn capsule_path(version: u32) -> String {
     format!("/EFI/UpdateCapsule/AB{:X}.CAP", version & 0xff)
@@ -520,7 +521,9 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
     esp.remove(&capsule_path(V1))?;
     check_flash(flash.path(), "apply-v1", &b1, true)?;
 
-    // b. Never confirmed: trial boots of slot B, then the rollback.
+    // b. Never confirmed: trial boots of slot B, then the rollback, although
+    // the OS left an OsIndications the firmware cannot simply update.
+    esp.put(b"1\n", ODD_ATTRIBUTES)?;
     let mut trials = 0;
     let (label, log) = loop {
         let label = format!("trial-v1-{}", trials + 1);
@@ -539,11 +542,12 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
                 running: Some(SLOT_B.0),
                 trial: Some(true),
                 esrt: Some((V1, true)),
-                present: &[&marker, "in slot 'AB_TEST_B'"],
+                present: &[&marker, "in slot 'AB_TEST_B'", "ABTEST ODDATTR"],
                 ..Default::default()
             },
         )?;
     };
+    esp.remove(ODD_ATTRIBUTES)?;
     if trials != MAX_TRIALS {
         println!("[FAIL] {label}: rollback after {trials} trial boots, expected {MAX_TRIALS}");
         bail!("rollback after {trials} trial boots");

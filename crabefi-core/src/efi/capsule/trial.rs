@@ -33,7 +33,6 @@ const FORMAT: u8 = 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Trial {
     attempts: u8,
-    rollback: bool,
     version: u32,
     slot: heapless::String<32>,
 }
@@ -48,7 +47,8 @@ fn name(text: &str) -> Vec<u16> {
 struct TrialHeader {
     format: u8,
     attempts: u8,
-    rollback: u8,
+    /// Older firmware kept a flag here; it may be in the other slot.
+    reserved: u8,
     slot_len: u8,
     version: U32,
 }
@@ -57,7 +57,7 @@ fn encode(trial: &Trial) -> Vec<u8> {
     let header = TrialHeader {
         format: FORMAT,
         attempts: trial.attempts,
-        rollback: u8::from(trial.rollback),
+        reserved: 0,
         slot_len: trial.slot.len() as u8,
         version: U32::new(trial.version),
     };
@@ -74,7 +74,6 @@ fn decode(data: &[u8]) -> Option<Trial> {
     name.push_str(slot).ok()?;
     Some(Trial {
         attempts: header.attempts,
-        rollback: header.rollback != 0,
         version: header.version.get(),
         slot: name,
     })
@@ -120,7 +119,6 @@ pub fn start(slot: &FmapRegion, version: u32) -> bool {
     name.push_str(&slot.name).is_ok()
         && store(&Trial {
             attempts: 0,
-            rollback: false,
             version,
             slot: name,
         })
@@ -159,7 +157,7 @@ pub fn check(backend: &mut dyn CapsuleBackend) -> bool {
         failed(&trial);
         return false;
     }
-    if trial.rollback || trial.attempts >= MAX_ATTEMPTS {
+    if trial.attempts >= MAX_ATTEMPTS {
         return match backend.activate_slot(&slots.inactive) {
             Ok(()) => {
                 log::warn!(
@@ -172,10 +170,10 @@ pub fn check(backend: &mut dyn CapsuleBackend) -> bool {
                 disk::clear_os_indications_capsule_bits();
                 true
             }
-            Err(StorageError::WriteProtected) if !trial.rollback => {
-                // Only a capsule-update boot may write the slot headers.
-                trial.rollback = true;
-                if store(&trial) && disk::request_file_capsule_delivery() {
+            // Only a capsule-update boot may write the slot headers. Without
+            // the request the record stays, and the next boot asks again.
+            Err(StorageError::WriteProtected) if !super::update_boot() => {
+                if disk::request_file_capsule_delivery() {
                     log::warn!(
                         "Firmware {} not confirmed after {} boots: rolling back",
                         trial.version,
