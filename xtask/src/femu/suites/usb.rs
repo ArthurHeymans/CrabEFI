@@ -9,7 +9,8 @@ use femu_pci::{Bdf, StrictFunctionConfig};
 use femu_usb::{
     EhciConfig, EhciController, FaultEvent, HidKeyboard, HidMouse, Hub, HubKind, KeyboardProfile,
     KeyboardReportMode, MassStorage, MouseProfile, MouseReportMode, OhciController, PortOwner,
-    PortPath, SharedBus, UhciController, UsbBus, UsbSpeed, XhciConfig, XhciController,
+    PortPath, SharedBus, StorageFaults, UhciController, UsbBus, UsbSpeed, XhciConfig,
+    XhciController,
 };
 
 use crate::femu::{
@@ -731,10 +732,24 @@ fn build_ehci_empty_packet(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
 /// The first read returns an empty packet and nothing else. The host must not
 /// take what was in its buffer for the data.
 fn build_ohci_empty_packet(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
+    ohci_faulty_disk(clock, esp_disk, |faults| faults.empty_read_count = 1)
+}
+
+/// The disk never answers one read. The host has to take the transfer off the
+/// list, reset the disk and go on.
+fn build_ohci_hung_read(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
+    ohci_faulty_disk(clock, esp_disk, |faults| faults.hung_read_count = 1)
+}
+
+fn ohci_faulty_disk(
+    clock: Clock,
+    esp_disk: &[u8],
+    set_faults: impl FnOnce(&mut StorageFaults),
+) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let shared = UsbBus::new_shared(4, false, PortOwner::Companion(0));
     let mut msc = MassStorage::new(UsbSpeed::Full, esp_disk.to_vec());
-    msc.faults.empty_read_count = 1;
+    set_faults(&mut msc.faults);
     let msc_reads = msc.reads_counter();
     shared
         .borrow_mut()
@@ -794,6 +809,13 @@ const PROFILES: &[Profile] = &[
         expect: Expect::markers(&["USB: attached storage"]),
         needs_esp: true,
         build: build_ohci_empty_packet,
+    },
+    Profile {
+        name: "ohci-hung-read",
+        milestone: IMAGE_EXIT_MILESTONE,
+        expect: Expect::markers(&["USB: attached storage"]),
+        needs_esp: true,
+        build: build_ohci_hung_read,
     },
     Profile {
         name: "xhci-late-completion",

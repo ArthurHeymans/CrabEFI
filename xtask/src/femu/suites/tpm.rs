@@ -570,6 +570,7 @@ fn build_gsc_i2c_cr50_irq(clock: Clock, _esp: &[u8]) -> BuiltProfile {
             irq_pin: Some(3),
             did_vid: 0x0028_1ae0, // Cr50
             wake_nack_count: 2,
+            locality_grant_reads: 3,
             burst_size: 24,
             irq_delay_ns: 50_000,
             exec_delay_ns: 200_000,
