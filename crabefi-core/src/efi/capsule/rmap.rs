@@ -120,6 +120,20 @@ pub fn parse_and_validate_rmap(
         return Err(CapsuleError::InvalidRmap);
     }
 
+    // Two writes to the same flash would undo each other.
+    let mut by_offset: Vec<&ApprovedRegion> = approved.iter().collect();
+    crate::sort::sort_by_key(&mut by_offset, |region| (region.offset, region.size));
+    for pair in by_offset.windows(2) {
+        if pair[1].offset - pair[0].offset < pair[0].size {
+            log::error!(
+                "RMAP: regions '{}' and '{}' overlap",
+                pair[0].name,
+                pair[1].name
+            );
+            return Err(CapsuleError::InvalidRmap);
+        }
+    }
+
     log::info!("RMAP: {} region(s) approved for writing", approved.len());
     Ok(approved)
 }
