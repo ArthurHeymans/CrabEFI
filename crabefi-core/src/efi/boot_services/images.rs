@@ -216,6 +216,17 @@ pub(super) extern "efiapi" fn load_image(
         }
     };
 
+    // An image that cannot be hashed must not run without a trace in the TPM.
+    #[cfg(feature = "tpm")]
+    let digests = match super::super::tcg::measured_boot::precompute_pe_image_digests_all(data) {
+        Ok(digests) => digests,
+        Err(error) => {
+            log::error!("BS.LoadImage: cannot measure the image: {:?}", error);
+            free_if_owned(&source);
+            return Status::LOAD_ERROR;
+        }
+    };
+
     // Secure Boot verification (if enabled). As UEFI requires for
     // SECURITY_VIOLATION, a rejected image is still loaded and gets a handle,
     // but StartImage refuses it.
@@ -273,11 +284,15 @@ pub(super) extern "efiapi" fn load_image(
     // TCG measured boot: drivers are measured now; applications are deferred
     // until StartImage after ReadyToBoot, with digests computed before freeing data.
     #[cfg(feature = "tpm")]
-    let deferred_measurement = measure_pe_image_for_tcg(
-        data,
-        &loaded_image,
-        device_path as *const DevicePathProtocol,
-    );
+    let deferred_measurement = digests.and_then(|(count, digests)| {
+        measure_pe_image_for_tcg(
+            data,
+            count,
+            digests,
+            &loaded_image,
+            device_path as *const DevicePathProtocol,
+        )
+    });
 
     // Free the buffer now that PE is loaded and measured (PE loading makes its own copy).
     free_if_owned(&source);
@@ -1285,15 +1300,17 @@ pub(crate) fn serialize_tcg_image_load_event(
 
 /// Measure or defer a PE/COFF image for TCG measured boot.
 ///
-/// Driver images are measured immediately. Application image digests and event
-/// data are precomputed here so `StartImage()` can log them after ReadyToBoot.
+/// Driver images are measured immediately. For applications the event data is
+/// made here, so `StartImage()` can log them after ReadyToBoot.
 #[cfg(feature = "tpm")]
 fn measure_pe_image_for_tcg(
     pe_data: &[u8],
+    digest_count: usize,
+    digests: [super::super::tcg::types::TaggedDigest; 5],
     loaded_image: &pe::LoadedImage,
     device_path: *const DevicePathProtocol,
 ) -> Option<DeferredImageMeasurement> {
-    use super::super::tcg::measured_boot::{measure_pe_image_all, precompute_pe_image_digests_all};
+    use super::super::tcg::measured_boot::measure_pe_image_digests_all;
     use super::super::tcg::types::*;
 
     let headers = pe::parse_headers(pe_data).ok()?;
@@ -1309,19 +1326,16 @@ fn measure_pe_image_for_tcg(
         serialize_tcg_image_load_event(loaded_image, headers.preferred_image_base(), device_path);
 
     if subsystem != 10 {
-        if let Err(e) = measure_pe_image_all(pcr_index, event_type, pe_data, &event_data) {
+        if let Err(e) = measure_pe_image_digests_all(
+            pcr_index,
+            event_type,
+            &digests[..digest_count],
+            &event_data,
+        ) {
             log::warn!("Failed to measure PE image: {:?}", e);
         }
         return None;
     }
-
-    let (digest_count, digests) = (match precompute_pe_image_digests_all(pe_data) {
-        Ok(result) => result,
-        Err(e) => {
-            log::warn!("Failed to precompute PE image measurement: {:?}", e);
-            None
-        }
-    })?;
 
     let event_data_size = event_data.len();
     let event_data_ptr =

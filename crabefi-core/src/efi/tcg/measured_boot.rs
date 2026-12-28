@@ -469,21 +469,6 @@ pub fn measure_pe_image_digests_all(
     }
 }
 
-/// Measure a PE/COFF EFI image through all installed TCG protocols.
-pub fn measure_pe_image_all(
-    pcr_index: u32,
-    event_type: u32,
-    pe_data: &[u8],
-    event_data: &[u8],
-) -> Result<(), TcgError> {
-    match precompute_pe_image_digests_all(pe_data)? {
-        Some((count, digests)) => {
-            measure_pe_image_digests_all(pcr_index, event_type, &digests[..count], event_data)
-        }
-        None => Ok(()),
-    }
-}
-
 // ============================================================================
 // Event type constant missing from types.rs
 // ============================================================================
