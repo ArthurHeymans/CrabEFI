@@ -16,6 +16,7 @@ net-boot = ["crabefi-drivers/net", "dep:smoltcp"]
 [dependencies]
 crabefi-bounds = { path = "../crabefi-bounds" }
 crabefi-drivers = { path = "../crabefi-drivers" }
+crabefi-efi-types = { path = "../crabefi-efi-types" }
 crabefi-memmap = { path = "../crabefi-memmap" }
 crabefi-ui = { path = "../crabefi-ui" }
 ext4-view = { version = "1.0", default-features = false, optional = true }

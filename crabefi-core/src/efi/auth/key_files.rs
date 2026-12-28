@@ -77,8 +77,7 @@ fn search_disk_for_keys(
     source: &'static str,
 ) -> Option<KeyFileSearchResult> {
     // Read GPT
-    let header = gpt::read_gpt_header(disk).ok()?;
-    let partitions = gpt::read_partitions(disk, &header).ok()?;
+    let partitions = gpt::Gpt::read(disk).ok()?.into_partitions();
 
     for partition in &partitions {
         if !partition.is_esp {

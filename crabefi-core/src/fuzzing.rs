@@ -79,10 +79,12 @@ pub fn pe(data: &[u8]) {
 
 /// Read a GPT or MBR partition table and look for an ESP.
 pub fn partitions(data: &[u8]) {
-    let Some(mut disk) = Disk::new(data, &[512, 4096]) else {
+    let Some(mut disk) = Disk::new(data, &[512, 4096, 2048]) else {
         return;
     };
-    let _ = crate::fs::gpt::read_partitions_auto(&mut disk);
+    if let Ok(gpt) = crate::fs::gpt::Gpt::read(&mut disk) {
+        let _ = gpt.measurement_event();
+    }
     let _ = crate::fs::gpt::find_esp(&mut disk);
 }
 

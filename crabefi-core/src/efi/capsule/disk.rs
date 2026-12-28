@@ -272,8 +272,7 @@ pub fn find_capsule_files(
 /// and many disks must not use up what the files need.
 fn read_partitions(device: &StorageDevice) -> Vec<gpt::Partition> {
     let partitions = storage::with_disk(device.id, |disk| {
-        let (header, is_hybrid) = gpt::read_gpt_layout(disk)?;
-        gpt::read_partitions_with(disk, &header, is_hybrid)
+        gpt::Gpt::read(disk).map(gpt::Gpt::into_partitions)
     });
     partitions
         .unwrap_or(Err(GptError::ReadError))

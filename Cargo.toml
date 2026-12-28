@@ -51,7 +51,7 @@ license = "Apache-2.0 OR MIT"
 repository = "https://github.com/ArthurHeymans/CrabEFI"
 
 [workspace.lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_only)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)', 'cfg(kani)', 'cfg(verus_only)'] }
 
 [workspace.lints.clippy]
 # A suppression is `#[expect(lint, reason = "...")]`: it states why, and

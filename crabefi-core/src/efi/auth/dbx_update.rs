@@ -179,8 +179,7 @@ fn search_disk_for_dbx(
     paths: &[&str],
 ) -> Option<(Vec<u8>, &'static str)> {
     // Read GPT
-    let header = gpt::read_gpt_header(disk).ok()?;
-    let partitions = gpt::read_partitions(disk, &header).ok()?;
+    let partitions = gpt::Gpt::read(disk).ok()?.into_partitions();
 
     for partition in &partitions {
         if !partition.is_esp {
