@@ -123,7 +123,7 @@ fn extend_and_log(
     }
 
     let tpm = state.hardware_tpm.as_mut().ok_or(TcgError::InternalError)?;
-    state.event_log.check_event(&[tagged_digest], event_data)?;
+    // Extend first, so that a full log cannot hide the measurement.
     tpm.pcr_extend(pcr_index, sha1_digest)?;
     state
         .event_log

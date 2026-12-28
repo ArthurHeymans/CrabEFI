@@ -332,13 +332,9 @@ impl CryptoAgileEventLog {
 }
 
 impl CryptoAgileEventLog {
-    /// Check that a complete event can be appended before extending PCRs.
+    /// Check that a complete event can be appended.
     /// Marks the log truncated on capacity failure, but does not write bytes.
-    pub fn check_event(
-        &mut self,
-        digests: &[TaggedDigest],
-        event_data: &[u8],
-    ) -> Result<(), TcgError> {
+    fn check_event(&mut self, digests: &[TaggedDigest], event_data: &[u8]) -> Result<(), TcgError> {
         u32::try_from(event_data.len()).map_err(|_| TcgError::EventTooLarge)?;
         u32::try_from(digests.len()).map_err(|_| TcgError::EventTooLarge)?;
         let mut needed = 16usize; // PCR, type, digest count, event data size
@@ -467,13 +463,9 @@ impl Sha1EventLog {
 }
 
 impl Sha1EventLog {
-    /// Check that a complete event can be appended before extending PCRs.
+    /// Check that a complete event can be appended.
     /// Marks the log truncated on capacity failure, but does not write bytes.
-    pub fn check_event(
-        &mut self,
-        digests: &[TaggedDigest],
-        event_data: &[u8],
-    ) -> Result<(), TcgError> {
+    fn check_event(&mut self, digests: &[TaggedDigest], event_data: &[u8]) -> Result<(), TcgError> {
         if !digests
             .iter()
             .any(|digest| digest.algorithm == super::types::TPM_ALG_SHA1)
