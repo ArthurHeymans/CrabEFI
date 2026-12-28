@@ -9,8 +9,8 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// SMCCC TRNG function IDs
-const SMCCC_TRNG_VERSION: u32 = 0xC400_0050;
+/// SMCCC TRNG function IDs (Arm DEN0098). Only RND has a 64-bit variant.
+const SMCCC_TRNG_VERSION: u32 = 0x8400_0050;
 const SMCCC_TRNG_RND64: u32 = 0xC400_0053;
 
 /// RNG method selector (written once during init, read many times).
@@ -92,7 +92,7 @@ fn check_smccc_trng() -> bool {
         );
     }
     // Version should be >= 1.0 (0x10000)
-    let version = ret as i64;
+    let version = ret as u32 as i32;
     version >= 0x10000
 }
 
