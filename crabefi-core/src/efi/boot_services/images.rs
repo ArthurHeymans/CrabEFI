@@ -5,6 +5,7 @@
 
 use super::super::allocator::{self, MemoryType};
 use super::super::image_loader;
+use super::super::protocols::device_path_view::DevicePath;
 use super::super::protocols::loaded_image::{
     LOADED_IMAGE_PROTOCOL_GUID, create_loaded_image_protocol,
 };
@@ -64,6 +65,7 @@ const LOADED_IMAGE_DEVICE_PATH_GUID: Guid = Guid::from_fields(
 
 /// Co-own a copied full path with the LoadedImage allocation, so caller buffers
 /// may be freed immediately after LoadImage. One FreePool releases both.
+/// A malformed path counts as no path.
 fn own_image_path(
     protocol: *mut r_efi::protocols::loaded_image::Protocol,
     path: *mut DevicePathProtocol,
@@ -71,14 +73,17 @@ fn own_image_path(
     *mut r_efi::protocols::loaded_image::Protocol,
     *mut DevicePathProtocol,
 ) {
-    if protocol.is_null() || path.is_null() {
+    if protocol.is_null() {
         return (protocol, core::ptr::null_mut());
     }
-    // SAFETY: LoadImage's caller supplies a valid terminated device path.
-    let path_size = unsafe { super::super::protocols::device_path::device_path_size(path) };
+    // SAFETY: LoadImage's caller supplies null or a readable device path.
+    let Some(path) = (unsafe { DevicePath::from_raw(path) }) else {
+        return (protocol, core::ptr::null_mut());
+    };
+    let path = path.as_bytes();
     let protocol_size = core::mem::size_of::<r_efi::protocols::loaded_image::Protocol>();
     let allocation = protocol_size
-        .checked_add(path_size)
+        .checked_add(path.len())
         .and_then(|size| allocator::allocate_pool(MemoryType::BootServicesData, size).ok());
     let result = match allocation {
         Some(allocation) => {
@@ -88,7 +93,7 @@ fn own_image_path(
             unsafe {
                 core::ptr::copy_nonoverlapping(protocol, owned, 1);
                 let owned_path = allocation.add(protocol_size);
-                core::ptr::copy_nonoverlapping(path.cast::<u8>(), owned_path, path_size);
+                core::ptr::copy_nonoverlapping(path.as_ptr(), owned_path, path.len());
                 (owned, owned_path.cast())
             }
         }

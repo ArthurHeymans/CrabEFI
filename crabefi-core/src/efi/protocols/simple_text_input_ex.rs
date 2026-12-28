@@ -163,10 +163,10 @@ extern "efiapi" fn text_input_ex_set_state(
 extern "efiapi" fn text_input_ex_register_key_notify(
     _this: *mut SimpleTextInputExProtocol,
     key_data: *mut KeyData,
-    key_notification_function: KeyNotifyFunction,
+    key_notification_function: Option<KeyNotifyFunction>,
     notify_handle: *mut Handle,
 ) -> Status {
-    if key_data.is_null() || notify_handle.is_null() {
+    if key_data.is_null() || notify_handle.is_null() || key_notification_function.is_none() {
         return Status::INVALID_PARAMETER;
     }
 
@@ -186,7 +186,7 @@ extern "efiapi" fn text_input_ex_register_key_notify(
             entry.active = true;
             entry.key = kd.key;
             entry.shift_state = kd.key_state.key_shift_state;
-            entry.callback = Some(key_notification_function);
+            entry.callback = key_notification_function;
 
             // Return slot index + 1 as the handle (avoid null)
             let handle = (i + 1) as *mut c_void;
@@ -201,6 +201,20 @@ extern "efiapi" fn text_input_ex_register_key_notify(
     log::warn!("SimpleTextInputEx: too many key notifications registered");
     Status::OUT_OF_RESOURCES
 }
+
+/// `r-efi` types the callback as never null, but a caller can pass null.
+// SAFETY: `Option<fn>` has the ABI of `fn`, with `None` as null.
+const REGISTER_KEY_NOTIFY: simple_text_input_ex::ProtocolRegisterKeyNotify = unsafe {
+    core::mem::transmute::<
+        extern "efiapi" fn(
+            *mut SimpleTextInputExProtocol,
+            *mut KeyData,
+            Option<KeyNotifyFunction>,
+            *mut Handle,
+        ) -> Status,
+        simple_text_input_ex::ProtocolRegisterKeyNotify,
+    >(text_input_ex_register_key_notify)
+};
 
 extern "efiapi" fn text_input_ex_unregister_key_notify(
     _this: *mut SimpleTextInputExProtocol,
@@ -310,7 +324,7 @@ pub fn create_protocol() -> *mut c_void {
             read_key_stroke_ex: text_input_ex_read_key_stroke,
             wait_for_key_ex: KEYBOARD_EVENT_ID as *mut c_void as Event,
             set_state: text_input_ex_set_state,
-            register_key_notify: text_input_ex_register_key_notify,
+            register_key_notify: REGISTER_KEY_NOTIFY,
             unregister_key_notify: text_input_ex_unregister_key_notify,
         },
     );
