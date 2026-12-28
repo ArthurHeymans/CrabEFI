@@ -179,63 +179,87 @@ extern "efiapi" fn metai_match(
     if string.is_null() || pattern.is_null() {
         return Boolean::FALSE;
     }
+    // SAFETY: the caller passes NUL-terminated strings that nobody changes
+    // during the call.
+    let (string, pattern) = unsafe { (terminated(string), terminated(pattern)) };
+    matches(string, pattern).into()
+}
 
-    // Simple implementation - just do exact match for now
-    // A full implementation would handle *, ?, and [] wildcards
-    let mut ps = string;
-    let mut pp = pattern;
-
+/// The characters of a string before its NUL.
+///
+/// # Safety
+/// `string` must be an aligned, NUL-terminated string that stays unchanged for
+/// `'a`.
+unsafe fn terminated<'a>(string: *const Char16) -> &'a [Char16] {
+    // SAFETY: reading stops at the NUL, and all before it is initialized.
     unsafe {
-        loop {
-            let cs = char_to_lower(*ps);
-            let cp = char_to_lower(*pp);
-
-            match cp {
-                0 => {
-                    return if cs == 0 {
-                        Boolean::TRUE
-                    } else {
-                        Boolean::FALSE
-                    };
-                }
-                0x2A => {
-                    // '*' - match zero or more characters
-                    pp = pp.add(1);
-                    if *pp == 0 {
-                        return Boolean::TRUE;
-                    }
-                    // Try matching rest of pattern at each position
-                    while *ps != 0 {
-                        if metai_match(_this, ps, pp) == Boolean::TRUE {
-                            return Boolean::TRUE;
-                        }
-                        ps = ps.add(1);
-                    }
-                    return metai_match(_this, ps, pp);
-                }
-                0x3F => {
-                    // '?' - match exactly one character
-                    if cs == 0 {
-                        return Boolean::FALSE;
-                    }
-                }
-                _ => {
-                    if cs != cp {
-                        return Boolean::FALSE;
-                    }
-                }
-            }
-
-            if cs == 0 {
-                break;
-            }
-
-            ps = ps.add(1);
-            pp = pp.add(1);
-        }
+        let len = (0..).take_while(|&i| *string.add(i) != 0).count();
+        core::slice::from_raw_parts(string, len)
     }
+}
 
-    Boolean::TRUE
+/// Match `*` (any run), `?` (any character) and `[a-z_]` (one of a set),
+/// ignoring ASCII case. The proven `glob_match` of the BLS menu has neither
+/// sets nor UTF-16.
+fn matches(mut string: &[Char16], mut pattern: &[Char16]) -> bool {
+    // What follows the last `*`, and the string from where it was last tried.
+    // An earlier `*` need not be tried again: the last one can take over
+    // whatever it would have skipped.
+    let mut retry: Option<(&[Char16], &[Char16])> = None;
+    loop {
+        if let Some(rest) = pattern.strip_prefix(&[STAR]) {
+            pattern = rest;
+            retry = Some((rest, string));
+            continue;
+        }
+        let step = match string.split_first() {
+            None if pattern.is_empty() => return true,
+            // Trying later leaves even less of the string.
+            None => return false,
+            Some((&c, rest)) => match_one(c, pattern).map(|pattern| (rest, pattern)),
+        };
+        (string, pattern) = match (step, &mut retry) {
+            (Some(next), _) => next,
+            (None, Some((after_star, tried))) => {
+                *tried = &tried[1..];
+                (*tried, *after_star)
+            }
+            (None, None) => return false,
+        };
+    }
+}
+
+const STAR: Char16 = b'*' as Char16;
+
+/// Match one character with the start of `pattern`, and return the rest of it.
+fn match_one(c: Char16, pattern: &[Char16]) -> Option<&[Char16]> {
+    const ANY: Char16 = b'?' as Char16;
+    const SET: Char16 = b'[' as Char16;
+    const SET_END: Char16 = b']' as Char16;
+    const RANGE: Char16 = b'-' as Char16;
+
+    let c = char_to_upper(c);
+    let (&first, rest) = pattern.split_first()?;
+    if first != SET {
+        return (first == ANY || char_to_upper(first) == c).then_some(rest);
+    }
+    let end = rest.iter().position(|&unit| unit == SET_END)?;
+    let mut set = &rest[..end];
+    let mut found = false;
+    while let Some((&low, after)) = set.split_first() {
+        let high = match after {
+            [RANGE, high, ..] => {
+                set = &after[2..];
+                *high
+            }
+            _ => {
+                set = after;
+                low
+            }
+        };
+        found |= (char_to_upper(low)..=char_to_upper(high)).contains(&c);
+    }
+    found.then_some(&rest[end + 1..])
 }
 
 /// Convert string to lowercase
@@ -353,6 +377,7 @@ extern "efiapi" fn str_to_fat(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     #[test]
     fn fat_to_str_writes_no_more_than_the_name() {
@@ -366,5 +391,41 @@ mod tests {
         );
         assert!(out[..5].iter().copied().eq("BOOT\0".encode_utf16()));
         assert_eq!(out[5], 0xffff);
+    }
+
+    fn check(string: &str, pattern: &str) -> bool {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        matches(&units(string), &units(pattern))
+    }
+
+    #[test]
+    fn shell_patterns_match() {
+        for (string, pattern) in [
+            ("", ""),
+            ("", "*"),
+            ("bootx64.efi", "BOOT*.EFI"),
+            ("a.b.efi", "*.efi"),
+            ("abcabd", "*ab?"),
+            ("fs0", "fs[0-9]"),
+            ("Fs_", "f[r-t][_x]"),
+        ] {
+            assert!(check(string, pattern), "{string} {pattern}");
+        }
+        for (string, pattern) in [
+            ("a", ""),
+            ("", "?"),
+            ("bootx64.efi", "*.ef"),
+            ("abc", "*b"),
+            ("fsa", "fs[0-9]"),
+            ("fs0", "fs[0-9"),
+        ] {
+            assert!(!check(string, pattern), "{string} {pattern}");
+        }
+    }
+
+    /// Trying every combination would take longer than any test run.
+    #[test]
+    fn many_stars_do_not_multiply_the_work() {
+        assert!(!check(&"a".repeat(200), &("a*".repeat(50) + "b")));
     }
 }
