@@ -1710,7 +1710,7 @@ impl NvmeController {
         cdw10: u32,
         buffer: &mut [u8],
     ) -> Result<usize, NvmeError> {
-        if buffer.is_empty() || buffer.len() > 4096 {
+        if buffer.len() > 4096 {
             return Err(NvmeError::InvalidParameter);
         }
 
@@ -1778,7 +1778,7 @@ impl NvmeController {
     /// # Returns
     /// Ok(()) on success
     pub fn security_send(&mut self, nsid: u32, cdw10: u32, buffer: &[u8]) -> Result<(), NvmeError> {
-        if buffer.is_empty() || buffer.len() > 4096 {
+        if buffer.len() > 4096 {
             return Err(NvmeError::InvalidParameter);
         }
 

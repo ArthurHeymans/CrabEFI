@@ -477,38 +477,25 @@ extern "efiapi" fn scsi_get_target_lun(
     Status::SUCCESS
 }
 
-/// Reset the SCSI channel
+/// Reset the SCSI channel. The channel is a USB drive, which has no such reset.
 extern "efiapi" fn scsi_reset_channel(this: *mut ExtScsiPassThruProtocol) -> Status {
     if this.is_null() {
         return Status::INVALID_PARAMETER;
     }
-
-    log::info!("ScsiPassThru.ResetChannel: not implemented for USB");
-
-    // USB mass storage doesn't have a channel reset concept
-    // Just return success
-    Status::SUCCESS
+    Status::UNSUPPORTED
 }
 
-/// Reset a target and LUN
+/// Reset a target and LUN. The USB driver resets a drive by itself when a
+/// command fails, but has no reset for callers.
 extern "efiapi" fn scsi_reset_target_lun(
     this: *mut ExtScsiPassThruProtocol,
-    _target: *mut u8,
-    lun: u64,
+    target: *mut u8,
+    _lun: u64,
 ) -> Status {
-    if this.is_null() {
+    if this.is_null() || target.is_null() {
         return Status::INVALID_PARAMETER;
     }
-
-    if lun != 0 {
-        return Status::INVALID_PARAMETER;
-    }
-
-    log::info!("ScsiPassThru.ResetTargetLun: not implemented for USB");
-
-    // USB mass storage device reset would require sending a USB reset
-    // For now, just return success
-    Status::SUCCESS
+    Status::UNSUPPORTED
 }
 
 /// Get the next target (without LUN iteration)

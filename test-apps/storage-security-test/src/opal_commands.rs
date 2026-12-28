@@ -187,6 +187,27 @@ fn through_storage_security(disk: Handle) -> Result<(), Status> {
             )
         })?;
     }
+    // Without data, the buffers may be null. The drives refuse such commands.
+    let com_id = SESSION_COM_ID.swap_bytes();
+    // SAFETY: the protocol is live.
+    let without_data = unsafe {
+        [
+            ((*protocol).receive_data)(
+                protocol,
+                media_id,
+                0,
+                1,
+                com_id,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ),
+            ((*protocol).send_data)(protocol, media_id, 0, 1, com_id, 0, core::ptr::null()),
+        ]
+    };
+    if without_data != [Status::DEVICE_ERROR; 2] {
+        return Err(Status::COMPROMISED_DATA);
+    }
     receive(protocol, media_id, SESSION_COM_ID)
 }
 
@@ -208,7 +229,8 @@ fn through_nvme(controller: Handle) -> Result<(), Status> {
         command.cdw10 = protocol_id << 24 | u32::from(com_id) << 8;
         command.cdw11 = 512;
         packet.transfer_buffer = data.0.as_mut_ptr().cast::<c_void>();
-        packet.transfer_length = 512;
+        // More than the command uses.
+        packet.transfer_length = 1024;
         packet.nvme_cmd = &mut command;
         packet.nvme_completion = &mut completion;
         // SAFETY: the packet points at live structures and a large enough buffer.
@@ -320,6 +342,18 @@ fn through_scsi(disk: Handle) -> Result<(), Status> {
     const INVALID_FIELD: (u8, u8) = (0x05, 0x24);
 
     let protocol: *mut ExtScsiPassThruProtocol = open(disk, &EXT_SCSI_PASS_THRU_GUID)?;
+    let mut target = [0u8; 16];
+    // SAFETY: the protocol is live, and the target has the size it expects.
+    let resets = unsafe {
+        [
+            ((*protocol).reset_channel)(protocol),
+            ((*protocol).reset_target_lun)(protocol, target.as_mut_ptr(), 0),
+        ]
+    };
+    if resets != [Status::UNSUPPORTED; 2] {
+        console().print_line("    Success for a SCSI reset that did not happen");
+        return Err(Status::DEVICE_ERROR);
+    }
     // Only target 0 is this drive.
     let mut cdb = [0u8; 6]; // TEST UNIT READY
                             // SAFETY: all-zero is valid for this plain structure.
