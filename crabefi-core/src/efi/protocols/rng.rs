@@ -21,7 +21,7 @@ const ALGORITHM_SP800_90_CTR_256: Guid = r_efi::protocols::rng::ALGORITHM_SP800_
 /// Get supported RNG algorithms
 ///
 /// # Arguments
-/// * `rng_algorithm_list_size` - On input, size of the buffer; on output, size needed/used
+/// * `rng_algorithm_list_size` - On input, bytes in the buffer; on output, bytes needed/used
 /// * `rng_algorithm_list` - Buffer to fill with algorithm GUIDs
 ///
 /// # Returns
@@ -37,7 +37,7 @@ extern "efiapi" fn rng_get_info(
     }
 
     let size = unsafe { *rng_algorithm_list_size };
-    const REQUIRED_SIZE: usize = 1;
+    const REQUIRED_SIZE: usize = size_of::<Guid>();
 
     if size < REQUIRED_SIZE {
         unsafe {

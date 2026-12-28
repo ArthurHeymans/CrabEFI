@@ -285,11 +285,12 @@ extern "efiapi" fn fat_to_str(
             let c = *fat.add(i);
             if c == 0 {
                 *string.add(i) = 0;
-                break;
+                return;
             }
             // Simple ASCII conversion
             *string.add(i) = c as u16;
         }
+        // Without a NUL in `fat` the caller has room for one more.
         *string.add(fat_size) = 0;
     }
 }
@@ -347,4 +348,23 @@ extern "efiapi" fn str_to_fat(
     }
 
     has_illegal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fat_to_str_writes_no_more_than_the_name() {
+        let mut fat = *b"BOOT\0";
+        let mut out = [0xffff_u16; 6];
+        fat_to_str(
+            core::ptr::null_mut(),
+            fat.len(),
+            fat.as_mut_ptr().cast(),
+            out.as_mut_ptr(),
+        );
+        assert!(out[..5].iter().copied().eq("BOOT\0".encode_utf16()));
+        assert_eq!(out[5], 0xffff);
+    }
 }
