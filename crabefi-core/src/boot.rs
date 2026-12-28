@@ -29,11 +29,11 @@ static GPT_MEASURED: AtomicBool = AtomicBool::new(false);
 /// capability this is a no-op; the caller still reuses the detected layout for
 /// the partition scan.
 #[cfg(feature = "tpm")]
-fn measure_gpt_once(disk: &mut dyn BlockDevice, header: &fs::gpt::GptHeader, is_hybrid: bool) {
+fn measure_gpt_once(gpt: &fs::gpt::Gpt) {
     if GPT_MEASURED.load(Ordering::Relaxed) {
         return;
     }
-    let event_data = match fs::gpt::build_gpt_measurement_event_with(disk, header, is_hybrid) {
+    let event_data = match gpt.measurement_event() {
         Ok(data) => data,
         Err(error) => {
             log::warn!("Could not build GPT measurement event: {error}");
@@ -54,7 +54,7 @@ fn measure_gpt_once(disk: &mut dyn BlockDevice, header: &fs::gpt::GptHeader, is_
 
 /// Without `tpm` there is nothing to measure.
 #[cfg(not(feature = "tpm"))]
-fn measure_gpt_once(_disk: &mut dyn BlockDevice, _header: &fs::gpt::GptHeader, _is_hybrid: bool) {}
+fn measure_gpt_once(_gpt: &fs::gpt::Gpt) {}
 
 /// What a block device handle carries besides its device path.
 pub(crate) const BLOCK_DEVICE_GUIDS: [r_efi::efi::Guid; 3] = [
@@ -284,15 +284,11 @@ fn publish_block_device(
 fn scan_partitions(
     disk: &mut dyn BlockDevice,
 ) -> Result<alloc::vec::Vec<fs::gpt::Partition>, fs::gpt::GptError> {
-    // The layout is detected once and reused for the partition scan and the
-    // measurement payload.
-    let gpt_scan = fs::gpt::read_gpt_layout(disk).and_then(|(header, is_hybrid)| {
-        fs::gpt::read_partitions_with(disk, &header, is_hybrid).map(|p| (header, is_hybrid, p))
-    });
-    match gpt_scan {
-        Ok((header, is_hybrid, partitions)) => {
-            measure_gpt_once(disk, &header, is_hybrid);
-            Ok(partitions)
+    // The partitions and the measurement come from the same copy.
+    match fs::gpt::Gpt::read(disk) {
+        Ok(gpt) => {
+            measure_gpt_once(&gpt);
+            Ok(gpt.into_partitions())
         }
         Err(fs::gpt::GptError::OutOfMemory) => Err(fs::gpt::GptError::OutOfMemory),
         Err(error) => {

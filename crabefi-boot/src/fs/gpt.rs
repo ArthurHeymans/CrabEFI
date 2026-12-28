@@ -4,10 +4,9 @@
 //! System Partition (ESP).
 
 use alloc::vec::Vec;
-use crabefi_drivers::drivers::block::{BlockDevice, BlockError};
-use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
-
-// Allocation-budget GPT tests remain in crabefi-core.
+use crabefi_drivers::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
+use crabefi_efi_types::crc32;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 /// Maximum supported block size (4KB - handles most devices including CD-ROMs)
 const MAX_BLOCK_SIZE: usize = 4096;
@@ -25,6 +24,11 @@ const MAX_GPT_ENTRY_ARRAY_BYTES: usize = 512 * 1024;
 ///
 /// The MBR has room for exactly four 16-byte entries at offset 446.
 const MBR_PRIMARY_ENTRIES: usize = 4;
+
+/// Partition type of the MBR entry that covers a GPT disk.
+const PROTECTIVE_MBR: u8 = 0xee;
+
+const MBR_SIGNATURE: [u8; 2] = [0x55, 0xaa];
 
 /// GPT header signature "EFI PART"
 const GPT_SIGNATURE: u64 = 0x5452415020494645;
@@ -46,8 +50,8 @@ pub const BASIC_DATA_TYPE_GUID: [u8; 16] = [
 
 /// GPT Header structure
 #[repr(C, packed)]
-#[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
-pub struct GptHeader {
+#[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
+struct GptHeader {
     /// Signature ("EFI PART")
     pub signature: u64,
     /// Revision (usually 0x00010000)
@@ -79,59 +83,67 @@ pub struct GptHeader {
 }
 
 impl GptHeader {
-    /// Validate the GPT header
-    pub fn is_valid(&self) -> bool {
-        self.signature == GPT_SIGNATURE
+    /// Parse the header at the start of `sector`, which is at `lba`.
+    fn parse(sector: &[u8], lba: u64) -> Result<Self, GptError> {
+        let (header, _) = Self::read_from_prefix(sector).map_err(|_| GptError::InvalidHeader)?;
+        if header.signature != GPT_SIGNATURE {
+            return Err(GptError::InvalidHeader);
+        }
+        // The checksum covers HeaderSize bytes, with its own field as zero.
+        let size = header.header_size as usize;
+        if !(size_of::<Self>()..=sector.len()).contains(&size) {
+            return Err(GptError::InvalidHeader);
+        }
+        let field = core::mem::offset_of!(Self, header_crc32);
+        let checksum = crc32::calculate_with(size, |at| {
+            if (field..field + 4).contains(&at) {
+                0
+            } else {
+                sector[at]
+            }
+        });
+        check_crc(checksum, header.header_crc32)?;
+        if header.current_lba != lba {
+            return Err(GptError::InvalidHeader);
+        }
+        Ok(header)
+    }
+
+    /// Offset and size in bytes of the entry array, in units of `lba_size`.
+    fn entry_array(&self, device_size: u64, lba_size: u64) -> Result<(u64, usize), GptError> {
+        let entry_size = self.partition_entry_size as usize;
+        let count = self.num_partition_entries as usize;
+        if !(size_of::<GptPartitionEntry>()..=MAX_BLOCK_SIZE).contains(&entry_size)
+            || !(1..=MAX_GPT_PARTITION_ENTRIES).contains(&count)
+            || entry_size * count > MAX_GPT_ENTRY_ARRAY_BYTES
+        {
+            return Err(GptError::InvalidHeader);
+        }
+        let size = entry_size * count;
+        let offset = self
+            .partition_entry_lba
+            .checked_mul(lba_size)
+            .filter(|offset| {
+                offset
+                    .checked_add(size as u64)
+                    .is_some_and(|end| end <= device_size)
+            })
+            .ok_or(GptError::InvalidHeader)?;
+        Ok((offset, size))
     }
 }
 
-fn gpt_entry_array_bounds(
-    info: crabefi_drivers::drivers::block::BlockDeviceInfo,
-    header: &GptHeader,
-    block_size: usize,
-    is_hybrid: bool,
-) -> Result<(usize, usize, usize), GptError> {
-    let entry_size = header.partition_entry_size as usize;
-    if entry_size < core::mem::size_of::<GptPartitionEntry>() || entry_size > MAX_BLOCK_SIZE {
-        return Err(GptError::InvalidHeader);
-    }
-
-    let total_entries = header.num_partition_entries as usize;
-    if total_entries == 0 || total_entries > MAX_GPT_PARTITION_ENTRIES {
-        return Err(GptError::InvalidHeader);
-    }
-
-    let lba_size = if is_hybrid {
-        MIN_BLOCK_SIZE
-    } else {
-        block_size
-    };
-    let entries_byte_offset = (header.partition_entry_lba as usize)
-        .checked_mul(lba_size)
-        .ok_or(GptError::InvalidHeader)?;
-    let total_bytes_needed = total_entries
-        .checked_mul(entry_size)
-        .ok_or(GptError::InvalidHeader)?;
-    if total_bytes_needed > MAX_GPT_ENTRY_ARRAY_BYTES {
-        return Err(GptError::InvalidHeader);
-    }
-    let entries_end = entries_byte_offset
-        .checked_add(total_bytes_needed)
-        .ok_or(GptError::InvalidHeader)?;
-    let device_size = (info.num_blocks as usize)
-        .checked_mul(block_size)
-        .ok_or(GptError::InvalidHeader)?;
-    if entries_end > device_size {
-        return Err(GptError::InvalidHeader);
-    }
-
-    Ok((entries_byte_offset, total_entries, total_bytes_needed))
+/// Compare a checksum. Fuzzing ignores it to reach the code behind it.
+fn check_crc(calculated: u32, stored: u32) -> Result<(), GptError> {
+    (calculated == stored || cfg!(fuzzing))
+        .then_some(())
+        .ok_or(GptError::InvalidChecksum)
 }
 
 /// GPT Partition Entry
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
-pub struct GptPartitionEntry {
+struct GptPartitionEntry {
     /// Partition type GUID
     pub type_guid: [u8; 16],
     /// Unique partition GUID
@@ -146,19 +158,6 @@ pub struct GptPartitionEntry {
     pub name: [u16; 36],
 }
 
-impl Default for GptPartitionEntry {
-    fn default() -> Self {
-        Self {
-            type_guid: [0u8; 16],
-            partition_guid: [0u8; 16],
-            first_lba: 0,
-            last_lba: 0,
-            attributes: 0,
-            name: [0u16; 36],
-        }
-    }
-}
-
 impl GptPartitionEntry {
     /// Check if this is an empty entry
     pub fn is_empty(&self) -> bool {
@@ -168,24 +167,6 @@ impl GptPartitionEntry {
     /// Check if this is an EFI System Partition
     pub fn is_esp(&self) -> bool {
         self.type_guid == ESP_TYPE_GUID
-    }
-
-    /// Get partition size in sectors
-    pub fn size_sectors(&self) -> u64 {
-        if self.last_lba >= self.first_lba {
-            self.last_lba - self.first_lba + 1
-        } else {
-            0
-        }
-    }
-
-    /// Get partition size in bytes (assumes 512-byte sectors)
-    ///
-    /// Note: For devices with larger block sizes (e.g., CD-ROMs with 2048-byte blocks),
-    /// this will underestimate the actual size. The LBA values are relative to the
-    /// device's native block size.
-    pub fn size_bytes(&self) -> u64 {
-        self.size_sectors() * MIN_BLOCK_SIZE as u64
     }
 }
 
@@ -304,6 +285,8 @@ pub enum GptError {
     ReadError,
     /// Invalid GPT header
     InvalidHeader,
+    /// The GPT header or its entries do not match their checksum
+    InvalidChecksum,
     /// Invalid MBR sector
     InvalidMbr,
     /// No partitions found
@@ -321,6 +304,7 @@ impl core::fmt::Display for GptError {
         match self {
             GptError::ReadError => write!(f, "read error"),
             GptError::InvalidHeader => write!(f, "invalid GPT header"),
+            GptError::InvalidChecksum => write!(f, "GPT checksum mismatch"),
             GptError::InvalidMbr => write!(f, "invalid MBR sector"),
             GptError::NoPartitions => write!(f, "no partitions found"),
             GptError::NoEsp => write!(f, "no EFI System Partition found"),
@@ -339,67 +323,26 @@ impl From<BlockError> for GptError {
     }
 }
 
-/// Read and parse the GPT header
-///
-/// Handles native logical sectors (including 4Kn) and hybrid ISO images.
-pub fn read_gpt_header(device: &mut dyn BlockDevice) -> Result<GptHeader, GptError> {
-    read_gpt_layout(device).map(|(header, _)| header)
-}
-
-/// Prefer native GPT at device LBA 1. Only use 512-byte ISO addressing when
-/// a header is actually found at byte 512; block size alone cannot identify it.
-/// Keep this decision shared by discovery and measured boot. Callers that read
-/// partitions and the measurement event pass the result to the `_with` helpers
-/// so one probe covers the whole boot scan.
-pub fn read_gpt_layout(device: &mut dyn BlockDevice) -> Result<(GptHeader, bool), GptError> {
-    let block_size = device.info().block_size as usize;
-    if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size) || !block_size.is_power_of_two() {
-        return Err(GptError::InvalidHeader);
-    }
-    let mut buffer = [0u8; MAX_BLOCK_SIZE];
-    device.read_block(1, &mut buffer[..block_size])?;
-    let header = GptHeader::read_from_prefix(&buffer[..block_size])
-        .map_err(|_| GptError::InvalidHeader)?
-        .0;
-    if header.is_valid() {
-        return Ok((header, false));
-    }
-    if block_size > MIN_BLOCK_SIZE {
-        device.read_block(0, &mut buffer[..block_size])?;
-        let header = GptHeader::read_from_prefix(&buffer[MIN_BLOCK_SIZE..block_size])
-            .map_err(|_| GptError::InvalidHeader)?
-            .0;
-        if header.is_valid() {
-            return Ok((header, true));
-        }
-    }
-    Err(GptError::InvalidHeader)
-}
-
-/// Validate and translate a partition without rounding away a byte offset.
-/// The block-device partition abstraction can expose only whole native blocks.
+/// Translate a partition from units of `lba_size` to device blocks, without
+/// rounding away a byte offset. The block-device partition abstraction can
+/// expose only whole native blocks.
 fn partition_lba_range(
-    info: crabefi_drivers::drivers::block::BlockDeviceInfo,
+    info: BlockDeviceInfo,
     entry: &GptPartitionEntry,
-    is_hybrid: bool,
+    lba_size: u64,
 ) -> Result<(u64, u64), GptError> {
     let block_size = u64::from(info.block_size);
-    let unit = if is_hybrid {
-        MIN_BLOCK_SIZE as u64
-    } else {
-        block_size
-    };
-    if block_size == 0 || entry.first_lba > entry.last_lba {
+    if entry.first_lba > entry.last_lba {
         return Err(GptError::InvalidHeader);
     }
     let start = entry
         .first_lba
-        .checked_mul(unit)
+        .checked_mul(lba_size)
         .ok_or(GptError::InvalidHeader)?;
     let end = entry
         .last_lba
         .checked_add(1)
-        .and_then(|end| end.checked_mul(unit))
+        .and_then(|end| end.checked_mul(lba_size))
         .ok_or(GptError::InvalidHeader)?;
     if !start.is_multiple_of(block_size) || !end.is_multiple_of(block_size) {
         return Err(GptError::InvalidHeader);
@@ -412,189 +355,123 @@ fn partition_lba_range(
     Ok((first_lba, last_lba))
 }
 
-/// Build an `EFI_GPT_DATA` event payload for TCG measured boot.
-///
-/// The payload layout matches the TCG PC Client PFP `EFI_GPT_DATA` structure:
-/// fixed-size GPT header, `u64 NumberOfPartitions`, then all non-empty raw GPT
-/// partition entries in disk order. The event is measured into PCR 5 by the
-/// caller with event type `EV_EFI_GPT_EVENT`.
-pub fn build_gpt_measurement_event(
-    device: &mut dyn BlockDevice,
-    header: &GptHeader,
-) -> Result<Vec<u8>, GptError> {
-    let (_, is_hybrid) = read_gpt_layout(device)?;
-    build_gpt_measurement_event_with(device, header, is_hybrid)
+/// A GUID partition table, read once from the disk. Its checksums match and
+/// its partitions fit the disk.
+pub struct Gpt {
+    header: GptHeader,
+    /// All entries, unused ones included.
+    entries: Vec<u8>,
+    partitions: Vec<Partition>,
 }
 
-/// Build the `EFI_GPT_DATA` payload for an already-detected layout.
-pub fn build_gpt_measurement_event_with(
-    device: &mut dyn BlockDevice,
-    header: &GptHeader,
-    is_hybrid: bool,
-) -> Result<Vec<u8>, GptError> {
-    let info = device.info();
-    let block_size = (info.block_size as usize).clamp(MIN_BLOCK_SIZE, MAX_BLOCK_SIZE);
-
-    let entry_size = header.partition_entry_size as usize;
-    let (entries_byte_offset, total_entries, total_bytes_needed) =
-        gpt_entry_array_bounds(info, header, block_size, is_hybrid)?;
-
-    let header_size = core::mem::size_of::<GptHeader>();
-    let entries_start = header_size + core::mem::size_of::<u64>();
-    let mut event = Vec::new();
-    event
-        .try_reserve_exact(entries_start)
-        .map_err(|_| GptError::OutOfMemory)?;
-    // SAFETY: the packed header contains only integer/byte fields and can
-    // be copied as bytes without reading padding.
-    let header_bytes = unsafe {
-        core::slice::from_raw_parts(header as *const GptHeader as *const u8, header_size)
-    };
-    event.extend_from_slice(header_bytes);
-    event.resize(entries_start, 0);
-
-    let mut buffer = [0u8; MAX_BLOCK_SIZE];
-    let mut entry_buf = Vec::new();
-    entry_buf
-        .try_reserve_exact(entry_size)
-        .map_err(|_| GptError::OutOfMemory)?;
-    entry_buf.resize(entry_size, 0);
-
-    for entry_index in 0..total_entries {
-        let entry_offset = entries_byte_offset
-            .checked_add(
-                entry_index
-                    .checked_mul(entry_size)
-                    .ok_or(GptError::InvalidHeader)?,
-            )
-            .ok_or(GptError::InvalidHeader)?;
-        if entry_offset - entries_byte_offset >= total_bytes_needed {
-            break;
+impl Gpt {
+    /// Read the table at the start of the disk or, if that one is damaged,
+    /// the backup in the last block.
+    pub fn read(device: &mut dyn BlockDevice) -> Result<Self, GptError> {
+        let info = device.info();
+        let block_size = info.block_size as usize;
+        if !(MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&block_size) || !block_size.is_power_of_two()
+        {
+            return Err(GptError::InvalidHeader);
         }
+        let mut buffer = [0u8; MAX_BLOCK_SIZE];
+        let block = &mut buffer[..block_size];
 
-        let mut copied = 0usize;
-        while copied < entry_size {
-            let current = entry_offset
-                .checked_add(copied)
-                .ok_or(GptError::InvalidHeader)?;
-            let lba = (current / block_size) as u64;
-            let offset_in_block = current % block_size;
-            device.read_block(lba, &mut buffer[..block_size])?;
-            let chunk = (entry_size - copied).min(block_size - offset_in_block);
-            entry_buf[copied..copied + chunk]
-                .copy_from_slice(&buffer[offset_in_block..offset_in_block + chunk]);
-            copied += chunk;
+        let native = Self::read_at(device, info, block, 1);
+        let error = match native {
+            Ok(_) | Err(GptError::OutOfMemory) => return native,
+            Err(error) => error,
+        };
+        device.read_block(0, block)?;
+        // A hybrid ISO image counts 512-byte sectors, also on a disk with
+        // larger blocks. The block size cannot identify it: look for a header.
+        if block_size > MIN_BLOCK_SIZE
+            && let Ok(header) = GptHeader::parse(&block[MIN_BLOCK_SIZE..2 * MIN_BLOCK_SIZE], 1)
+        {
+            return Self::with_entries(device, info, header, MIN_BLOCK_SIZE as u64);
         }
-
-        let entry = GptPartitionEntry::read_from_prefix(&entry_buf)
-            .map_err(|_| GptError::InvalidHeader)?
-            .0;
-        if !entry.is_empty() {
-            partition_lba_range(info, &entry, is_hybrid)?;
-            event
-                .try_reserve(entry_size)
-                .map_err(|_| GptError::OutOfMemory)?;
-            event.extend_from_slice(&entry_buf);
+        // Do not send a disk without a GPT to its last block, which some
+        // optical media cannot read.
+        // The MBR, two headers and two entry arrays need five blocks.
+        if !has_protective_mbr(block) || info.num_blocks < 5 {
+            return Err(error);
         }
-    }
-
-    let valid_partition_count = (event.len() - entries_start) / entry_size;
-    event[header_size..entries_start]
-        .copy_from_slice(&(valid_partition_count as u64).to_le_bytes());
-
-    Ok(event)
-}
-
-/// Read partition entries from GPT
-///
-/// Handles both standard disks (512-byte sectors) and hybrid ISOs on CD-ROMs
-/// (2048-byte sectors with GPT written assuming 512-byte blocks).
-pub fn read_partitions(
-    device: &mut dyn BlockDevice,
-    header: &GptHeader,
-) -> Result<Vec<Partition>, GptError> {
-    // Detect the on-disk layout rather than treating all large sectors as ISO media.
-    let (_, is_hybrid) = read_gpt_layout(device)?;
-    read_partitions_with(device, header, is_hybrid)
-}
-
-/// Read partition entries for an already-detected layout.
-pub fn read_partitions_with(
-    device: &mut dyn BlockDevice,
-    header: &GptHeader,
-    is_hybrid: bool,
-) -> Result<Vec<Partition>, GptError> {
-    let mut partitions = Vec::new();
-
-    // Use device's actual block size, capped at MAX_BLOCK_SIZE
-    let info = device.info();
-    let block_size = (info.block_size as usize).clamp(MIN_BLOCK_SIZE, MAX_BLOCK_SIZE);
-
-    let entry_size = header.partition_entry_size as usize;
-    if entry_size < core::mem::size_of::<GptPartitionEntry>() || entry_size > MAX_BLOCK_SIZE {
-        log::warn!(
-            "Invalid GPT partition entry size: {} bytes (need {}..={})",
-            entry_size,
-            core::mem::size_of::<GptPartitionEntry>(),
-            MAX_BLOCK_SIZE
-        );
-        return Err(GptError::InvalidHeader);
-    }
-
-    let (entries_byte_offset, total_entries, _total_bytes_needed) =
-        gpt_entry_array_bounds(info, header, block_size, is_hybrid)?;
-    let mut block_buf = [0u8; MAX_BLOCK_SIZE];
-    let mut entry_buf = Vec::new();
-    entry_buf
-        .try_reserve_exact(entry_size)
-        .map_err(|_| GptError::OutOfMemory)?;
-    entry_buf.resize(entry_size, 0);
-
-    'entries: for entry_index in 0..total_entries {
-        let entry_offset = entries_byte_offset
-            .checked_add(
-                entry_index
-                    .checked_mul(entry_size)
-                    .ok_or(GptError::InvalidHeader)?,
-            )
-            .ok_or(GptError::InvalidHeader)?;
-
-        // A GPT entry may straddle device blocks, or be larger than one block.
-        // Copy it into a contiguous buffer before parsing.
-        let mut copied = 0usize;
-        while copied < entry_size {
-            let current = entry_offset
-                .checked_add(copied)
-                .ok_or(GptError::InvalidHeader)?;
-            let lba = (current / block_size) as u64;
-            let offset_in_block = current % block_size;
-
-            if let Err(e) = device.read_block(lba, &mut block_buf[..block_size]) {
-                if !partitions.is_empty() {
-                    log::warn!(
-                        "Stopping partition scan at LBA {} (read error after finding {} partitions): {:?}",
-                        lba,
-                        partitions.len(),
-                        e
-                    );
-                    break 'entries;
-                }
-                return Err(e.into());
+        let last = info.num_blocks - 1;
+        match Self::read_at(device, info, block, last) {
+            Ok(backup) => {
+                log::warn!("The primary GPT is damaged ({error}); using the backup at LBA {last}");
+                Ok(backup)
             }
-
-            let chunk = (entry_size - copied).min(block_size - offset_in_block);
-            entry_buf[copied..copied + chunk]
-                .copy_from_slice(&block_buf[offset_in_block..offset_in_block + chunk]);
-            copied += chunk;
+            Err(GptError::OutOfMemory) => Err(GptError::OutOfMemory),
+            Err(_) => Err(error),
         }
+    }
 
-        let entry = GptPartitionEntry::read_from_prefix(&entry_buf)
-            .map_err(|_| GptError::InvalidHeader)?
-            .0;
+    fn read_at(
+        device: &mut dyn BlockDevice,
+        info: BlockDeviceInfo,
+        block: &mut [u8],
+        lba: u64,
+    ) -> Result<Self, GptError> {
+        device.read_block(lba, block)?;
+        let header = GptHeader::parse(block, lba)?;
+        Self::with_entries(device, info, header, u64::from(info.block_size))
+    }
 
-        if !entry.is_empty() {
-            let (first_lba, last_lba) = partition_lba_range(info, &entry, is_hybrid)?;
+    fn with_entries(
+        device: &mut dyn BlockDevice,
+        info: BlockDeviceInfo,
+        header: GptHeader,
+        lba_size: u64,
+    ) -> Result<Self, GptError> {
+        let block_size = u64::from(info.block_size);
+        let device_size = info.num_blocks.saturating_mul(block_size);
+        let (offset, size) = header.entry_array(device_size, lba_size)?;
 
+        // The array of a hybrid image may start inside a block.
+        let first = offset / block_size;
+        let skip = (offset % block_size) as usize;
+        let count = (skip + size).div_ceil(block_size as usize);
+        let bytes = count * block_size as usize;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(bytes)
+            .map_err(|_| GptError::OutOfMemory)?;
+        entries.resize(bytes, 0);
+        device.read_blocks(first, count as u32, &mut entries)?;
+        entries.drain(..skip);
+        entries.truncate(size);
+
+        check_crc(crc32::calculate(&entries), header.partition_entry_crc32)?;
+        let mut gpt = Self {
+            header,
+            entries,
+            partitions: Vec::new(),
+        };
+        gpt.partitions = gpt.parse_partitions(info, lba_size)?;
+        Ok(gpt)
+    }
+
+    /// The used entries with their 1-based numbers and raw bytes.
+    fn used_entries(&self) -> impl Iterator<Item = (u32, GptPartitionEntry, &[u8])> {
+        self.entries
+            .chunks_exact(self.header.partition_entry_size as usize)
+            .zip(1..)
+            .filter_map(|(bytes, number)| {
+                let (entry, _) = GptPartitionEntry::read_from_prefix(bytes).ok()?;
+                (!entry.is_empty()).then_some((number, entry, bytes))
+            })
+    }
+
+    /// One partition that does not fit the disk makes the whole table invalid.
+    fn parse_partitions(
+        &self,
+        info: BlockDeviceInfo,
+        lba_size: u64,
+    ) -> Result<Vec<Partition>, GptError> {
+        let mut partitions = Vec::new();
+        for (number, entry, _) in self.used_entries() {
+            let (first_lba, last_lba) = partition_lba_range(info, &entry, lba_size)?;
             let partition = Partition {
                 type_guid: entry.type_guid,
                 partition_guid: entry.partition_guid,
@@ -602,33 +479,71 @@ pub fn read_partitions_with(
                 last_lba,
                 attributes: entry.attributes,
                 is_esp: entry.is_esp(),
-                block_size: block_size as u32,
+                block_size: info.block_size,
                 mbr_disk_signature: None,
-                number: entry_index as u32 + 1,
+                number,
             };
-
             log::debug!(
                 "Partition {}: LBA {}-{} ({} MB) ESP={}{}",
-                entry_index,
+                number,
                 partition.first_lba,
                 partition.last_lba,
                 partition.size_bytes() / (1024 * 1024),
                 partition.is_esp,
-                if is_hybrid { " [hybrid]" } else { "" }
+                if lba_size == u64::from(info.block_size) {
+                    ""
+                } else {
+                    " [hybrid]"
+                }
             );
-
             partitions
                 .try_reserve(1)
                 .map_err(|_| GptError::OutOfMemory)?;
             partitions.push(partition);
         }
+        if partitions.is_empty() {
+            return Err(GptError::NoPartitions);
+        }
+        Ok(partitions)
     }
 
-    if partitions.is_empty() {
-        return Err(GptError::NoPartitions);
+    pub fn into_partitions(self) -> Vec<Partition> {
+        self.partitions
     }
 
-    Ok(partitions)
+    /// The `EFI_GPT_DATA` of the TCG PC Client Platform Firmware Profile: the
+    /// header, the number of used entries as a `u64`, and those entries. The
+    /// caller measures it into PCR 5 as `EV_EFI_GPT_EVENT`.
+    ///
+    /// This is the table in use. EDK2 always measures the primary one, because
+    /// it first repairs it on the disk.
+    pub fn measurement_event(&self) -> Result<Vec<u8>, GptError> {
+        let mut event = Vec::new();
+        event
+            .try_reserve_exact(
+                size_of::<GptHeader>()
+                    + size_of::<u64>()
+                    + self.partitions.len() * self.header.partition_entry_size as usize,
+            )
+            .map_err(|_| GptError::OutOfMemory)?;
+        event.extend_from_slice(self.header.as_bytes());
+        event.extend_from_slice(&(self.partitions.len() as u64).to_le_bytes());
+        for (_, _, bytes) in self.used_entries() {
+            event.extend_from_slice(bytes);
+        }
+        Ok(event)
+    }
+}
+
+/// Whether LBA 0 says that the disk has a GPT.
+fn has_protective_mbr(block: &[u8]) -> bool {
+    MasterBootRecord::ref_from_prefix(block).is_ok_and(|(mbr, _)| {
+        mbr.boot_signature == MBR_SIGNATURE
+            && mbr
+                .partitions
+                .iter()
+                .any(|entry| entry.partition_type == PROTECTIVE_MBR)
+    })
 }
 
 /// Read partitions from a legacy MBR partition table.
@@ -644,7 +559,7 @@ pub fn read_mbr_partitions(device: &mut dyn BlockDevice) -> Result<Vec<Partition
     device.read_block(0, &mut buffer[..block_size])?;
 
     let (mbr, _) = MasterBootRecord::ref_from_prefix(&buffer).map_err(|_| GptError::InvalidMbr)?;
-    if mbr.boot_signature != [0x55, 0xaa] {
+    if mbr.boot_signature != MBR_SIGNATURE {
         log::debug!("Invalid MBR signature: {:02x?}", mbr.boot_signature);
         return Err(GptError::InvalidMbr);
     }
@@ -652,7 +567,7 @@ pub fn read_mbr_partitions(device: &mut dyn BlockDevice) -> Result<Vec<Partition
 
     let mut partitions = Vec::new();
     for (index, entry) in mbr.partitions.iter().enumerate() {
-        if !entry.is_used() || entry.partition_type == 0xee {
+        if !entry.is_used() || entry.partition_type == PROTECTIVE_MBR {
             continue;
         }
 
@@ -708,10 +623,8 @@ pub fn read_mbr_partitions(device: &mut dyn BlockDevice) -> Result<Vec<Partition
 
 /// Read partitions from GPT, falling back to MBR when no GPT is present.
 pub fn read_partitions_auto(device: &mut dyn BlockDevice) -> Result<Vec<Partition>, GptError> {
-    match read_gpt_layout(device)
-        .and_then(|(header, is_hybrid)| read_partitions_with(device, &header, is_hybrid))
-    {
-        Ok(partitions) => Ok(partitions),
+    match Gpt::read(device) {
+        Ok(gpt) => Ok(gpt.into_partitions()),
         Err(GptError::OutOfMemory) => Err(GptError::OutOfMemory),
         Err(gpt_error) => {
             log::debug!("GPT partition scan failed: {:?}; trying MBR", gpt_error);
@@ -736,4 +649,89 @@ pub fn find_esp(device: &mut dyn BlockDevice) -> Result<Partition, GptError> {
             );
         })
         .ok_or(GptError::NoEsp)
+}
+
+#[cfg(test)]
+#[cfg(not(miri))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    const SECTOR: usize = 512;
+
+    struct Disk(Vec<u8>);
+
+    impl BlockDevice for Disk {
+        fn info(&self) -> BlockDeviceInfo {
+            BlockDeviceInfo {
+                num_blocks: (self.0.len() / SECTOR) as u64,
+                block_size: SECTOR as u32,
+                media_id: 0,
+                removable: false,
+                read_only: true,
+            }
+        }
+
+        fn read_blocks(&mut self, lba: u64, count: u32, out: &mut [u8]) -> Result<(), BlockError> {
+            self.validate_read(lba, count, out)?;
+            let bytes = count as usize * SECTOR;
+            out[..bytes].copy_from_slice(&self.0[lba as usize * SECTOR..][..bytes]);
+            Ok(())
+        }
+    }
+
+    /// An ESP and a second partition, made by sfdisk.
+    fn disk() -> Disk {
+        let path = std::env::temp_dir().join(std::format!("crabefi-gpt-{}", std::process::id()));
+        std::fs::File::create(&path)
+            .and_then(|file| file.set_len(8 << 20))
+            .unwrap();
+        let mut sfdisk = Command::new("sfdisk")
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("sfdisk (util-linux) makes the test disk");
+        let mut table = sfdisk.stdin.take().unwrap();
+        table
+            .write_all(b"label: gpt\nsize=2MiB, type=uefi\ntype=linux\n")
+            .unwrap();
+        drop(table);
+        assert!(sfdisk.wait().unwrap().success());
+        let image = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        Disk(image)
+    }
+
+    /// First block, last block and ESP flag of each partition, and the event.
+    type Table = (Vec<(u64, u64, bool)>, Vec<u8>);
+
+    fn table(disk: &mut Disk) -> Result<Table, GptError> {
+        let gpt = Gpt::read(disk)?;
+        let event = gpt.measurement_event()?;
+        let ranges = gpt
+            .into_partitions()
+            .into_iter()
+            .map(|partition| (partition.first_lba, partition.last_lba, partition.is_esp));
+        Ok((ranges.collect(), event))
+    }
+
+    #[test]
+    fn a_damaged_table_is_replaced_by_the_backup() {
+        let mut disk = disk();
+        let (partitions, event) = table(&mut disk).unwrap();
+        assert_eq!(partitions[0], (2048, 6143, true));
+        assert_eq!(partitions.len(), 2);
+        let entries = 2 * size_of::<GptPartitionEntry>();
+        assert_eq!(event.len(), size_of::<GptHeader>() + 8 + entries);
+
+        // The first entry's start, and in the backup the header's disk GUID.
+        disk.0[2 * SECTOR + 32] ^= 8;
+        let (backup, _) = table(&mut disk).unwrap();
+        assert_eq!(backup, partitions);
+        let last = disk.0.len() - SECTOR;
+        disk.0[last + 56] ^= 1;
+        assert!(matches!(table(&mut disk), Err(GptError::InvalidChecksum)));
+    }
 }

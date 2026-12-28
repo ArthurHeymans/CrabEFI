@@ -104,6 +104,7 @@ version = "0.1.0"
 dependencies = [
  "crabefi-bounds",
  "crabefi-drivers",
+ "crabefi-efi-types",
  "crabefi-memmap",
  "crabefi-ui",
  "ext4-view",
