@@ -212,38 +212,43 @@ fn authenticode_regions(pe_data: &[u8], info: &PeInfo) -> Result<Vec<(usize, usi
     }
     regions.push((after_entry, info.size_of_headers));
 
-    // Region 4: Hash each section in order of PointerToRawData
+    // Region 4: Each section in order of PointerToRawData. The hash leaves out
+    // the gaps between them. Some loaders have gaps of zeros, for example
+    // systemd-boot 250, but nothing may hide there.
     let mut sum_of_bytes_hashed = info.size_of_headers;
+    let mut previous_end = info.size_of_headers;
     for section in &info.sections {
-        if section.size_of_raw_data == 0 {
-            continue;
-        }
         let section_start = section.file_offset as usize;
         let section_end = section_start
             .checked_add(section.size_of_raw_data as usize)
             .ok_or(AuthError::InvalidHeader)?;
-        if section_end <= pe_data.len() {
-            regions.push((section_start, section_end));
-            sum_of_bytes_hashed = sum_of_bytes_hashed
-                .checked_add(section.size_of_raw_data as usize)
-                .ok_or(AuthError::InvalidHeader)?;
+        let gap = pe_data
+            .get(previous_end..section_start)
+            .ok_or(AuthError::InvalidHeader)?;
+        if gap.iter().any(|&byte| byte != 0) || section_end > pe_data.len() {
+            return Err(AuthError::InvalidHeader);
         }
+        regions.push((section_start, section_end));
+        sum_of_bytes_hashed += section_end - section_start;
+        previous_end = section_end;
     }
 
-    // Region 5: Extra data between sections and certificate table
+    // Region 5: Extra data between sections and certificate table, which is
+    // the end of the file. As in EDK2 it starts at the sum of the sizes, so
+    // with a gap it takes some bytes before the end of the sections again.
     let file_end = if info.cert_table_size > 0 {
         let cert_start = info.cert_table_rva as usize;
         let cert_end = cert_start
             .checked_add(info.cert_table_size as usize)
             .ok_or(AuthError::InvalidHeader)?;
-        if cert_end > pe_data.len() {
+        if cert_start < previous_end || cert_end != pe_data.len() {
             return Err(AuthError::InvalidHeader);
         }
         cert_start
     } else {
         pe_data.len()
     };
-    if sum_of_bytes_hashed < file_end && file_end <= pe_data.len() {
+    if sum_of_bytes_hashed < file_end {
         regions.push((sum_of_bytes_hashed, file_end));
     }
 
@@ -289,7 +294,7 @@ fn parse_pe_for_hash(pe_data: &[u8]) -> Result<PeInfo, AuthError> {
     // Collect sections and sort by file offset
     let mut sections: Vec<SectionInfo> = headers
         .sections()
-        .filter(|s| s.size_of_raw_data > 0 && s.pointer_to_raw_data > 0)
+        .filter(|s| s.size_of_raw_data > 0)
         .map(|s| SectionInfo {
             file_offset: s.pointer_to_raw_data,
             size_of_raw_data: s.size_of_raw_data,
@@ -616,6 +621,39 @@ mod tests {
             assert!(regions.windows(2).all(|pair| pair[0].1 <= pair[1].0));
             let hashed: usize = regions.iter().map(|(start, end)| end - start).sum();
             assert_eq!(hashed, image.len() - 4);
+        }
+
+        #[test]
+        fn bytes_that_the_hash_would_leave_out_are_rejected() {
+            let headers = parse_headers(DUAL).unwrap();
+            let section = headers.sections().next().unwrap();
+            assert_eq!({ section.pointer_to_raw_data }, 0x200);
+
+            assert_eq!({ section.size_of_raw_data }, 0x200);
+            // The second bytes of SizeOfRawData and PointerToRawData.
+            let moved = |size, offset| {
+                let mut image = DUAL.to_vec();
+                image[headers.sections_offset + 17] = size;
+                image[headers.sections_offset + 21] = offset;
+                image
+            };
+            // No file offset, inside the headers, and inside the certificates.
+            for (size, offset) in [(2, 0), (2, 1), (3, 2)] {
+                assert!(compute_authenticode_hash(&moved(size, offset)).is_err());
+            }
+            // A gap may only have zeros. The first one has the section's code.
+            assert!(compute_authenticode_hash(&moved(1, 3)).is_err());
+            // SizeOfHeaders, before the checksum: 0x1f0 leaves out padding.
+            let mut padding = DUAL.to_vec();
+            padding[headers.checksum_offset() - 4] = 0xf0;
+            padding[headers.checksum_offset() - 3] = 1;
+            let info = parse_pe_for_hash(&padding).unwrap();
+            let regions = authenticode_regions(&padding, &info).unwrap();
+            assert_eq!(regions[3..], [(0x200, 0x400), (0x3f0, 0x400)]);
+
+            let mut appended = DUAL.to_vec();
+            appended.push(0);
+            assert!(compute_authenticode_hash(&appended).is_err());
         }
 
         #[test]

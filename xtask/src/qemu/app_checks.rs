@@ -177,6 +177,11 @@ const TCG: &[Marker] = &[
         "TCG Protocol Test",
         "TCG protocol test started",
     ),
+    (
+        "unmeasurable_image",
+        "[PASS] unmeasurable_image",
+        "LoadImage refuses what it cannot measure",
+    ),
     ("tcg2_locate", "[PASS] tcg2_locate", "TCG2 protocol found"),
     (
         "tcg2_get_capability",

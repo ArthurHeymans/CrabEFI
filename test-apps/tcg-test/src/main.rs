@@ -15,6 +15,7 @@
 //! - "[PASS] tcg2_log_replay" -- the event log replays TPM PCRs 0-7
 //! - "[PASS] tcg2_boot_measurements" -- firmware measured its boot events
 //! - "[PASS] tcg2_acpi_log" -- the ACPI TPM2 table points at the event log
+//! - "[PASS] unmeasurable_image" -- LoadImage refuses what it cannot measure
 //! - "[PASS] tcg1_locate" -- TCG (1.2) protocol found
 //! - "All TCG tests passed!" -- all tests passed
 
@@ -359,6 +360,40 @@ fn measurement_was_logged(protocol: *mut Tcg2Protocol, digest: &[u8; 32], event:
 // Entry point
 // ============================================================================
 
+/// LoadImage takes a small image, but not the same one with a section that
+/// overlaps the headers, which has no Authenticode hash.
+fn refuses_unmeasurable_image(boot_services: &efi::BootServices, parent: Handle) -> bool {
+    let mut image =
+        *include_bytes!("../../../crabefi-core/src/efi/auth/testdata/authenticode-dual.efi");
+    let load = |image: &mut [u8]| {
+        let mut handle = core::ptr::null_mut();
+        // SAFETY: Boot Services are active, and the buffer outlives the call.
+        let status = unsafe {
+            (boot_services.load_image)(
+                efi::Boolean::FALSE,
+                parent,
+                core::ptr::null_mut(),
+                image.as_mut_ptr().cast(),
+                image.len(),
+                &mut handle,
+            )
+        };
+        if status == Status::SUCCESS {
+            // SAFETY: the image was loaded here and did not start.
+            unsafe { (boot_services.unload_image)(handle) };
+        }
+        status
+    };
+    let genuine = load(&mut image);
+
+    let pe = u32::from_le_bytes([image[0x3c], image[0x3d], image[0x3e], image[0x3f]]) as usize;
+    let optional_header_size = u16::from_le_bytes([image[pe + 20], image[pe + 21]]);
+    let first_section = pe + 24 + usize::from(optional_header_size);
+    // PointerToRawData, from 0x200 to 0x100.
+    image[first_section + 21] = 1;
+    (genuine, load(&mut image)) == (Status::SUCCESS, Status::LOAD_ERROR)
+}
+
 /// # Safety
 /// The firmware loader must supply a live System Table and protocol services.
 #[no_mangle]
@@ -372,6 +407,14 @@ pub unsafe extern "efiapi" fn efi_main(
     let mut fail_count: u32 = 0;
 
     unsafe { print(con_out, b"\r\n=== TCG Protocol Test ===\r\n\r\n") };
+
+    if refuses_unmeasurable_image(unsafe { &*boot_services }, image_handle) {
+        unsafe { print(con_out, b"[PASS] unmeasurable_image\r\n") };
+        _pass_count += 1;
+    } else {
+        unsafe { print(con_out, b"[FAIL] unmeasurable_image\r\n") };
+        fail_count += 1;
+    }
 
     // ================================================================
     // TCG2 Protocol (TPM 2.0)
