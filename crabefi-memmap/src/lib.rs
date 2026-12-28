@@ -728,15 +728,12 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
                 .is_some_and(|entry| entry.contains(range))
         });
         let Some(descriptor_index) = containing else {
-            // Region not found — check for overlaps (only for ACPI reclaim
-            // which has stricter validation)
-            if target_type == MemoryType::AcpiReclaimMemory
-                && self.entries.iter().any(|entry| {
-                    entry
-                        .page_range()
-                        .is_some_and(|entry| entry.overlaps(range))
-                })
-            {
+            // An entry on top of others would leave their pages allocatable.
+            if self.entries.iter().any(|entry| {
+                entry
+                    .page_range()
+                    .is_some_and(|entry| entry.overlaps(range))
+            }) {
                 return Err(efi::Status::INVALID_PARAMETER);
             }
             // No containing entry — add as a new entry

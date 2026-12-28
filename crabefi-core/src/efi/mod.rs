@@ -53,7 +53,7 @@ pub(crate) fn prepare_memory(
     }
 
     // On aarch64, reserve EL2 page tables if running at EL2.
-    // When called from fstart (which typically runs at EL1), this is a no-op.
+    // A loader may also start CrabEFI at EL1; then there is nothing to do.
     #[cfg(target_arch = "aarch64")]
     {
         let current_el: u64;
@@ -799,98 +799,109 @@ fn add_platform_mmio_regions(hooks: Option<&dyn crate::platform::PlatformHooks>)
 /// pages are overwritten, the MMU faults with a level 0/1 translation
 /// error and the system crashes.
 ///
-/// We read TTBR0_EL2 to find the L0 table base, then walk the tables
-/// to determine the extent of all page table pages, and reserve them.
+/// We read TTBR0_EL2 to find the root table, then walk the tables and reserve
+/// the page of each.
 #[cfg(target_arch = "aarch64")]
 fn reserve_el2_page_tables() {
-    use allocator::PAGE_SIZE;
-
-    let ttbr0: u64;
+    let (sctlr, tcr, ttbr0): (u64, u64, u64);
+    // SAFETY: reads system registers that exist at EL2, where this runs.
     unsafe {
         core::arch::asm!(
+            "mrs {}, SCTLR_EL2",
+            "mrs {}, TCR_EL2",
             "mrs {}, TTBR0_EL2",
+            out(reg) sctlr,
+            out(reg) tcr,
             out(reg) ttbr0,
             options(nomem, nostack, preserves_flags)
         );
     }
-
-    let base = ttbr0 & !0xFFF; // Page-align (clear ASID/CnP bits)
-    if base == 0 {
-        log::warn!("TTBR0_EL2 is 0 — MMU may not be enabled, skipping page table reservation");
+    const MMU_ENABLED: u64 = 1;
+    if sctlr & MMU_ENABLED == 0 {
+        log::warn!("The EL2 MMU is off, no page tables to reserve");
         return;
     }
+    let Some(root) = RootTable::from_tcr(tcr) else {
+        log::error!("Cannot reserve the EL2 page tables: unknown layout, TCR_EL2={tcr:#x}");
+        return;
+    };
+    // A root table with few entries may start inside a page.
+    let address = ttbr0 & 0x0000_FFFF_FFFF_FFFE & !(root.entries as u64 * 8 - 1);
+    let tables = reserve_page_table(address, root.entries, root.levels);
+    log::info!("Reserved {tables} EL2 page tables, root at {address:#x}");
+}
 
-    // Walk the page tables to find all used pages.
-    // On aarch64, a 4KB granule with 48-bit VA space has:
-    //   L0: 1 page, 512 entries, each covering 512GB
-    //   L1: up to 512 pages, each covering 1GB
-    //   L2: each covering 2MB
-    //   L3: each covering 4KB
-    //
-    // We only need to find L0+L1+L2 tables (L3 is rare in coreboot's setup
-    // which prefers block mappings). Walk L0 and L1 to find table references.
-    //
-    // A table descriptor has bits [1:0] = 0b11, and bits [47:12] point to
-    // the next-level table.
+/// The first page table of an EL2 address space with 4 KiB pages.
+#[cfg(any(target_arch = "aarch64", test))]
+#[derive(Debug, PartialEq, Eq)]
+struct RootTable {
+    /// Levels of tables, this one included.
+    levels: u32,
+    entries: usize,
+}
 
-    let mut min_addr = base;
-    let mut max_addr = base + PAGE_SIZE; // At least the L0 page
-
-    // Read L0 entries
-    for i in 0..512u64 {
-        let entry_addr = base + i * 8;
-        // SAFETY: TTBR0_EL2 names an identity-mapped, 8-byte aligned table.
-        let entry: u64 = unsafe { (entry_addr as *const u64).read() };
-
-        // Check if it's a table descriptor (bits [1:0] == 0b11)
-        if entry & 0x3 == 0x3 {
-            let l1_table = entry & 0x0000_FFFF_FFFF_F000;
-            if l1_table < min_addr {
-                min_addr = l1_table;
-            }
-            if l1_table + PAGE_SIZE > max_addr {
-                max_addr = l1_table + PAGE_SIZE;
-            }
-
-            // Walk L1 entries to find L2 tables
-            for j in 0..512u64 {
-                let l1_entry_addr = l1_table + j * 8;
-                // SAFETY: the L0 table descriptor names an identity-mapped table.
-                let l1_entry: u64 = unsafe { (l1_entry_addr as *const u64).read() };
-
-                // L1 table descriptor -> L2 table
-                if l1_entry & 0x3 == 0x3 {
-                    let l2_table = l1_entry & 0x0000_FFFF_FFFF_F000;
-                    if l2_table < min_addr {
-                        min_addr = l2_table;
-                    }
-                    if l2_table + PAGE_SIZE > max_addr {
-                        max_addr = l2_table + PAGE_SIZE;
-                    }
-                }
-            }
+#[cfg(any(target_arch = "aarch64", test))]
+impl RootTable {
+    /// Decode TCR_EL2. `None` for larger pages or address sizes that need
+    /// more than four levels.
+    fn from_tcr(tcr: u64) -> Option<Self> {
+        const PAGE_BITS: u32 = 12;
+        const BITS_PER_LEVEL: u32 = 9;
+        let t0sz = (tcr & 0x3f) as u32;
+        let granule = (tcr >> 14) & 0b11;
+        if granule != 0 || !(16..=39).contains(&t0sz) {
+            return None;
         }
+        let bits = 64 - t0sz - PAGE_BITS;
+        let levels = bits.div_ceil(BITS_PER_LEVEL);
+        Some(Self {
+            levels,
+            entries: 1 << (bits - (levels - 1) * BITS_PER_LEVEL),
+        })
     }
+}
 
-    let pages = (max_addr - min_addr).div_ceil(PAGE_SIZE);
-    log::info!(
-        "EL2 page tables: TTBR0={:#x}, range {:#x}-{:#x} ({} pages)",
-        ttbr0,
-        min_addr,
-        max_addr,
-        pages
-    );
+/// Reserve the page table at `table`, the first of `levels`, and those below
+/// it. Returns their number.
+#[cfg(target_arch = "aarch64")]
+fn reserve_page_table(table: u64, entries: usize, levels: u32) -> usize {
+    use allocator::PAGE_SIZE;
 
-    // Reserve these pages by carving them out of the existing ConventionalMemory
-    // region. Using mark_as_reserved() (not force_add_region()) ensures the
-    // ConventionalMemory entry is properly split so the allocator will never
-    // hand out pages that overlap the active EL2 page tables.
-    match allocator::mark_as_reserved(min_addr, pages) {
-        Ok(()) => log::info!(
-            "Reserved EL2 page table memory: {:#x}-{:#x}",
-            min_addr,
-            max_addr
-        ),
-        Err(e) => log::error!("Failed to reserve EL2 page tables: {:?}", e),
+    const DESCRIPTOR_TYPE: u64 = 0b11;
+    /// In a table of the last level the same value means a page.
+    const TABLE: u64 = 0b11;
+    const TABLE_ADDRESS: u64 = 0x0000_FFFF_FFFF_F000;
+
+    // mark_as_reserved() splits the ConventionalMemory entry, so the
+    // allocator never hands out the page.
+    if let Err(e) = allocator::mark_as_reserved(table & !(PAGE_SIZE - 1), 1) {
+        log::error!("Failed to reserve the EL2 page table at {table:#x}: {e:?}");
+    }
+    if levels == 1 {
+        return 1;
+    }
+    // SAFETY: the MMU uses this identity-mapped memory as a table of
+    // `entries` descriptors.
+    let entries = unsafe { core::slice::from_raw_parts(table as *const u64, entries) };
+    let below = entries
+        .iter()
+        .filter(|&entry| entry & DESCRIPTOR_TYPE == TABLE)
+        .map(|entry| reserve_page_table(entry & TABLE_ADDRESS, 512, levels - 1));
+    1 + below.sum::<usize>()
+}
+
+#[cfg(test)]
+mod page_table_tests {
+    use super::RootTable;
+
+    #[test]
+    fn the_root_table_follows_the_address_size() {
+        let root = |tcr| RootTable::from_tcr(tcr).map(|root| (root.levels, root.entries));
+        // coreboot and CrabEFI map 48 bits, fstart 39.
+        assert_eq!(root(0x8084_3510), Some((4, 512)));
+        assert_eq!(root(25), Some((3, 512)));
+        assert_eq!(root(32), Some((3, 4)));
+        // 64 KiB pages.
+        assert_eq!(root(16 | 1 << 14), None);
     }
 }
