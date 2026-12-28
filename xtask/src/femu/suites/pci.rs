@@ -432,6 +432,25 @@ fn build_cam_w1c_bars_quirks(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     finish_pci(board, None, false, 4, false)
 }
 
+/// The FADT names a PM timer that never counts: a port nothing answers.
+fn build_stuck_pm_timer(clock: Clock, _esp: &[u8]) -> BuiltProfile {
+    const NOTHING: u16 = 0x608;
+    let mut board = TestBoard::new(RAM_BYTES, clock);
+    let installed = AcpiTables::new()
+        .with_pm_timer(NOTHING)
+        .install(&mut board.ram, DEFAULT_ACPI_BASE);
+    BuiltProfile {
+        coreboot: Some(CorebootConfig {
+            acpi_rsdp: Some(installed.rsdp_addr),
+            reserved: vec![installed.reserved],
+            // Otherwise CrabEFI does not need the timer.
+            tsc_khz: 0,
+            ..CorebootConfig::default()
+        }),
+        ..BuiltProfile::new(board)
+    }
+}
+
 fn build_cam_large_topology(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock);
     populate_large_topology(&mut board);
@@ -464,6 +483,13 @@ fn build_ecam_exit_quiesce(clock: Clock, esp: &[u8]) -> BuiltProfile {
 }
 
 const PROFILES: &[Profile] = &[
+    Profile {
+        name: "stuck-pm-timer",
+        milestone: Milestone::BootMenu,
+        expect: Expect::markers(&["TSC calibration failed"]),
+        needs_esp: false,
+        build: build_stuck_pm_timer,
+    },
     Profile {
         name: "cam-w1c-bars-quirks",
         milestone: Milestone::BootMenu,
