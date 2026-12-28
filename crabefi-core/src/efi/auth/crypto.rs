@@ -468,7 +468,7 @@ fn build_chain_recursive(
     // Check if current cert is issued by trust anchor
     if current_cert.issuer == trust_anchor.subject {
         // Verify this link
-        if verify_chain_link(current_cert_der, trust_anchor_der, config)? {
+        if verify_chain_link(current_cert_der, trust_anchor_der, chain.len() - 1, config)? {
             chain.push(trust_anchor_der.to_vec());
             return Ok(());
         }
@@ -490,7 +490,7 @@ fn build_chain_recursive(
             }
 
             // Verify the chain link
-            if !verify_chain_link(current_cert_der, intermediate_der, config)? {
+            if !verify_chain_link(current_cert_der, intermediate_der, chain.len() - 1, config)? {
                 continue;
             }
 
@@ -525,10 +525,12 @@ fn build_chain_recursive(
     Err(AuthError::ChainBuildingFailed)
 }
 
-/// Verify a single link in the certificate chain
+/// Verify a single link in the certificate chain. `intermediates` CA
+/// certificates, `cert` included, lie between the issuer and the end entity.
 fn verify_chain_link(
     cert_der: &[u8],
     issuer_der: &[u8],
+    intermediates: usize,
     config: &ChainBuildingConfig,
 ) -> Result<bool, AuthError> {
     let cert = parse_cert_view(cert_der)?;
@@ -547,9 +549,14 @@ fn verify_chain_link(
         return Ok(false);
     }
 
+    if cert.has_unknown_critical_extension() {
+        log::warn!("Certificate has a critical extension this verifier does not know");
+        return Ok(false);
+    }
+
     // Validate issuer can act as CA (if required)
     if config.require_basic_constraints
-        && let Err(e) = validate_basic_constraints_for_ca(issuer_der)
+        && let Err(e) = validate_basic_constraints_for_ca(issuer_der, intermediates)
     {
         log::debug!("Issuer basicConstraints check failed: {:?}", e);
         return Ok(false);
@@ -601,7 +608,7 @@ fn verify_single_cert(
         check_validity_period: config.check_validity_period,
     };
 
-    verify_chain_link(cert_der, trust_anchor_der, &relaxed_config)
+    verify_chain_link(cert_der, trust_anchor_der, 0, &relaxed_config)
 }
 
 /// Validate a certificate's validity period (notBefore/notAfter)
@@ -652,12 +659,20 @@ fn validate_certificate_time(cert_der: &[u8], current_time: Option<i64>) -> Resu
 /// Per RFC 5280 Section 4.2.1.9:
 /// - If basicConstraints is present, cA must be TRUE
 /// - For PKIX-compliant CAs, basicConstraints MUST be present with cA=TRUE
+/// - pathLenConstraint limits the CA certificates below this one
 ///
-/// Returns Ok(()) if the certificate can be used as a CA.
-pub fn validate_basic_constraints_for_ca(cert_der: &[u8]) -> Result<(), AuthError> {
+/// Returns Ok(()) if the certificate can be used as a CA with `intermediates`
+/// CA certificates between it and the end entity.
+pub fn validate_basic_constraints_for_ca(
+    cert_der: &[u8],
+    intermediates: usize,
+) -> Result<(), AuthError> {
     match extract_basic_constraints(cert_der) {
         Ok(Some(bc)) => {
-            if bc.ca {
+            if bc.ca && !bc.permits_intermediates(intermediates) {
+                log::warn!("Certificate chain exceeds a CA's path length");
+                Err(AuthError::ChainTooDeep)
+            } else if bc.ca {
                 log::debug!("Certificate has basicConstraints CA:TRUE");
                 Ok(())
             } else {
@@ -815,6 +830,12 @@ mod fixture_tests {
     const DB_CA_CROSS: &[u8] = include_bytes!("testdata/db-ca-cross.der");
     const DB_SIGNER: &[u8] = include_bytes!("testdata/authenticode-db-signer.der");
     const PK: &[u8] = include_bytes!("testdata/pk.der");
+    // From testdata/gen_constraints.sh; each names the one that issued it.
+    const LIMITED_0: &[u8] = include_bytes!("testdata/constraint-path0.der");
+    const LIMITED_1: &[u8] = include_bytes!("testdata/constraint-path1.der");
+    const SUB_CA: &[u8] = include_bytes!("testdata/constraint-sub.der");
+    const SUB_CA_UNKNOWN: &[u8] = include_bytes!("testdata/constraint-unknown.der");
+    const SUB_LEAF: &[u8] = include_bytes!("testdata/constraint-leaf.der");
 
     #[test]
     fn pkcs7_variants_verify() {
@@ -874,6 +895,23 @@ mod fixture_tests {
             verify_pkcs7_signature_chain(CMS_ECDSA_RSA, DATA, ECDSA, true).map(|c| c.is_some()),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn chain_constraints_of_intermediates_are_enforced() {
+        let config = ChainBuildingConfig {
+            check_validity_period: false,
+            ..ChainBuildingConfig::default()
+        };
+        let verify = |trusted: &[u8], intermediates: &[&[u8]]| {
+            build_and_verify_chain(SUB_LEAF, trusted, intermediates, &config).is_ok()
+        };
+        assert!(verify(PK, &[SUB_CA, LIMITED_1]));
+        assert!(!verify(PK, &[SUB_CA, LIMITED_0]));
+        assert!(!verify(PK, &[SUB_CA_UNKNOWN, LIMITED_1]));
+        // The limit also holds for an enrolled CA.
+        assert!(verify(LIMITED_1, &[SUB_CA]));
+        assert!(!verify(LIMITED_0, &[SUB_CA]));
     }
 
     #[test]
@@ -942,9 +980,9 @@ mod fixture_tests {
 
     #[test]
     fn ca_constraints_enforced() {
-        assert!(validate_basic_constraints_for_ca(CA).is_ok());
+        assert!(validate_basic_constraints_for_ca(CA, 0).is_ok());
         assert_eq!(
-            validate_basic_constraints_for_ca(LEAF),
+            validate_basic_constraints_for_ca(LEAF, 0),
             Err(AuthError::CertificateNotCA)
         );
         assert!(validate_key_usage_for_ca(CA).is_ok());

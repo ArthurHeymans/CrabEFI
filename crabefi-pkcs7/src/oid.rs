@@ -19,3 +19,11 @@ pub const SUBJECT_KEY_IDENTIFIER: &[u8] = &[0x55, 0x1d, 0x0e];
 pub const KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x0f];
 /// id-ce-basicConstraints, 2.5.29.19
 pub const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+/// id-ce-subjectAltName, 2.5.29.17
+pub const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1d, 0x11];
+/// id-ce-cRLDistributionPoints, 2.5.29.31
+pub const CRL_DISTRIBUTION_POINTS: &[u8] = &[0x55, 0x1d, 0x1f];
+/// id-ce-certificatePolicies, 2.5.29.32
+pub const CERTIFICATE_POLICIES: &[u8] = &[0x55, 0x1d, 0x20];
+/// id-ce-extKeyUsage, 2.5.29.37
+pub const EXTENDED_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
