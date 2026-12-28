@@ -31,6 +31,7 @@
             parted
             mtools
             dosfstools
+            xorriso
 
             # coreboot tools for adding payload
             coreboot-utils

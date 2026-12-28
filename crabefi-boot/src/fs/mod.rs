@@ -9,6 +9,8 @@ mod ext;
 pub mod fat;
 pub mod gpt;
 pub mod iso9660;
+#[cfg(all(test, not(miri)))]
+mod test_disk;
 
 /// Convert a Linux-style path (forward slashes) to FAT-style path (backslashes)
 ///
