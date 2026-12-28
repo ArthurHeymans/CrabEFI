@@ -719,17 +719,17 @@ impl IntelNic {
         quiet
     }
 
-    fn advance_rx_to_valid_frame(&mut self) -> bool {
+    /// Skip to a valid frame and return its slot and length.
+    ///
+    /// The device can still write the descriptor, so the length is read only
+    /// here, where it is checked.
+    fn advance_rx_to_valid_frame(&mut self) -> Option<(usize, usize)> {
         let rxq = self.layout.rxq_base;
-        let Some(rings) = self.state.running_rings_mut() else {
-            return false;
-        };
+        let rings = self.state.running_rings_mut()?;
 
         for _ in 0..NUM_RX_DESC {
             let slot = rings.rx_next;
-            let Some(comp) = rings.poll_rx_desc(slot) else {
-                return false;
-            };
+            let comp = rings.poll_rx_desc(slot)?;
 
             let drop_this = if rings.rx_dropping_fragment {
                 if comp.eop {
@@ -744,7 +744,7 @@ impl IntelNic {
             };
 
             if !drop_this {
-                return true;
+                return Some((slot, comp.len));
             }
 
             rings.write_rx_desc_arm(slot);
@@ -752,7 +752,7 @@ impl IntelNic {
             rings.rx_next = (slot + 1) % NUM_RX_DESC;
             self.mmio.write32((rxq + Q_DT) as u64, slot as u32);
         }
-        false
+        None
     }
 
     /// Probe and construct a stopped [`IntelNic`] from a discovered PCI device.
@@ -1208,25 +1208,22 @@ impl NetDevice for IntelNic {
         if !matches!(self.state, NicState::Running(_)) {
             return Err(NetError::NotStarted);
         }
-        if !self.advance_rx_to_valid_frame() {
-            return Err(NetError::NotReady);
-        }
+        let (slot, len) = self.advance_rx_to_valid_frame().ok_or(NetError::NotReady)?;
 
         let rxq = self.layout.rxq_base;
         let rings = self.state.running_rings_mut().ok_or(NetError::NotStarted)?;
-        let slot = rings.rx_next;
-        let comp = rings.poll_rx_desc(slot).ok_or(NetError::NotReady)?;
 
-        if comp.len > buf.len() {
-            return Err(NetError::BufferTooSmall { required: comp.len });
+        if len > buf.len() {
+            return Err(NetError::BufferTooSmall { required: len });
         }
 
-        // SAFETY: `comp.len <= buf.len()` and `comp.len <= PACKET_BUF_SIZE`.
+        // SAFETY: `len <= buf.len()` and `len <= ETHERNET_MAX_FRAME_LEN`, which is
+        // less than `PACKET_BUF_SIZE`.
         unsafe {
             ptr::copy_nonoverlapping(
                 rings.rx_buf_cpu_ptr(slot),
                 buf.as_mut_ptr().cast::<u8>(),
-                comp.len,
+                len,
             );
         }
 
@@ -1234,11 +1231,11 @@ impl NetDevice for IntelNic {
         barrier::mmio_write();
         rings.rx_next = (slot + 1) % NUM_RX_DESC;
         self.mmio.write32((rxq + Q_DT) as u64, slot as u32);
-        Ok(comp.len)
+        Ok(len)
     }
 
     fn has_rx_packet(&mut self) -> bool {
-        matches!(self.state, NicState::Running(_)) && self.advance_rx_to_valid_frame()
+        matches!(self.state, NicState::Running(_)) && self.advance_rx_to_valid_frame().is_some()
     }
 }
 
