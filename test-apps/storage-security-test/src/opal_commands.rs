@@ -208,7 +208,8 @@ fn through_nvme(controller: Handle) -> Result<(), Status> {
         command.cdw10 = protocol_id << 24 | u32::from(com_id) << 8;
         command.cdw11 = 512;
         packet.transfer_buffer = data.0.as_mut_ptr().cast::<c_void>();
-        packet.transfer_length = 512;
+        // More than the command uses.
+        packet.transfer_length = 1024;
         packet.nvme_cmd = &mut command;
         packet.nvme_completion = &mut completion;
         // SAFETY: the packet points at live structures and a large enough buffer.

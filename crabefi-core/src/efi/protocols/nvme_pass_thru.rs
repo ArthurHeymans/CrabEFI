@@ -46,8 +46,14 @@ pub const ATTRIBUTES_CMD_SET_NVM: u32 = 0x0008;
 
 /// Queue type for admin commands
 pub const NVME_ADMIN_QUEUE: u8 = 0x00;
-/// Queue type for I/O commands  
+/// Queue type for I/O commands
 pub const NVME_IO_QUEUE: u8 = 0x01;
+
+const SECURITY_SEND: u8 = 0x81;
+const SECURITY_RECEIVE: u8 = 0x82;
+
+/// `NvmExpressCommand::flags`: `cdw11` counts.
+const CDW11_VALID: u8 = 0x08;
 
 // ============================================================================
 // Protocol Data Structures
@@ -213,7 +219,6 @@ extern "efiapi" fn nvme_pass_thru(
 
     let cmd = unsafe { &*packet.nvme_cmd };
     let opcode = (cmd.cdw0 & 0xFF) as u8;
-
     log::debug!(
         "NvmePassThru.PassThru: nsid={}, opcode={:#x}, queue_type={}",
         namespace_id,
@@ -221,80 +226,68 @@ extern "efiapi" fn nvme_pass_thru(
         packet.queue_type
     );
 
-    nvme::with_controller(ctx.controller_index, |controller| {
-        // For now, we support a limited set of commands via the existing API
-        // In a full implementation, we would submit raw commands to the queues
-
-        // Check if this is a security command
-        if packet.queue_type == NVME_ADMIN_QUEUE {
-            match opcode {
-                0x82 => {
-                    // Security Receive
-                    if !packet.transfer_buffer.is_null() && packet.transfer_length > 0 {
-                        let buffer = unsafe {
-                            core::slice::from_raw_parts_mut(
-                                packet.transfer_buffer as *mut u8,
-                                packet.transfer_length as usize,
-                            )
-                        };
-
-                        match controller.security_receive(namespace_id, cmd.cdw10, buffer) {
-                            Ok(bytes) => {
-                                if !packet.nvme_completion.is_null() {
-                                    let completion = unsafe { &mut *packet.nvme_completion };
-                                    completion.dw0 = bytes as u32;
-                                    completion.dw1 = 0;
-                                    completion.dw2 = 0;
-                                    completion.dw3 = 0; // Success
-                                }
-                                return Status::SUCCESS;
-                            }
-                            Err(_) => return Status::DEVICE_ERROR,
-                        }
-                    }
-                }
-                0x81 => {
-                    // Security Send
-                    if !packet.transfer_buffer.is_null() && packet.transfer_length > 0 {
-                        let buffer = unsafe {
-                            core::slice::from_raw_parts(
-                                packet.transfer_buffer as *const u8,
-                                packet.transfer_length as usize,
-                            )
-                        };
-
-                        match controller.security_send(namespace_id, cmd.cdw10, buffer) {
-                            Ok(()) => {
-                                if !packet.nvme_completion.is_null() {
-                                    let completion = unsafe { &mut *packet.nvme_completion };
-                                    completion.dw0 = 0;
-                                    completion.dw1 = 0;
-                                    completion.dw2 = 0;
-                                    completion.dw3 = 0; // Success
-                                }
-                                return Status::SUCCESS;
-                            }
-                            Err(_) => return Status::DEVICE_ERROR,
-                        }
-                    }
-                }
-                _ => {
-                    log::warn!("NvmePassThru: unsupported admin opcode {:#x}", opcode);
-                    return Status::UNSUPPORTED;
-                }
-            }
-        } else {
-            // I/O commands - for now just return unsupported
-            log::warn!("NvmePassThru: I/O commands not yet implemented");
+    // Only security commands are supported.
+    let receive = match (packet.queue_type, opcode) {
+        (NVME_ADMIN_QUEUE, SECURITY_RECEIVE) => true,
+        (NVME_ADMIN_QUEUE, SECURITY_SEND) => false,
+        (NVME_ADMIN_QUEUE | NVME_IO_QUEUE, _) => {
+            log::warn!("NvmePassThru: unsupported opcode {:#x}", opcode);
             return Status::UNSUPPORTED;
         }
+        _ => return Status::INVALID_PARAMETER,
+    };
 
-        Status::INVALID_PARAMETER
-    })
-    .unwrap_or_else(|| {
-        log::error!("NvmePassThru.PassThru: controller not found");
-        Status::DEVICE_ERROR
-    })
+    // Their length is in CDW11. The buffer can be larger.
+    let length = if cmd.flags & CDW11_VALID != 0 {
+        cmd.cdw11
+    } else {
+        packet.transfer_length
+    };
+    if length > packet.transfer_length || (length != 0 && packet.transfer_buffer.is_null()) {
+        return Status::INVALID_PARAMETER;
+    }
+    let data = if length == 0 {
+        core::ptr::NonNull::dangling().as_ptr()
+    } else {
+        packet.transfer_buffer as *mut u8
+    };
+
+    let result = nvme::with_controller(ctx.controller_index, |controller| {
+        if receive {
+            // SAFETY: the caller owns a writable buffer of at least this size.
+            let buffer = unsafe { core::slice::from_raw_parts_mut(data, length as usize) };
+            controller
+                .security_receive(namespace_id, cmd.cdw10, buffer)
+                .map(|_| ())
+        } else {
+            // SAFETY: the caller owns a buffer of at least this size, which may
+            // be read-only.
+            let buffer = unsafe { core::slice::from_raw_parts(data, length as usize) };
+            controller.security_send(namespace_id, cmd.cdw10, buffer)
+        }
+    });
+    match result {
+        Some(Ok(())) => {}
+        Some(Err(_)) => return Status::DEVICE_ERROR,
+        None => {
+            log::error!("NvmePassThru.PassThru: controller not found");
+            return Status::DEVICE_ERROR;
+        }
+    }
+
+    packet.transfer_length = length;
+    if !packet.nvme_completion.is_null() {
+        // SAFETY: the caller owns this output.
+        unsafe {
+            *packet.nvme_completion = NvmExpressCompletion {
+                dw0: 0,
+                dw1: 0,
+                dw2: 0,
+                dw3: 0,
+            };
+        }
+    }
+    Status::SUCCESS
 }
 
 /// Get the next namespace ID
