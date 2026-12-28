@@ -8,10 +8,31 @@ use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::{self, PciDevice};
 use crate::exec;
 use crate::time::Timeout;
-use xhci::extended_capabilities::{self, ExtendedCapability};
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+use xhci::extended_capabilities::usb_legacy_support_capability::UsbLegacySupport;
 use xhci::registers::capability::CapabilityParameters1;
 use xhci::registers::operational::PortStatusAndControlRegister;
 use xhci::registers::{Access64, Doorbell, Registers};
+
+register_bitfields![u32,
+    /// The first dword of an extended capability (xHCI 1.2, 7).
+    CAPABILITY [
+        ID OFFSET(0) NUMBITS(8) [
+            LegacySupport = 1,
+            SupportedProtocol = 2,
+        ],
+        /// In dwords from this capability, 0 for the last one.
+        NEXT OFFSET(8) NUMBITS(8) [],
+        MINOR_REVISION OFFSET(16) NUMBITS(8) [],
+        MAJOR_REVISION OFFSET(24) NUMBITS(8) [],
+    ],
+    /// The third dword of a Supported Protocol capability.
+    PROTOCOL_PORTS [
+        FIRST OFFSET(0) NUMBITS(8) [],
+        COUNT OFFSET(8) NUMBITS(8) [],
+        SPEED_ID_COUNT OFFSET(28) NUMBITS(4) [],
+    ],
+];
 
 /// PAGESIZE is a bitmap: bit n advertises 2^(12+n) bytes, not a count.
 fn scratchpad_page_size(mask: u16) -> Option<u32> {
@@ -51,39 +72,73 @@ fn intel_port_switch_applies(
 }
 
 impl super::XhciController {
-    fn usb3_protocols(
-        mmio_base: u64,
+    /// Walk the extended capabilities, take the controller from the BIOS, and
+    /// return the USB 3 protocols.
+    ///
+    /// The controller gives the offset of each capability and the number of
+    /// speed IDs. The walk stops at the first one outside the MMIO region.
+    fn read_extended_capabilities(
+        mmio: &MmioRegion,
         hccparams1: CapabilityParameters1,
     ) -> alloc::vec::Vec<Usb3Protocol> {
-        // SAFETY: these accessors cover this controller's mapped extended capabilities.
-        let Some(mut capabilities) = (unsafe {
-            extended_capabilities::List::new(mmio_base as usize, hccparams1, IdentityMapper)
-        }) else {
-            return alloc::vec::Vec::new();
-        };
-        (&mut capabilities)
-            .into_iter()
-            .filter_map(|capability| {
-                let Ok(ExtendedCapability::XhciSupportedProtocol(capability)) = capability else {
-                    return None;
-                };
-                let header = capability.header();
-                if header.major_revision() != 3 || header.compatible_port_offset() == 0 {
-                    return None;
-                }
-                let mut protocol = Usb3Protocol::new(
-                    header.compatible_port_offset() - 1,
-                    header.compatible_port_count(),
-                    header.minor_revision(),
-                );
-                if let Some(psis) = capability.psis {
-                    for index in 0..usize::from(header.protocol_speed_id_count()) {
-                        protocol.add_psi(psis.read_volatile_at(index));
+        let mut protocols = alloc::vec::Vec::new();
+        let mut offset = u64::from(hccparams1.xhci_extended_capabilities_pointer()) * 4;
+        while offset != 0 {
+            let Some(header) = Self::read_extended_capability(mmio, offset, &mut protocols) else {
+                log::warn!("xHCI: extended capability at {offset:#x} is outside the MMIO region");
+                break;
+            };
+            offset = match header.read(CAPABILITY::NEXT) {
+                0 => 0,
+                next => offset + u64::from(next) * 4,
+            };
+        }
+        protocols
+    }
+
+    /// Handle one extended capability and return its header, or `None` if it
+    /// does not fit the MMIO region.
+    fn read_extended_capability(
+        mmio: &MmioRegion,
+        offset: u64,
+        protocols: &mut alloc::vec::Vec<Usb3Protocol>,
+    ) -> Option<LocalRegisterCopy<u32, CAPABILITY::Register>> {
+        let dword = |offset| Some(mmio.try_subregion(offset, 4).ok()?.read32(0));
+
+        let header = LocalRegisterCopy::<u32, CAPABILITY::Register>::new(dword(offset)?);
+        match header.read_as_enum(CAPABILITY::ID) {
+            Some(CAPABILITY::ID::Value::LegacySupport) => {
+                let registers = mmio.try_subregion(offset, 8).ok()?;
+                // SAFETY: both registers are in the MMIO region of this
+                // controller, and nothing else accesses them.
+                Self::take_bios_ownership(unsafe {
+                    UsbLegacySupport::new(registers.base() as usize, IdentityMapper)
+                });
+            }
+            Some(CAPABILITY::ID::Value::SupportedProtocol)
+                if header.read(CAPABILITY::MAJOR_REVISION) == 3 =>
+            {
+                let ports =
+                    LocalRegisterCopy::<u32, PROTOCOL_PORTS::Register>::new(dword(offset + 8)?);
+                let speed_ids = u64::from(ports.read(PROTOCOL_PORTS::SPEED_ID_COUNT));
+                let registers = mmio
+                    .try_subregion(offset, 16 + speed_ids as usize * 4)
+                    .ok()?;
+                if let Some(first_port) = ports.read(PROTOCOL_PORTS::FIRST).checked_sub(1) {
+                    let mut protocol = Usb3Protocol::new(
+                        first_port as u8,
+                        ports.read(PROTOCOL_PORTS::COUNT) as u8,
+                        header.read(CAPABILITY::MINOR_REVISION) as u8,
+                    );
+                    for index in 0..speed_ids {
+                        protocol.add_speed_id(registers.read32(16 + index * 4));
                     }
+                    protocols.push(protocol);
                 }
-                Some(protocol)
-            })
-            .collect()
+            }
+            _ => {}
+        }
+        Some(header)
     }
 
     pub(super) fn is_superspeed_port(&self, port: u8, speed: u8) -> bool {
@@ -107,48 +162,34 @@ impl super::XhciController {
     ///
     /// xHCI has an optional extended capability for BIOS ownership handoff.
     /// Unlike EHCI, xHCI extended capabilities are memory-mapped, not in PCI config space.
-    /// The xECP (Extended Capabilities Pointer) is in HCCPARAMS1 bits 31:16.
-    pub(super) fn take_bios_ownership(mmio_base: u64, hccparams1: CapabilityParameters1) {
-        let Some(mut capabilities) = (unsafe {
-            extended_capabilities::List::new(mmio_base as usize, hccparams1, IdentityMapper)
-        }) else {
-            return;
-        };
-
-        for capability in &mut capabilities {
-            let Ok(ExtendedCapability::UsbLegacySupport(mut legacy)) = capability else {
-                continue;
-            };
-
-            if legacy.usblegsup.read_volatile().hc_bios_owned_semaphore() {
-                log::debug!("xHCI: Taking ownership from BIOS");
-                legacy.usblegsup.update_volatile(|register| {
-                    register.set_hc_os_owned_semaphore();
-                });
-
-                let timeout = Timeout::from_ms(1000);
-                while !timeout.is_expired() {
-                    if !legacy.usblegsup.read_volatile().hc_bios_owned_semaphore() {
-                        log::debug!("xHCI: BIOS released ownership");
-                        break;
-                    }
-                    crate::time::delay_ms(10);
-                }
-            }
-
-            legacy.usblegctlsts.update_volatile(|register| {
-                register
-                    .clear_usb_smi_enable()
-                    .clear_smi_on_host_system_error_enable()
-                    .clear_smi_on_os_ownership_enable()
-                    .clear_smi_on_pci_command_enable()
-                    .clear_smi_on_bar_enable()
-                    .clear_smi_on_os_ownership_change()
-                    .clear_smi_on_pci_command()
-                    .clear_smi_on_bar();
+    fn take_bios_ownership(mut legacy: UsbLegacySupport<IdentityMapper>) {
+        if legacy.usblegsup.read_volatile().hc_bios_owned_semaphore() {
+            log::debug!("xHCI: Taking ownership from BIOS");
+            legacy.usblegsup.update_volatile(|register| {
+                register.set_hc_os_owned_semaphore();
             });
-            break;
+
+            let timeout = Timeout::from_ms(1000);
+            while !timeout.is_expired() {
+                if !legacy.usblegsup.read_volatile().hc_bios_owned_semaphore() {
+                    log::debug!("xHCI: BIOS released ownership");
+                    break;
+                }
+                crate::time::delay_ms(10);
+            }
         }
+
+        legacy.usblegctlsts.update_volatile(|register| {
+            register
+                .clear_usb_smi_enable()
+                .clear_smi_on_host_system_error_enable()
+                .clear_smi_on_os_ownership_enable()
+                .clear_smi_on_pci_command_enable()
+                .clear_smi_on_bar_enable()
+                .clear_smi_on_os_ownership_change()
+                .clear_smi_on_pci_command()
+                .clear_smi_on_bar();
+        });
     }
 
     /// Switch shared USB 2.0 / SuperSpeed ports from Intel EHCI companions to xHCI.
@@ -230,7 +271,7 @@ impl super::XhciController {
 
         let context_size = if hccparams1.context_size() { 64 } else { 32 };
         let num_scratchpad_bufs = hcsparams2.max_scratchpad_buffers() as u16;
-        Self::take_bios_ownership(mmio_base, hccparams1);
+        let usb3_protocols = Self::read_extended_capabilities(&mmio, hccparams1);
         let switched_intel_ports = Self::enable_intel_xhci_ports(pci_dev);
 
         let result = async {
@@ -274,7 +315,7 @@ impl super::XhciController {
                 registers,
                 hci_version: hciversion,
                 num_ports,
-                usb3_protocols: Self::usb3_protocols(mmio_base, hccparams1),
+                usb3_protocols,
                 page_size,
                 context_size,
                 dcbaa: None,
