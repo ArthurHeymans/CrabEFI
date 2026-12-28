@@ -175,6 +175,21 @@ impl TransferDescriptor {
     pub const CC_BUFFER_UNDERRUN: u32 = 13;
     pub const CC_NOT_ACCESSED: u32 = 14;
 
+    /// Bytes the controller moved for a completed TD of `len` bytes at
+    /// `buffer`, which is contiguous. `None` if the controller reports a
+    /// position outside it.
+    fn transferred(&self, buffer: u32, len: usize) -> Option<usize> {
+        // SAFETY: `self.cbp` is valid and aligned for reads.
+        let cbp = unsafe { DmaCell::load(&raw const self.cbp) };
+        // The controller clears CBP once the buffer is used up. At the start
+        // of the buffer it means that an empty packet came.
+        if cbp == 0 {
+            return Some(len);
+        }
+        let done = cbp.checked_sub(buffer)? as usize;
+        (done < len).then_some(done)
+    }
+
     /// Create a SETUP TD
     pub fn setup(buffer: u32, next: u32) -> Self {
         Self {
@@ -650,18 +665,13 @@ impl OhciController {
             && is_in
         {
             let data_td = unsafe { &*((td_base + 16) as *const TransferDescriptor) };
-            let transferred = if data_td.cbp == 0 {
-                data_len
-            } else {
-                (data_td.cbp - data_buffer as u32) as usize
-            };
-            invalidate_cache_range(data_buffer, transferred.min(d.len()));
+            let transferred = data_td
+                .transferred(data_buffer as u32, data_len)
+                .ok_or(UsbError::TransactionError)?;
+            invalidate_cache_range(data_buffer, transferred);
+            // SAFETY: `transferred` is at most `data_len`, the length of both.
             unsafe {
-                ptr::copy_nonoverlapping(
-                    data_buffer as *const u8,
-                    d.as_mut_ptr(),
-                    transferred.min(d.len()),
-                );
+                ptr::copy_nonoverlapping(data_buffer as *const u8, d.as_mut_ptr(), transferred);
             }
             return Ok(transferred);
         }
@@ -842,16 +852,14 @@ impl UsbController for OhciController {
             }
 
             // Calculate transferred for this chunk
-            let transferred = if td.cbp == 0 {
-                chunk
-            } else if td.cbp > data_buffer as u32 {
-                (td.cbp - data_buffer as u32) as usize
-            } else {
-                chunk
-            };
+            let transferred = td
+                .transferred(data_buffer as u32, chunk)
+                .ok_or(UsbError::TransactionError)?;
 
             // Get toggle from hardware
-            toggle = (ed.head_td & EndpointDescriptor::HEAD_TOGGLE) != 0;
+            // SAFETY: the ED stays allocated, and the cell is used only here.
+            let head = unsafe { DmaCell::from_ptr(&raw mut ed.head_td) }.get();
+            toggle = head & EndpointDescriptor::HEAD_TOGGLE != 0;
 
             // Copy data for IN
             if is_in && transferred > 0 {

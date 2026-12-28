@@ -34,6 +34,8 @@ struct InputCheck {
     expect_led: bool,
     led_reports: Rc<Cell<u64>>,
     last_led_mask: Rc<Cell<u8>>,
+    /// Set when the menu is up, before the first key.
+    late_completion: Option<Rc<Cell<bool>>>,
 }
 
 fn non_zero_disk() -> Vec<u8> {
@@ -87,6 +89,7 @@ fn finish_input(board: TestBoard, kbd_delivered: Rc<Cell<u64>>, input: InputChec
     let bus = input.bus.clone();
     let kbd_path = input.kbd_path.clone();
     let expect_led = input.expect_led;
+    let late_completion = input.late_completion.clone();
 
     let mut phase: u8 = 0; // 0=waiting for menu, 1=caps lock injected, 2='s' injected
     let mut phase_insns: u64 = 0;
@@ -96,6 +99,9 @@ fn finish_input(board: TestBoard, kbd_delivered: Rc<Cell<u64>>, input: InputChec
                 // Let CrabEFI poll & NAK a few times first, then inject Caps Lock or 's'.
                 if phase_insns == 0 {
                     phase_insns = ctx.insns;
+                    if let Some(late) = &late_completion {
+                        late.set(true);
+                    }
                 } else if ctx.insns - phase_insns >= 150_000 {
                     if expect_led {
                         bus.borrow_mut().inject_key(&kbd_path, 0, 0x39); // Caps Lock
@@ -601,6 +607,7 @@ fn build_xhci_hid_report_id_mouse(clock: Clock, _esp_disk: &[u8]) -> BuiltProfil
             expect_led: true,
             led_reports,
             last_led_mask,
+            late_completion: None,
         },
     )
 }
@@ -655,6 +662,7 @@ fn build_xhci_hid_nkro_hotplug(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
             expect_led: false,
             led_reports,
             last_led_mask,
+            late_completion: None,
         },
     )
 }
@@ -697,6 +705,71 @@ fn build_ehci_hid_rmh_input(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
             expect_led: true,
             led_reports,
             last_led_mask,
+            late_completion: None,
+        },
+    )
+}
+
+/// The disk reads at most 4 KiB at a time and ends such a short read with an
+/// empty packet. The host must count that packet, or its data toggle is wrong
+/// for the status that follows.
+fn build_ehci_empty_packet(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
+    let ehci = EhciController::new(EhciConfig::intel_pch(4), clock);
+    let mut msc = MassStorage::new(UsbSpeed::High, esp_disk.to_vec());
+    msc.faults.max_read_sectors = Some(8);
+    msc.faults.short_read_ends_with_zlp = true;
+    let msc_reads = msc.reads_counter();
+    ehci.bus
+        .borrow_mut()
+        .attach(&PortPath::root(1), Box::new(msc))
+        .unwrap();
+    board.pci.add_endpoint(Bdf::new(0, 0x1d, 0), Box::new(ehci));
+    finish_boot_menu(board, Some(msc_reads), None)
+}
+
+/// The first read returns an empty packet and nothing else. The host must not
+/// take what was in its buffer for the data.
+fn build_ohci_empty_packet(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
+    let shared = UsbBus::new_shared(4, false, PortOwner::Companion(0));
+    let mut msc = MassStorage::new(UsbSpeed::Full, esp_disk.to_vec());
+    msc.faults.empty_read_count = 1;
+    let msc_reads = msc.reads_counter();
+    shared
+        .borrow_mut()
+        .attach(&PortPath::root(1), Box::new(msc))
+        .unwrap();
+    let ohci = OhciController::amd_fch_companion(4, clock, shared, 0, 0);
+    board.pci.add_endpoint(Bdf::new(0, 0x12, 0), Box::new(ohci));
+    finish_boot_menu(board, Some(msc_reads), None)
+}
+
+/// The completion of a command that timed out arrives while only the keyboard
+/// is polled. Its reports come after it on the same event ring.
+fn build_xhci_late_completion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
+    let mut board = TestBoard::new(RAM_BYTES, clock.clone());
+    let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
+    let bus = xhci.bus.clone();
+    let late_completion = Some(xhci.late_completion());
+    let kbd = HidKeyboard::new(KeyboardProfile::default());
+    let kbd_delivered = kbd.delivered_counter();
+    let led_reports = kbd.led_reports_counter();
+    let last_led_mask = kbd.last_led_mask();
+    bus.borrow_mut()
+        .attach(&PortPath::root(1), Box::new(kbd))
+        .unwrap();
+    board.pci.add_endpoint(Bdf::new(0, 0x10, 0), Box::new(xhci));
+    finish_input(
+        board,
+        kbd_delivered,
+        InputCheck {
+            bus,
+            kbd_path: PortPath::root(1),
+            expect_led: false,
+            led_reports,
+            last_led_mask,
+            late_completion,
         },
     )
 }
@@ -708,6 +781,27 @@ const IMAGE_EXIT_MILESTONE: Milestone = Milestone::ExitBootServices {
 };
 
 const PROFILES: &[Profile] = &[
+    Profile {
+        name: "ehci-empty-packet",
+        milestone: IMAGE_EXIT_MILESTONE,
+        expect: Expect::markers(&["USB: attached storage"]),
+        needs_esp: true,
+        build: build_ehci_empty_packet,
+    },
+    Profile {
+        name: "ohci-empty-packet",
+        milestone: IMAGE_EXIT_MILESTONE,
+        expect: Expect::markers(&["USB: attached storage"]),
+        needs_esp: true,
+        build: build_ohci_empty_packet,
+    },
+    Profile {
+        name: "xhci-late-completion",
+        milestone: Milestone::Scripted,
+        expect: Expect::markers(&["USB: attached keyboard", "Esc/Q: Back"]),
+        needs_esp: false,
+        build: build_xhci_late_completion,
+    },
     Profile {
         name: "ehci-intel-rmh",
         milestone: Milestone::BootMenu,

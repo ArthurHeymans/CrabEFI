@@ -1540,9 +1540,8 @@ impl EhciController {
         let remaining = ((token >> Qtd::TOKEN_BYTES_SHIFT) & 0x7FFF) as usize;
         let transferred = data.len().saturating_sub(remaining);
 
-        // Toggle flips for each max-packet-sized transaction
-        let packets = transferred.div_ceil(max_packet as usize);
-        let new_toggle = if packets % 2 == 1 { !toggle } else { toggle };
+        // The controller counts the packets, also an empty one at the end.
+        let new_toggle = token & Qtd::TOKEN_TOGGLE != 0;
 
         // Copy IN data from DMA buffer
         if is_in && transferred > 0 {

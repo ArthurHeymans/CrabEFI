@@ -261,9 +261,9 @@ impl super::XhciController {
                     Ok(event::Allowed::HostController(host)) => {
                         return Err(XhciError::TransferFailed(host.completion_code()));
                     }
-                    // Preserve any unrelated completion for its synchronous
-                    // waiter rather than silently stealing it from the ring.
-                    _ => break,
+                    // No command or transfer is waiting while this runs, so
+                    // this completes one that timed out.
+                    _ => log::debug!("xHCI: dropping a late event {:#x?}", raw),
                 }
             }
             self.event_ring.dequeue_idx += 1;
