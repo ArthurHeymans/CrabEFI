@@ -571,16 +571,14 @@ pub trait CapsuleBackend {
     }
 
     /// Read back `buffer.len()` bytes at `offset` within the named region.
-    /// Required in A/B mode: a slot is only activated once its contents match
-    /// the authenticated image.
+    /// An update only succeeds, and a slot is only activated, once the
+    /// contents match the authenticated image.
     fn read_firmware_region(
         &mut self,
-        _region_name: &str,
-        _offset: u32,
-        _buffer: &mut [u8],
-    ) -> Result<(), StorageError> {
-        Err(StorageError::NotSupported)
-    }
+        region_name: &str,
+        offset: u32,
+        buffer: &mut [u8],
+    ) -> Result<(), StorageError>;
 
     /// Boot `slot` from the next reset on. CrabEFI calls this only after the
     /// slot was written and verified and its trial record is stored, or to
