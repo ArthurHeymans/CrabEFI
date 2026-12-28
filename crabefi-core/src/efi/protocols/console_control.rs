@@ -87,9 +87,9 @@ extern "efiapi" fn console_set_mode(
     match mode {
         ScreenMode::Text => {
             // Switch to text mode: set up centered text area
-            console::with_state_mut(|console| {
+            let cleared = console::with_state_mut(|console| {
                 let Some(ref fb) = console.efi_framebuffer else {
-                    return;
+                    return false;
                 };
 
                 let (cols, rows, delta_x, delta_y) =
@@ -103,7 +103,6 @@ extern "efiapi" fn console_set_mode(
 
                 console.start_row = 0;
                 console.dimensions = (cols, rows);
-                console.cursor_pos = (0, 0);
                 console.delta_x = delta_x;
                 console.delta_y = delta_y;
 
@@ -114,7 +113,11 @@ extern "efiapi" fn console_set_mode(
                     delta_x,
                     delta_y
                 );
+                true
             });
+            if cleared {
+                console::move_cursor(0, 0);
+            }
         }
         ScreenMode::Graphics => {
             // Switch to graphics mode: clear screen for GOP consumers
