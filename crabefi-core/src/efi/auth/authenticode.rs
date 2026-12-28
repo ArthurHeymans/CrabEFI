@@ -59,8 +59,9 @@ fn is_supported_authenticode_algorithm(algorithm: u16) -> bool {
 struct PeInfo {
     /// Offset of checksum field from start of file
     checksum_offset: usize,
-    /// Offset of certificate table data directory entry from start of file
-    cert_table_entry_offset: usize,
+    /// Offset of the certificate table data directory entry from the start of
+    /// the file, if the image has one.
+    cert_table_entry_offset: Option<usize>,
     /// Size of headers
     size_of_headers: usize,
     /// Certificate table RVA (0 if none)
@@ -194,27 +195,22 @@ fn authenticode_regions(pe_data: &[u8], info: &PeInfo) -> Result<Vec<(usize, usi
         .checked_add(4)
         .ok_or(AuthError::InvalidHeader)?;
 
-    // Region 2: From after checksum to certificate table entry
-    if info.cert_table_entry_offset < after_checksum {
+    // Regions 2 and 3: The rest of the headers, without the certificate table
+    // entry if there is one.
+    let after_entry = match info.cert_table_entry_offset {
+        Some(entry) if entry < after_checksum => return Err(AuthError::InvalidHeader),
+        Some(entry) => {
+            regions.push((after_checksum, entry));
+            entry
+                .checked_add(DATA_DIRECTORY_ENTRY_SIZE)
+                .ok_or(AuthError::InvalidHeader)?
+        }
+        None => after_checksum,
+    };
+    if !(after_entry..=pe_data.len()).contains(&info.size_of_headers) {
         return Err(AuthError::InvalidHeader);
     }
-    if info.cert_table_entry_offset > pe_data.len() {
-        // No certificate table entry - hash to end of headers
-        regions.push((after_checksum, info.size_of_headers.min(pe_data.len())));
-    } else {
-        regions.push((after_checksum, info.cert_table_entry_offset));
-
-        // Skip certificate table entry (8 bytes)
-        let after_cert_entry = info
-            .cert_table_entry_offset
-            .checked_add(DATA_DIRECTORY_ENTRY_SIZE)
-            .ok_or(AuthError::InvalidHeader)?;
-
-        // Region 3: From after cert table entry to end of headers
-        if after_cert_entry <= info.size_of_headers && info.size_of_headers <= pe_data.len() {
-            regions.push((after_cert_entry, info.size_of_headers));
-        }
-    }
+    regions.push((after_entry, info.size_of_headers));
 
     // Region 4: Hash each section in order of PointerToRawData
     let mut sum_of_bytes_hashed = info.size_of_headers;
@@ -283,9 +279,7 @@ fn parse_pe_for_hash(pe_data: &[u8]) -> Result<PeInfo, AuthError> {
     let checksum_offset = headers.checksum_offset();
 
     // Calculate certificate table entry offset
-    let cert_table_entry_offset = headers
-        .data_directory_offset(IMAGE_DIRECTORY_ENTRY_SECURITY)
-        .unwrap_or(pe_data.len());
+    let cert_table_entry_offset = headers.data_directory_offset(IMAGE_DIRECTORY_ENTRY_SECURITY);
 
     // Read certificate table info (RVA and size)
     let (cert_table_rva, cert_table_size) = headers
@@ -605,6 +599,35 @@ mod tests {
             let mut entry = crate::efi::digest::boot_sha256([tbs]).to_vec();
             entry.extend_from_slice(&[0; 16]);
             entry
+        }
+
+        #[test]
+        fn an_image_without_a_certificate_directory_is_hashed_once() {
+            // The same image declaring four data directories: there is no
+            // certificate table entry, so only the checksum is left out.
+            let mut image = DUAL.to_vec();
+            let first = parse_headers(DUAL).unwrap().data_directory_offset(0);
+            let count = first.unwrap() - 4;
+            assert_eq!(image[count..count + 4], 16u32.to_le_bytes());
+            image[count] = 4;
+
+            let info = parse_pe_for_hash(&image).unwrap();
+            let regions = authenticode_regions(&image, &info).unwrap();
+            assert!(regions.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+            let hashed: usize = regions.iter().map(|(start, end)| end - start).sum();
+            assert_eq!(hashed, image.len() - 4);
+        }
+
+        #[test]
+        fn headers_that_leave_out_the_section_table_are_rejected() {
+            let headers = parse_headers(DUAL).unwrap();
+            assert_eq!(headers.size_of_headers, 0x200);
+            assert!(headers.sections_offset > 0x100);
+            // SizeOfHeaders is the field before the checksum: make it 0x100.
+            let mut image = DUAL.to_vec();
+            image[headers.checksum_offset() - 3] = 1;
+            assert!(compute_authenticode_hash(&image).is_err());
+            assert!(crate::pe::image_layout(&image).is_err());
         }
 
         #[test]
