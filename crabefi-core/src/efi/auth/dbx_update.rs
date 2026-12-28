@@ -45,7 +45,7 @@ use crabefi_efi_types::{
     },
     secure_boot::{
         DBX_NAME, EFI_CERT_SHA256_GUID, EFI_CERT_TYPE_PKCS7_GUID, EFI_CERT_X509_GUID,
-        EFI_IMAGE_SECURITY_DATABASE_GUID,
+        EFI_CERT_X509_SHA256_GUID, EFI_IMAGE_SECURITY_DATABASE_GUID,
     },
 };
 
@@ -107,7 +107,7 @@ impl DbxSource {
 pub struct DbxEnrollmentResult {
     /// Number of SHA-256 hash entries added
     pub sha256_count: usize,
-    /// Number of X.509 certificate entries added
+    /// Number of X.509 certificates revoked, whole or by hash
     pub x509_count: usize,
     /// Source where dbx was found
     pub source: &'static str,
@@ -637,27 +637,23 @@ fn apply_signature_list_entries(
     let mut sha256_count = 0usize;
     let mut x509_count = 0usize;
 
-    // Convert GUIDs to bytes for comparison
-    let sha256_guid = EFI_CERT_SHA256_GUID;
-    let x509_guid = EFI_CERT_X509_GUID;
-
     // Parse signature lists without mutating the boot cache. The original
     // operation is committed through Runtime Services below; caches are then
     // refreshed from that authoritative result.
     for (list, list_data) in SignatureListIterator::new(data) {
         let signature_type = list.signature_type;
         for (_, signature_data) in SignatureIterator::new(list, list_data) {
-            if signature_type == sha256_guid {
-                if signature_data.len() != 32 {
-                    return Err(AuthError::InvalidHeader);
-                }
-                sha256_count += 1;
-            } else if signature_type == x509_guid {
-                if signature_data.is_empty() {
-                    return Err(AuthError::InvalidHeader);
-                }
-                x509_count += 1;
+            let (count, valid) = match signature_type {
+                EFI_CERT_SHA256_GUID => (&mut sha256_count, signature_data.len() == 32),
+                EFI_CERT_X509_GUID => (&mut x509_count, !signature_data.is_empty()),
+                // The TBSCertificate hash and the time of revocation.
+                EFI_CERT_X509_SHA256_GUID => (&mut x509_count, signature_data.len() == 48),
+                _ => continue,
+            };
+            if !valid {
+                return Err(AuthError::InvalidHeader);
             }
+            *count += 1;
         }
     }
 
@@ -809,6 +805,17 @@ mod tests {
             let signed = crabefi_pkcs7::cms::SignedData::parse(&changed).unwrap();
             assert!(validate_cms_certificates(&signed).is_err());
         }
+    }
+
+    #[test]
+    fn an_update_of_certificate_hashes_alone_is_accepted() {
+        // From test-apps/secure-boot-auth-test/gen_fixtures.py.
+        let data = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-apps/secure-boot-auth-test/fixtures/esp/sbtest/dbx-x509sha256.esl"
+        ));
+        let entries = apply_signature_list_entries(data, "fixture").expect("one revocation");
+        assert_eq!((entries.sha256_count, entries.x509_count), (0, 1));
     }
 
     #[test]
