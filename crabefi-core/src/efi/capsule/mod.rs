@@ -118,7 +118,10 @@ pub fn process_pending_capsules(
     if file_capsule_delivery_requested {
         log::info!("File-based capsule delivery requested via OsIndications");
 
-        let budget = disk::ReadBudget::default();
+        let budget = match trigger {
+            CapsuleFileTrigger::OsIndications => disk::ReadBudget::unlimited(),
+            CapsuleFileTrigger::FilePresent => disk::ReadBudget::default(),
+        };
         let files = disk::find_capsule_files(&budget, |disk| {
             trigger == CapsuleFileTrigger::OsIndications || file_present::may_start_update(disk)
         });

@@ -140,6 +140,12 @@ impl Default for ReadBudget {
 }
 
 impl ReadBudget {
+    /// For platforms that read files only on request, and to delete a file that
+    /// passed every check.
+    pub fn unlimited() -> Self {
+        Self(Cell::new(u32::MAX))
+    }
+
     pub fn is_spent(&self) -> bool {
         self.0.get() == 0
     }
@@ -329,7 +335,7 @@ impl CapsuleFile {
 
     /// Delete the file and check that the medium really dropped it.
     pub fn delete(&self) -> Result<(), FatError> {
-        self.esp.with_fat(&ReadBudget(Cell::new(u32::MAX)), |fat| {
+        self.esp.with_fat(&ReadBudget::unlimited(), |fat| {
             fat.delete_path(&self.path)?;
             fat.flush()?;
             match fat.find_file(&self.path) {
