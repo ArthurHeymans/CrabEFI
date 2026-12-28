@@ -636,12 +636,12 @@ pub fn install_smbios_tables(smbios_addr: u64) {
 /// Per the UEFI spec, the CRC is computed over `header_size` bytes with the
 /// `crc32` field itself zeroed during computation.
 unsafe fn update_table_header_crc32(header: *mut TableHeader) {
+    // No `&mut` to the header may be live while `bytes` covers it.
     unsafe {
-        let hdr = &mut *header;
-        hdr.crc32 = 0;
-        let size = hdr.header_size as usize;
-        let bytes = core::slice::from_raw_parts(header as *const u8, size);
-        hdr.crc32 = crc32::calculate(bytes);
+        (*header).crc32 = 0;
+        let size = (*header).header_size as usize;
+        let bytes = core::slice::from_raw_parts(header.cast::<u8>(), size);
+        (*header).crc32 = crc32::calculate(bytes);
     }
 }
 

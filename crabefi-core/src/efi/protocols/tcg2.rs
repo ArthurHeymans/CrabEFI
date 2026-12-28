@@ -412,11 +412,8 @@ fn extend_and_maybe_log(
     if !state.event_log.algorithms().iter().all(has_digest) {
         return Err(TcgError::UnsupportedAlgorithm);
     }
-    // The state lock keeps this capacity check valid until the append below.
-    // EXTEND_ONLY intentionally does not require any event-log space.
-    if log_event {
-        state.event_log.check_event(digests, event_data)?;
-    }
+    // Extend first: EFI_VOLUME_FULL means "extended, but not logged". A full
+    // log must not let anything run without a trace in the PCRs.
     tpm.pcr_extend(pcr_index, digests)?;
 
     if log_event {

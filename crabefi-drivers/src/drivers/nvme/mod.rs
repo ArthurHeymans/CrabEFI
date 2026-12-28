@@ -17,7 +17,7 @@ use core::ptr;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 use tock_registers::register_bitfields;
 use tock_registers::registers::{ReadOnly, ReadWrite};
-use zerocopy::{FromBytes, IntoBytes};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U32};
 
 use logic::{
     QueueState, build_prps, cap_timeout_ms, decode_lba_size, effective_queue_depth,
@@ -308,92 +308,26 @@ impl CompletionQueueEntry {
     }
 }
 
-/// NVMe Identify Controller data structure (first 256 bytes of interest)
+/// The fields this driver uses of the 4 KiB NVMe Identify Controller data.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct IdentifyController {
-    /// PCI Vendor ID
-    vid: u16,
-    /// PCI Subsystem Vendor ID
-    ssvid: u16,
-    /// Serial Number (20 bytes)
+    /// PCI vendor and subsystem vendor ID
+    _pci_ids: [u8; 4],
+    /// Serial Number
     sn: [u8; 20],
-    /// Model Number (40 bytes)
+    /// Model Number
     mn: [u8; 40],
-    /// Firmware Revision (8 bytes)
+    /// Firmware Revision
     fr: [u8; 8],
-    /// Recommended Arbitration Burst
-    rab: u8,
-    /// IEEE OUI Identifier
-    ieee: [u8; 3],
-    /// Controller Multi-Path I/O and Namespace Sharing Capabilities
-    cmic: u8,
+    /// Bytes 72 to 76
+    _reserved72: [u8; 5],
     /// Maximum Data Transfer Size
     mdts: u8,
-    /// Controller ID
-    cntlid: u16,
-    /// Version
-    ver: u32,
-    /// RTD3 Resume Latency
-    rtd3r: u32,
-    /// RTD3 Entry Latency
-    rtd3e: u32,
-    /// Optional Asynchronous Events Supported
-    oaes: u32,
-    /// Controller Attributes
-    ctratt: u32,
-    /// Read Recovery Levels Supported
-    rrls: u16,
-    /// Reserved
-    _reserved1: [u8; 9],
-    /// Controller Type
-    cntrltype: u8,
-    /// FRU Globally Unique Identifier
-    fguid: [u8; 16],
-    /// Command Retry Delay Times
-    crdt1: u16,
-    crdt2: u16,
-    crdt3: u16,
-    /// Reserved
-    _reserved2: [u8; 106],
-    /// NVM Subsystem Report
-    nvmsr: u8,
-    /// VPD Write Cycle Information
-    vwci: u8,
-    /// Management Endpoint Capabilities
-    mec: u8,
-    /// Optional Admin Command Support
-    oacs: u16,
-    /// Abort Command Limit
-    acl: u8,
-    /// Asynchronous Event Request Limit
-    aerl: u8,
-    /// Firmware Updates
-    frmw: u8,
-    /// Log Page Attributes
-    lpa: u8,
-    /// Error Log Page Entries
-    elpe: u8,
-    /// Number of Power States Support
-    npss: u8,
-    /// Admin Vendor Specific Command Configuration
-    avscc: u8,
-    /// Autonomous Power State Transition Attributes
-    apsta: u8,
-    /// Warning Composite Temperature Threshold
-    wctemp: u16,
-    /// Critical Composite Temperature Threshold
-    cctemp: u16,
-    /// Maximum Time for Firmware Activation
-    mtfa: u16,
-    /// Host Memory Buffer Preferred Size
-    hmpre: u32,
-    /// Host Memory Buffer Minimum Size
-    hmmin: u32,
-    /// Total NVM Capacity (16 bytes)
-    tnvmcap: [u8; 16],
-    /// Unallocated NVM Capacity (16 bytes)
-    unvmcap: [u8; 16],
+    /// Bytes 78 to 515
+    _reserved78: [u8; 438],
+    /// Number of Namespaces
+    nn: U32,
 }
 
 /// NVMe Identify Namespace data structure (first portion of interest)
@@ -1247,17 +1181,14 @@ impl NvmeController {
         self.identify
             .sync_for_cpu(0..self.identify.len(), DmaDirection::FromDevice)
             .map_err(|_| NvmeError::DmaError)?;
-        let ctrl = unsafe { &*(self.identify.cpu_address() as *const IdentifyController) };
+        let (ctrl, _) = IdentifyController::ref_from_prefix(self.identify.as_slice())
+            .map_err(|_| NvmeError::DmaError)?;
         let min_mps = ((self.initial_cap >> 48) & 0xf) as u32;
         let min_page_size = CONTROLLER_PAGE_SIZE
             .checked_shl(min_mps)
             .unwrap_or(CONTROLLER_PAGE_SIZE);
         self.max_transfer_bytes = max_data_transfer_bytes(ctrl.mdts, min_page_size);
-        let identify_bytes = self.identify.as_slice();
-        self.num_namespaces = identify_bytes
-            .get(516..520)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map_or(0, u32::from_le_bytes);
+        self.num_namespaces = ctrl.nn.get();
         let model = core::str::from_utf8(&ctrl.mn).unwrap_or("Unknown").trim();
         let serial = core::str::from_utf8(&ctrl.sn).unwrap_or("Unknown").trim();
         let firmware = core::str::from_utf8(&ctrl.fr).unwrap_or("Unknown").trim();

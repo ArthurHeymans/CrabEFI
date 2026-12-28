@@ -134,10 +134,11 @@ pub fn ellipsize(s: &str, width: u32, size: FontSize) -> heapless::String<256> {
 /// Fill a rectangle with a solid color (bounds-clipped).
 pub fn fill_rect(fb: &FramebufferInfo, x: i32, y: i32, w: u32, h: u32, c: Rgb) {
     let c = super::theme::tone(fb, c);
-    let x0 = x.max(0) as u32;
-    let y0 = y.max(0) as u32;
-    let x1 = ((x as i64 + w as i64) as u32).min(fb.width);
-    let y1 = ((y as i64 + h as i64) as u32).min(fb.height);
+    // What lies left of or above the screen ends at 0, not at a huge offset.
+    let on_screen = |at: i32| at.max(0).cast_unsigned();
+    let (x0, y0) = (on_screen(x), on_screen(y));
+    let x1 = on_screen(x.saturating_add_unsigned(w)).min(fb.width);
+    let y1 = on_screen(y.saturating_add_unsigned(h)).min(fb.height);
     if x0 >= x1 || y0 >= y1 {
         return;
     }

@@ -6,7 +6,7 @@ pub(crate) fn init_serial(cb_info: &tables::CorebootInfo) {
     if let Some(ref serial) = cb_info.serial {
         crabefi::drivers::serial::init_from_config(&crabefi::drivers::serial::SerialConfig {
             mmio: serial.mmio(),
-            baseaddr: serial.baseaddr as u64,
+            baseaddr: serial.baseaddr,
             baud: serial.baud,
             regwidth: serial.regwidth,
             input_hertz: serial.input_hertz,

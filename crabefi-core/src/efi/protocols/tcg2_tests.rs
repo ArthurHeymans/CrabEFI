@@ -81,10 +81,13 @@ fn logs_declaring_a_wrong_digest_size_are_not_continued() {
 }
 
 #[test]
-fn sha1_preflight_accounts_for_the_header_and_preserves_bytes() {
+fn a_sha1_event_that_does_not_fit_leaves_the_log_unchanged() {
     let digests = [TaggedDigest::zeroed(TPM_ALG_SHA1)];
     let mut log = Sha1EventLog::new(buffer(core::mem::size_of::<TcgPcrEventHdr>() + 3));
-    assert_eq!(log.check_event(&digests, b"four"), Err(TcgError::LogFull));
+    assert_eq!(
+        log.log_event(0, EV_SEPARATOR, &digests, b"four"),
+        Err(TcgError::LogFull)
+    );
     assert!(log.log_data().is_empty());
     assert_eq!(log.log_event(0, EV_SEPARATOR, &digests, b"fit"), Ok(()));
     assert_eq!(log.log_data().len(), log.capacity());
@@ -109,10 +112,11 @@ impl Tpm2Device for CountingTpm {
 }
 
 #[test]
-fn a_digest_missing_for_an_active_bank_never_extends_the_tpm() {
+fn a_missing_digest_blocks_the_extend_but_a_full_log_does_not() {
     let extends = Arc::new(AtomicUsize::new(0));
     let tpm = Box::leak(Box::new(CountingTpm(extends.clone())));
-    init_state_with_platform_tpm(buffer(1024), None, tpm).unwrap();
+    // Room for one event with both digests.
+    init_state_with_platform_tpm(buffer(256), None, tpm).unwrap();
     let mut guard = TCG2_STATE.lock();
     let state = guard.as_mut().unwrap();
 
@@ -126,7 +130,16 @@ fn a_digest_missing_for_an_active_bank_never_extends_the_tpm() {
     assert_eq!(extends.load(Ordering::Relaxed), 0);
 
     extend_and_maybe_log(state, 0, EV_SEPARATOR, &both, b"", true).unwrap();
-    assert!(state.event_log.log_data().len() > logged);
+    let logged_both = state.event_log.log_data().len();
+    assert!(logged_both > logged);
     assert_eq!(extends.load(Ordering::Relaxed), 1);
+
+    // The second one does not fit, but still reaches the TPM.
+    assert_eq!(
+        extend_and_maybe_log(state, 0, EV_SEPARATOR, &both, b"", true),
+        Err(TcgError::LogFull)
+    );
+    assert_eq!(state.event_log.log_data().len(), logged_both);
+    assert_eq!(extends.load(Ordering::Relaxed), 2);
     *guard = None;
 }
