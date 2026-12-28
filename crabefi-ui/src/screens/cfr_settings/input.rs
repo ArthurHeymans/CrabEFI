@@ -222,13 +222,15 @@ pub async fn show_cfr_menu_graphical(
                     .unwrap_or(0);
                 match key {
                     KeyPress::Up | KeyPress::Char('k') => {
-                        let header = sections[pos.saturating_sub(1)];
-                        open_section(cfr_info, &items, &mut state, fb, header);
+                        if let Some(&header) = sections.get(pos.saturating_sub(1)) {
+                            open_section(cfr_info, &items, &mut state, fb, header);
+                        }
                         key = KeyPress::Char('\0');
                     }
                     KeyPress::Down | KeyPress::Char('j') => {
-                        let header = sections[(pos + 1).min(sections.len() - 1)];
-                        open_section(cfr_info, &items, &mut state, fb, header);
+                        if let Some(&header) = sections.get(pos + 1) {
+                            open_section(cfr_info, &items, &mut state, fb, header);
+                        }
                         key = KeyPress::Char('\0');
                     }
                     KeyPress::Enter | KeyPress::Char(' ') | KeyPress::Right => {
