@@ -804,7 +804,7 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
             return Err(Status::INVALID_PARAMETER);
         }
     };
-    let _opt_end = opt_offset
+    let opt_end = opt_offset
         .checked_add(opt_header_size as usize)
         .ok_or(Status::INVALID_PARAMETER)?;
 
@@ -853,9 +853,7 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
     );
 
     // Validate section headers fit within the headers, and so within data
-    let sections_offset = opt_offset
-        .checked_add(opt_header_size as usize)
-        .ok_or(Status::INVALID_PARAMETER)?;
+    let sections_offset = opt_end;
     let section_headers_size = (num_sections as usize)
         .checked_mul(core::mem::size_of::<SectionHeader>())
         .ok_or(Status::INVALID_PARAMETER)?;
@@ -883,7 +881,8 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
     }
 
     let relocations = (|| {
-        // Validate data directories fit within the file.
+        // Validate data directories fit within the optional header, which ends
+        // where the section headers start.
         let data_dirs_offset = opt_offset
             .checked_add(core::mem::size_of::<OptionalHeader64>())
             .ok_or(Status::INVALID_PARAMETER)?;
@@ -893,10 +892,11 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
         let data_dirs_end = data_dirs_offset
             .checked_add(data_dirs_size)
             .ok_or(Status::INVALID_PARAMETER)?;
-        let Some(data_dirs_data) = data.get(data_dirs_offset..data_dirs_end) else {
-            log::error!("PE: Data directories extend beyond file");
+        if data_dirs_end > opt_end {
+            log::error!("PE: Data directories extend beyond the optional header");
             return Err(Status::INVALID_PARAMETER);
-        };
+        }
+        let data_dirs_data = &data[data_dirs_offset..data_dirs_end];
         if num_data_dirs as usize <= IMAGE_DIRECTORY_ENTRY_BASERELOC {
             return Ok(None);
         }
