@@ -9,7 +9,7 @@
 //!   normalizing alternative encodings; a differently-encoded name simply
 //!   fails to chain.
 //! - The direct-issuance path does not require the trusted (db/PK)
-//!   certificate to be a CA — only intermediates are checked for the CA bit.
+//!   certificate to be a CA. With intermediates below it, it must be one.
 //!   This grants no escalation: a trusted certificate's key can always sign
 //!   the PKCS#7 directly anyway.
 //! - The SignerInfo `signatureAlgorithm` OID is accepted but ignored;
@@ -24,7 +24,7 @@ use crabefi_pkcs7::cms::{SignedAttributes, SignedData, SignerIdentifier};
 use crabefi_pkcs7::der::{DecodeError, Tlv, tag};
 use crabefi_pkcs7::oid;
 use crabefi_pkcs7::rsa::RsaPublicKey;
-use crabefi_pkcs7::x509::{AlgorithmIdentifier, Certificate};
+use crabefi_pkcs7::x509::{AlgorithmIdentifier, BasicConstraints, Certificate};
 use sha2::{Digest, Sha256};
 
 use super::AuthError;
@@ -52,7 +52,17 @@ struct PolicyCertificate<'a> {
     certificate: Certificate<'a>,
     key: RsaPublicKey<'a>,
     subject_key_identifier: Option<&'a [u8]>,
-    can_sign_certificates: bool,
+    /// The constraints of a certificate that may sign others.
+    ca: Option<BasicConstraints>,
+}
+
+impl PolicyCertificate<'_> {
+    /// Whether it is a CA that may have `intermediates` CA certificates
+    /// between itself and the signer.
+    fn permits_intermediates(&self, intermediates: usize) -> bool {
+        self.ca
+            .is_some_and(|constraints| constraints.permits_intermediates(intermediates))
+    }
 }
 
 pub fn verify_pkcs7_signature_hash(
@@ -370,8 +380,9 @@ fn parse_certificate(der: &[u8]) -> Result<Option<PolicyCertificate<'_>>, AuthEr
         certificate,
         key,
         subject_key_identifier: certificate.subject_key_identifier().map_err(decode_error)?,
-        can_sign_certificates: basic_constraints.is_some_and(|constraints| constraints.ca)
-            && key_usage.is_none_or(|usage| usage.key_cert_sign()),
+        ca: basic_constraints.filter(|constraints| {
+            constraints.ca && key_usage.is_none_or(|usage| usage.key_cert_sign())
+        }),
     }))
 }
 
@@ -400,6 +411,8 @@ fn find_signer<'a>(
 
 /// Accept `cert_raw` if it equals or is directly signed by `trusted_raw`,
 /// reject an over-deep chain, or return `None` to search for its issuers.
+/// `depth` CA certificates lie below `trusted_raw`; without any, it need not
+/// be a CA itself.
 #[inline(never)]
 fn decide_direct_trust(
     cert_raw: &[u8],
@@ -419,6 +432,7 @@ fn decide_direct_trust(
         return Ok(None);
     };
     if certificate.certificate.issuer == trusted.certificate.subject
+        && (depth == 0 || trusted.permits_intermediates(depth))
         && verify_certificate(&certificate, &trusted)
     {
         return Ok(Some(true));
@@ -426,13 +440,18 @@ fn decide_direct_trust(
     Ok(None)
 }
 
-/// Validate `issuer_raw` as a CA certificate that issued and signed `cert_raw`.
+/// Validate `issuer_raw` as a CA certificate that issued and signed `cert_raw`
+/// and may have `intermediates` CA certificates below it.
 #[inline(never)]
-fn verify_issuer_link(cert_raw: &[u8], issuer_raw: &[u8]) -> Result<bool, AuthError> {
+fn verify_issuer_link(
+    cert_raw: &[u8],
+    issuer_raw: &[u8],
+    intermediates: usize,
+) -> Result<bool, AuthError> {
     let Some(issuer) = parse_certificate(issuer_raw)? else {
         return Ok(false);
     };
-    if issuer.certificate.encoded == cert_raw || !issuer.can_sign_certificates {
+    if issuer.certificate.encoded == cert_raw || !issuer.permits_intermediates(intermediates) {
         return Ok(false);
     }
     let Some(certificate) = parse_certificate(cert_raw)? else {
@@ -471,7 +490,8 @@ fn certificate_authorized(
         next: 0,
     })
     .map_err(|_| AuthError::ChainTooDeep)?;
-    while let Some(step) = path.last_mut() {
+    while let Some((step, below)) = path.split_last_mut() {
+        let intermediates = below.len();
         let current_index = step.certificate;
         let candidate_index = step.next;
         let Some(&issuer_raw) = certificates.get(candidate_index) else {
@@ -485,7 +505,7 @@ fn certificate_authorized(
                 .get(index)
                 .ok_or(AuthError::CertificateParseError)?,
         };
-        if !verify_issuer_link(cert_raw, issuer_raw)? {
+        if !verify_issuer_link(cert_raw, issuer_raw, intermediates)? {
             continue;
         }
         match decide_direct_trust(issuer_raw, trusted_raw, path.len())? {
@@ -503,6 +523,9 @@ fn certificate_authorized(
 
 #[inline(never)]
 fn verify_certificate(certificate: &PolicyCertificate<'_>, issuer: &PolicyCertificate<'_>) -> bool {
+    if certificate.certificate.has_unknown_critical_extension() {
+        return false;
+    }
     let digest = sha256(certificate.certificate.tbs);
     verify_rsa_signature(issuer, certificate.certificate.signature, &digest)
 }
@@ -519,4 +542,39 @@ fn verify_rsa_signature(
         && certificate
             .key
             .verify_pkcs1v15_sha256::<RSA_LIMBS>(signature, digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::certificate_authorized;
+
+    #[test]
+    fn chain_constraints_of_intermediates_are_enforced() {
+        // From gen_constraints.sh next to them.
+        macro_rules! certificate {
+            ($name:literal) => {
+                include_bytes!(concat!(
+                    "../../../crabefi-core/src/efi/auth/testdata/",
+                    $name
+                ))
+                .as_slice()
+            };
+        }
+        let sub = certificate!("constraint-sub.der");
+        let limited_1 = certificate!("constraint-path1.der");
+        let limited_0 = certificate!("constraint-path0.der");
+        let pk = certificate!("pk.der");
+        let verify = |trusted: &[u8], intermediates: &[&[u8]]| {
+            certificate_authorized(certificate!("constraint-leaf.der"), trusted, intermediates)
+        };
+        assert_eq!(verify(pk, &[sub, limited_1]), Ok(true));
+        assert_eq!(verify(pk, &[sub, limited_0]), Ok(false));
+        assert_eq!(
+            verify(pk, &[certificate!("constraint-unknown.der"), limited_1]),
+            Ok(false)
+        );
+        // The limit also holds for an enrolled CA.
+        assert_eq!(verify(limited_1, &[sub]), Ok(true));
+        assert_eq!(verify(limited_0, &[sub]), Ok(false));
+    }
 }

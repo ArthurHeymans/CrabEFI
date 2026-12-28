@@ -105,6 +105,25 @@ impl<'a> Certificate<'a> {
         })
     }
 
+    /// Whether an extension that must be understood (RFC 5280, 4.2) is not.
+    ///
+    /// The verifiers use basicConstraints and keyUsage. The other known ones
+    /// do not restrict a chain here, nor in EDK2: no caller asks for a name,
+    /// a policy or a purpose, and there are no revocation lists.
+    pub fn has_unknown_critical_extension(&self) -> bool {
+        const KNOWN: [&[u8]; 6] = [
+            oid::BASIC_CONSTRAINTS,
+            oid::KEY_USAGE,
+            oid::SUBJECT_ALT_NAME,
+            oid::CRL_DISTRIBUTION_POINTS,
+            oid::CERTIFICATE_POLICIES,
+            oid::EXTENDED_KEY_USAGE,
+        ];
+        self.extensions
+            .iter()
+            .any(|extension| extension.critical && !KNOWN.contains(&extension.oid))
+    }
+
     fn decode_extension<T>(
         &self,
         oid: &[u8],
@@ -207,6 +226,17 @@ pub struct BasicConstraints {
 }
 
 impl BasicConstraints {
+    /// Whether this is a CA that may have `intermediates` CA certificates
+    /// between itself and the end entity (RFC 5280, 4.2.1.9).
+    /// Count self-issued ones too: the RFC does not, but the stricter rule
+    /// only affects a CA that renews its own key below itself.
+    pub fn permits_intermediates(&self, intermediates: usize) -> bool {
+        self.ca
+            && self
+                .path_len
+                .is_none_or(|limit| intermediates <= usize::from(limit))
+    }
+
     fn parse(value: &[u8]) -> Result<Self> {
         let mut fields = Tlv::parse(value)?.contents(tag::SEQUENCE)?;
         let ca = fields
