@@ -8,7 +8,7 @@ use crate::memory::{MemoryRegion, MemoryType};
 use heapless::Vec;
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
-    little_endian::{U16, U32},
+    little_endian::{U16, U32, U64},
 };
 
 /// Maximum number of memory regions we can store
@@ -115,17 +115,19 @@ struct CbMemoryRange {
 /// Matches coreboot's `struct lb_serial` from coreboot_tables.h:
 /// - tag, size: record header (8 bytes)
 /// - type: 1 (I/O port mapped) or LB_SERIAL_TYPE_MEMORY_MAPPED (2)
-/// - baseaddr: I/O port or MMIO address
+/// - baseaddr_deprecated: I/O port or MMIO address, zero if it needs 64 bits
 /// - baud: baud rate (e.g., 115200)
 /// - regwidth: register width in bytes
 /// - input_hertz: crystal/input frequency
+///
+/// Newer coreboot appends the address as 64 bits, see [`wide_address`].
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbSerial {
     tag: u32,
     size: u32,
     serial_type: u32,
-    baseaddr: u32,
+    baseaddr_deprecated: u32,
     baud: u32,
     regwidth: u32,
     input_hertz: u32,
@@ -248,7 +250,8 @@ struct CbSmmstorev2 {
     num_blocks: u32,
     /// Size of a block in bytes (default: 64 KiB)
     block_size: u32,
-    /// 32-bit MMIO address (deprecated, use mmap_addr)
+    /// 32-bit MMIO address, zero if it needs 64 bits. Newer coreboot appends
+    /// the address as 64 bits, see [`wide_address`].
     mmap_addr_deprecated: u32,
     /// Physical address of the communication buffer
     com_buffer: u32,
@@ -258,9 +261,12 @@ struct CbSmmstorev2 {
     apm_cmd: u8,
     /// Reserved/unused bytes
     unused: [u8; 3],
-    /// 64-bit MMIO address of the store for read-only access
-    /// Note: Only present if record size is large enough
-    mmap_addr: u64,
+}
+
+/// The address of a record that coreboot extended with a 64-bit one. `tail` is
+/// what follows the original record; without it only the `low` field exists.
+fn wide_address(tail: &[u8], low: u32) -> u64 {
+    U64::read_from_prefix(tail).map_or(u64::from(low), |(address, _)| address.get())
 }
 
 /// Memory map window for translating between SPI flash and host address space
@@ -353,7 +359,7 @@ pub const LB_SERIAL_TYPE_MEMORY_MAPPED: u32 = 2;
 #[derive(Debug, Clone)]
 pub struct SerialInfo {
     pub serial_type: u32,
-    pub baseaddr: u32,
+    pub baseaddr: u64,
     pub baud: u32,
     pub regwidth: u32,
     pub input_hertz: u32,
@@ -1033,13 +1039,13 @@ fn parse_memory(record_bytes: &[u8], info: &mut CorebootInfo) {
 ///
 /// This function is safe - it uses zerocopy to parse the serial struct.
 fn parse_serial(record_bytes: &[u8], info: &mut CorebootInfo) {
-    let Ok((serial, _)) = CbSerial::read_from_prefix(record_bytes) else {
+    let Ok((serial, tail)) = CbSerial::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse serial record");
         return;
     };
 
     let serial_type = serial.serial_type;
-    let baseaddr = serial.baseaddr;
+    let baseaddr = wide_address(tail, serial.baseaddr_deprecated);
     let baud = serial.baud;
     let regwidth = serial.regwidth;
     let input_hertz = serial.input_hertz;
@@ -1669,7 +1675,7 @@ fn parse_cbmem_entry(record_bytes: &[u8], info: &mut CorebootInfo) {
 ///
 /// This function is safe - it uses zerocopy to parse the SMMSTORE v2 struct.
 fn parse_smmstorev2(record_bytes: &[u8], info: &mut CorebootInfo) {
-    let Ok((smmstore, _)) = CbSmmstorev2::read_from_prefix(record_bytes) else {
+    let Ok((smmstore, tail)) = CbSmmstorev2::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse SMMSTORE v2 record");
         return;
     };
@@ -1679,21 +1685,7 @@ fn parse_smmstorev2(record_bytes: &[u8], info: &mut CorebootInfo) {
     let com_buffer = smmstore.com_buffer;
     let com_buffer_size = smmstore.com_buffer_size;
     let apm_cmd = smmstore.apm_cmd;
-
-    // The 64-bit mmap_addr field was added later.
-    // Check record size to determine if it's present.
-    // Base struct without mmap_addr would be 28 bytes (tag+size+fields up to unused[3])
-    // With mmap_addr it's 36 bytes
-    let record_size = record_bytes.len();
-    let mmap_addr = if record_size >= 36 {
-        // 64-bit address is available
-        smmstore.mmap_addr
-    } else if smmstore.mmap_addr_deprecated != 0 {
-        // Fall back to 32-bit address
-        smmstore.mmap_addr_deprecated as u64
-    } else {
-        0
-    };
+    let mmap_addr = wide_address(tail, smmstore.mmap_addr_deprecated);
 
     let total_size = num_blocks as u64 * block_size as u64;
 
