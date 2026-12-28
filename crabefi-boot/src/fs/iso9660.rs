@@ -18,6 +18,9 @@ use crabefi_drivers::drivers::block::{BlockDevice, BlockError};
 /// ISO9660 sector size (always 2048 bytes)
 pub const ISO_SECTOR_SIZE: usize = 2048;
 
+/// The boot catalog gives image sizes in 512-byte sectors, on any medium.
+const CATALOG_SECTOR_SIZE: u64 = 512;
+
 /// El Torito boot record volume descriptor sector
 const BOOT_RECORD_SECTOR: u64 = 17;
 
@@ -374,9 +377,9 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
 
 /// Build an [`EfiBootImage`] from El Torito catalog fields.
 ///
-/// When the catalog's `sector_count` is 0 or 1, the El Torito spec says the
-/// entry covers "the entire image" — the actual size must be determined by
-/// probing the FAT BPB at the start of the boot image.
+/// `sector_count` is in units of [`CATALOG_SECTOR_SIZE`]. When it is 0 or 1,
+/// the El Torito spec says the entry covers "the entire image" — the actual
+/// size must be determined by probing the FAT BPB at the start of the image.
 fn build_efi_boot_image(
     device: &mut dyn BlockDevice,
     load_rba: u32,
@@ -400,7 +403,7 @@ fn build_efi_boot_image(
     }
 
     if sector_count > 1 {
-        let size_bytes = sector_count as u64 * ISO_SECTOR_SIZE as u64;
+        let size_bytes = u64::from(sector_count) * CATALOG_SECTOR_SIZE;
         // Catalog gives a trustworthy size
         return EfiBootImage {
             start_sector: start_device_block,
@@ -430,7 +433,7 @@ fn build_efi_boot_image(
         "El Torito: could not probe FAT image size, using catalog sector_count={}",
         sector_count
     );
-    let size_bytes = sector_count as u64 * ISO_SECTOR_SIZE as u64;
+    let size_bytes = u64::from(sector_count) * CATALOG_SECTOR_SIZE;
     EfiBootImage {
         start_sector: start_device_block,
         sector_count: if sector_count > 0 {
@@ -455,4 +458,36 @@ pub fn is_iso9660(device: &mut dyn BlockDevice) -> bool {
 
     // Check for CD001 signature at offset 1
     &buffer[1..6] == CD001_SIGNATURE
+}
+
+#[cfg(test)]
+#[cfg(not(miri))]
+mod tests {
+    use super::*;
+    use crate::fs::test_disk::{Disk, SECTOR};
+    use std::process::Command;
+
+    #[test]
+    fn the_boot_image_has_the_size_that_xorriso_gave_it() {
+        const IMAGE_SIZE: usize = 256 * 1024;
+        let dir = std::env::temp_dir().join(std::format!("crabefi-iso-{}", std::process::id()));
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("efi.img"), [0xa5; IMAGE_SIZE]).unwrap();
+        let status = Command::new("xorriso")
+            .args(["-as", "mkisofs", "-quiet", "-e", "efi.img", "-no-emul-boot"])
+            .arg("-o")
+            .args([dir.join("test.iso"), root])
+            .status()
+            .expect("xorriso makes the test image");
+        assert!(status.success());
+        let mut disk = Disk(std::fs::read(dir.join("test.iso")).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let image = find_efi_boot_image(&mut disk).unwrap();
+        assert_eq!(image.size_bytes, IMAGE_SIZE as u64);
+        let start = image.start_sector as usize * SECTOR;
+        let bytes = &disk.0[start..][..image.sector_count as usize * SECTOR];
+        assert_eq!(bytes, [0xa5; IMAGE_SIZE]);
+    }
 }
