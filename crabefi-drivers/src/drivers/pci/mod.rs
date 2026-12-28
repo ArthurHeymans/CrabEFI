@@ -1135,28 +1135,6 @@ pub fn write_config_u16(addr: PciAddress, offset: u16, value: u16) {
     with_access(|access| access.write16(addr, offset, value))
 }
 
-// crabios uses these for the PCI BIOS services and the PAM registers.
-
-/// Write a 32-bit value, logging and ignoring an invalid access.
-pub fn write_config_u32(addr: PciAddress, offset: u16, value: u32) {
-    with_access(|access| access.write32(addr, offset, value))
-}
-
-/// Read a 16-bit value, returning all ones on invalid access.
-pub fn read_config_u16(addr: PciAddress, offset: u16) -> u16 {
-    with_access(|access| access.read16(addr, offset))
-}
-
-/// Read an 8-bit value, returning all ones on invalid access.
-pub fn read_config_u8(addr: PciAddress, offset: u16) -> u8 {
-    with_access(|access| access.read8(addr, offset))
-}
-
-/// Write an 8-bit value, ignoring an invalid access.
-pub fn write_config_u8(addr: PciAddress, offset: u16, value: u8) {
-    with_access(|access| access.write8(addr, offset, value))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
