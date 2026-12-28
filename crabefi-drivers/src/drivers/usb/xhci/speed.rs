@@ -116,7 +116,7 @@ impl SublinkSpeeds {
                     return None;
                 }
                 let exponent = (attribute >> 4) & 3;
-                let mantissa = (attribute >> 16) & 0xff;
+                let mantissa = attribute >> 16;
                 let rate = u64::from(mantissa) * 1000u64.pow(exponent);
                 (rate != 0 && (attribute >> 14) & 3 <= 1).then_some(rate)
             })
