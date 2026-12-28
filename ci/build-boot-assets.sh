@@ -41,6 +41,12 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUTPUT_DIR="${OUTPUT_DIR:-${PROJECT_DIR}/boot-assets/${ARCH}}"
 
+# Download $1 to $3 and check its SHA-256, $2.
+fetch() {
+    curl --fail --silent --show-error --location --proto '=https' --output "$3" "$1"
+    echo "$2  $3" | sha256sum --check --quiet
+}
+
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 
@@ -48,6 +54,8 @@ OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 KERNEL_VERSION="6.13.7"
 KERNEL_MAJOR="${KERNEL_VERSION%%.*}"
 KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x/linux-${KERNEL_VERSION}.tar.xz"
+# From sha256sums.asc next to the tarball.
+KERNEL_SHA256="3a39b62038b7ac2f43d26a1f84b4283e197804e1e817ad637e9a3d874c47801d"
 
 case "$ARCH" in
     x86_64)
@@ -134,7 +142,8 @@ else
     trap cleanup EXIT
 
     echo "    Downloading kernel source..."
-    curl -sL "$KERNEL_URL" | tar xJ -C "$WORK"
+    fetch "$KERNEL_URL" "$KERNEL_SHA256" "$WORK/linux.tar.xz"
+    tar xJf "$WORK/linux.tar.xz" -C "$WORK"
 
     KSRC="$WORK/linux-${KERNEL_VERSION}"
     KMAKE=(make -C "$KSRC" -s ARCH="$KERN_ARCH")
@@ -247,10 +256,13 @@ else
     # Clone u-root and build from its workspace.  Newer u-root (v0.16+)
     # uses Go workspaces for package resolution, so we must run the tool
     # from within the repo.
+    UROOT_COMMIT="79760fb4b2decb9075b0baaa101c76a7035d144d"
     UROOT_DIR="$(mktemp -d)"
 
     echo "    Cloning u-root..."
-    git clone --depth 1 -q https://github.com/u-root/u-root.git "$UROOT_DIR/src"
+    git init -q "$UROOT_DIR/src"
+    git -C "$UROOT_DIR/src" fetch -q --depth 1 https://github.com/u-root/u-root.git "$UROOT_COMMIT"
+    git -C "$UROOT_DIR/src" checkout -q FETCH_HEAD
 
     echo "    Building u-root tool..."
     (cd "$UROOT_DIR/src" && go build -o "$UROOT_DIR/bin/u-root" .)
@@ -298,32 +310,22 @@ else
         echo "    Downloading from Ubuntu ports..."
         GRUB_TMP="$(mktemp -d)"
 
-        # Map GRUB format to Ubuntu package name and binary arch
+        # The packages of the noble release, which updates do not remove. The
+        # hashes are from its Packages index.
         case "$GRUB_FORMAT" in
-            arm64-efi)    GRUB_PKG="grub-efi-arm64-bin";   DEB_ARCH="arm64"   ;;
-            riscv64-efi)  GRUB_PKG="grub-efi-riscv64-bin"; DEB_ARCH="riscv64" ;;
-            *)            echo "Error: no cross-download for $GRUB_FORMAT" >&2; exit 1 ;;
+            arm64-efi)
+                DEB_PATH="grub2-unsigned/grub-efi-arm64-bin_2.12-1ubuntu7_arm64.deb"
+                DEB_SHA256="162dfc0052711ed9a264293dca9730f60d7fec35b645d427ede06fc2f3aea7d7"
+                ;;
+            riscv64-efi)
+                DEB_PATH="grub2/grub-efi-riscv64-bin_2.12-1ubuntu7_riscv64.deb"
+                DEB_SHA256="8e7f6e1de34370ca9e38934c91f74d33b0819637ee9d1b534af291532a668293"
+                ;;
+            *)  echo "Error: no cross-download for $GRUB_FORMAT" >&2; exit 1 ;;
         esac
 
-        # Look up the .deb path from the Packages index (try noble-updates
-        # first, then fall back to the noble release pocket).
-        # Note: awk must NOT use 'exit' here -- under set -o pipefail an
-        # early exit causes zcat to receive SIGPIPE and fail the pipeline.
-        DEB_PATH=""
-        for SUITE in noble-updates noble; do
-            PACKAGES_URL="http://ports.ubuntu.com/ubuntu-ports/dists/${SUITE}/main/binary-${DEB_ARCH}/Packages.gz"
-            DEB_PATH=$(curl -sL "$PACKAGES_URL" | zcat | \
-                awk "/^Package: ${GRUB_PKG}\$/{found=1} found && /^Filename:/ && !done{print \$2; done=1}")
-            [ -n "$DEB_PATH" ] && break
-        done
-
-        if [ -z "$DEB_PATH" ]; then
-            echo "Error: could not find ${GRUB_PKG} in Ubuntu ports" >&2
-            exit 1
-        fi
-
-        curl -sL "http://ports.ubuntu.com/ubuntu-ports/${DEB_PATH}" \
-            -o "$GRUB_TMP/grub-cross.deb"
+        fetch "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/${DEB_PATH}" \
+            "$DEB_SHA256" "$GRUB_TMP/grub-cross.deb"
         dpkg-deb -x "$GRUB_TMP/grub-cross.deb" "$GRUB_TMP/root"
         GRUB_MODULE_DIR="$GRUB_TMP/root/usr/lib/grub/${GRUB_FORMAT}"
 
