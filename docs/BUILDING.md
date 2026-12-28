@@ -458,7 +458,8 @@ CRABEFI_SB_SHIM_DIR=/tmp/ubuntu-shim ./crabefi test --app secure-boot-auth-test
 `CRABEFI_SB_POWER_LOSS_TRIALS=<n>` adds n opt-in trials that kill QEMU while
 the app rewrites a 2 KiB NV variable, then check on the next boot that
 PK/KEK/db/dbx are unchanged and the variable holds the old or the new value.
-SMMSTORE updates are not claimed to be power-fail safe, so CI does not run them.
+CI does not run them; `crabefi-efi-types/tests/variable_log.rs` cuts power at
+every flash operation of a write and of a compaction instead.
 
 ### Interactive QEMU
 

@@ -16,6 +16,9 @@
 //! the variable store persistence layer to be storage-agnostic.
 
 #[cfg(feature = "spi-flash")]
+use crabefi_efi_types::varstore::VARIABLE_DATA_OFFSET;
+
+#[cfg(feature = "spi-flash")]
 use crate::drivers::spi::{AnySpiController, SpiError};
 
 /// Shared storage errors used by both platform and region adapters.
@@ -79,6 +82,7 @@ pub struct SpiStorageBackend {
     /// Base offset within the flash for this storage region
     base_offset: u32,
     /// Optional CPU-visible read mapping for `base_offset..base_offset + storage_size`.
+    /// Dropped at the first change: the CPU may have cached what it read there.
     mapped_read_base: Option<u64>,
 }
 
@@ -141,29 +145,42 @@ impl SpiStorageBackend {
         self.mapped_read_base = Some(phys_base);
     }
 
-    /// Return whether reads normally use a CPU-visible flash mapping.
-    pub fn has_mapped_read_base(&self) -> bool {
-        self.mapped_read_base.is_some()
+    /// Read through the controller from now on, if it finds the same.
+    ///
+    /// The caller chose what to change from what the mapping showed. If that is
+    /// another part of the flash, the change would damage something else, so
+    /// every one is refused. Blank space looks alike, so compare the headers, too.
+    fn leave_mapping(&mut self, offset: u32, len: usize) -> Result<()> {
+        let Some(phys_base) = self.mapped_read_base else {
+            return Ok(());
+        };
+        let headers = 0..(VARIABLE_DATA_OFFSET as usize).min(self.storage_size as usize);
+        let changed = offset as usize..offset as usize + len;
+        let (mut mapped, mut actual) = ([0u8; 256], [0u8; 256]);
+        for range in [headers, changed] {
+            for at in range.clone().step_by(actual.len()) {
+                let len = actual.len().min(range.end - at);
+                let (mapped, actual) = (&mut mapped[..len], &mut actual[..len]);
+                read_mapped_flash(phys_base, at as u32, mapped)?;
+                self.read_controller(at as u32, actual)?;
+                if mapped != actual {
+                    log::error!("Variable store at {at:#x} is not what its memory mapping shows");
+                    return Err(StorageError::IoError);
+                }
+            }
+        }
+        self.mapped_read_base = None;
+        Ok(())
     }
 
-    /// Read from the underlying SPI controller, bypassing any mapped-read window.
-    ///
-    /// This is useful after programming flash: a CPU-visible mapping can be
-    /// stale, cached, or incorrectly resolved, while the controller path reads
-    /// the same address space used for writes.
-    pub fn read_controller(&mut self, offset: u32, buffer: &mut [u8]) -> Result<()> {
-        if offset as u64 + buffer.len() as u64 > self.storage_size as u64 {
-            return Err(StorageError::InvalidArgument);
-        }
-
+    fn read_controller(&mut self, offset: u32, buffer: &mut [u8]) -> Result<()> {
         let flash_addr = self
             .base_offset
             .checked_add(offset)
             .ok_or(StorageError::InvalidArgument)?;
-
         self.controller
             .read_flash(flash_addr, buffer)
-            .map_err(|e| read_error("controller read", flash_addr, e))
+            .map_err(|e| read_error("read", flash_addr, e))
     }
 }
 
@@ -236,16 +253,7 @@ impl StorageBackend for SpiStorageBackend {
         if let Some(mapped_read_base) = self.mapped_read_base {
             return read_mapped_flash(mapped_read_base, offset, buffer);
         }
-
-        // Read from flash at base_offset + offset
-        let flash_addr = self
-            .base_offset
-            .checked_add(offset)
-            .ok_or(StorageError::InvalidArgument)?;
-
-        self.controller
-            .read_flash(flash_addr, buffer)
-            .map_err(|e| read_error("read", flash_addr, e))
+        self.read_controller(offset, buffer)
     }
 
     fn program(&mut self, offset: u32, data: &[u8]) -> Result<()> {
@@ -259,6 +267,7 @@ impl StorageBackend for SpiStorageBackend {
             .base_offset
             .checked_add(offset)
             .ok_or(StorageError::InvalidArgument)?;
+        self.leave_mapping(offset, data.len())?;
 
         self.controller
             .write_flash(flash_addr, data)
@@ -281,6 +290,7 @@ impl StorageBackend for SpiStorageBackend {
             return Err(StorageError::InvalidArgument);
         }
 
+        self.leave_mapping(offset, size as usize)?;
         // Erase flash at base_offset + offset
         let flash_addr = self
             .base_offset

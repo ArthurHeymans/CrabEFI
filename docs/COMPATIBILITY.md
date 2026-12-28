@@ -62,7 +62,8 @@ keys repeating after release; xHCI reads interrupt endpoints and is unaffected.
 - SMBus/I²C-only touchpads
 - IDE/ATA
 - OCSP
-- Power-loss-safe variable-store compaction
+- Power-loss-safe variable-store compaction once live variables take more than
+  half of the region
 - `EFI_MEMORY_ATTRIBUTE_PROTOCOL`: boot memory is mapped writable and executable.
   The Memory Attributes Table for runtime memory is published.
 

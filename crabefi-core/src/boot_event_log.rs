@@ -14,6 +14,7 @@
 
 use alloc::vec::Vec;
 
+use crabefi_efi_types::varstore::log::Overflow;
 use crabefi_runtime_abi::event_log::{
     EVENT_LOG_VARIABLE_NAME, SETTINGS_VARIABLE_GUID,
     elog::{
@@ -193,12 +194,13 @@ pub fn record_boot() {
         .unwrap_or_default();
     let platform = crate::handoff::get().boot_events.clone();
     let (log, count) = append(&old, &platform, &now());
-    // Never compact the store for the log: see persist_firmware_variable_if_room.
-    match crate::efi::varstore::persistence::persist_firmware_variable_if_room(
+    // The log must not use up the room of the store's spare copy.
+    match crate::efi::varstore::persistence::persist_firmware_variable(
         &guid,
         EVENT_LOG_VARIABLE_NAME,
         ATTRIBUTES,
         &log,
+        Overflow::Refuse,
     ) {
         Ok(()) => log::info!(
             "Boot event log: boot {} with {} bytes of platform events ({} bytes)",

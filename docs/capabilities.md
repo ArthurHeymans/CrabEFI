@@ -113,8 +113,9 @@ The standalone SPI adapter retains its explicit controller policy separately.
 Every region, including standalone SPI, is initialized only if its **entire
 contents are erased** (`0xff`, as required by the backend's NOR-compatible erase
 contract). Bounded chunk reads inspect the whole declared region; zero bytes are
-not blank. Invalid non-erased headers/checksums/partial formats return
-`InvalidHeader` unchanged. Read failures and protected/unknown protection states
+not blank. The one exception is an interrupted first format: if everything
+behind the headers is erased and the headers can still be completed, they are.
+Other invalid headers and checksums return `InvalidHeader` unchanged. Read failures and protected/unknown protection states
 never authorize formatting. Valid existing stores mount normally. Selecting SPI
 is not permission to reset corrupted storage; there is no automatic factory
 reset or destructive-format opt-in. A configured backend whose mount fails
@@ -128,8 +129,39 @@ exclude its contents from outer image/directory hashes, signatures and checksums
 CrabEFI does not implement that host layout. EDK2's local FV-header checksum is
 retained; it is not an image signature or variable-payload authentication. All
 record lengths and ranges still require validation because the bytes are mutable
-and untrusted. Compaction erases/rebuilds the selected region; **no atomic or
-power-fail-safe update protocol is claimed**.
+and untrusted.
+
+Losing power during a write or a compaction keeps every committed variable, as
+long as the live records and the new one together take less than half of the
+region, in whole erase blocks: compaction goes through a spare copy behind the log. Builds with and
+without payload MM share this code.
+
+There are two exceptions. Boot-time writes may fill the region further, and
+older firmware may have left a log with no room for a spare copy behind it. A
+compaction may then have to rewrite the only copy, and **losing power during
+that rewrite loses variables**. CrabEFI logs a warning before it. Payload MM
+never does that and refuses such writes with `EFI_OUT_OF_RESOURCES`. Only a
+boot-time rewrite by a build without payload MM makes room again.
+
+Free space has to be erased (0xff). In a store that some tool filled with zeros,
+the variables stay readable at boot, but nothing is written. Payload MM refuses
+it, as before.
+
+If the flash reports an error for a write and three attempts to read the result
+back fail, too, the write or deletion returns `EFI_DEVICE_ERROR`, but may still
+show after a reboot.
+
+Upgrading keeps the variables that an older build left. An older build without
+payload MM may already have lost them, if power failed during its compaction. An
+older build with payload MM keeps a copy, which upgrading uses. The exception is
+its first boot on a store of a build without it. If that boot lost power, boot
+the older build again before upgrading.
+
+Before going back to older firmware, boot the newer one once more. Without
+payload MM, check that it does not log that it opened the store from the spare
+copy. Coming from payload MM, boot a newer build without it first. Older
+payload MM builds also refuse a store whose records, old values included, reach
+past the middle, and then do not boot.
 
 ## Lifetime and post-ExitBootServices policy
 

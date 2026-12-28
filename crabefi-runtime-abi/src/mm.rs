@@ -89,8 +89,9 @@ pub fn unpack_timestamp(reply: &Request) -> [u8; 16] {
 }
 
 /// Smallest variable store region (coreboot's SMMSTORE) the MM build serves.
-/// It keeps two halves, each whole 4 KiB erase blocks large enough for the
-/// EDK2 store headers and one record of the largest variable.
+/// The live variables stay within one half, so that a compaction can keep a spare
+/// copy in the other. Each is whole 4 KiB erase blocks large enough for the EDK2
+/// store headers and one record of the largest variable.
 pub const MIN_STORE_SIZE: u64 = {
     const STORE_HEADERS: usize = 0x48 + 0x1c;
     const LARGEST_RECORD: usize =

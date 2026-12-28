@@ -76,6 +76,10 @@ object = { version = "0.41.0", default-features = false, features = ["read_core"
 [profile.dev]
 panic = "abort"
 
+# Its tests compare whole flash images thousands of times.
+[profile.dev.package.crabefi-efi-types]
+opt-level = 2
+
 [profile.release]
 panic = "abort"
 lto = true

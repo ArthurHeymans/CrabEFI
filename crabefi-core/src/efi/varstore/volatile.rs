@@ -3,6 +3,7 @@
 //! The mandatory runtime image still owns ordinary variables. Durable operations
 //! fail explicitly; this profile neither probes flash nor claims persistence.
 
+use crabefi_efi_types::varstore::log::Overflow;
 use crabefi_runtime_abi::VariableTimestamp;
 use r_efi::efi::Guid;
 
@@ -32,20 +33,12 @@ pub fn try_get_variable_timestamp(
     Err(VarStoreError::NotInitialized)
 }
 
-pub(crate) fn persist_firmware_variable_if_room(
-    _guid: &Guid,
-    _name: &[u16],
-    _attributes: u32,
-    _data: &[u8],
-) -> Result<(), VarStoreError> {
-    Err(VarStoreError::NotInitialized)
-}
-
 pub(crate) fn persist_firmware_variable(
     _guid: &Guid,
     _name: &[u16],
     _attributes: u32,
     _data: &[u8],
+    _overflow: Overflow,
 ) -> Result<(), VarStoreError> {
     Err(VarStoreError::NotInitialized)
 }
