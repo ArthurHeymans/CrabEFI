@@ -422,6 +422,24 @@ impl BootParams {
         Self::default()
     }
 
+    /// Set the E820 memory map from platform memory regions, as crabios does,
+    /// which has no EFI memory map. Returns the number of entries.
+    ///
+    /// # Errors
+    /// Returns [`E820MapError::TooManyEntries`] when `regions` exceeds the
+    /// Linux boot protocol's 128-entry limit.
+    pub fn set_memory_map(&mut self, regions: &[MemoryRegion]) -> Result<usize, E820MapError> {
+        let table = self
+            .e820_table
+            .get_mut(..regions.len())
+            .ok_or(E820MapError::TooManyEntries)?;
+        for (entry, region) in table.iter_mut().zip(regions) {
+            *entry = E820Entry::from(region);
+        }
+        self.e820_entries = regions.len() as u8;
+        Ok(regions.len())
+    }
+
     /// Set the E820 memory map from the effective EFI memory map.
     ///
     /// Adjacent descriptors that map to the same E820 type are coalesced so
