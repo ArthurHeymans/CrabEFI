@@ -477,6 +477,16 @@ where
     if num_sections > MAX_SECTIONS {
         return Err(Status::INVALID_PARAMETER);
     }
+    // The Authenticode hash covers the headers by this size, so a section
+    // table beyond it would not be authenticated.
+    let size_of_headers = optional_header.size_of_headers();
+    let sections_size = usize::from(num_sections) * core::mem::size_of::<SectionHeader>();
+    if sections_offset
+        .checked_add(sections_size)
+        .is_none_or(|end| end > size_of_headers as usize)
+    {
+        return Err(Status::INVALID_PARAMETER);
+    }
 
     Ok(PeHeaders {
         data,
@@ -485,7 +495,7 @@ where
         machine: file_header.machine.get(LittleEndian).0,
         num_sections,
         num_data_dirs: optional_header.number_of_rva_and_sizes(),
-        size_of_headers: optional_header.size_of_headers(),
+        size_of_headers,
         data_dirs_offset,
         sections_offset,
     })
@@ -842,7 +852,7 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
         entry_point_rva
     );
 
-    // Validate section headers fit within data
+    // Validate section headers fit within the headers, and so within data
     let sections_offset = opt_offset
         .checked_add(opt_header_size as usize)
         .ok_or(Status::INVALID_PARAMETER)?;
@@ -852,12 +862,12 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
     let sections_end = sections_offset
         .checked_add(section_headers_size)
         .ok_or(Status::INVALID_PARAMETER)?;
-    if sections_end > data.len() {
+    if sections_end > size_of_headers as usize {
         log::error!(
-            "PE: Section headers extend beyond data (offset={}, size={}, data_len={})",
+            "PE: Section headers extend beyond the headers (offset={}, size={}, headers={})",
             sections_offset,
             section_headers_size,
-            data.len()
+            size_of_headers
         );
         return Err(Status::INVALID_PARAMETER);
     }
