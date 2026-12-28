@@ -65,3 +65,18 @@ impl core::fmt::Display for PathConversionError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_cannot_go_up() {
+        for path in ["/EFI/BOOT/../a.efi", "\\EFI\\BOOT\\..\\a.efi"] {
+            assert_eq!(
+                linux_path_to_fat(path),
+                Err(PathConversionError::DirectoryTraversal)
+            );
+        }
+    }
+}

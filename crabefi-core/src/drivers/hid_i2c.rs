@@ -78,6 +78,16 @@ pub struct HidI2c<I> {
     enabled: bool,
 }
 
+/// What to do with new reports while the pointer queue is full.
+#[derive(Clone, Copy, PartialEq)]
+enum WhenFull {
+    /// Leave them in the device, to not lose a click.
+    Wait,
+    /// Read them, as there may be keys, and drop the oldest pointer report.
+    /// Nobody may be reading the pointer.
+    DropOldest,
+}
+
 impl<I: I2c> HidI2c<I> {
     /// Fetch the HID descriptor at `register`, reset and power on the device
     /// and parse its report descriptor.
@@ -169,12 +179,12 @@ impl<I: I2c> HidI2c<I> {
     }
 
     /// Read the pending input reports into the pointer motion and key buffer.
-    fn poll(&mut self) {
+    fn poll(&mut self, when_full: WhenFull) {
         let mut input = [0; MAX_INPUT];
         let input = &mut input[..self.max_input];
         for _ in 0..REPORTS_PER_POLL {
-            // Bounded backpressure rather than dropping button transitions.
-            if !self.enabled || self.reports.is_full() || !self.interrupt.is_pending() {
+            let wait = self.reports.is_full() && when_full == WhenFull::Wait;
+            if !self.enabled || wait || !self.interrupt.is_pending() {
                 break;
             }
             if let Err(error) = self.read_report(input) {
@@ -216,9 +226,10 @@ impl<I: I2c> HidI2c<I> {
                 pending.dz = pending.dz.saturating_add(motion.dz);
                 pending.absolute = motion.absolute.or(pending.absolute);
             } else {
-                self.reports
-                    .push_back(motion)
-                    .map_err(|_| Error::InvalidReport)?;
+                if self.reports.is_full() {
+                    self.reports.pop_front();
+                }
+                let _ = self.reports.push_back(motion);
             }
         }
         if let Some(keyboard) = &self.keyboard
@@ -249,7 +260,7 @@ struct HidPointer<I>(Rc<RefCell<HidI2c<I>>>);
 impl<I: I2c> PointerDevice for HidPointer<I> {
     fn poll(&mut self) -> Option<PointerReport> {
         let mut device = self.0.borrow_mut();
-        device.poll();
+        device.poll(WhenFull::Wait);
         let report = device.reports.pop_front().unwrap_or(PointerReport {
             buttons: device.buttons,
             ..PointerReport::default()
@@ -269,13 +280,13 @@ struct HidKeyboard<I>(Rc<RefCell<HidI2c<I>>>);
 impl<I: I2c> KeyboardDevice for HidKeyboard<I> {
     fn read_key(&mut self) -> Option<Key> {
         let mut device = self.0.borrow_mut();
-        device.poll();
+        device.poll(WhenFull::DropOldest);
         device.keys.read_key()
     }
 
     fn read_key_with_state(&mut self) -> Option<(Key, KeyState)> {
         let mut device = self.0.borrow_mut();
-        device.poll();
+        device.poll(WhenFull::DropOldest);
         device.keys.read_key_with_state()
     }
 

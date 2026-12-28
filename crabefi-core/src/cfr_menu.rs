@@ -201,9 +201,9 @@ fn is_selectable_item(item: Option<&MenuItem>) -> bool {
 fn get_visible_rows(fb_console: &Option<FramebufferConsole>) -> usize {
     fb_console
         .as_ref()
-        .map(|c| c.rows() as usize)
-        .unwrap_or(20)
-        .saturating_sub(10)
+        .map_or(25, |c| c.rows() as usize)
+        .saturating_sub(8)
+        .max(1)
 }
 
 /// Show confirmation dialog for saving on exit
@@ -426,7 +426,7 @@ fn draw_menu(
 
     // Calculate visible area
     let start_row = 4;
-    let visible_rows = rows.saturating_sub(8);
+    let visible_rows = get_visible_rows(fb_console);
     let vis_len = visible_count(cfr, items);
 
     // Draw items — only the visible ones, respecting scroll_offset.

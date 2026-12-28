@@ -528,7 +528,8 @@ pub fn partition_target(load_option: &LoadOption) -> PartitionTarget {
 /// Walks the EFI_DEVICE_PATH_PROTOCOL nodes looking for a Media/FilePath
 /// node (type=4, subtype=4) and extracts the UCS-2 path string from it.
 ///
-/// Returns `None` if no file path node is found.
+/// Returns `None` if no file path node is found, or if the path does not fit:
+/// a shortened one could name another file.
 pub fn extract_file_path(load_option: &LoadOption) -> Option<heapless::String<128>> {
     let mut rest: &[u8] = &load_option.file_path;
 
@@ -552,7 +553,6 @@ pub fn extract_file_path(load_option: &LoadOption) -> Option<heapless::String<12
             let path_data = &rest[hdr_len..node_length];
             let mut path = heapless::String::<128>::new();
 
-            // UCS-2 to ASCII conversion
             let (units, _) = <[U16]>::ref_from_prefix_with_elems(path_data, path_data.len() / 2)
                 .expect("prefix length is within path_data");
             for &unit in units {
@@ -560,10 +560,10 @@ pub fn extract_file_path(load_option: &LoadOption) -> Option<heapless::String<12
                 if ch == 0 {
                     break;
                 }
-                let ascii = if ch < 128 { ch as u8 as char } else { '?' };
-                if path.push(ascii).is_err() {
-                    log::warn!("extract_file_path: path exceeds 128 chars, truncated");
-                    break;
+                let ascii = u8::try_from(ch).ok().filter(u8::is_ascii);
+                if ascii.is_none_or(|ascii| path.push(char::from(ascii)).is_err()) {
+                    log::warn!("extract_file_path: path is not ASCII or exceeds 128 chars");
+                    return None;
                 }
             }
 
@@ -658,5 +658,28 @@ pub fn read_boot_var_state() -> BootVarState {
         boot_next,
         boot_order,
         timeout,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::efi::protocols::device_path_nodes::file_path_node;
+
+    #[test]
+    fn a_path_that_does_not_fit_is_not_shortened() {
+        let extracted = |path: &str| {
+            extract_file_path(&LoadOption {
+                option_number: 0,
+                attributes: LOAD_OPTION_ACTIVE,
+                description: heapless::String::new(),
+                file_path: HeaplessVec::from_slice(&file_path_node(path).unwrap()).unwrap(),
+                optional_data: alloc::vec::Vec::new(),
+            })
+        };
+        let longest = "x".repeat(128);
+        assert_eq!(extracted(&longest).as_deref(), Some(longest.as_str()));
+        assert_eq!(extracted(&"x".repeat(129)), None);
+        assert_eq!(extracted("\\EFI\\Bücher.efi"), None);
     }
 }

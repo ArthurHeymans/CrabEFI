@@ -291,10 +291,28 @@ pub(crate) fn show_menu_for_mode<const NATIVE: bool>(menu: &mut BootMenu) -> Men
     }
 }
 
-/// Map a screen row to a menu entry index.
-///
-/// Returns `Some(index)` if the row corresponds to a boot entry,
-/// `None` if it's a header, separator, or out of range.
+/// Rows 0 to 2 have the header, and row 3 is blank or shows that there is more.
+const START_ROW: usize = 4;
+
+/// A row of the list, before scrolling.
+#[derive(PartialEq)]
+enum MenuRow {
+    Category(BootCategory),
+    Entry(usize),
+}
+
+fn menu_rows(menu: &BootMenu) -> impl Iterator<Item = MenuRow> {
+    let mut current = None;
+    menu.entries.iter().enumerate().flat_map(move |(i, entry)| {
+        let first = current.replace(entry.category) != Some(entry.category);
+        first
+            .then_some(MenuRow::Category(entry.category))
+            .into_iter()
+            .chain([MenuRow::Entry(i)])
+    })
+}
+
+/// The entry shown on a row of the screen, if any.
 #[cfg(feature = "ui")]
 fn row_to_entry_index(
     menu: &BootMenu,
@@ -302,33 +320,13 @@ fn row_to_entry_index(
     scroll_offset: usize,
     visible_rows: usize,
 ) -> Option<usize> {
-    // Menu layout: row 0-2 = header, row 3 = blank, row 4+ = visible menu rows.
-    let start_row = 4usize;
-    let target_row = row as usize;
-    if target_row < start_row || target_row >= start_row + visible_rows {
-        return None;
+    let row = (row as usize)
+        .checked_sub(START_ROW)
+        .filter(|row| *row < visible_rows)?;
+    match menu_rows(menu).nth(scroll_offset + row)? {
+        MenuRow::Entry(index) => Some(index),
+        MenuRow::Category(_) => None,
     }
-    let mut logical_row = 0usize;
-    let mut current_category: Option<BootCategory> = None;
-
-    for (i, entry) in menu.entries.iter().enumerate() {
-        if current_category != Some(entry.category) {
-            if current_category.is_some() {
-                logical_row += 1; // blank line
-            }
-            logical_row += 1; // category separator
-            current_category = Some(entry.category);
-        }
-
-        if logical_row >= scroll_offset {
-            let screen_row = start_row + logical_row - scroll_offset;
-            if target_row == screen_row {
-                return Some(i);
-            }
-        }
-        logical_row += 1;
-    }
-    None
 }
 
 fn menu_visible_rows(fb_console: &Option<FramebufferConsole>) -> usize {
@@ -336,44 +334,11 @@ fn menu_visible_rows(fb_console: &Option<FramebufferConsole>) -> usize {
     rows.saturating_sub(10).max(1)
 }
 
-fn menu_item_count(menu: &BootMenu) -> usize {
-    let mut count = 0usize;
-    let mut current_category: Option<BootCategory> = None;
-    for entry in &menu.entries {
-        if current_category != Some(entry.category) {
-            if current_category.is_some() {
-                count += 1;
-            }
-            count += 1;
-            current_category = Some(entry.category);
-        }
-        count += 1;
-    }
-    count
-}
-
-fn selected_menu_position(menu: &BootMenu) -> usize {
-    let mut pos = 0usize;
-    let mut current_category: Option<BootCategory> = None;
-    for (i, entry) in menu.entries.iter().enumerate() {
-        if current_category != Some(entry.category) {
-            if current_category.is_some() {
-                pos += 1;
-            }
-            pos += 1;
-            current_category = Some(entry.category);
-        }
-        if i == menu.selected {
-            return pos;
-        }
-        pos += 1;
-    }
-    0
-}
-
 fn menu_scroll_offset(menu: &BootMenu, fb_console: &Option<FramebufferConsole>) -> usize {
     let visible_rows = menu_visible_rows(fb_console);
-    let selected_pos = selected_menu_position(menu);
+    let selected_pos = menu_rows(menu)
+        .position(|row| row == MenuRow::Entry(menu.selected))
+        .unwrap_or(0);
     if selected_pos >= visible_rows {
         selected_pos - visible_rows + 1
     } else {
@@ -387,47 +352,39 @@ fn draw_menu<const NATIVE: bool>(menu: &BootMenu, fb_console: &mut Option<Frameb
     let rows = fb_console.as_ref().map(|c| c.rows()).unwrap_or(25) as usize;
     let visible_rows = menu_visible_rows(fb_console);
     let scroll_offset = menu_scroll_offset(menu, fb_console);
-    let total_rows = menu_item_count(menu);
+    let total_rows = menu_rows(menu).count();
 
     // Draw header
     draw_header(fb_console, cols);
 
     // Draw entries with category separators
-    let start_row = 4;
-    let mut logical_row = 0usize;
-    let mut screen_row = start_row;
-    let mut current_category: Option<BootCategory> = None;
-
-    for (i, entry) in menu.entries.iter().enumerate() {
-        // Check if we need a category separator
-        if current_category != Some(entry.category) {
-            // Add blank line before separator (except for first category)
-            if current_category.is_some() {
-                logical_row += 1;
+    let rows_shown = menu_rows(menu).skip(scroll_offset).take(visible_rows);
+    for (screen_row, row) in (START_ROW..).zip(rows_shown) {
+        match row {
+            MenuRow::Category(category) => {
+                draw_category_separator(category, screen_row, fb_console, cols);
             }
-            if logical_row >= scroll_offset && logical_row < scroll_offset + visible_rows {
-                draw_category_separator(entry.category, screen_row, fb_console, cols);
-                screen_row += 1;
+            MenuRow::Entry(i) => {
+                let is_selected = i == menu.selected;
+                draw_entry(
+                    i,
+                    &menu.entries[i],
+                    is_selected,
+                    screen_row,
+                    fb_console,
+                    cols,
+                );
             }
-            logical_row += 1;
-            current_category = Some(entry.category);
         }
-
-        let is_selected = i == menu.selected;
-        if logical_row >= scroll_offset && logical_row < scroll_offset + visible_rows {
-            draw_entry(i, entry, is_selected, screen_row, fb_console, cols);
-            screen_row += 1;
-        }
-        logical_row += 1;
     }
 
-    clear_scroll_indicator(start_row - 1, fb_console);
-    clear_scroll_indicator(start_row + visible_rows, fb_console);
+    clear_scroll_indicator(START_ROW - 1, fb_console);
+    clear_scroll_indicator(START_ROW + visible_rows, fb_console);
     if scroll_offset > 0 {
-        draw_scroll_indicator(start_row - 1, "^", fb_console);
+        draw_scroll_indicator(START_ROW - 1, "^", fb_console);
     }
     if scroll_offset + visible_rows < total_rows {
-        draw_scroll_indicator(start_row + visible_rows, "v", fb_console);
+        draw_scroll_indicator(START_ROW + visible_rows, "v", fb_console);
     }
 
     if menu.entry_count() == 0 {
