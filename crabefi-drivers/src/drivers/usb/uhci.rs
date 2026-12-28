@@ -238,14 +238,14 @@ impl TransferDescriptor {
         (self.ctrl_sts & Self::CS_ERROR_MASK) != 0
     }
 
-    /// Check if TD is stalled
-    pub fn is_stalled(&self) -> bool {
-        (self.ctrl_sts & Self::CS_STALLED) != 0
-    }
-
     /// Get actual length
     pub fn actual_length(&self) -> usize {
-        let actlen = self.ctrl_sts & Self::CS_ACTLEN_MASK;
+        Self::length_in(self.ctrl_sts)
+    }
+
+    /// The actual length in a control and status dword.
+    fn length_in(ctrl_sts: u32) -> usize {
+        let actlen = ctrl_sts & Self::CS_ACTLEN_MASK;
         if actlen == Self::CS_ACTLEN_MASK {
             0
         } else {
@@ -855,8 +855,7 @@ impl UsbController for UhciController {
             }
 
             // Create TD for this chunk
-            let td = unsafe { &mut *(td_addr as *mut TransferDescriptor) };
-            *td = TransferDescriptor::data(
+            let mut transfer = TransferDescriptor::data(
                 address,
                 endpoint,
                 data_buffer as u32,
@@ -867,7 +866,11 @@ impl UsbController for UhciController {
                 0,
                 is_low_speed,
             );
-            td.ctrl_sts |= TransferDescriptor::CS_IOC;
+            transfer.ctrl_sts |= TransferDescriptor::CS_IOC;
+            let td = td_addr as *mut TransferDescriptor;
+            // SAFETY: the TD is in the DMA buffer, and the controller does not
+            // have it now.
+            unsafe { td.write(transfer) };
 
             flush_cache_range(td_addr, 32);
             if is_in {
@@ -886,42 +889,51 @@ impl UsbController for UhciController {
             // UHCI clears TD.Active before writing the QH element link.
             // Until the link is retired the controller could overwrite the
             // next submission with this transfer's terminate pointer.
-            let (completed, retired) = loop {
+            let (status, retired) = loop {
                 invalidate_cache_range(td_addr, 32);
                 invalidate_cache_range(self.qh, core::mem::size_of::<QueueHead>());
                 barrier::dma_read();
                 // SAFETY: the TD and QH stay allocated for this transfer.
-                let status = unsafe { DmaCell::from_ptr(&raw mut td.ctrl_sts) }.get();
+                let status = unsafe { DmaCell::from_ptr(&raw mut (*td).ctrl_sts) }.get();
                 let retired = unsafe { DmaCell::from_ptr(&raw mut qh.element_link) }.get()
                     & QueueHead::TERMINATE
                     != 0;
                 if status & TransferDescriptor::CS_ACTIVE == 0
                     && (retired || status & TransferDescriptor::CS_ERROR_MASK != 0)
                 {
-                    break (true, retired);
+                    break (Some(status), retired);
                 }
                 if timeout.is_expired() {
-                    break (false, false);
+                    break (None, false);
                 }
                 core::hint::spin_loop();
             };
             self.retire_qh(retired);
 
-            invalidate_cache_range(td_addr, 32);
-
-            // Check result
-            if !completed {
-                return Err(UsbError::Timeout);
-            }
-
-            if td.has_error() {
-                if td.is_stalled() {
-                    return Err(UsbError::Stall);
+            let status = match status {
+                // A packet can still get through after the timeout, before the
+                // schedule stops.
+                None if !self.dma_quarantined => {
+                    invalidate_cache_range(td_addr, 32);
+                    barrier::dma_read();
+                    // SAFETY: the TD stays allocated for this transfer.
+                    let status = unsafe { DmaCell::from_ptr(&raw mut (*td).ctrl_sts) }.get();
+                    (status & TransferDescriptor::CS_ACTIVE == 0).then_some(status)
                 }
-                return Err(UsbError::TransactionError);
+                status => status,
+            };
+            let Some(status) = status else {
+                return Err(UsbError::Timeout);
+            };
+            if status & TransferDescriptor::CS_ERROR_MASK != 0 {
+                return Err(if status & TransferDescriptor::CS_STALLED != 0 {
+                    UsbError::Stall
+                } else {
+                    UsbError::TransactionError
+                });
             }
 
-            let transferred = td.actual_length();
+            let transferred = TransferDescriptor::length_in(status).min(chunk);
 
             // Copy data for IN
             if is_in && transferred > 0 {
@@ -935,7 +947,11 @@ impl UsbController for UhciController {
                 }
             }
 
+            // A later TD can fail, and the device has this one.
             toggle = !toggle;
+            if let Some(dev) = self.get_device_mut(device) {
+                dev.set_bulk_toggle(is_in, toggle);
+            }
             total_transferred += transferred;
             offset += chunk;
 
@@ -943,11 +959,6 @@ impl UsbController for UhciController {
             if transferred < chunk {
                 break;
             }
-        }
-
-        // Update toggle
-        if let Some(dev) = self.get_device_mut(device) {
-            dev.set_bulk_toggle(is_in, toggle);
         }
 
         Ok(total_transferred)
