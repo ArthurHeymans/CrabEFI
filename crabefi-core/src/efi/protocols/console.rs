@@ -239,20 +239,24 @@ pub fn init_framebuffer(fb: FramebufferConfig) {
     );
 }
 
-/// Write a character to the EFI framebuffer console
-fn fb_put_char(c: char) {
-    with_state_mut(|console| {
-        let Some(ref fb) = console.efi_framebuffer else {
-            return;
-        };
+/// Move the cursor to a cell of the EFI console area, for the framebuffer and
+/// for `Mode`.
+pub(super) fn move_cursor(column: u32, row: u32) {
+    with_state_mut(|console| console.cursor_pos = (column, console.start_row + row));
+    OUTPUT_MODE.update(|mode| {
+        mode.cursor_column = column as i32;
+        mode.cursor_row = row as i32;
+    });
+}
 
+/// Write a character to the EFI framebuffer console, if there is one, and
+/// advance the cursor. It wraps at the last column and stays in the last row.
+fn put_char(c: char) {
+    let (column, row) = with_state_mut(|console| {
         let (cols, rows) = console.dimensions;
         let start_row = console.start_row;
-        let delta_x = console.delta_x;
-        let delta_y = console.delta_y;
-        let fg_color = console.fg_color;
-        let bg_color = console.bg_color;
-
+        let (delta_x, delta_y) = (console.delta_x, console.delta_y);
+        let (fg_color, bg_color) = (console.fg_color, console.bg_color);
         let (mut col, mut row) = console.cursor_pos;
         let max_row = start_row + rows;
 
@@ -260,30 +264,28 @@ fn fb_put_char(c: char) {
             '\n' => {
                 col = 0;
                 row += 1;
-                if row >= max_row {
-                    fb_scroll_up(fb, start_row, max_row, delta_x, delta_y, cols, bg_color);
-                    row = max_row - 1;
-                }
             }
-            '\r' => {
-                col = 0;
-            }
+            '\r' => col = 0,
             _ => {
-                fb_draw_char(fb, c, col, row, delta_x, delta_y, fg_color, bg_color);
+                if let Some(ref fb) = console.efi_framebuffer {
+                    fb_draw_char(fb, c, col, row, delta_x, delta_y, fg_color, bg_color);
+                }
                 col += 1;
                 if col >= cols {
                     col = 0;
                     row += 1;
-                    if row >= max_row {
-                        fb_scroll_up(fb, start_row, max_row, delta_x, delta_y, cols, bg_color);
-                        row = max_row - 1;
-                    }
                 }
             }
         }
-
-        console.cursor_pos = (col, row);
+        if row >= max_row {
+            if let Some(ref fb) = console.efi_framebuffer {
+                fb_scroll_up(fb, start_row, max_row, delta_x, delta_y, cols, bg_color);
+            }
+            row = max_row - 1;
+        }
+        (col, row - start_row)
     });
+    move_cursor(column, row);
 }
 
 /// Draw a character at a specific position, applying centering offsets.
@@ -871,11 +873,8 @@ extern "efiapi" fn text_output_reset(
     _this: *mut SimpleTextOutputProtocol,
     _extended_verification: Boolean,
 ) -> Status {
-    OUTPUT_MODE.update(|mode| {
-        mode.cursor_column = 0;
-        mode.cursor_row = 0;
-        mode.attribute = 0x07;
-    });
+    OUTPUT_MODE.update(|mode| mode.attribute = 0x07);
+    move_cursor(0, 0);
 
     // Send reset sequence to serial
     serial::write_str("\x1b[2J\x1b[H"); // Clear screen, home cursor
@@ -897,38 +896,13 @@ extern "efiapi" fn text_output_string(
         while *ptr != 0 {
             let ch = *ptr as u32;
 
-            if ch < 128 {
-                // ASCII character
-                let byte = ch as u8;
-                let c = byte as char;
-
-                match byte {
-                    b'\n' => {
-                        serial::write_byte(b'\r');
-                        serial::write_byte(b'\n');
-                        fb_put_char('\n');
-                        OUTPUT_MODE.update(|mode| {
-                            mode.cursor_column = 0;
-                            mode.cursor_row += 1;
-                        });
-                    }
-                    b'\r' => {
-                        serial::write_byte(b'\r');
-                        fb_put_char('\r');
-                        OUTPUT_MODE.update(|mode| mode.cursor_column = 0);
-                    }
-                    _ => {
-                        serial::write_byte(byte);
-                        fb_put_char(c);
-                        OUTPUT_MODE.update(|mode| mode.cursor_column += 1);
-                    }
-                }
-            } else {
-                // Non-ASCII: output '?'
-                serial::write_byte(b'?');
-                fb_put_char('?');
-                OUTPUT_MODE.update(|mode| mode.cursor_column += 1);
+            // Non-ASCII: output '?'
+            let byte = if ch < 128 { ch as u8 } else { b'?' };
+            if byte == b'\n' {
+                serial::write_byte(b'\r');
             }
+            serial::write_byte(byte);
+            put_char(char::from(byte));
 
             ptr = ptr.add(1);
         }
@@ -1086,22 +1060,13 @@ extern "efiapi" fn text_output_set_attribute(
     };
 
     // Send ANSI escape sequence
-    let mut buf = [0u8; 16];
-    let len = format_ansi_color(&mut buf, ansi_fg, ansi_bg);
-    for &byte in buf.iter().take(len) {
-        serial::write_byte(byte);
-    }
+    serial::write_fmt(format_args!("\x1b[{ansi_fg};{ansi_bg}m"));
 
     Status::SUCCESS
 }
 
 extern "efiapi" fn text_output_clear_screen(_this: *mut SimpleTextOutputProtocol) -> Status {
     serial::write_str("\x1b[2J\x1b[H");
-
-    OUTPUT_MODE.update(|mode| {
-        mode.cursor_column = 0;
-        mode.cursor_row = 0;
-    });
 
     // Clear the ENTIRE framebuffer (bootloader expects full screen)
     with_state_mut(|console| {
@@ -1120,10 +1085,10 @@ extern "efiapi" fn text_output_clear_screen(_this: *mut SimpleTextOutputProtocol
 
         console.start_row = 0;
         console.dimensions = (cols, rows);
-        console.cursor_pos = (0, 0);
         console.delta_x = delta_x;
         console.delta_y = delta_y;
     });
+    move_cursor(0, 0);
 
     Status::SUCCESS
 }
@@ -1133,25 +1098,15 @@ extern "efiapi" fn text_output_set_cursor_position(
     column: usize,
     row: usize,
 ) -> Status {
-    // Send ANSI cursor position sequence
-    // ESC [ row ; column H
-    let mut buf = [0u8; 16];
-    let len = format_cursor_pos(&mut buf, row + 1, column + 1);
-    for &byte in buf.iter().take(len) {
-        serial::write_byte(byte);
+    let (columns, rows) = with_state_mut(|console| console.dimensions);
+    if column >= columns as usize || row >= rows as usize {
+        return Status::UNSUPPORTED;
     }
 
-    OUTPUT_MODE.update(|mode| {
-        mode.cursor_column = column as i32;
-        mode.cursor_row = row as i32;
-    });
+    // Send ANSI cursor position sequence
+    serial::write_fmt(format_args!("\x1b[{};{}H", row + 1, column + 1));
 
-    // Update framebuffer cursor position
-    // Row is relative to the EFI console area, so add start_row to get absolute row
-    with_state_mut(|console| {
-        let start_row = console.start_row;
-        console.cursor_pos = (column as u32, start_row + row as u32);
-    });
+    move_cursor(column as u32, row as u32);
 
     Status::SUCCESS
 }
@@ -1175,76 +1130,6 @@ extern "efiapi" fn text_output_enable_cursor(
 // ============================================================================
 // Helper Functions
 // ============================================================================
-
-/// Format ANSI color escape sequence
-fn format_ansi_color(buf: &mut [u8], fg: u8, bg: u8) -> usize {
-    // ESC [ fg ; bg m
-    buf[0] = 0x1b;
-    buf[1] = b'[';
-
-    let mut pos = 2;
-
-    // Foreground
-    if fg >= 100 {
-        buf[pos] = b'1';
-        pos += 1;
-    }
-    if fg >= 10 {
-        buf[pos] = b'0' + (fg / 10) % 10;
-        pos += 1;
-    }
-    buf[pos] = b'0' + fg % 10;
-    pos += 1;
-
-    buf[pos] = b';';
-    pos += 1;
-
-    // Background
-    if bg >= 10 {
-        buf[pos] = b'0' + bg / 10;
-        pos += 1;
-    }
-    buf[pos] = b'0' + bg % 10;
-    pos += 1;
-
-    buf[pos] = b'm';
-    pos += 1;
-
-    pos
-}
-
-/// Format ANSI cursor position escape sequence
-fn format_cursor_pos(buf: &mut [u8], row: usize, col: usize) -> usize {
-    // ESC [ row ; col H
-    buf[0] = 0x1b;
-    buf[1] = b'[';
-
-    let mut pos = 2;
-
-    // Row
-    if row >= 10 {
-        buf[pos] = b'0' + (row / 10) as u8;
-        pos += 1;
-    }
-    buf[pos] = b'0' + (row % 10) as u8;
-    pos += 1;
-
-    buf[pos] = b';';
-    pos += 1;
-
-    // Column
-    if col >= 10 {
-        buf[pos] = b'0' + (col / 10) as u8;
-        pos += 1;
-    }
-    buf[pos] = b'0' + (col % 10) as u8;
-    pos += 1;
-
-    buf[pos] = b'H';
-    pos += 1;
-
-    pos
-}
 
 /// Check if keyboard input is truly available.
 ///

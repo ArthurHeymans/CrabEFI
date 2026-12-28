@@ -8,6 +8,7 @@
 
 use core::panic::PanicInfo;
 use r_efi::efi::{Char16, Handle, Status, SystemTable};
+use r_efi::protocols::simple_text_output;
 
 #[cfg(feature = "hotplug-input")]
 mod usb_boot_order;
@@ -74,6 +75,10 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
         return status;
     }
 
+    if !cursor_stays_on_screen(con_out) {
+        return Status::DEVICE_ERROR;
+    }
+
     // Print success message
     let success_msg: &[Char16] = &[
         'E' as Char16,
@@ -117,6 +122,25 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
     }
 
     Status::SUCCESS
+}
+
+/// The cursor can move to the last cell of the screen, but not past it, and
+/// text that scrolls leaves it where it can be set again.
+fn cursor_stays_on_screen(con_out: *mut simple_text_output::Protocol) -> bool {
+    let (mut columns, mut rows) = (0, 0);
+    let status = unsafe { ((*con_out).query_mode)(con_out, 0, &mut columns, &mut rows) };
+    let move_to = |column, row| unsafe { ((*con_out).set_cursor_position)(con_out, column, row) };
+    let bounded = status == Status::SUCCESS
+        && move_to(columns - 1, rows - 1) == Status::SUCCESS
+        && move_to(columns, 0) == Status::UNSUPPORTED
+        && move_to(0, rows) == Status::UNSUPPORTED;
+
+    let mut text: [Char16; 4] = ['.' as Char16, '\r' as Char16, '\n' as Char16, 0];
+    for _ in 0..=rows {
+        unsafe { ((*con_out).output_string)(con_out, text.as_mut_ptr()) };
+    }
+    let mode = unsafe { &*(*con_out).mode };
+    bounded && move_to(mode.cursor_column as usize, mode.cursor_row as usize) == Status::SUCCESS
 }
 
 #[cfg(feature = "hotplug-input")]
