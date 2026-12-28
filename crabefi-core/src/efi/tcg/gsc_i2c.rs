@@ -38,6 +38,8 @@ const DID_VIDS: [u32; 3] = [0x0028_1ae0, 0x504a_6666, 0x5066_6666];
 /// Delay standing in for the ready signal without an interrupt line.
 const NO_IRQ_DELAY_MS: u64 = 20;
 const IRQ_TIMEOUT_MS: u64 = 750;
+/// `TIMEOUT_A` of the TCG PC Client Platform TPM Profile.
+const LOCALITY_TIMEOUT_MS: u64 = 750;
 const LONG_TIMEOUT_MS: u64 = 2_000;
 const COMMAND_TIMEOUT_MS: u64 = 120_000;
 
@@ -148,12 +150,15 @@ impl<I: I2c> GscI2c<I> {
             return Ok(());
         }
         self.write(ACCESS, &[ACCESS_REQUEST_USE])?;
-        self.read(ACCESS, &mut access)?;
-        if access[0] & ACTIVE != ACTIVE {
+        // The chip can take the request before it grants it.
+        poll(LOCALITY_TIMEOUT_MS, 2, || {
+            self.read(ACCESS, &mut access).ok()?;
+            (access[0] & ACTIVE == ACTIVE).then_some(())
+        })
+        .ok_or_else(|| {
             log::error!("GSC TPM: failed to claim locality 0");
-            return Err(TcgError::InternalError);
-        }
-        Ok(())
+            TcgError::InternalError
+        })
     }
 
     /// Low status byte, or 0 if unreadable.
