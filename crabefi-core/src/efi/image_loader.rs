@@ -102,6 +102,30 @@ fn close_both(file: *mut FileProtocol, root: *mut FileProtocol) {
     foreign(|| unsafe { ((*root).close)(root) });
 }
 
+/// Size of an open file, from its `EFI_FILE_INFO`.
+fn file_size(file: *mut FileProtocol) -> Result<u64, Status> {
+    /// Fits a file name of 255 characters, the limit of FAT and others.
+    const MAX_INFO_SIZE: usize = 1024;
+
+    let mut info = [0u64; MAX_INFO_SIZE / size_of::<u64>()];
+    let mut info_size = MAX_INFO_SIZE;
+    let status = foreign(|| unsafe {
+        ((*file).get_info)(
+            file,
+            &r_efi::protocols::file::INFO_ID as *const Guid as *mut Guid,
+            &mut info_size,
+            info.as_mut_ptr() as *mut c_void,
+        )
+    });
+    // EFI_FILE_INFO starts with Size and FileSize.
+    let [_, file_size, ..] = info;
+    match status {
+        Status::SUCCESS if info_size >= 16 => Ok(file_size),
+        Status::SUCCESS => Err(Status::DEVICE_ERROR),
+        status => Err(status),
+    }
+}
+
 /// Read through the selected filesystem inside a protected callback boundary.
 fn read_image_file(
     device_path: *mut DevicePathProtocol,
@@ -161,31 +185,14 @@ fn read_image_file(
         return Err(status);
     }
 
-    // Get file size using GetInfo
-    let mut info_buffer = [0u64; 32];
-    let mut info_size = size_of_val(&info_buffer);
-
-    let status = foreign(|| unsafe {
-        ((*file).get_info)(
-            file,
-            &r_efi::protocols::file::INFO_ID as *const Guid as *mut Guid,
-            &mut info_size,
-            info_buffer.as_mut_ptr() as *mut c_void,
-        )
-    });
-
-    if status != Status::SUCCESS || info_size < 16 {
-        log::error!(
-            "BS.LoadImage: Failed to get file info: {:?}, info_size={}",
-            status,
-            info_size
-        );
-        close_both(file, root);
-        return Err(Status::DEVICE_ERROR);
-    }
-
-    // EFI_FILE_INFO starts with Size and FileSize.
-    let [_, file_size, ..] = info_buffer;
+    let file_size = match file_size(file) {
+        Ok(size) => size,
+        Err(status) => {
+            log::error!("BS.LoadImage: Failed to get file info: {:?}", status);
+            close_both(file, root);
+            return Err(Status::DEVICE_ERROR);
+        }
+    };
     log::debug!("BS.LoadImage: File size = {} bytes", file_size);
 
     if file_size == 0 || file_size > 256 * 1024 * 1024 {

@@ -55,9 +55,17 @@ const BS: u32 = 2;
 const NV_BS: u32 = 3;
 const NV_BS_RT: u32 = 7;
 
-/// Encode the short variable names as NUL-terminated UTF-16.
-fn name(text: &str) -> [u16; 32] {
-    let mut out = [0; 32];
+/// Its `EFI_FILE_INFO` is larger than 256 bytes.
+const LONG_NAME: &str = concat!(
+    "\\EFI\\POLICY\\",
+    "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL",
+    "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL",
+    ".EFI"
+);
+
+/// Encode a variable name or path as NUL-terminated UTF-16.
+fn name(text: &str) -> [u16; 128] {
+    let mut out = [0; 128];
     for (dest, ch) in out.iter_mut().zip(text.encode_utf16()) {
         *dest = ch;
     }
@@ -328,7 +336,7 @@ fn loads_unique_file(bs: &BootServices, image: Handle, file: &str) -> bool {
     let node = node.cast::<u8>().cast_const();
     let node = unsafe { core::slice::from_raw_parts(node, path_length(node) + 4) };
     let device = path_of(bs, loaded_image(bs, image).device_handle);
-    let mut path = [0u8; 256];
+    let mut path = [0u8; 512];
     path[..device.len()].copy_from_slice(device);
     path[device.len()..device.len() + node.len()].copy_from_slice(node);
     let mut loaded = ptr::null_mut();
@@ -706,6 +714,10 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                     check(
                         loads_unique_file(bs, image, "\\EFI\\POLICY\\USB.EFI"),
                         "LoadImage read another disk",
+                    );
+                    check(
+                        loads_unique_file(bs, image, LONG_NAME),
+                        "LoadImage of a file with a long name",
                     );
                     hold_boot_partition(bs, image);
                 }

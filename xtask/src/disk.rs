@@ -503,7 +503,7 @@ pub fn create_directory_test_disk(output: &str, efi_app: &str, arch: Arch) -> Re
 ///
 /// Both start `efi_app` from the removable-media default path. The internal
 /// disk adds an unloadable `\EFI\POLICY\BROKEN.EFI`, the external disk the
-/// app again as `\EFI\POLICY\USB.EFI`.
+/// app again as `\EFI\POLICY\USB.EFI`, and under a long name.
 pub fn create_boot_policy_disks(
     internal: &Path,
     external: &Path,
@@ -512,15 +512,18 @@ pub fn create_boot_policy_disks(
 ) -> Result<()> {
     let broken = tempfile::NamedTempFile::new()?;
     std::fs::write(broken.path(), b"not a PE image")?;
+    for disk in [internal, external] {
+        create_test_disk(&disk.to_string_lossy(), Some(efi_app), arch)?;
+        create_mtools_dir(&mtools_esp_image(disk), "::/EFI/POLICY")?;
+    }
+    let long_name = format!("{}.EFI", "L".repeat(100));
     for (disk, extra, name) in [
         (internal, broken.path(), "BROKEN.EFI"),
         (external, Path::new(efi_app), "USB.EFI"),
+        (external, Path::new(efi_app), &long_name),
     ] {
-        create_test_disk(&disk.to_string_lossy(), Some(efi_app), arch)?;
-        let image = mtools_esp_image(disk);
-        create_mtools_dir(&image, "::/EFI/POLICY")?;
         let status = Command::new("mcopy")
-            .args(["-i", &image])
+            .args(["-i", &mtools_esp_image(disk)])
             .arg(extra)
             .arg(format!("::/EFI/POLICY/{name}"))
             .status()
