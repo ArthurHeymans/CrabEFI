@@ -194,9 +194,9 @@ if `OsIndications` does not survive the reset that reopens the flash. A file in
 - Files on external disks count only if `BootPolicy::external_boot` is `Allow`,
   also with a request. CrabEFI does not start deferred USB without one.
 
-A boot reads at most 32 ESPs, 16 capsule files and 128 MiB of them, with 8192
-read commands to find and load them. Beyond that it logs an error and reads no
-more. This also holds for files that `OsIndications` requests.
+With either trigger, a boot reads at most 32 ESPs, 16 capsule files and 128 MiB
+of them. With `FilePresent` it also sends at most 8192 read commands to find and
+load them. Beyond that it logs an error and reads no more.
 
 `CapsuleBackend::lock_firmware` ends the platform's update window before
 CrabEFI enters the boot manager or a staged image, even if persistence or
