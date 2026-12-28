@@ -187,6 +187,27 @@ fn through_storage_security(disk: Handle) -> Result<(), Status> {
             )
         })?;
     }
+    // Without data, the buffers may be null. The drives refuse such commands.
+    let com_id = SESSION_COM_ID.swap_bytes();
+    // SAFETY: the protocol is live.
+    let without_data = unsafe {
+        [
+            ((*protocol).receive_data)(
+                protocol,
+                media_id,
+                0,
+                1,
+                com_id,
+                0,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            ),
+            ((*protocol).send_data)(protocol, media_id, 0, 1, com_id, 0, core::ptr::null()),
+        ]
+    };
+    if without_data != [Status::DEVICE_ERROR; 2] {
+        return Err(Status::COMPROMISED_DATA);
+    }
     receive(protocol, media_id, SESSION_COM_ID)
 }
 

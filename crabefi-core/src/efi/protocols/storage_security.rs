@@ -119,7 +119,8 @@ extern "efiapi" fn storage_security_receive_data(
 
     let sp_specific = decode_sp_specific(security_protocol_specific);
 
-    if this.is_null() || payload_buffer.is_null() || payload_transfer_size.is_null() {
+    let no_output = payload_buffer.is_null() || payload_transfer_size.is_null();
+    if this.is_null() || (payload_buffer_size != 0 && no_output) {
         return Status::INVALID_PARAMETER;
     }
 
@@ -140,9 +141,13 @@ extern "efiapi" fn storage_security_receive_data(
         return Status::MEDIA_CHANGED;
     }
 
-    // Create buffer slice
-    let buffer =
-        unsafe { core::slice::from_raw_parts_mut(payload_buffer as *mut u8, payload_buffer_size) };
+    // Without data, both outputs may be null.
+    let buffer = if payload_buffer_size == 0 {
+        &mut []
+    } else {
+        // SAFETY: the caller owns a buffer of this size, and it is not null.
+        unsafe { core::slice::from_raw_parts_mut(payload_buffer as *mut u8, payload_buffer_size) }
+    };
 
     // Dispatch based on storage type
     let result = match ctx.storage_type {
@@ -194,7 +199,10 @@ extern "efiapi" fn storage_security_receive_data(
 
     match result {
         Ok(bytes_transferred) => {
-            unsafe { *payload_transfer_size = bytes_transferred };
+            if !payload_transfer_size.is_null() {
+                // SAFETY: the caller owns this output.
+                unsafe { *payload_transfer_size = bytes_transferred };
+            }
             log::debug!(
                 "StorageSecurity.ReceiveData: transferred {} bytes",
                 bytes_transferred
@@ -237,7 +245,7 @@ extern "efiapi" fn storage_security_send_data(
 
     let sp_specific = decode_sp_specific(security_protocol_specific);
 
-    if this.is_null() || payload_buffer.is_null() {
+    if this.is_null() || (payload_buffer_size != 0 && payload_buffer.is_null()) {
         return Status::INVALID_PARAMETER;
     }
 
@@ -258,9 +266,12 @@ extern "efiapi" fn storage_security_send_data(
         return Status::MEDIA_CHANGED;
     }
 
-    // Create buffer slice
-    let buffer =
-        unsafe { core::slice::from_raw_parts(payload_buffer as *const u8, payload_buffer_size) };
+    let buffer = if payload_buffer_size == 0 {
+        &[]
+    } else {
+        // SAFETY: the caller owns a buffer of this size, and it is not null.
+        unsafe { core::slice::from_raw_parts(payload_buffer as *const u8, payload_buffer_size) }
+    };
 
     // Dispatch based on storage type
     let result = match ctx.storage_type {
@@ -362,7 +373,7 @@ fn nvme_security_send(
 // AHCI/SATA Security Commands (ATA TRUSTED SEND/RECEIVE)
 // ============================================================================
 
-/// AHCI TRUSTED RECEIVE (ATA command 0x5C)
+/// AHCI TRUSTED RECEIVE (ATA command 0x5C), or TRUSTED NON-DATA (0x5B) without data
 fn ahci_security_receive(
     controller_index: usize,
     port: usize,
@@ -371,6 +382,12 @@ fn ahci_security_receive(
     buffer: &mut [u8],
 ) -> Result<usize, &'static str> {
     ahci::with_controller(controller_index, |controller| {
+        if buffer.is_empty() {
+            return controller
+                .trusted_non_data(port, true, protocol_id, sp_specific)
+                .map(|()| 0)
+                .map_err(|_| "AHCI trusted non-data failed");
+        }
         controller
             .trusted_receive(
                 port,
@@ -384,7 +401,7 @@ fn ahci_security_receive(
     .ok_or("AHCI controller not found")?
 }
 
-/// AHCI TRUSTED SEND (ATA command 0x5E)
+/// AHCI TRUSTED SEND (ATA command 0x5E), or TRUSTED NON-DATA (0x5B) without data
 fn ahci_security_send(
     controller_index: usize,
     port: usize,
@@ -393,6 +410,11 @@ fn ahci_security_send(
     buffer: &[u8],
 ) -> Result<(), &'static str> {
     ahci::with_controller(controller_index, |controller| {
+        if buffer.is_empty() {
+            return controller
+                .trusted_non_data(port, false, protocol_id, sp_specific)
+                .map_err(|_| "AHCI trusted non-data failed");
+        }
         controller
             .trusted_send(
                 port,

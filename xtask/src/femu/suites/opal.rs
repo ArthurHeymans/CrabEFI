@@ -35,12 +35,14 @@ pub(crate) const SUITE: Suite = Suite {
 type Command = (Direction, u8, u16, usize, bool);
 
 /// What the application sends each disk through Storage Security.
-const STORAGE_SECURITY: [Command; 6] = [
+const STORAGE_SECURITY: [Command; 8] = [
     (Receive, 0, 0, 512, true),
     (Receive, 1, 1, 2048, true),
     (Receive, 1, 1, 512, true),
     (Send, 2, 4, 512, true),
     (Send, 2, 4, 4096, true),
+    (Receive, 1, BASE_COM_ID, 0, false),
+    (Send, 1, BASE_COM_ID, 0, false),
     (Receive, 1, BASE_COM_ID, 512, true),
 ];
 const NVME_PASS_THRU: [Command; 3] = [

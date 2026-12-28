@@ -177,9 +177,6 @@ impl SecurityLength {
         let (inc_512, unit) = if in_blocks { (0x80, 512) } else { (0, 1) };
         let units = len.div_ceil(unit);
         let field = u32::try_from(units).map_err(|_| MassStorageError::InvalidParameter)?;
-        if in_blocks && field == 0 {
-            return Err(MassStorageError::InvalidParameter);
-        }
         Ok(Self {
             inc_512,
             field,
@@ -1401,7 +1398,12 @@ impl UsbMassStorage {
 
         if length.bytes == buffer.len() {
             return self
-                .scsi_command(controller, &cdb, Some(buffer), true)
+                .scsi_command(
+                    controller,
+                    &cdb,
+                    (!buffer.is_empty()).then_some(buffer),
+                    true,
+                )
                 .map(|result| result.transferred);
         }
         let mut blocks = alloc::vec![0; length.bytes];
@@ -1468,7 +1470,7 @@ impl UsbMassStorage {
             data.len()
         );
 
-        self.scsi_command(controller, &cdb, Some(buf), false)?;
+        self.scsi_command(controller, &cdb, (!buf.is_empty()).then_some(buf), false)?;
         Ok(())
     }
 
