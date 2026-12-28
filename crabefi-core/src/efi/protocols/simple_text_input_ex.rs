@@ -101,16 +101,16 @@ extern "efiapi" fn text_input_ex_read_key_stroke(
 
     crate::efi::poll_idle();
 
-    // Get current shift/toggle state (always valid, even if no key pressed)
-    let (shift_state, toggle_state) = keyboard::get_efi_key_state();
-
     // Read the key with the console borrowed, then release it before running
     // notification callbacks, which may call back into the console protocols.
     let key =
         console::with_state_mut(|console_state| console::try_read_key(&mut console_state.input));
 
     match key {
-        Some((scan_code, unicode_char)) => {
+        Some(((scan_code, unicode_char), state)) => {
+            // A key can wait for a while: its modifiers are those of then.
+            let shift_state = state.shift_state | keyboard::efi_shift_state::SHIFT_STATE_VALID;
+            let toggle_state = state.toggle_state | keyboard::efi_toggle_state::TOGGLE_STATE_VALID;
             unsafe {
                 (*key_data).key.scan_code = scan_code;
                 (*key_data).key.unicode_char = unicode_char;
@@ -132,6 +132,7 @@ extern "efiapi" fn text_input_ex_read_key_stroke(
         }
         None => {
             // No key available — still report the current state per spec
+            let (shift_state, toggle_state) = keyboard::get_efi_key_state();
             unsafe {
                 (*key_data).key.scan_code = 0;
                 (*key_data).key.unicode_char = 0;

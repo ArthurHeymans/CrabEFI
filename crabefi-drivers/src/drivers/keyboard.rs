@@ -422,7 +422,6 @@ enum BatDecision {
 
 fn classify_bat_response(status: StatusByte, byte: u8, resends: u8, expired: bool) -> BatDecision {
     match byte {
-        response::ACK => BatDecision::KeepWaiting,
         response::SELF_TEST_PASS => BatDecision::Passed,
         response::RESEND => {
             let next_resends = resends.saturating_add(1);
@@ -436,6 +435,8 @@ fn classify_bat_response(status: StatusByte, byte: u8, resends: u8, expired: boo
             }
         }
         0xFC | 0xFD => BatDecision::Failed,
+        // An ACK or a byte that says nothing about the BAT.
+        _ if expired => BatDecision::EnableWithoutBat,
         _ => BatDecision::KeepWaiting,
     }
 }
@@ -461,7 +462,12 @@ fn poll_bat_completion(kb: &mut KeyboardState) {
             crate::drivers::mouse::push_aux_byte(byte);
             #[cfg(not(feature = "ui"))]
             let _ = byte;
-            return; // keep waiting for BAT
+            // Keep waiting for BAT, but not for as long as these bytes come.
+            if deadline.is_expired() {
+                log::debug!("PS/2 keyboard BAT timeout with AUX data, enabling anyway");
+                finish_init(kb);
+            }
+            return;
         }
 
         let byte = kb.ports.data.get();
@@ -1072,5 +1078,20 @@ mod tests {
             ),
             BatDecision::EnableWithoutBat
         );
+    }
+
+    #[test]
+    fn bytes_that_are_no_bat_result_do_not_extend_the_wait() {
+        let status = StatusByte::new(Status::OUTPUT_FULL::SET.value);
+        for byte in [response::ACK, 0x55] {
+            assert_eq!(
+                classify_bat_response(status, byte, 0, false),
+                BatDecision::KeepWaiting
+            );
+            assert_eq!(
+                classify_bat_response(status, byte, 0, true),
+                BatDecision::EnableWithoutBat
+            );
+        }
     }
 }

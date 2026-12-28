@@ -154,8 +154,8 @@ pub fn try_read_key() -> Option<(u16, u16)> {
         .map(|key| (key.scancode, key.unicode_char))
 }
 
-/// Read a UI key and sample modifiers from that same device at dequeue time.
-/// Keep the legacy tuple API unchanged for EFI console consumers.
+/// Read a key from the first keyboard that has one, with the modifiers that
+/// keyboard had for it.
 pub fn try_read_key_with_state() -> Option<(Key, KeyState)> {
     with_devices(|devices| {
         devices

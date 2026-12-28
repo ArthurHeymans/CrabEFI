@@ -14,7 +14,7 @@ use crate::drivers::keyboard_common as keyboard;
 use crate::drivers::serial;
 use crate::efi::boot_services::KEYBOARD_EVENT_ID;
 use crate::framebuffer_console::{CHAR_HEIGHT, CHAR_WIDTH, VGA_FONT_8X16};
-use crate::platform::FramebufferConfig;
+use crate::platform::{FramebufferConfig, KeyState};
 use core::ffi::c_void;
 use r_efi::efi::{Boolean, Event, Guid, Status};
 use r_efi::protocols::simple_text_input::{InputKey, Protocol as SimpleTextInputProtocol};
@@ -156,7 +156,7 @@ pub struct InputState {
     /// Key read-ahead by CheckEvent/WaitForEvent to confirm real input
     /// This prevents false "keyboard ready" signals from modifier-only
     /// or mouse data in the PS/2 output buffer.
-    pub pending_key: Option<(u16, u16)>,
+    pending_key: Option<((u16, u16), KeyState)>,
 }
 
 impl Default for InputState {
@@ -507,7 +507,7 @@ extern "efiapi" fn text_input_read_key_stroke(
         let input_state = &mut console.input;
 
         match try_read_key(input_state) {
-            Some((scan_code, unicode_char)) => {
+            Some(((scan_code, unicode_char), _)) => {
                 unsafe {
                     (*key).scan_code = scan_code;
                     (*key).unicode_char = unicode_char;
@@ -530,25 +530,26 @@ extern "efiapi" fn text_input_read_key_stroke(
 /// SimpleTextInputEx, ensuring they consume from the same path and cannot
 /// steal keys from each other.
 ///
-/// Returns `Some((scan_code, unicode_char))` if a key is available, `None` otherwise.
-pub(crate) fn try_read_key(input_state: &mut InputState) -> Option<(u16, u16)> {
+/// Returns `(scan_code, unicode_char)` and the modifiers that were held with it,
+/// if a key is available. A serial key has none.
+pub(crate) fn try_read_key(input_state: &mut InputState) -> Option<((u16, u16), KeyState)> {
     // Check if WaitForEvent/CheckEvent already read ahead a key for us
     if let Some(key) = input_state.pending_key.take() {
         return Some(key);
     }
 
     // Check queued key from previous escape sequence parsing
-    if let Some((scan_code, unicode_char)) = input_state.take_queued_key() {
-        return Some((scan_code, unicode_char));
+    if let Some(key) = input_state.take_queued_key() {
+        return Some((key, KeyState::default()));
     }
 
     // Try PS/2 and USB keyboards
-    if let Some((scan_code, unicode_char)) = keyboard::try_read_key() {
-        return Some((scan_code, unicode_char));
+    if let Some((key, state)) = keyboard::try_read_key_with_state() {
+        return Some(((key.scancode, key.unicode_char), state));
     }
 
     // Try serial port with timed escape sequence parsing.
-    poll_serial_efi_key(input_state, serial::try_read)
+    poll_serial_efi_key(input_state, serial::try_read).map(|key| (key, KeyState::default()))
 }
 
 /// Poll serial bytes into `input_state`, honoring inter-byte escape deadlines.
