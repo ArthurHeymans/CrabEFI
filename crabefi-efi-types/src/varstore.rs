@@ -1,7 +1,8 @@
-//! The EDK2 variable store, read-only and allocation-free: header
-//! validation and variable lookup in a memory-mapped region, for early
-//! firmware that reads options before a UEFI implementation runs. The
-//! layout is coreboot's and EDK2's (`get_uint_option()` reads the same).
+//! The EDK2 variable store without a heap. [`log`] writes it. The rest is
+//! read-only: header validation and variable lookup in a memory-mapped
+//! region, for early firmware that reads options before a UEFI
+//! implementation runs. The layout is coreboot's and EDK2's
+//! (`get_uint_option()` reads the same).
 //!
 //! ```text
 //! +--------------------------------------------+ offset 0x0000
@@ -14,6 +15,8 @@
 //! |  Free space (0xFF)                         |
 //! +--------------------------------------------+
 //! ```
+
+pub mod log;
 
 use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
@@ -62,6 +65,14 @@ pub const VAR_HEADER_VALID_ONLY: u8 = 0x7F;
 pub const VAR_IN_DELETED_TRANSITION: u8 = 0xFE;
 /// Variable is deleted
 pub const VAR_DELETED: u8 = 0xFD;
+
+/// Whether a record with this state holds a value that was written completely and
+/// not deleted. Each of the states above clears one bit. A stray change of any
+/// other bit must not make the variable disappear.
+pub fn is_added(state: u8) -> bool {
+    const USED: u8 = !(VAR_HEADER_VALID_ONLY & VAR_ADDED & VAR_IN_DELETED_TRANSITION & VAR_DELETED);
+    state & USED == VAR_ADDED & USED
+}
 
 /// Non-authenticated variable header size
 pub const VAR_HEADER_SIZE: usize = 32;
@@ -432,7 +443,7 @@ where
             break;
         }
 
-        if state == VAR_ADDED
+        if is_added(state)
             && vendor_guid == *guid_bytes
             && name_size == stored_name_size
             && variable_name_matches(read_fn, name_offset, name, target_name_chars)

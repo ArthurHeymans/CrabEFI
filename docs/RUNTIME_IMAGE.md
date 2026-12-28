@@ -64,9 +64,9 @@ reports packed-arena capacity and validates its requested attribute class.
 During BootActive, nonvolatile writes are committed to persistent storage
 before their image-store commit. The EDK2 append area compacts live records
 when it fills, so ordinary variable churn does not permanently exhaust the
-persistent region. The one-region coreboot store cannot make that erase cycle
-power-failure atomic; it rebuilds records with the standard staged EDK2
-`VAR_ADDED` protocol.
+persistent region. Compaction goes through a spare copy, so losing power keeps
+the committed variables while they take less than half of it; see
+[capabilities](capabilities.md) for a fuller store.
 
 After EBS, runtime-accessible nonvolatile writes are serialized into the
 retained journal before the image store commits them. Replay on the next boot

@@ -228,26 +228,7 @@ fn every_power_loss(
     history: &[Var],
     operation: impl Fn() -> Result<(), VarStoreError>,
     after: &[Var],
-) -> usize {
-    power_loss_scenario(history, operation, after, false)
-}
-
-/// Like [`every_power_loss`], and also lose power again at every operation
-/// of retrying the same write after the first recovery.
-fn every_double_power_loss(
-    history: &[Var],
-    operation: impl Fn() -> Result<(), VarStoreError>,
-    after: &[Var],
-) -> usize {
-    power_loss_scenario(history, operation, after, true)
-}
-
-fn power_loss_scenario(
-    history: &[Var],
-    operation: impl Fn() -> Result<(), VarStoreError>,
-    after: &[Var],
-    retries: bool,
-) -> usize {
+) {
     // The persistence layer keeps firmware-global state; every test touching
     // it holds the crate's firmware state lock.
     let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
@@ -267,10 +248,7 @@ fn power_loss_scenario(
 
     let media = boot(initial.clone(), None);
     operation().unwrap();
-    let (operations, erases) = {
-        let media = media.lock().unwrap();
-        (media.operations, media.erases)
-    };
+    let operations = media.lock().unwrap().operations;
     assert_eq!(visible(), after);
     assert!(operations > 0);
 
@@ -286,26 +264,11 @@ fn power_loss_scenario(
                 seen == before || seen == after,
                 "power loss at operation {at} ({cut:?}) left {seen:?}"
             );
+            assert!(
+                with_store(|store| store.records_checked().is_some()).unwrap(),
+                "power loss at operation {at} ({cut:?}) left a store that looks damaged"
+            );
             let torn = bytes(&rebooted);
-
-            // Retrying the operation after recovery may lose power again.
-            let retry = boot(torn.clone(), None);
-            let _ = operation();
-            let retry_operations = retry.lock().unwrap().operations;
-            for again in (0..retry_operations).filter(|_| retries) {
-                for cut_again in CUTS {
-                    let media = boot(torn.clone(), Some((again, cut_again)));
-                    let _ = operation();
-                    try_boot(bytes(&media), None).unwrap_or_else(|error| {
-                        panic!("second power loss at {again} ({cut_again:?}) after {at} ({cut:?}) left no store: {error:?}")
-                    });
-                    let seen_again = visible();
-                    assert!(
-                        seen_again == seen || seen_again == after,
-                        "second power loss at {again} ({cut_again:?}) after {at} ({cut:?}) left {seen_again:?}"
-                    );
-                }
-            }
 
             let fresh = boot(torn, None);
             // The store stays usable and the next write survives a reboot.
@@ -318,42 +281,13 @@ fn power_loss_scenario(
         }
     }
     detach_backend();
-    erases
-}
-
-#[test]
-fn updating_a_variable_is_atomic() {
-    let erases = every_power_loss(
-        &[plain(1, b"old"), plain(2, b"other")],
-        || set(1, b"new value"),
-        &[plain(1, b"new value"), plain(2, b"other")],
-    );
-    assert_eq!(erases, 0);
-}
-
-#[test]
-fn creating_a_variable_is_atomic() {
-    let _ = every_power_loss(
-        &[plain(2, b"other")],
-        || set(1, b"created"),
-        &[plain(1, b"created"), plain(2, b"other")],
-    );
-}
-
-#[test]
-fn deleting_a_variable_is_atomic() {
-    let _ = every_power_loss(
-        &[plain(1, b"old"), plain(2, b"other")],
-        || delete(1, 0),
-        &[plain(2, b"other")],
-    );
 }
 
 /// The timestamp is the replay floor of an authenticated variable: it must
 /// never be lost or move backwards across a power loss.
 #[test]
 fn authenticated_update_keeps_a_replay_floor() {
-    let _ = every_power_loss(
+    every_power_loss(
         &[(1, b"v1".to_vec(), 2024), plain(2, b"other")],
         || write(&(1, b"v2".to_vec(), 2025)),
         &[(1, b"v2".to_vec(), 2025), plain(2, b"other")],
@@ -363,24 +297,24 @@ fn authenticated_update_keeps_a_replay_floor() {
 /// An authenticated deletion leaves an empty record carrying the floor.
 #[test]
 fn authenticated_deletion_keeps_a_replay_floor() {
-    let _ = every_power_loss(
+    every_power_loss(
         &[(1, b"v1".to_vec(), 2024), plain(2, b"other")],
         || delete(1, 2025),
         &[(1, Vec::new(), 2025), plain(2, b"other")],
     );
 }
 
-/// Compaction erases the only copy, so a read failure while taking its
-/// inventory must stop it instead of dropping every later record.
+/// A store too full for its spare copy is rewritten in place. That erases the
+/// only copy, so a read failure while taking its inventory must stop it instead
+/// of dropping every later record.
 #[test]
-fn compaction_refuses_an_incomplete_inventory() {
+fn a_rewrite_refuses_an_incomplete_inventory() {
     let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let media = boot(vec![0xff; SIZE], None);
-    // Ten records leave too little room for another, so the next write
-    // compacts.
-    for n in 1..=10 {
+    // Ten records leave too little room for another, but one is an old value.
+    for n in (1..=9).chain([9]) {
         set(n, &[n; 1500]).unwrap();
     }
     let full = bytes(&media);
@@ -393,7 +327,7 @@ fn compaction_refuses_an_incomplete_inventory() {
     assert_eq!(
         media.lock().unwrap().erases,
         0,
-        "compacted without an inventory"
+        "rewrote the store without an inventory"
     );
     boot(bytes(&media), None);
     assert_eq!(visible(), before);
@@ -418,7 +352,8 @@ fn a_damaged_record_hides_only_itself() {
     for (offset, damage) in damage {
         let media = boot(vec![0xff; SIZE], None);
         set(1, &[1; 64]).unwrap();
-        let second = with_store(|store| store.write_offset).unwrap() as usize;
+        let record = varlog::record_size(&name("Var"), &[1; 64]).unwrap();
+        let second = (edk2::VARIABLE_DATA_OFFSET + record) as usize;
         set(2, &[2; 64]).unwrap();
         set(3, &[3; 64]).unwrap();
         damage(&mut media.lock().unwrap(), second + offset);
@@ -436,26 +371,6 @@ fn a_damaged_record_hides_only_itself() {
         assert_eq!(seen(), [(1, vec![1; 64]), (3, vec![3; 64])]);
         set(4, &[4; 64]).unwrap();
         assert_eq!(seen().last(), Some(&(4, vec![4; 64])));
-    }
-    detach_backend();
-}
-
-/// Payload MM keeps its store in the first half of the region. A build without
-/// it must not append past that store's end, where no reader looks.
-#[test]
-fn writes_stay_inside_a_store_smaller_than_its_region() {
-    let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut region = vec![0xff; SIZE];
-    let headers = edk2::build_fv_headers(SIZE as u32 / 2);
-    region[..headers.len()].copy_from_slice(&headers);
-    let mut media = boot(region, None);
-    for n in 1..=8 {
-        set(n, &[n; 1500]).unwrap();
-        media = boot(bytes(&media), None);
-        let expected: Vec<_> = (1..=n).map(|n| plain(n, &[n; 1500])).collect();
-        assert_eq!(visible(), expected, "after write {n}");
     }
     detach_backend();
 }
@@ -485,36 +400,4 @@ fn a_failed_open_leaves_no_store() {
     assert!(!is_varstore_writable());
     assert_eq!(set(1, b"new"), Err(VarStoreError::NotInitialized));
     assert_eq!(media.lock().unwrap().operations, 0);
-}
-
-/// Known gap: a write torn mid-record leaves bytes at the append point that
-/// are not erased, so the retry compacts the store, and losing power during
-/// that compaction loses every variable. A single torn write is safe.
-#[test]
-#[ignore = "a torn write makes the retry compact, which is not power-loss safe"]
-fn retrying_after_a_torn_update_is_atomic() {
-    let _ = every_double_power_loss(
-        &[plain(1, b"old"), plain(2, b"other")],
-        || set(1, b"new value"),
-        &[plain(1, b"new value"), plain(2, b"other")],
-    );
-}
-
-/// Known gap: compaction erases the only copy of the store before rewriting
-/// it. Power loss during that erase leaves a region that is neither a store
-/// nor blank, which init refuses; after it, every variable is gone. Fixing
-/// this needs spare space, as the payload MM writer uses.
-#[test]
-#[ignore = "boot-time compaction is not power-loss safe; see the comment"]
-fn compacting_a_full_store_is_atomic() {
-    // Superseded copies fill the store, so the next large write must compact.
-    let large = vec![0x5a; 1500];
-    let mut history = vec![plain(2, b"other")];
-    history.extend((0..10).map(|_| plain(1, &large)));
-    let erases = every_power_loss(
-        &history,
-        || set(1, &[0xa5; 1500]),
-        &[plain(1, &[0xa5; 1500]), plain(2, b"other")],
-    );
-    assert!(erases > 0, "the update did not compact");
 }

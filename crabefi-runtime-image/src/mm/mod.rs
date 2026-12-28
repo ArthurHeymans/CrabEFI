@@ -9,7 +9,7 @@
 //! (AMD ROM Armor 3, QEMU secure pflash).
 
 mod flash;
-mod nvstore;
+mod store;
 
 use core::arch::global_asm;
 use core::ffi::c_void;
@@ -17,7 +17,9 @@ use core::ops::Range;
 use core::ptr::{addr_of, addr_of_mut, read_unaligned, write_unaligned};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crabefi_efi_types::varstore::log::Record;
 use crabefi_runtime_abi::{BridgeRequest, MAX_VARIABLE_NAME_LEN, bridge_operation};
+use zerocopy::IntoBytes;
 
 use crate::efi;
 use crate::mm_protocol::{
@@ -27,7 +29,7 @@ use crate::mm_protocol::{
 use crate::services;
 use crate::state::{self, MM_RUNTIME_LATCH, Phase};
 use flash::Flash;
-use nvstore::NvStore;
+use store::Store;
 
 /// coreboot `struct payload_mm_core_call_context`.
 #[repr(C, packed)]
@@ -94,7 +96,8 @@ static mut CONTEXT: Context = Context {
     },
     ready: false,
 };
-static mut STORE: NvStore = NvStore::empty();
+/// The variable store, once [`init`] opened it.
+static mut STORE: Option<Store> = None;
 /// Flash access chosen at init (coreboot services or QEMU pflash commands).
 static mut FLASH: Flash = Flash::empty();
 static READY_TO_BOOT: AtomicBool = AtomicBool::new(false);
@@ -209,15 +212,13 @@ fn init(context: *const CallContext) -> Result<(), ()> {
         return Err(());
     }
 
-    // SAFETY: single-threaded SMM init.
-    let store = unsafe { &mut *addr_of_mut!(STORE) };
     let flash = Flash::new(config.flash_base, config.flash_size)
         .with_coreboot_services(config.mm_area_base, config.store_offset);
     // SAFETY: single-threaded SMM init.
     unsafe { *addr_of_mut!(FLASH) = flash };
-    store
-        .open(flash, config.store_offset, config.store_size as u32)
-        .map_err(drop)?;
+    let opened = store::open(flash, config.store_offset, config.store_size).map_err(drop)?;
+    // SAFETY: single-threaded SMM init.
+    let store = unsafe { (*addr_of_mut!(STORE)).insert(opened) };
 
     {
         let mut lease = state::lease_in(&[Phase::Uninitialized]).map_err(drop)?;
@@ -227,37 +228,11 @@ fn init(context: *const CallContext) -> Result<(), ()> {
     }
     // SAFETY: single-threaded SMM init; NAME/DATA are MM-private scratch.
     let (name_buf, data_buf) = unsafe { (&mut *addr_of_mut!(NAME), &mut *addr_of_mut!(DATA)) };
-    store
-        .for_each_live(name_buf, data_buf, &mut |record, name, data| {
-            let length = name
-                .iter()
-                .position(|&unit| unit == 0)
-                .unwrap_or(name.len());
-            let Some(name) = name
-                .get(..length)
-                .filter(|_| length <= MAX_VARIABLE_NAME_LEN)
-            else {
-                return Err(nvstore::Error::Invalid);
-            };
-            if length == 0 {
-                return Err(nvstore::Error::Invalid);
-            }
-            let mut lease =
-                state::lease_in(&[Phase::Importing]).map_err(|_| nvstore::Error::Invalid)?;
-            let (_, variables) = lease.parts_mut();
-            variables
-                .store
-                .import(
-                    &mut variables.transaction,
-                    record.guid,
-                    name,
-                    efi::VariableAttributes::from_bits_retain(record.attributes),
-                    data,
-                    Some(record.timestamp),
-                )
-                .map_err(|_| nvstore::Error::Full)
-        })
-        .map_err(drop)?;
+    let mut next = store.next_live(None).map_err(drop)?;
+    while let Some(record) = next {
+        import(store, &record, name_buf, data_buf)?;
+        next = store.next_live(Some(&record)).map_err(drop)?;
+    }
     {
         let mut lease = state::lease_in(&[Phase::Importing]).map_err(drop)?;
         lease.parts_mut().1.store.refresh_policy();
@@ -281,6 +256,47 @@ fn init(context: *const CallContext) -> Result<(), ()> {
         );
     }
     Ok(())
+}
+
+/// Read one variable from flash into the image's store.
+fn import(
+    store: &mut Store,
+    record: &Record,
+    name_buf: &mut [u16],
+    data_buf: &mut [u8],
+) -> Result<(), ()> {
+    let name = name_buf
+        .get_mut(..record.name_size as usize / 2)
+        .filter(|name| size_of_val(*name) == record.name_size as usize)
+        .ok_or(())?;
+    let data = data_buf.get_mut(..record.data_size as usize).ok_or(())?;
+    store
+        .read(record.name_offset(), name.as_mut_bytes())
+        .map_err(drop)?;
+    if !data.is_empty() {
+        store.read(record.data_offset(), data).map_err(drop)?;
+    }
+    let length = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name.len());
+    let name = name
+        .get(..length)
+        .filter(|_| (1..=MAX_VARIABLE_NAME_LEN).contains(&length))
+        .ok_or(())?;
+    let mut lease = state::lease_in(&[Phase::Importing]).map_err(drop)?;
+    let (_, variables) = lease.parts_mut();
+    variables
+        .store
+        .import(
+            &mut variables.transaction,
+            record.guid,
+            name,
+            efi::VariableAttributes::from_bits_retain(record.attributes),
+            data,
+            Some(crate::auth::timestamp_from_efi_time(record.timestamp)),
+        )
+        .map_err(drop)
 }
 
 /// Persistence for the variable services: the image calls this "boot bridge"
@@ -319,16 +335,26 @@ fn persist(request: &BridgeRequest) -> Result<(), efi::Status> {
     };
     let timestamp = (request.timestamp_valid != 0).then_some(request.timestamp);
     // SAFETY: single-threaded SMM.
-    let store = unsafe { &mut *addr_of_mut!(STORE) };
+    let store = unsafe { (*addr_of_mut!(STORE)).as_mut() }.ok_or(efi::Status::NOT_READY)?;
     let result = match request.operation {
-        bridge_operation::PERSIST_WRITE => {
-            store.write(&request.guid, name, request.attributes, data, timestamp)
-        }
+        bridge_operation::PERSIST_WRITE => store::write(
+            store,
+            &request.guid,
+            name,
+            request.attributes,
+            data,
+            timestamp,
+        ),
         // An empty authenticated record keeps the deletion replay floor.
-        bridge_operation::PERSIST_DELETE if timestamp.is_some() => {
-            store.write(&request.guid, name, request.attributes, &[], timestamp)
-        }
-        bridge_operation::PERSIST_DELETE => store.retire(&request.guid, name, None),
+        bridge_operation::PERSIST_DELETE if timestamp.is_some() => store::write(
+            store,
+            &request.guid,
+            name,
+            request.attributes,
+            &[],
+            timestamp,
+        ),
+        bridge_operation::PERSIST_DELETE => store.retire(&request.guid, name),
         // Physical-presence setup actions, opened by the firmware before any
         // boot option ran (SETUP_AUTHORIZE).
         bridge_operation::AUTHORIZE_SETUP_PK_DELETE
@@ -344,10 +370,10 @@ fn persist(request: &BridgeRequest) -> Result<(), efi::Status> {
         _ => return Err(efi::Status::UNSUPPORTED),
     };
     result.map_err(|error| match error {
-        nvstore::Error::Full => efi::Status::OUT_OF_RESOURCES,
-        nvstore::Error::Invalid => efi::Status::INVALID_PARAMETER,
-        nvstore::Error::Device => efi::Status::DEVICE_ERROR,
-        nvstore::Error::Corrupt => efi::Status::VOLUME_CORRUPTED,
+        store::Error::Full => efi::Status::OUT_OF_RESOURCES,
+        store::Error::Invalid => efi::Status::INVALID_PARAMETER,
+        store::Error::Media(_) => efi::Status::DEVICE_ERROR,
+        store::Error::Corrupt | store::Error::Unauthenticated => efi::Status::VOLUME_CORRUPTED,
     })
 }
 
@@ -516,10 +542,12 @@ fn set_firmware_variable(request: &Request, name: &[u16], data: &[u8]) -> efi::S
         return efi::Status::ACCESS_DENIED;
     }
     // SAFETY: single-threaded SMM.
-    let store = unsafe { &mut *addr_of_mut!(STORE) };
-    if let Err(error) = store.write(&guid, terminated, request.attributes, data, None) {
+    let Some(store) = (unsafe { (*addr_of_mut!(STORE)).as_mut() }) else {
+        return efi::Status::NOT_READY;
+    };
+    if let Err(error) = store::write(store, &guid, terminated, request.attributes, data, None) {
         return match error {
-            nvstore::Error::Full => efi::Status::OUT_OF_RESOURCES,
+            store::Error::Full => efi::Status::OUT_OF_RESOURCES,
             _ => efi::Status::DEVICE_ERROR,
         };
     }

@@ -12,6 +12,7 @@
 //!
 //! - UEFI Specification 2.10, Section 8.5.5 — Capsule Result Variable
 
+use crabefi_efi_types::varstore::log::Overflow;
 use crabefi_runtime_abi::capsule::ESRT_LAST_ATTEMPT_VARIABLE_NAME;
 use r_efi::efi::Guid;
 use zerocopy::little_endian::U32;
@@ -160,6 +161,7 @@ pub fn record_capsule_result(index: usize, result: &CapsuleResult) {
             ESRT_LAST_ATTEMPT_VARIABLE_NAME,
             attributes,
             &attempt,
+            Overflow::Allow,
         ) {
             log::warn!("Failed to persist ESRT last-attempt state: {:?}", error);
         }
@@ -175,6 +177,7 @@ pub(crate) fn record_last_attempt(version: u32, status: CapsuleResultStatus) {
         ESRT_LAST_ATTEMPT_VARIABLE_NAME,
         0x07, // NV | BS | RT
         &attempt,
+        Overflow::Allow,
     ) {
         log::warn!("Failed to persist ESRT last-attempt state: {:?}", error);
     }
