@@ -320,6 +320,18 @@ fn through_scsi(disk: Handle) -> Result<(), Status> {
     const INVALID_FIELD: (u8, u8) = (0x05, 0x24);
 
     let protocol: *mut ExtScsiPassThruProtocol = open(disk, &EXT_SCSI_PASS_THRU_GUID)?;
+    let mut target = [0u8; 16];
+    // SAFETY: the protocol is live, and the target has the size it expects.
+    let resets = unsafe {
+        [
+            ((*protocol).reset_channel)(protocol),
+            ((*protocol).reset_target_lun)(protocol, target.as_mut_ptr(), 0),
+        ]
+    };
+    if resets != [Status::UNSUPPORTED; 2] {
+        console().print_line("    Success for a SCSI reset that did not happen");
+        return Err(Status::DEVICE_ERROR);
+    }
     // Only target 0 is this drive.
     let mut cdb = [0u8; 6]; // TEST UNIT READY
                             // SAFETY: all-zero is valid for this plain structure.
