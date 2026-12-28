@@ -146,6 +146,15 @@ pub fn device_path(data: &[u8]) {
     use crate::efi::protocols::device_path_utilities::{append, append_instance, next_instance};
     use crate::efi::protocols::device_path_view::{DevicePath, Node};
 
+    // Every path construction accepts parses again in full.
+    fn parses(bytes: &[u8]) -> Option<DevicePath<'_>> {
+        DevicePath::parse(bytes).filter(|path| path.as_bytes().len() == bytes.len())
+    }
+    if let Ok(text) = core::str::from_utf8(data)
+        && let Some(built) = crate::efi::protocols::device_path_from_text::path(text)
+    {
+        assert!(parses(&built).is_some());
+    }
     if let Some(node) = Node::parse(data) {
         let mut text = crate::efi::protocols::device_path_to_text::AsciiBuffer::default();
         format_node(node, false, &mut text);
@@ -155,10 +164,6 @@ pub fn device_path(data: &[u8]) {
     };
     for display_only in [false, true] {
         core::hint::black_box(format_path(path, display_only).as_str());
-    }
-    // Every path construction accepts parses again in full.
-    fn parses(bytes: &[u8]) -> Option<DevicePath<'_>> {
-        DevicePath::parse(bytes).filter(|path| path.as_bytes().len() == bytes.len())
     }
     if let Some(doubled) = append(Some(path), Some(path)) {
         let doubled = parses(&doubled).expect("appended path");

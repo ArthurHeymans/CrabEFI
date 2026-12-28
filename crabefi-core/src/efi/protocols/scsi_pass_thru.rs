@@ -17,8 +17,9 @@ use zerocopy::IntoBytes;
 
 use crate::drivers::pci::PciAddress;
 use crate::drivers::usb::{self, mass_storage::MassStorageError};
-use crate::efi::protocols::device_path::{self, SUBTYPE_SCSI, ScsiDevicePathNode};
+use crate::efi::protocols::device_path_nodes::ScsiNode;
 use crate::efi::protocols::device_path_utilities;
+use crate::efi::protocols::device_path_view::Node;
 use crate::efi::utils::allocate_protocol_value_with_log;
 
 /// Extended SCSI Pass Thru Protocol GUID
@@ -432,7 +433,7 @@ extern "efiapi" fn scsi_build_device_path(
         return status;
     }
 
-    let node = device_path_utilities::publish(ScsiDevicePathNode::new(0, 0).as_bytes());
+    let node = device_path_utilities::publish(ScsiNode::new(0, 0).as_bytes());
     if node.is_null() {
         return Status::OUT_OF_RESOURCES;
     }
@@ -461,12 +462,11 @@ extern "efiapi" fn scsi_get_target_lun(
     }
 
     // SAFETY: the caller passes a complete node, checked non-null above.
-    let node: Option<ScsiDevicePathNode> =
-        unsafe { device_path::read_messaging_node(device_path, SUBTYPE_SCSI) };
+    let node = unsafe { Node::from_raw(device_path) }.and_then(Node::get_exact::<ScsiNode>);
     let Some(node) = node else {
         return Status::UNSUPPORTED;
     };
-    if (node.target, node.lun) != (0, 0) {
+    if (node.target.get(), node.lun.get()) != (0, 0) {
         return Status::NOT_FOUND;
     }
 
