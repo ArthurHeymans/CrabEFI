@@ -78,10 +78,14 @@ struct Fadt {
     pm1a_event: U32,
     _pm1b_event: U32,
     pm1a_control: U32,
-    _unused68: [u8; 20],
+    _unused68: [u8; 8],
+    pm_timer: U32,
+    _unused80: [u8; 8],
     pm1_event_len: u8,
     pm1_control_len: u8,
-    _unused90: [u8; 50],
+    _unused90: u8,
+    pm_timer_len: u8,
+    _unused92: [u8; 48],
     x_dsdt: U64,
     x_pm1a_event: IoRegister,
     _x_pm1b_event: [u8; 12],
@@ -173,6 +177,7 @@ pub(crate) struct AcpiTables {
     ecam: Option<(u64, u8)>,
     tpm2: Option<Tpm2Config>,
     dsdt_aml: Vec<u8>,
+    pm_timer: u32,
 }
 
 impl AcpiTables {
@@ -188,6 +193,12 @@ impl AcpiTables {
     /// PCIe configuration space at `base` for buses 0 to `end_bus`.
     pub(crate) fn with_ecam(mut self, base: u64, end_bus: u8) -> Self {
         self.ecam = Some((base, end_bus));
+        self
+    }
+
+    /// The PM timer at I/O port `port`. Boards have none otherwise.
+    pub(crate) fn with_pm_timer(mut self, port: u16) -> Self {
+        self.pm_timer = port.into();
         self
     }
 
@@ -209,7 +220,7 @@ impl AcpiTables {
 
         let dsdt = place(table(b"DSDT", 2, &self.dsdt_aml));
         let mut listed = vec![
-            place(table(b"FACP", 6, fadt(dsdt).as_bytes())),
+            place(table(b"FACP", 6, fadt(dsdt, self.pm_timer).as_bytes())),
             place(table(b"APIC", 3, madt().as_bytes())),
         ];
         if let Some((base, end_bus)) = self.ecam {
@@ -277,7 +288,7 @@ fn rsdp(xsdt: u64) -> Rsdp {
     rsdp
 }
 
-fn fadt(dsdt: u64) -> Fadt {
+fn fadt(dsdt: u64, pm_timer: u32) -> Fadt {
     Fadt {
         _firmware_control: U32::ZERO,
         dsdt: u32::try_from(dsdt)
@@ -287,10 +298,14 @@ fn fadt(dsdt: u64) -> Fadt {
         pm1a_event: PM1A_EVENT.into(),
         _pm1b_event: U32::ZERO,
         pm1a_control: PM1A_CONTROL.into(),
-        _unused68: [0; 20],
+        _unused68: [0; 8],
+        pm_timer: pm_timer.into(),
+        _unused80: [0; 8],
         pm1_event_len: PM1A_EVENT_LEN,
         pm1_control_len: PM1A_CONTROL_LEN,
-        _unused90: [0; 50],
+        _unused90: 0,
+        pm_timer_len: if pm_timer == 0 { 0 } else { 4 },
+        _unused92: [0; 48],
         x_dsdt: dsdt.into(),
         x_pm1a_event: IoRegister::new(PM1A_EVENT, PM1A_EVENT_LEN),
         _x_pm1b_event: [0; 12],

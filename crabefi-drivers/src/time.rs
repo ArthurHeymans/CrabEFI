@@ -187,6 +187,26 @@ mod x86_calibration {
         (port != 0).then_some((port, fadt.flags & (1 << 8) != 0))
     }
 
+    /// Wait for `ticks` of the PM timer. `None` if it stopped, or if nothing
+    /// answers at its port.
+    fn wait_pm_ticks(ticks: u32, mask: u32) -> Option<()> {
+        /// Both a tick and a port read take in the order of 0.3 us.
+        const MAX_READS_PER_TICK: u32 = 10_000;
+
+        let start = read_pm_timer() & mask;
+        let (mut last, mut unchanged) = (start, 0);
+        while last.wrapping_sub(start) & mask < ticks {
+            let now = read_pm_timer() & mask;
+            unchanged = if now == last { unchanged + 1 } else { 0 };
+            if unchanged == MAX_READS_PER_TICK {
+                return None;
+            }
+            last = now;
+            core::hint::spin_loop();
+        }
+        Some(())
+    }
+
     /// Calibrate TSC using ACPI PM timer
     fn calibrate_tsc_with_pm_timer() -> Option<u64> {
         let port = PM_TIMER_PORT.load(Ordering::Relaxed);
@@ -197,15 +217,8 @@ mod x86_calibration {
         let is_32bit = PM_TIMER_32BIT.load(Ordering::Relaxed);
         let timer_mask: u32 = if is_32bit { 0xFFFFFFFF } else { 0x00FFFFFF };
 
-        // Wait for PM timer to tick (synchronize)
-        let mut last = read_pm_timer() & timer_mask;
-        loop {
-            let current = read_pm_timer() & timer_mask;
-            if current != last {
-                break;
-            }
-            last = current;
-        }
+        // Synchronize with a tick.
+        wait_pm_ticks(1, timer_mask)?;
 
         // Measure TSC ticks over ~50ms worth of PM timer ticks
         const CALIBRATION_TICKS: u32 = 178_977;
@@ -213,15 +226,7 @@ mod x86_calibration {
         let pm_start = read_pm_timer() & timer_mask;
         let tsc_start = native_counter();
 
-        loop {
-            let pm_current = read_pm_timer() & timer_mask;
-            let pm_elapsed = pm_current.wrapping_sub(pm_start) & timer_mask;
-            if pm_elapsed >= CALIBRATION_TICKS {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-
+        wait_pm_ticks(CALIBRATION_TICKS, timer_mask)?;
         let tsc_end = native_counter();
         let pm_end = read_pm_timer() & timer_mask;
 
