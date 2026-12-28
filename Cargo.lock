@@ -832,7 +832,7 @@ dependencies = [
 [[package]]
 name = "xhci"
 version = "0.9.2"
-source = "git+https://github.com/ArthurHeymans/xhci?rev=ee9fb6e2c0fddc44e7b693378ca0b952ee056008#ee9fb6e2c0fddc44e7b693378ca0b952ee056008"
+source = "git+https://github.com/ArthurHeymans/xhci?rev=fea1fce17b4d5663aa5464e67e850aaa9a8b1601#fea1fce17b4d5663aa5464e67e850aaa9a8b1601"
 dependencies = [
  "accessor",
  "bit_field",

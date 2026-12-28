@@ -159,6 +159,35 @@ impl PciBar {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecondaryBus {
+    /// A conventional bus that may carry up to 32 devices.
+    MultiDevice,
+    /// A PCIe link (Root Port, Downstream Port, or PCI/PCI-X to PCIe Bridge),
+    /// which carries only device 0.
+    SingleDevice,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Bridge {
+    secondary: u8,
+    bus_kind: SecondaryBus,
+}
+
+const PCI_CAP_ID_PCIE: u8 = 0x10;
+const PCIE_CAPABILITIES_OFFSET: u16 = 0x02;
+
+tock_registers::register_bitfields![u16,
+    /// PCIe Base Specification §7.5.3.2, PCI Express Capabilities Register.
+    PcieCapabilities [
+        PORT_TYPE OFFSET(4) NUMBITS(4) [
+            RootPort = 4,
+            DownstreamPort = 6,
+            PciToPcieBridge = 8,
+        ]
+    ]
+];
+
 /// PCI device information
 #[derive(Debug, Clone)]
 pub struct PciDevice {
@@ -171,6 +200,7 @@ pub struct PciDevice {
     pub revision: DeviceRevision,
     pub header_type: HeaderType,
     multi_function: bool,
+    bridge: Option<Bridge>,
     pub bars: [PciBar; 6],
     pub interrupt_line: u8,
     pub interrupt_pin: u8,
@@ -189,6 +219,7 @@ impl PciDevice {
             revision: 0,
             header_type: HeaderType::Unknown(0),
             multi_function: false,
+            bridge: None,
             bars: [PciBar::default(); 6],
             interrupt_line: 0,
             interrupt_pin: 0,
@@ -359,20 +390,24 @@ fn scan_device(
     dev.interrupt_line = (irq_data & 0xFF) as u8;
     dev.interrupt_pin = ((irq_data >> 8) & 0xFF) as u8;
 
-    // Only scan BARs for normal (type 0) headers.
-    if matches!(dev.header_type, HeaderType::Endpoint) {
-        let mut bar_index = 0;
-        while bar_index < 6 {
-            let bar = probe_bar(access, addr, bar_index);
-            dev.bars[bar_index] = bar;
+    match dev.header_type {
+        // Only scan BARs for normal (type 0) headers.
+        HeaderType::Endpoint => {
+            let mut bar_index = 0;
+            while bar_index < 6 {
+                let bar = probe_bar(access, addr, bar_index);
+                dev.bars[bar_index] = bar;
 
-            // 64-bit BARs consume two slots
-            if bar.bar_type == BarType::Memory64 {
-                bar_index += 2;
-            } else {
-                bar_index += 1;
+                // 64-bit BARs consume two slots
+                if bar.bar_type == BarType::Memory64 {
+                    bar_index += 2;
+                } else {
+                    bar_index += 1;
+                }
             }
         }
+        HeaderType::PciPciBridge => dev.bridge = scan_bridge(access, addr),
+        _ => {}
     }
 
     Some(dev)
@@ -539,8 +574,9 @@ pub fn init() {
                 enumerate_region(&pci.access, &mut pci.devices, 0, 0, u8::MAX)
             }
             AnyPciAccess::Ecam(ecam) => {
-                let regions = ecam.regions();
-                regions.iter().try_for_each(|region| {
+                // `EcamAccess::new` keeps regions sorted by segment and bus so
+                // a bridge is always scanned before its secondary bus.
+                ecam.regions().iter().try_for_each(|region| {
                     log::debug!(
                         "PCI: enumerating segment {} buses {:02x}-{:02x}",
                         region.segment,
@@ -579,6 +615,49 @@ pub fn init() {
     });
 }
 
+/// Classify a PCI-to-PCI bridge's secondary bus using the PCIe Capabilities
+/// register (PCIe Base Specification §7.5.3.2).
+fn scan_bridge(access: &AnyPciAccess, address: PciAddress) -> Option<Bridge> {
+    let (secondary, _) = bridge_bus_range(access, address)?;
+    let bus_kind = classify_secondary_bus(access, address).unwrap_or_else(|error| {
+        log::warn!("PCI {}: PCIe capability read failed: {:?}", address, error);
+        SecondaryBus::MultiDevice
+    });
+    Some(Bridge {
+        secondary,
+        bus_kind,
+    })
+}
+
+fn classify_secondary_bus(
+    access: &AnyPciAccess,
+    address: PciAddress,
+) -> Result<SecondaryBus, ConfigAccessError> {
+    let Some(offset) = find_capability_with(access, address, PCI_CAP_ID_PCIE)? else {
+        return Ok(SecondaryBus::MultiDevice);
+    };
+    let raw = access.try_read16(address, u16::from(offset) + PCIE_CAPABILITIES_OFFSET)?;
+    let caps = tock_registers::LocalRegisterCopy::<u16, PcieCapabilities::Register>::new(raw);
+    let bus_kind = match caps.read_as_enum(PcieCapabilities::PORT_TYPE) {
+        Some(
+            PcieCapabilities::PORT_TYPE::Value::RootPort
+            | PcieCapabilities::PORT_TYPE::Value::DownstreamPort
+            | PcieCapabilities::PORT_TYPE::Value::PciToPcieBridge,
+        ) => SecondaryBus::SingleDevice,
+        None => SecondaryBus::MultiDevice,
+    };
+    Ok(bus_kind)
+}
+
+/// Find the already-scanned bridge whose secondary bus is `(segment, bus)`.
+fn bridge_to(devices: &[PciDevice], segment: u16, bus: u8) -> Option<(PciAddress, Bridge)> {
+    devices
+        .iter()
+        .filter(|device| device.address.segment() == segment)
+        .filter_map(|device| Some((device.address, device.bridge?)))
+        .find(|(_, bridge)| bridge.secondary == bus)
+}
+
 /// Enumerate one declared PCI segment/bus range.
 fn enumerate_region(
     access: &AnyPciAccess,
@@ -588,11 +667,24 @@ fn enumerate_region(
     bus_end: u8,
 ) -> Result<(), alloc::collections::TryReserveError> {
     for bus in bus_start..=bus_end {
-        for device in 0..32u8 {
-            // First check function 0
-            if let Some(dev) = scan_device(access, segment, bus, device, 0) {
-                let is_multi_function = dev.multi_function;
-
+        // A PCIe link carries only device 0 (PCIe spec §7.3.1). Root ports
+        // with ARI forwarding enabled, or ports that ignore the device field,
+        // alias requests for devices 1..31 back to device 0. ARI extended
+        // functions (8..255) are not walked, matching coreboot.
+        let device_count = match bridge_to(devices, segment, bus)
+            .map_or(SecondaryBus::MultiDevice, |(_, bridge)| bridge.bus_kind)
+        {
+            SecondaryBus::SingleDevice => 1,
+            SecondaryBus::MultiDevice => 32,
+        };
+        for device in 0..device_count {
+            let Some(first) = scan_device(access, segment, bus, device, 0) else {
+                continue;
+            };
+            let function_count = if first.multi_function { 8 } else { 1 };
+            let rest = (1..function_count)
+                .filter_map(|function| scan_device(access, segment, bus, device, function));
+            for dev in core::iter::once(first).chain(rest) {
                 log::debug!(
                     "PCI {}: {:04x}:{:04x} class={:02x}:{:02x}",
                     dev.address,
@@ -601,28 +693,8 @@ fn enumerate_region(
                     dev.class_code,
                     dev.subclass
                 );
-
                 devices.try_reserve(1)?;
                 devices.push(dev);
-
-                // Check other functions if multi-function
-                if is_multi_function {
-                    for function in 1..8u8 {
-                        if let Some(dev) = scan_device(access, segment, bus, device, function) {
-                            log::debug!(
-                                "PCI {}: {:04x}:{:04x} class={:02x}:{:02x}",
-                                dev.address,
-                                dev.vendor_id,
-                                dev.device_id,
-                                dev.class_code,
-                                dev.subclass
-                            );
-
-                            devices.try_reserve(1)?;
-                            devices.push(dev);
-                        }
-                    }
-                }
             }
         }
     }
@@ -680,9 +752,8 @@ fn bridge_bus_range(access: &impl PciAccess, address: PciAddress) -> Option<(u8,
         return None;
     }
     let buses = access.try_read32(address, 0x18).ok()?;
-    let secondary = (buses >> 8) as u8;
-    let subordinate = (buses >> 16) as u8;
-    if secondary == 0 {
+    let [_, secondary, subordinate, _] = buses.to_le_bytes();
+    if secondary <= address.bus() || subordinate < secondary {
         return None;
     }
     Some((secondary, subordinate))
@@ -702,16 +773,7 @@ pub struct PciRoute {
 pub fn route(address: PciAddress) -> PciRoute {
     let state = PCI.borrow();
     route_through(address, |segment, bus| {
-        state
-            .devices
-            .iter()
-            .filter(|device| matches!(device.header_type, HeaderType::PciPciBridge))
-            .map(|device| device.address)
-            .filter(|bridge| bridge.segment() == segment)
-            .find(|&bridge| {
-                bridge_bus_range(&state.access, bridge)
-                    .is_some_and(|(secondary, _)| secondary == bus)
-            })
+        bridge_to(&state.devices, segment, bus).map(|(bridge, _)| bridge)
     })
 }
 
@@ -982,17 +1044,22 @@ pub fn find_capability(
     addr: PciAddress,
     capability_id: u8,
 ) -> Result<Option<u8>, ConfigAccessError> {
-    with_access(|access| {
-        let status = access.try_read16(addr, 0x06)?;
-        let header_type = access.try_read8(addr, 0x0e)?;
-        let Some(pointer_offset) = capability::capability_pointer_offset(status, header_type)
-        else {
-            return Ok(None);
-        };
-        let start = access.try_read8(addr, pointer_offset)?;
-        capability::find_capability_from(start, capability_id, access.max_offset(), |offset| {
-            access.try_read32(addr, offset)
-        })
+    with_access(|access| find_capability_with(access, addr, capability_id))
+}
+
+fn find_capability_with(
+    access: &AnyPciAccess,
+    addr: PciAddress,
+    capability_id: u8,
+) -> Result<Option<u8>, ConfigAccessError> {
+    let status = access.try_read16(addr, 0x06)?;
+    let header_type = access.try_read8(addr, 0x0e)?;
+    let Some(pointer_offset) = capability::capability_pointer_offset(status, header_type) else {
+        return Ok(None);
+    };
+    let start = access.try_read8(addr, pointer_offset)?;
+    capability::find_capability_from(start, capability_id, access.max_offset(), |offset| {
+        access.try_read32(addr, offset)
     })
 }
 

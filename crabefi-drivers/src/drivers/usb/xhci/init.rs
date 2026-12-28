@@ -67,7 +67,7 @@ impl super::XhciController {
                 let Ok(ExtendedCapability::XhciSupportedProtocol(capability)) = capability else {
                     return None;
                 };
-                let header = capability.header.read_volatile();
+                let header = capability.header();
                 if header.major_revision() != 3 || header.compatible_port_offset() == 0 {
                     return None;
                 }

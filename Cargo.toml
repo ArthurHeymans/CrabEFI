@@ -70,7 +70,7 @@ log = "0.4"
 heapless = "0.9"
 mem-barrier = "0.1"
 pci_types = "0.10"
-xhci = { git = "https://github.com/ArthurHeymans/xhci", rev = "ee9fb6e2c0fddc44e7b693378ca0b952ee056008" }
+xhci = { git = "https://github.com/ArthurHeymans/xhci", rev = "fea1fce17b4d5663aa5464e67e850aaa9a8b1601" }
 object = { version = "0.41.0", default-features = false, features = ["read_core", "elf", "pe"] }
 
 [profile.dev]
