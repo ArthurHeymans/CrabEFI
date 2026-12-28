@@ -424,6 +424,19 @@ fn apply_fmp_payload_item(
                 attempted_version,
             );
         }
+        // Before the next write: the running copy comes last and must survive
+        // a bad write to the others.
+        if let Err(e) = verify_region(backend, region, region_data) {
+            log::error!(
+                "Region '{}' does not read back as written: {:?}",
+                region.name,
+                e
+            );
+            return CapsuleResult::failure(
+                CapsuleResultStatus::ErrorFlashWriteFailed,
+                attempted_version,
+            );
+        }
 
         total_written += write_size;
         regions_written += 1;

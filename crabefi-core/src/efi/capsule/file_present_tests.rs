@@ -422,6 +422,20 @@ fn a_capsule_that_repeats_its_item_is_refused() {
     }
 }
 
+#[test]
+fn a_lost_flash_write_fails_the_update() {
+    for (writes, expected) in [
+        (usize::MAX, CapsuleResultStatus::Success),
+        (1, CapsuleResultStatus::ErrorFlashWriteFailed),
+    ] {
+        let mut flash = Flash::new(false);
+        WRITES_LEFT.set(writes);
+        let result = apply::apply_capsule(RELEASE_6, &mut flash);
+        WRITES_LEFT.set(usize::MAX);
+        assert_eq!(result.status, expected);
+    }
+}
+
 /// Without slots the write would destroy the running firmware.
 #[test]
 #[cfg_attr(miri, ignore = "runs mkfs.fat")]
