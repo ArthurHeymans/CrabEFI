@@ -651,24 +651,9 @@ fn try_boot_file_from_esps(
     load_options: &[u8],
     scope: Scope,
 ) -> boot_vars::BootAttemptResult {
-    // Convert forward slashes to backslashes for FAT
-    let fat_path = if file_path.contains('/') {
-        match crate::fs::linux_path_to_fat(file_path) {
-            Ok(p) => p,
-            Err(_) => {
-                let mut p = heapless::String::<128>::new();
-                if p.push_str(file_path).is_err() {
-                    log::warn!("boot file path truncated ({} > 128 chars)", file_path.len());
-                }
-                p
-            }
-        }
-    } else {
-        let mut p = heapless::String::<128>::new();
-        if p.push_str(file_path).is_err() {
-            log::warn!("boot file path truncated ({} > 128 chars)", file_path.len());
-        }
-        p
+    let Ok(fat_path) = crate::fs::linux_path_to_fat(file_path) else {
+        log::warn!("Not booting '{}': not a usable path", file_path);
+        return boot_vars::BootAttemptResult::Skipped;
     };
 
     // Internal storage first, then other external media, USB last: the copy
