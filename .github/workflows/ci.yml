@@ -286,6 +286,35 @@ jobs:
             -p crabefi-memmap -p crabefi-ui \
             --target i686-unknown-none -- -D warnings
 
+  check-crabios:
+    name: Check downstream consumer (crabios)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Informational while crabios pins an older CrabEFI revision or during
+    # coordinated breaking changes.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ArthurHeymans/crabios
+          path: .crabios-check
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.github/actions/setup-rust
+      - name: Check crabios against this CrabEFI commit
+        working-directory: .crabios-check
+        run: |
+          cargo check --workspace --target x86_64-unknown-none \
+            --config "patch.\"https://github.com/ArthurHeymans/CrabEFI.git\".crabefi-boot.path=\"$GITHUB_WORKSPACE/crabefi-boot\"" \
+            --config "patch.\"https://github.com/ArthurHeymans/CrabEFI.git\".crabefi-bounds.path=\"$GITHUB_WORKSPACE/crabefi-bounds\"" \
+            --config "patch.\"https://github.com/ArthurHeymans/CrabEFI.git\".crabefi-drivers.path=\"$GITHUB_WORKSPACE/crabefi-drivers\"" \
+            --config "patch.\"https://github.com/ArthurHeymans/CrabEFI.git\".crabefi-memmap.path=\"$GITHUB_WORKSPACE/crabefi-memmap\"" \
+            --config "patch.\"https://github.com/ArthurHeymans/CrabEFI.git\".crabefi-runtime-abi.path=\"$GITHUB_WORKSPACE/crabefi-runtime-abi\"" \
+            --config "patch.\"https://github.com/ArthurHeymans/CrabEFI.git\".crabefi-ui.path=\"$GITHUB_WORKSPACE/crabefi-ui\""
+
   build:
     name: Build (x86_64)
     runs-on: ubuntu-latest
