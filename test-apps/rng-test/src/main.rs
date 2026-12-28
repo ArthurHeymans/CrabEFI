@@ -82,19 +82,19 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
 
     // Test 2: GetInfo - query supported algorithms
     print("  [2] GetInfo... ");
-    let mut algo_count: usize = 0;
-    let status = unsafe { ((*rng).get_info)(rng, &mut algo_count, core::ptr::null_mut()) };
-    if status == Status::BUFFER_TOO_SMALL && algo_count > 0 {
+    let mut needed: usize = 0;
+    let status = unsafe { ((*rng).get_info)(rng, &mut needed, core::ptr::null_mut()) };
+    if status == Status::BUFFER_TOO_SMALL && needed >= size_of::<Guid>() {
         let mut algos: [Guid; 4] = [Guid::from_fields(0, 0, 0, 0, 0, &[0; 6]); 4];
-        let mut size = algos.len();
+        let mut size = size_of_val(&algos);
         let status = unsafe { ((*rng).get_info)(rng, &mut size, algos.as_mut_ptr()) };
-        if status == Status::SUCCESS && size > 0 {
+        if status == Status::SUCCESS && size == needed {
             print_line("[PASS] get_info: algorithms enumerated");
             passed += 1;
 
             // Test 3: Check that SP800-90-CTR-256 is in the list
             print("  [3] Algorithm check... ");
-            let has_ctr256 = algos[..size]
+            let has_ctr256 = algos[..size / size_of::<Guid>()]
                 .iter()
                 .any(|a| guid_eq(a, &ALGORITHM_SP800_90_CTR_256));
             if has_ctr256 {
@@ -109,7 +109,7 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
             failed += 1;
         }
     } else {
-        print_line("[FAIL] get_info: expected BUFFER_TOO_SMALL");
+        print_line("[FAIL] get_info: expected BUFFER_TOO_SMALL and a size in bytes");
         failed += 1;
     }
 
