@@ -137,6 +137,28 @@ _start:
     msr TTBR0_EL2, x10
     isb
 
+    // The tables were written past the cache, but the MMU reads them through
+    // it: drop lines an earlier stage may have left over them.
+    dsb sy
+    mrs x1, CTR_EL0
+    ubfx x1, x1, #16, #4        // DminLine: log2 of the words in a line
+    mov x2, #4
+    lsl x1, x2, x1
+    mov x2, x10
+    add x3, x10, #(5 * 4096)
+.Linvalidate_pt:
+    dc ivac, x2
+    add x2, x2, x1
+    cmp x2, x3
+    b.lo .Linvalidate_pt
+
+    // No stale translation or instruction may survive either.
+    dsb sy
+    tlbi alle2
+    ic iallu
+    dsb sy
+    isb
+
     // Enable MMU via SCTLR_EL2
     // Set M (bit 0), C (bit 2), I (bit 12) — enable MMU, data cache, instruction cache
     // Also set SA (bit 3) for stack alignment check
