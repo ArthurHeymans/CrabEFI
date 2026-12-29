@@ -258,8 +258,8 @@ pub enum MmioInitPolicy {
     Inherit,
 }
 
-/// Compute the 16550 baud-rate divisor, returning `None` for a zero baud rate.
-fn compute_divisor(baud: u32, input_hertz: u32) -> Option<u32> {
+/// Compute the 16-bit 16550 baud-rate divisor, rejecting zero baud and oversized divisors.
+fn compute_divisor(baud: u32, input_hertz: u32) -> Option<u16> {
     if baud == 0 {
         return None;
     }
@@ -272,7 +272,7 @@ fn compute_divisor(baud: u32, input_hertz: u32) -> Option<u32> {
         // Legacy formula for the standard 1.8432 MHz crystal.
         (115200 / baud).max(1)
     };
-    Some(divisor)
+    u16::try_from(divisor).ok()
 }
 
 /// Single LSR + RBR status-and-read loop bounded to one 16550 FIFO depth.
@@ -458,8 +458,9 @@ impl SerialPort {
                 regs.lcr().write(LCR::DLAB::SET);
 
                 // Set divisor low/high bytes
-                regs.data().set((divisor & 0xFF) as u8);
-                regs.dlm().set(((divisor >> 8) & 0xFF) as u8);
+                let [low, high] = divisor.to_le_bytes();
+                regs.data().set(low);
+                regs.dlm().set(high);
 
                 // 8 bits, no parity, one stop bit (clears DLAB)
                 regs.lcr().write(LCR::WLS::Bits8);
@@ -525,9 +526,9 @@ impl SerialPort {
                         self.functional = false;
                         return false;
                     }
-                    self.backend.write(offsets::DATA, (divisor & 0xFF) as u8);
-                    self.backend
-                        .write(offsets::IER, ((divisor >> 8) & 0xFF) as u8);
+                    let [low, high] = divisor.to_le_bytes();
+                    self.backend.write(offsets::DATA, low);
+                    self.backend.write(offsets::IER, high);
                     if !self.write_mmio_lcr_verified(0x03) {
                         self.functional = false;
                         return false;
@@ -632,14 +633,17 @@ pub(crate) struct Pl011Port {
 
 #[cfg(target_arch = "aarch64")]
 impl Pl011Port {
-    fn new(base: u64) -> Self {
-        // Safety: The PL011 base address is provided by platform configuration
-        // and is valid MMIO for the UART's lifetime (the entire firmware run).
-        let regs = unsafe { &*(base as *const pl011::Pl011Registers) };
-        Self {
+    fn new(base: u64) -> Option<Self> {
+        let base = core::ptr::NonNull::new(base as *mut pl011::Pl011Registers)?;
+        if !base.is_aligned() {
+            return None;
+        }
+        // SAFETY: the platform maps this UART's registers for the firmware lifetime.
+        let regs = unsafe { base.as_ref() };
+        Some(Self {
             regs,
             functional: true, // TF-A already initialized it
-        }
+        })
     }
 
     fn write_byte(&mut self, byte: u8) {
@@ -842,13 +846,10 @@ pub fn init_from_config(info: &SerialConfig) {
         // MMIO UART - could be 16550 or PL011
         // On aarch64 SBSA platforms, it's typically PL011
         #[cfg(target_arch = "aarch64")]
-        {
-            let mut port = Pl011Port::new(info.baseaddr);
-            if port.functional {
-                let _ = port.write_str("\r\n[CrabEFI] PL011 serial initialized\r\n");
-                SERIAL.borrow_mut().driver = Some(AnySerial::Pl011(port));
-                return;
-            }
+        if let Some(mut port) = Pl011Port::new(info.baseaddr) {
+            let _ = port.write_str("\r\n[CrabEFI] PL011 serial initialized\r\n");
+            SERIAL.borrow_mut().driver = Some(AnySerial::Pl011(port));
+            return;
         }
 
         // MMIO 16550 (or 16550-compatible).
@@ -873,10 +874,18 @@ pub fn init_from_config(info: &SerialConfig) {
         // I/O port UART (x86 only)
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
+            let Some(base) = u16::try_from(info.baseaddr)
+                .ok()
+                .filter(|base| base.checked_add(7).is_some())
+            else {
+                log::warn!(
+                    "Serial I/O port range at {:#x} exceeds 16 bits",
+                    info.baseaddr
+                );
+                return;
+            };
             let mut serial = SerialPort {
-                backend: Uart16550Backend::PortIo {
-                    base: info.baseaddr as u16,
-                },
+                backend: Uart16550Backend::PortIo { base },
                 functional: false,
                 peeked_byte: None,
                 saved_lsr_errors: 0,
