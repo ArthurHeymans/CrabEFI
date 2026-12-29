@@ -10,6 +10,7 @@ use crabefi_runtime_abi::{TerminatedName, VariableTimestamp};
 use crate::cell::Local;
 #[cfg(feature = "spi-flash")]
 use crate::drivers::spi;
+use crate::efi::runtime_image::client::Variable;
 use crate::efi::utils::ucs2_len;
 #[cfg(feature = "spi-flash")]
 use crate::platform::{
@@ -581,17 +582,13 @@ fn import_variables(records: &[edk2::FvVariable]) -> Result<(), VarStoreError> {
         {
             return Err(VarStoreError::DataTooLarge);
         }
-        let timestamp = variable.timestamp.unwrap_or_default();
         client
-            .import_variable(&crabefi_runtime_abi::VariableImport {
-                name_address: variable.name.as_ptr() as u64,
-                name_len: name_len as u32,
+            .import_variable(Variable {
+                guid: &r_efi::efi::Guid::from_bytes(&variable.guid),
+                name: &variable.name,
                 attributes: variable.attributes,
-                guid: variable.guid,
-                data_address: variable.data.as_ptr() as u64,
-                data_len: variable.data.len() as u32,
-                timestamp_valid: u32::from(variable.timestamp.is_some()),
-                timestamp,
+                data: &variable.data,
+                timestamp: variable.timestamp,
             })
             .map_err(|_| VarStoreError::StoreFull)?;
     }
@@ -614,10 +611,9 @@ fn live_records(records: &[edk2::FvVariable]) -> Vec<&edk2::FvVariable> {
     live
 }
 
-pub fn get_variable_timestamp(guid: &r_efi::efi::Guid, name: &[u16]) -> Option<VariableTimestamp> {
-    try_get_variable_timestamp(guid, name).ok().flatten()
-}
-
+/// The latest durable authenticated timestamp, including deletion floors.
+/// Distinguishes absent authentication history from an unreadable store:
+/// consent preflight must fail closed.
 pub fn try_get_variable_timestamp(
     guid: &r_efi::efi::Guid,
     name: &[u16],
@@ -689,33 +685,20 @@ pub(crate) fn persist_firmware_variable(
     data: &[u8],
     overflow: Overflow,
 ) -> Result<(), VarStoreError> {
-    #[cfg(target_arch = "x86_64")]
-    if crate::efi::payload_mm::active() {
-        return match crate::efi::payload_mm::set_firmware_variable(guid, name, attributes, data) {
-            r_efi::efi::Status::SUCCESS => Ok(()),
-            r_efi::efi::Status::OUT_OF_RESOURCES => Err(VarStoreError::StoreFull),
-            r_efi::efi::Status::ACCESS_DENIED => Err(VarStoreError::WriteProtected),
-            _ => Err(VarStoreError::StorageFailure),
-        };
-    }
     let name = TerminatedName::new(name).ok_or(VarStoreError::InvalidArgument)?;
     if data.len() > crabefi_runtime_abi::MAX_VARIABLE_DATA_SIZE {
         return Err(VarStoreError::DataTooLarge);
     }
-    let data_len = u32::try_from(data.len()).map_err(|_| VarStoreError::DataTooLarge)?;
     with_store(|store| store.write(guid, name.with_nul(), attributes, data, None, overflow))??;
 
     let client = crate::efi::runtime_image::installed().ok_or(VarStoreError::NotInitialized)?;
     client
-        .import_variable(&crabefi_runtime_abi::VariableImport {
-            name_address: name.as_units().as_ptr() as u64,
-            name_len: name.as_units().len() as u32,
+        .import_variable(Variable {
+            guid,
+            name: name.as_units(),
             attributes,
-            guid: edk2::guid_to_bytes(guid),
-            data_address: data.as_ptr() as u64,
-            data_len,
-            timestamp_valid: 0,
-            timestamp: VariableTimestamp::default(),
+            data,
+            timestamp: None,
         })
         .map_err(|status| match status {
             r_efi::efi::Status::OUT_OF_RESOURCES => VarStoreError::StoreFull,

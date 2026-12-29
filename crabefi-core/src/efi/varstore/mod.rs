@@ -1,4 +1,5 @@
 pub mod edk2;
+pub(crate) mod owner;
 #[cfg(feature = "variable-store")]
 pub mod persistence;
 #[cfg(not(feature = "variable-store"))]
@@ -19,7 +20,7 @@ pub(crate) fn import_variable_into_runtime(
 }
 #[cfg(feature = "spi-flash")]
 pub use persistence::with_spi_storage_mut;
-pub use persistence::{get_variable_timestamp, init as init_persistence, is_varstore_writable};
+pub use persistence::{init as init_persistence, is_varstore_writable};
 #[cfg(feature = "spi-flash")]
 pub use storage::SpiStorageBackend;
 pub use storage::{StorageBackend, StorageError};

@@ -14,7 +14,7 @@ use r_efi::efi::Guid;
 use super::enrollment::{self, EnrollmentStatus};
 use super::variables::{KeyDatabase, db_database, dbx_database, kek_database, pk_database};
 use super::{AuthError, enter_setup_mode, enter_user_mode, is_setup_mode};
-use crate::efi::varstore::get_variable_timestamp;
+use crate::efi::varstore::owner::owner;
 
 const SECURE_BOOT_KEY_ATTRS: u32 = super::attributes::NON_VOLATILE
     | super::attributes::BOOTSERVICE_ACCESS
@@ -174,7 +174,7 @@ fn refresh_key_database(
         } else {
             log::debug!("Loaded {} {:?} entries", database.len(), variable);
             if restore_persistent_timestamp
-                && let Some(timestamp) = get_variable_timestamp(&guid, variable.name())
+                && let Ok(Some(timestamp)) = owner().timestamp(&guid, variable.name())
             {
                 database.set_timestamp(efi_time_from_timestamp(timestamp));
                 log::debug!(
@@ -237,14 +237,15 @@ pub(crate) fn get_variable_data(guid: &Guid, name: &[u16]) -> Option<Vec<u8>> {
 
 pub(crate) fn dbx_replay_floor() -> Result<EfiTime, AuthError> {
     let cached = *dbx_database().timestamp();
-    let persisted = crate::efi::varstore::persistence::try_get_variable_timestamp(
-        &Guid::from_bytes(&EFI_IMAGE_SECURITY_DATABASE_GUID),
-        DBX_NAME,
-    )
-    .map_err(|_| {
-        log::error!("Cannot determine the persisted dbx replay floor");
-        AuthError::AccessDenied
-    })?;
+    let persisted = owner()
+        .timestamp(
+            &Guid::from_bytes(&EFI_IMAGE_SECURITY_DATABASE_GUID),
+            DBX_NAME,
+        )
+        .map_err(|_| {
+            log::error!("Cannot determine the persisted dbx replay floor");
+            AuthError::AccessDenied
+        })?;
     Ok(replay_floor(cached, persisted))
 }
 
@@ -355,29 +356,12 @@ fn next_firmware_timestamp(
     guid: &Guid,
     name: &[u16],
 ) -> Result<EfiTime, AuthError> {
-    #[cfg(target_arch = "x86_64")]
-    let mm_floor = crate::efi::payload_mm::active().then(|| {
-        crate::efi::payload_mm::auth_timestamp(guid, name).map_err(|status| {
-            log::error!(
-                "Cannot read the MM timestamp floor ({status:?}); refusing authenticated write"
-            );
-            AuthError::AccessDenied
-        })
-    });
-    #[cfg(not(target_arch = "x86_64"))]
-    let mm_floor: Option<Result<Option<[u8; 16]>, AuthError>> = None;
-    let persisted = if let Some(floor) = mm_floor {
-        floor?.map(|bytes| utc_seconds(&zerocopy::transmute!(bytes)))
-    } else {
-        match crate::efi::varstore::persistence::try_get_variable_timestamp(guid, name) {
-            Ok(timestamp) => timestamp.map(|t| utc_seconds(&efi_time_from_timestamp(t))),
-            Err(crate::efi::varstore::VarStoreError::NotInitialized) => None,
-            Err(_) => {
-                log::error!(
-                    "Cannot read persisted timestamp history; refusing authenticated write"
-                );
-                return Err(AuthError::AccessDenied);
-            }
+    let persisted = match owner().timestamp(guid, name) {
+        Ok(timestamp) => timestamp.map(|t| utc_seconds(&efi_time_from_timestamp(t))),
+        Err(crate::efi::varstore::VarStoreError::NotInitialized) => None,
+        Err(_) => {
+            log::error!("Cannot read persisted timestamp history; refusing authenticated write");
+            return Err(AuthError::AccessDenied);
         }
     };
     let mut issued = ISSUED_TIMESTAMPS.lock();

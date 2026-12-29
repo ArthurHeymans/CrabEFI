@@ -13,10 +13,6 @@ pub fn is_varstore_writable() -> bool {
     false
 }
 
-pub fn get_variable_timestamp(_guid: &Guid, _name: &[u16]) -> Option<VariableTimestamp> {
-    None
-}
-
 pub fn try_get_variable_timestamp(
     _guid: &Guid,
     _name: &[u16],

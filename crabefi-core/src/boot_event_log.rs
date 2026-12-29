@@ -164,7 +164,7 @@ pub fn record_boot() {
         .unwrap_or_default();
     let platform = crate::handoff::get().boot_events.clone();
     let (log, count) = append(&old, &platform, &now());
-    match crate::efi::varstore::persistence::persist_firmware_variable(
+    match crate::efi::varstore::owner::owner().write_firmware_variable(
         &guid,
         EVENT_LOG_VARIABLE_NAME,
         ATTRIBUTES,
