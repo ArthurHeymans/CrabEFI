@@ -7,6 +7,7 @@ pub use io::{get_next_variable_name, get_variable, query_variable_info, set_vari
 pub use journal::{prepare_retained_staging, replay_deferred};
 
 use bridge::{setup_pk_delete_authorized, setup_secure_boot_enable_authorized};
+pub use target::{Keeper, flash_ranges, open_store, write_firmware_variable};
 use target::{Target, Timestamps};
 
 use crabefi_efi_types::{
@@ -114,6 +115,7 @@ impl<'a> VariableContext<'a> {
         store: &'a mut VariableStore,
         transaction: &'a mut VariableTransaction,
         bridge: u64,
+        keeper: &'a mut Keeper,
     ) -> Self {
         let phase = Phase::BootActive;
         Self {
@@ -121,7 +123,7 @@ impl<'a> VariableContext<'a> {
             transaction,
             phase,
             bridge,
-            target: Target::new(phase, bridge, None),
+            target: Target::new(keeper, phase, bridge, None),
         }
     }
 }

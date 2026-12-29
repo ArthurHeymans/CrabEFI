@@ -1,4 +1,4 @@
-use super::{Target, VariableContext, VariableRequest, apply_variable};
+use super::{Keeper, Target, VariableContext, VariableRequest, apply_variable};
 use crate::{
     efi::{self, VariableAttributes},
     state::Phase,
@@ -15,12 +15,13 @@ fn apply(
     phase: Phase,
     request: VariableRequest<'_>,
 ) -> efi::Status {
+    let mut keeper = Keeper::Firmware;
     let context = VariableContext {
         store,
         transaction,
         phase,
         bridge: 0,
-        target: Target::new(phase, 0, None),
+        target: Target::new(&mut keeper, phase, 0, None),
     };
     efi::status(apply_variable(context, request))
 }

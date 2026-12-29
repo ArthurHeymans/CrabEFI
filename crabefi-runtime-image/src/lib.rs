@@ -7,12 +7,12 @@ mod auth;
 mod deferred;
 mod efi;
 mod entry;
-#[cfg(all(feature = "mm", target_arch = "x86_64", target_os = "none"))]
+pub mod flash;
 mod flash_store;
 #[cfg(all(feature = "mm", target_arch = "x86_64", target_os = "none"))]
 mod mm;
 mod mm_protocol;
-mod mmio;
+pub mod mmio;
 #[cfg(all(target_arch = "x86_64", not(feature = "mm")))]
 mod proxy;
 mod relocation;
@@ -23,6 +23,8 @@ mod store;
 mod svam;
 mod tables;
 
+#[cfg(target_arch = "aarch64")]
+pub use arch::secure_monitor_call;
 #[cfg(all(not(test), target_os = "none"))]
 use core::panic::PanicInfo;
 
@@ -36,19 +38,19 @@ pub static RUNTIME_IMAGE_FEATURE_BITS: u64 = crabefi_runtime_abi::feature_bits::
         0
     };
 
-use crabefi_runtime_abi::{
-    ConfigurationRegistration, ConsoleRegistration, EsrtRegistration, MAX_RUNTIME_DESCRIPTORS,
-    MemoryDescriptor, RelocationImport, RuntimeHandoff, VariableImport,
-};
-
-use state::Phase;
-
 macro_rules! check_export_signatures {
     ($($field:ident: $symbol:ident => $signature:ty;)*) => {
         $(const _: $signature = $symbol;)*
     };
 }
 crabefi_runtime_abi::runtime_exports!(check_export_signatures);
+
+use crabefi_runtime_abi::{
+    ConfigurationRegistration, ConsoleRegistration, EsrtRegistration, MAX_RUNTIME_DESCRIPTORS,
+    MemoryDescriptor, RelocationImport, RuntimeHandoff, VariableImport, VariableTimestamp,
+};
+
+use state::Phase;
 
 #[cfg(all(not(test), target_os = "none"))]
 #[panic_handler]
@@ -132,6 +134,114 @@ fn activate(boot_services: u64) -> Result<(), efi::Status> {
     Ok(())
 }
 
+/// Keep the variables in the flash the platform linked into the image, and
+/// import what is there. `NOT_FOUND` if it linked none.
+#[unsafe(no_mangle)]
+pub extern "C" fn runtime_image_open_store() -> usize {
+    export_status(
+        state::lease_in(&[Phase::Importing]).and_then(|mut lease| services::open_store(&mut lease)),
+    )
+}
+
+struct Imported<'a> {
+    name: &'a [u16],
+    data: &'a [u8],
+}
+
+/// # Safety
+///
+/// The name and data address/length pairs of `import` must be readable, and
+/// not change, for `'a`.
+unsafe fn imported<'a>(import: &VariableImport) -> Result<Imported<'a>, efi::Status> {
+    let name_len = usize::try_from(import.name_len)
+        .ok()
+        .filter(|length| (1..=crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN).contains(length))
+        .ok_or(efi::Status::INVALID_PARAMETER)?;
+    let data_len = usize::try_from(import.data_len)
+        .ok()
+        .filter(|length| *length <= crabefi_runtime_abi::MAX_VARIABLE_DATA_SIZE)
+        .ok_or(efi::Status::OUT_OF_RESOURCES)?;
+    if import.name_address == 0
+        || !import
+            .name_address
+            .is_multiple_of(core::mem::align_of::<u16>() as u64)
+        || (data_len != 0 && import.data_address == 0)
+    {
+        return Err(efi::Status::INVALID_PARAMETER);
+    }
+    // SAFETY: lengths are ABI-bounded and the caller guarantees readable
+    // buffers.
+    let name = unsafe { core::slice::from_raw_parts(import.name_address as *const u16, name_len) };
+    let data = if data_len == 0 {
+        &[]
+    } else {
+        // SAFETY: same contract as `name`.
+        unsafe { core::slice::from_raw_parts(import.data_address as *const u8, data_len) }
+    };
+    // It would end the name in flash, but not in memory.
+    if name.contains(&0) {
+        return Err(efi::Status::INVALID_PARAMETER);
+    }
+    Ok(Imported { name, data })
+}
+
+/// Commit a variable that belongs to the firmware to the platform's flash and
+/// publish it. SetVariable protects these from everyone, so this bypasses its
+/// policy, and ends with the import.
+///
+/// # Safety
+///
+/// As for [`runtime_image_import_variable`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn runtime_image_write_firmware_variable(
+    variable: *const VariableImport,
+) -> usize {
+    // SAFETY: the caller guarantees a readable record and buffers for this
+    // call; nothing is retained.
+    export_status(unsafe { variable.as_ref() }.map_or(
+        Err(efi::Status::INVALID_PARAMETER),
+        |variable| {
+            // SAFETY: as above.
+            let Imported { name, data } = unsafe { imported(variable) }?;
+            services::write_firmware_variable(
+                &mut state::lease_in(&[Phase::Importing])?,
+                &variable.guid,
+                name,
+                variable.attributes,
+                data,
+            )
+        },
+    ))
+}
+
+/// Store the timestamp a newer authenticated write of the variable named in
+/// `variable` has to exceed. A deleted variable has one, too. `NOT_FOUND` if
+/// there is none.
+///
+/// # Safety
+///
+/// As for [`runtime_image_import_variable`], and `timestamp` must be null or
+/// writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn runtime_image_variable_timestamp(
+    variable: *const VariableImport,
+    timestamp: *mut VariableTimestamp,
+) -> usize {
+    // SAFETY: the caller guarantees both for this call.
+    let (Some(variable), Some(timestamp)) = (unsafe { (variable.as_ref(), timestamp.as_mut()) })
+    else {
+        return efi::Status::INVALID_PARAMETER.as_usize();
+    };
+    // SAFETY: as above.
+    let found = unsafe { imported(variable) }.and_then(|Imported { name, .. }| {
+        state::lease_in(Phase::BOOT_SERVICES)?
+            .variables()
+            .auth_history_timestamp(&variable.guid, name)
+            .ok_or(efi::Status::NOT_FOUND)
+    });
+    export_status(found.map(|found| *timestamp = found))
+}
+
 /// # Safety
 ///
 /// `import` must be null or point to an initialized, readable
@@ -150,31 +260,8 @@ pub unsafe extern "C" fn runtime_image_import_variable(import: *const VariableIm
 /// the duration of this call.
 unsafe fn import_variable(import: Option<&VariableImport>) -> Result<(), efi::Status> {
     let import = import.ok_or(efi::Status::INVALID_PARAMETER)?;
-    let name_len = usize::try_from(import.name_len)
-        .ok()
-        .filter(|length| (1..=crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN).contains(length))
-        .ok_or(efi::Status::INVALID_PARAMETER)?;
-    let data_len = usize::try_from(import.data_len)
-        .ok()
-        .filter(|length| *length <= crabefi_runtime_abi::MAX_VARIABLE_DATA_SIZE)
-        .ok_or(efi::Status::OUT_OF_RESOURCES)?;
-    if import.name_address == 0
-        || !import
-            .name_address
-            .is_multiple_of(core::mem::align_of::<u16>() as u64)
-        || (data_len != 0 && import.data_address == 0)
-    {
-        return Err(efi::Status::INVALID_PARAMETER);
-    }
-    // SAFETY: lengths are ABI-bounded and the caller guarantees readable
-    // buffers for the duration of this direct call.
-    let name = unsafe { core::slice::from_raw_parts(import.name_address as *const u16, name_len) };
-    let data = if data_len == 0 {
-        &[]
-    } else {
-        // SAFETY: same immediate-call contract as `name`.
-        unsafe { core::slice::from_raw_parts(import.data_address as *const u8, data_len) }
-    };
+    // SAFETY: forwarded from the caller.
+    let Imported { name, data } = unsafe { imported(import) }?;
     let timestamp = match import.timestamp_valid {
         0 => None,
         1 => Some(import.timestamp),

@@ -9,7 +9,7 @@ use crate::exports::{EXPORT_COUNT, ExportOffsets};
 
 pub const MAGIC: [u8; 8] = *b"CRABRTI\0";
 pub const HEADER_SIZE: usize = size_of::<HeaderRecord>();
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 pub const SECTION_SIZE: usize = size_of::<SectionRecord>();
 pub const RELOCATION_SIZE: usize = size_of::<RelocationRecord>();
 pub const EXPORTS_SIZE: usize = size_of::<[U32; EXPORT_COUNT]>();

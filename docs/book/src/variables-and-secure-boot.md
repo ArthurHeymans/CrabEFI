@@ -16,7 +16,7 @@ U-Boot takes the simpler route: during Boot Time it stores variables in a FAT fi
 
 CrabEFI keeps one small, heap-free variable store inside `crabefi-runtime-image` and verifies Secure Boot signatures with a zero-`unsafe`, stack-only Rust crate (`crabefi-pkcs7`). Boot-time Authenticode checks and runtime authenticated-variable checks share that exact same parser and Montgomery RSA verifier, so neither side pulls in OpenSSL or a heap.
 
-For persistence, CrabEFI does not assume every board has x86 SMM or one specific SPI controller. Instead, it separates variable policy from how bytes reach flash, and supports three flows depending on the phase and platform:
+For persistence, CrabEFI does not assume every board has x86 SMM or one specific SPI controller. Instead, it separates variable policy from how bytes reach flash, and supports four flows depending on the phase and platform:
 
 ![Variable and Secure Boot flow across Boot Time and Runtime.](variables-flow.svg)
 
@@ -38,6 +38,20 @@ pub trait StorageBackend: Send {
 ```
 
 The trait exposes only region-relative read, program, and erase (plus size, granularity, and write-protection status), never whole-chip flash unlock authority. Whether the backing store is coreboot's SMMSTORE/FMAP region or `fstart`'s SPI flash driver, CrabEFI talks to it through the same interface. When `ExitBootServices` seals the runtime image, this boot-time bridge is erased.
+
+### Runtime with flash of the platform: injected `PlatformFlash` trait
+
+Some platforms can write their flash while an OS runs: the flash is on a bus the OS leaves alone, or firmware at a higher privilege level writes it on request. Such a platform implements `PlatformFlash`, which is `Media` (read, program, clear bits, erase) and two calls to find the flash and to follow it to new addresses, and links it into a runtime image of its own:
+
+```rust,ignore
+crabefi_runtime_image::platform_flash!(MyFlash, MyFlash::new());
+```
+
+The runtime image then owns the variables from the first import until the machine is off. Only an enabled payload MM (below) takes precedence. It decides what may be written and in which format; the platform only moves bytes. `crabefi-runtime-build` builds the image and applies the same audits as to CrabEFI's own: no panics, no unknown indirect calls, and a bounded stack.
+
+Pass the result as `PlatformConfig::runtime_image`, and list the device memory it uses in `RuntimePlatformConfig::external_ranges`: CrabEFI adds that to the EFI memory map, so that the OS maps it for the image. `variable_storage` is then not used, even if the flash fails. The boot goes on with volatile variables and without Secure Boot; a `secure-boot-enforced` build then starts no EFI application. Keep `variable-store` enabled, which Secure Boot setup actions need.
+
+The audits do not isolate the flash. An OS that can write it without the runtime services can also change the Secure Boot keys in it.
 
 ### Runtime without a privileged monitor: warm-reset journal
 

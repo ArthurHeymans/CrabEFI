@@ -1,5 +1,5 @@
 use crate::efi::runtime_image::client::RuntimeImageClient;
-use crate::efi::varstore::owner::owner;
+use crate::efi::varstore::owner::{owner, set_owner};
 use crate::platform::{
     CapsuleBackend, CapsuleDelivery, CapsuleFileTrigger, RuntimePlatformConfig, VariableStorage,
 };
@@ -35,6 +35,7 @@ const fn supports_capsule_delivery(
 
 /// Find out who owns the variables, and have them imported.
 fn open_store(
+    runtime: &RuntimeImageClient,
     runtime_config: RuntimePlatformConfig<'static>,
     variable_storage: VariableStorage<'static>,
 ) -> StoreAccess {
@@ -42,12 +43,30 @@ fn open_store(
     if runtime_config.mm_proxy.enabled != 0 {
         log::info!("Variables are served by payload MM");
         efi::payload_mm::configure(runtime_config.mm_proxy);
-        efi::varstore::owner::set_owner(&efi::varstore::owner::PayloadMm);
+        set_owner(&efi::varstore::owner::PayloadMm);
         return StoreAccess::Writable;
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = runtime_config;
-    open_variable_store(variable_storage)
+    let opened = runtime.open_store();
+    if opened == Err(r_efi::efi::Status::NOT_FOUND) {
+        return open_variable_store(variable_storage);
+    }
+    // Also if that failed: with the backend of the boot firmware there would be
+    // a second owner.
+    set_owner(&efi::varstore::owner::RuntimeImage);
+    match opened {
+        Ok(()) => {
+            log::info!("Variables are kept by the runtime image");
+            StoreAccess::Writable
+        }
+        Err(status) => {
+            log::error!(
+                "Variable store of the runtime image unavailable ({status:?}); variables will be volatile"
+            );
+            StoreAccess::Volatile
+        }
+    }
 }
 
 fn open_variable_store(variable_storage: VariableStorage<'static>) -> StoreAccess {
@@ -102,7 +121,7 @@ impl Variables {
         delivery: CapsuleDelivery<'static>,
     ) -> Self {
         let runtime = crate::installed_runtime();
-        let store = open_store(runtime_config, variable_storage);
+        let store = open_store(&runtime, runtime_config, variable_storage);
         let journal = if store == StoreAccess::Writable && runtime_config.deferred_buffer.size != 0
         {
             replay_journal(&runtime, delivery)

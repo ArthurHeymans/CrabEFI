@@ -361,6 +361,8 @@ fn prepare_transition<'a>(
         .map(|(retained, mapping)| virtual_base(retained.physical_base, &mapping))
         .transpose()?;
 
+    let flash_ranges =
+        crate::services::flash_ranges(&runtime.ranges, range_virtual_bases.iter().copied())?;
     let patches = plan_relocations(runtime, &section_virtual_bases, scratch)?;
 
     for (section, virtual_base) in runtime.sections.iter_mut().zip(&section_virtual_bases) {
@@ -369,6 +371,10 @@ fn prepare_transition<'a>(
     for (range, virtual_base) in runtime.ranges.iter_mut().zip(&range_virtual_bases) {
         range.virtual_base = *virtual_base;
     }
+    // SAFETY: the transition holds the lock.
+    unsafe { state::transition_store() }
+        .keeper
+        .relocate(&flash_ranges);
     runtime.time = virtual_time;
     #[cfg(all(target_arch = "x86_64", not(feature = "mm")))]
     if let Some(base) = proxy_virtual {

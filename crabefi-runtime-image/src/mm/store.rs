@@ -2,14 +2,11 @@ use crabefi_efi_types::varstore::log::Media;
 use crabefi_runtime_abi::mm::MIN_STORE_SIZE;
 
 use super::flash::{ERASE_BLOCK, Flash};
-use crate::{efi, flash_store::FlashStore};
+use crate::{efi, flash::FlashError, flash_store::FlashStore};
 
 pub type Store = FlashStore<StoreFlash>;
 
 const MAX_STORE_SIZE: u64 = 256 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FlashError;
 
 pub struct StoreFlash {
     flash: Flash,

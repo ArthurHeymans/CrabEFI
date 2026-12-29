@@ -154,7 +154,6 @@ impl VariableTransaction {
         self.bytes.get(..len)
     }
 
-    #[cfg(all(feature = "mm", target_arch = "x86_64", target_os = "none"))]
     pub fn data_mut(&mut self, len: usize) -> Option<&mut [u8]> {
         self.bytes.get_mut(..len)
     }
@@ -247,6 +246,13 @@ impl VariableStore {
         }
         self.refresh_policy();
         Ok(())
+    }
+
+    /// Forget everything, after an import that failed halfway.
+    pub fn clear(&mut self) {
+        self.slots.fill_with(VariableSlot::empty);
+        self.auth_timestamps.fill(ZERO_TIMESTAMP);
+        self.refresh_policy();
     }
 
     pub fn auth_history_timestamp(

@@ -16,8 +16,12 @@ pub trait Media {
     type Error;
 
     fn read(&mut self, offset: u32, buffer: &mut [u8]) -> Result<(), Self::Error>;
+    /// Program erased bytes, or zeros over any, and verify them.
     fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), Self::Error>;
+    /// Clear the bits of a programmed byte that are clear in `value`, without an
+    /// erase, and verify that they are. Its other bits may be clear already.
     fn clear_bits(&mut self, offset: u32, value: u8) -> Result<(), Self::Error>;
+    /// Erase whole blocks to `0xff`.
     fn erase(&mut self, offset: u32, len: u32) -> Result<(), Self::Error>;
 }
 

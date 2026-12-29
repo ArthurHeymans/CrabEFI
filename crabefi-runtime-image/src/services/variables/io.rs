@@ -267,7 +267,7 @@ fn write_variable(
             transaction: &mut variables.transaction,
             phase,
             bridge,
-            target: Target::new(phase, bridge, deferred),
+            target: Target::new(&mut variables.keeper, phase, bridge, deferred),
         },
         VariableRequest {
             guid,
