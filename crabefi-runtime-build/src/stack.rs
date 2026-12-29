@@ -50,6 +50,9 @@ fn caller_budget(arch: Arch) -> u64 {
     }
 }
 
+/// Runtime state, which starts with the tables the services are called through.
+const RUNTIME_STATE: &str = "crabefi_runtime_image::state::RUNTIME_STATE";
+
 fn path(name: &str) -> String {
     format!("{:#}", rustc_demangle::demangle(name))
 }
@@ -427,7 +430,8 @@ pub(super) fn audit(
     };
     let caller_budget = caller_budget(arch);
     let state = file
-        .symbol_by_name("RUNTIME_STATE")
+        .symbols()
+        .find(|symbol| symbol.name().is_ok_and(|name| path(name) == RUNTIME_STATE))
         .context("missing RUNTIME_STATE")?;
     let bytes = file
         .section_by_index(state.section_index().context("state section")?)?

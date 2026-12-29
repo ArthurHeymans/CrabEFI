@@ -234,6 +234,9 @@ fn runtime_rustflags(arch: Arch, script: &Path, map_path: &Path) -> OsString {
         OsString::from("emit-stack-sizes"),
         OsString::from("-Z"),
         OsString::from("plt=yes"),
+        // The library defines the image's entry points.
+        OsString::from("-Z"),
+        OsString::from("export-executable-symbols=yes"),
     ]);
 
     let mut encoded = OsString::new();

@@ -380,15 +380,10 @@ impl RuntimeStoreCell {
     }
 }
 
-#[unsafe(no_mangle)]
 pub static RUNTIME_VARIABLE_STORE: RuntimeStoreCell = RuntimeStoreCell::new();
-#[unsafe(no_mangle)]
 pub static RUNTIME_RESET_CONFIG: ResetConfigCell = ResetConfigCell::new();
-#[unsafe(no_mangle)]
 pub static RUNTIME_STATE: RuntimeCell = RuntimeCell::new();
-#[unsafe(no_mangle)]
 pub static RUNTIME_OPERATION_LOCK: AtomicBool = AtomicBool::new(false);
-#[unsafe(no_mangle)]
 pub static RUNTIME_PHASE: AtomicU8 = AtomicU8::new(Phase::Uninitialized as u8);
 
 pub struct Lease {
