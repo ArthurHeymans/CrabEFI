@@ -11,6 +11,10 @@ description = "CrabEFI as a coreboot payload binary"
 default = ["bundled-runtime-image"]
 bundled-runtime-image = ["crabefi/full", "crabefi/bundled-runtime-image", "firmware"]
 external-runtime-image = ["crabefi/full", "firmware"]
+# Hand the second flash bank of QEMU's Arm virt machine to the runtime image,
+# which has to be the one from runtime-images/qemu-virt.
+# coreboot does not look there for capsules in RAM.
+qemu-virt-flash = ["external-runtime-image", "capsule-on-disk-only"]
 # Start a single EFI application from a LinuxBoot handoff, without disk drivers.
 memory-boot = ["entry64", "efi", "crabefi/bundled-runtime-image"]
 # Boot Linux directly from disk on x86-64, without a UEFI environment.

@@ -22,6 +22,8 @@ exclude = [
   "crabefi-runtime-abi",
   "crabefi-runtime-build",
   "crabefi-runtime-image",
+  "ci/fixtures/linux-variable-test",
+  "runtime-images/qemu-virt",
   "test-apps/ab-update-test",
   "test-apps/boot-events-test",
   "test-apps/boot-policy-test",

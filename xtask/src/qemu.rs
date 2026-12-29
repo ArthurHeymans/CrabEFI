@@ -12,6 +12,7 @@ mod boot_events;
 pub(crate) mod boot_policy;
 mod filesystem;
 mod fwui;
+mod linux_variable;
 mod native_fat;
 pub(crate) mod sct;
 mod secure_boot_auth;
@@ -162,6 +163,9 @@ pub enum StorageType {
     Virtio,
 }
 
+pub const LINUX_VARIABLE_TEST: &str = "linux-variable-test";
+
+#[derive(Clone)]
 pub struct QemuConfig {
     pub coreboot_rom: String,
     pub tfa_flash: Option<String>,
@@ -171,6 +175,9 @@ pub struct QemuConfig {
     pub timeout_secs: Option<u64>,
     pub arch: Arch,
     pub machine: Machine,
+    /// Contents of the second flash bank of `Machine::Virt`, which the guest
+    /// writes. Without it the bank is empty and does not last.
+    pub virt_flash: Option<std::path::PathBuf>,
     pub extra_devices: Vec<String>,
     pub enable_tpm: bool,
 }
@@ -427,10 +434,16 @@ fn build_qemu_command_aarch64_virt(config: &QemuConfig, disk_path: &Path) -> Res
     cmd.args([
         "-drive",
         &format!(
-            "if=pflash,format=raw,file={},readonly=on",
+            "if=pflash,unit=0,format=raw,file={},readonly=on",
             config.coreboot_rom
         ),
     ]);
+    if let Some(flash) = &config.virt_flash {
+        cmd.args([
+            "-drive",
+            &format!("if=pflash,unit=1,format=raw,file={}", flash.display()),
+        ]);
+    }
 
     cmd.arg("-nographic");
 
@@ -953,6 +966,9 @@ pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Resul
     if app_name == "secure-boot-auth-test" {
         return secure_boot_auth::run(config, disk_path);
     }
+    if app_name == LINUX_VARIABLE_TEST {
+        return linux_variable::run(config, disk_path);
+    }
     let scenario = CaptureScenario::for_test_app(app_name);
     println!(
         "=== CrabEFI Integration Tests ({}, {:?}) ===\n",
@@ -1474,31 +1490,7 @@ fn run_qemu_with_capture_aarch64_virt(
     timeout: u64,
     stop_markers: &[StopMarker<'_>],
 ) -> Result<TestResult> {
-    if matches!(config.storage, StorageType::Sdhci) {
-        bail!("SDHCI storage is not supported on aarch64 virt");
-    }
-
-    let mut cmd = Command::new("qemu-system-aarch64");
-
-    cmd.args(["-machine", "virt,secure=on,virtualization=on"]);
-    cmd.args(["-m", "1G"]);
-    cmd.arg("-no-reboot");
-    cmd.args(["-cpu", "cortex-a53"]);
-
-    cmd.args([
-        "-drive",
-        &format!(
-            "if=pflash,format=raw,file={},readonly=on",
-            config.coreboot_rom
-        ),
-    ]);
-
-    cmd.arg("-nographic");
-
-    add_storage_args_aarch64(&mut cmd, config, disk_path);
-
-    cmd.args(["-d", "guest_errors"]);
-
+    let mut cmd = build_qemu_command_aarch64_virt(config, disk_path)?;
     run_qemu_supervised(&mut cmd, timeout, stop_markers)
 }
 

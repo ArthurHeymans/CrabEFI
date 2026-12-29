@@ -191,6 +191,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b05b61dc5112cbb17e4b6cd61790d9845d13888356391624cbe7e41efeac1e75"
 
 [[package]]
+name = "cpio"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3bfdf1dadda207c0072e8b481246f3822dc3ee649a7bdb94e10af2e15e6b5b2"
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1056,6 +1062,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "cpio",
  "crabefi-efi-types",
  "crabefi-runtime-abi",
  "crabefi-runtime-build",

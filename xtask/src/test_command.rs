@@ -21,6 +21,7 @@ pub(crate) struct TestArgs {
     /// Test app to run (default: hello)
     ///
     /// Use "grub-linux" for the GRUB + Linux boot-chain test.
+    /// Use "linux-variable-test" to set a variable from Linux (aarch64 virt).
     /// Use "ext4-linux" (also "ext2-linux" or "ext3-linux") for native Linux boot.
     /// Use "native-only-linux" or "native-only-fat-linux" to test without UEFI.
     /// Use "uefi-sct-smoke" for the UEFI SCT smoke subset.
@@ -76,6 +77,55 @@ pub(crate) struct TestArgs {
     windows_success_markers: Vec<String>,
 }
 
+/// An initramfs with nothing but `ci/fixtures/linux-variable-test`.
+fn write_variable_test_initramfs(file: &fs::File) -> Result<()> {
+    // The GRUB of the boot assets has its command line built in, which starts
+    // this program.
+    const INIT: &str = "bbin/echo";
+    const TARGET: &str = "aarch64-unknown-none";
+    let directory = project_root()
+        .join("ci/fixtures")
+        .join(qemu::LINUX_VARIABLE_TEST);
+    let target_dir = directory.join("target");
+    let status = std::process::Command::new("cargo")
+        .args(["build", "--locked", "--release", "--target", TARGET])
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .current_dir(&directory)
+        .env_remove("RUSTUP_TOOLCHAIN")
+        .status()?;
+    if !status.success() {
+        bail!("cannot build {}", qemu::LINUX_VARIABLE_TEST);
+    }
+    let program = fs::read(
+        target_dir
+            .join(TARGET)
+            .join("release")
+            .join(qemu::LINUX_VARIABLE_TEST),
+    )?;
+
+    const DIRECTORY: u32 = 0o40755;
+    const PROGRAM: u32 = 0o100755;
+    const CONSOLE: u32 = 0o20600;
+    let entry = |name: &str, mode| cpio::newc::Builder::new(name).mode(mode);
+    let mut file = file;
+    for (entry, contents) in [
+        (entry("dev", DIRECTORY), &[][..]),
+        (
+            entry("dev/console", CONSOLE).rdev_major(5).rdev_minor(1),
+            &[],
+        ),
+        (entry("bbin", DIRECTORY), &[]),
+        (entry(INIT, PROGRAM), &program),
+    ] {
+        let mut writer = entry.write(&mut file, u32::try_from(contents.len())?);
+        std::io::Write::write_all(&mut writer, contents)?;
+        writer.finish()?;
+    }
+    cpio::newc::trailer(&mut file)?;
+    Ok(())
+}
+
 impl TestArgs {
     pub(crate) fn run(self, arch: Arch, machine: Machine) -> Result<()> {
         let app = self.app.as_str();
@@ -98,6 +148,7 @@ impl TestArgs {
             timeout_secs: Some(self.timeout),
             arch,
             machine,
+            virt_flash: None,
             extra_devices: Vec::new(),
             enable_tpm: app == "tcg-test" && matches!(arch, Arch::X86_64),
         };
@@ -228,7 +279,15 @@ impl TestArgs {
                 let efi_app = find_test_app_efi("hello", arch)?;
                 disk::create_native_fat_disk(disk_path, &efi_app, &kernel)
             }
-            "grub-linux" => self.create_grub_disk(disk_path, arch),
+            "grub-linux" => {
+                let initramfs = self.boot_assets_dir(arch).join("initramfs.cpio");
+                self.create_grub_disk(disk_path, arch, &initramfs)
+            }
+            qemu::LINUX_VARIABLE_TEST => {
+                let initramfs = tempfile::NamedTempFile::new()?;
+                write_variable_test_initramfs(initramfs.as_file())?;
+                self.create_grub_disk(disk_path, arch, initramfs.path())
+            }
             "uefi-sct-smoke" => self.create_sct_disk(disk_path, arch, sequence),
             "windows-boot-smoke" => self.create_windows_disk(disk_path, arch),
             app => match ext_linux_filesystem(app) {
@@ -255,7 +314,7 @@ impl TestArgs {
             .unwrap_or_else(|| project_root().join("boot-assets").join(arch.dir_name()))
     }
 
-    fn create_grub_disk(&self, disk_path: &Path, arch: Arch) -> Result<()> {
+    fn create_grub_disk(&self, disk_path: &Path, arch: Arch, initramfs: &Path) -> Result<()> {
         let assets_dir = self.boot_assets_dir(arch);
         let grub_efi_name = match arch {
             Arch::X86_64 => "grubx64.efi",
@@ -264,7 +323,6 @@ impl TestArgs {
         };
         let grub_efi = assets_dir.join(grub_efi_name);
         let kernel = assets_dir.join("vmlinuz");
-        let initramfs = assets_dir.join("initramfs.cpio");
         let grub_cfg = assets_dir.join("grub.cfg");
 
         require_boot_assets(
@@ -273,7 +331,7 @@ impl TestArgs {
             &[
                 (grub_efi_name, &grub_efi),
                 ("vmlinuz", &kernel),
-                ("initramfs.cpio", &initramfs),
+                ("initramfs.cpio", initramfs),
                 ("grub.cfg", &grub_cfg),
             ],
         )?;
