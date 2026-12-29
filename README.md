@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logos/crabefi-dark.svg">
+    <img src="docs/assets/logos/crabefi.svg" width="240" alt="CrabEFI logo: a crab with a UEFI cube for a body">
+  </picture>
+</p>
+
 # CrabEFI
 
 A UEFI implementation written in Rust, designed as a reusable library with dependency injection for platform-specific hardware.
