@@ -1,5 +1,3 @@
-//! xHCI port registers, slot attachment, and hub routing.
-
 use super::super::controller::{DeviceDescriptor, UsbError, class, desc_type, req_type, request};
 use super::super::port::{self, Control, Pipe, PortController, RootCommand, RootKind, RootStatus};
 use super::super::{unbind_device, with_xhci};
@@ -478,7 +476,6 @@ unsafe fn build_hub_input_context(
 }
 
 impl XhciController {
-    /// Configure the slot as a hub with its port count and (for HS hubs) TT think time.
     fn configure_hub_context(
         &mut self,
         address: u8,

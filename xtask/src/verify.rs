@@ -1,8 +1,3 @@
-//! Host, formal-verification, sanitizer, and fuzzing runners.
-//!
-//! Consolidates the verification checks previously split across `ci/*.sh` and
-//! inline CI steps into a single typed `xtask` surface (`./crabefi verify`).
-
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -91,7 +86,6 @@ struct KaniHarness {
     harness: &'static str,
 }
 
-/// Workspace Kani harnesses run by exact name so renames/deletions fail CI.
 const WORKSPACE_KANI_HARNESSES: &[KaniHarness] = &[
     KaniHarness {
         package: "crabefi-bounds",
@@ -159,7 +153,6 @@ const WORKSPACE_KANI_HARNESSES: &[KaniHarness] = &[
     },
 ];
 
-/// Runtime image SVAM Kani harnesses run by exact name.
 const SVAM_KANI_HARNESSES: &[&str] = &[
     "svam::proofs::svam_overlap_agrees_with_intersection",
     "svam::proofs::svam_validated_pair_has_disjoint_extents",
@@ -173,7 +166,6 @@ struct FuzzTarget {
     max_len: usize,
 }
 
-/// Parser fuzz targets and their maximum input sizes.
 const FUZZ_TARGETS: &[FuzzTarget] = &[
     FuzzTarget {
         name: "pe",
@@ -379,7 +371,6 @@ fn run_kani(root: &Path, group: KaniGroup) -> Result<()> {
 }
 
 fn run_miri(root: &Path) -> Result<()> {
-    // Host tests deliberately leak the RAM they hand the page allocator.
     let miriflags = match env::var("MIRIFLAGS") {
         Ok(existing)
             if existing
@@ -408,7 +399,6 @@ fn run_miri(root: &Path) -> Result<()> {
         run_checked(&mut cmd, "cargo miri test")?;
     }
 
-    // Excluded crates run outside the repo so `.cargo/config.toml` is bypassed.
     let outside = outside_repo_dir();
     let toolchain = format!("+{}", pinned_toolchain()?);
     let excluded_runs: &[(&str, &[&str])] = &[
@@ -465,8 +455,6 @@ fn run_fuzz(root: &Path, seconds: u64, filter: Option<&str>, jobs: Option<usize>
     let max_jobs = jobs.unwrap_or(default_jobs).clamp(1, selected.len().max(1));
     let time_arg = format!("-max_total_time={seconds}");
 
-    // Resolve Cargo's target directory so CARGO_TARGET_DIR and build.target-dir
-    // are honored when locating the built libFuzzer binaries.
     let meta_output = Command::new("cargo")
         .current_dir(&fuzz_dir)
         .args(["metadata", "--format-version", "1", "--no-deps"])
@@ -485,8 +473,6 @@ fn run_fuzz(root: &Path, seconds: u64, filter: Option<&str>, jobs: Option<usize>
             .context("cargo metadata missing target_directory")?,
     );
 
-    // Run the already-built libFuzzer binaries in parallel batches so a 4-core
-    // CI runner finishes 7×60s targets in ~2 minutes instead of 7+ minutes.
     let bin_dir = target_dir.join(&host).join("release");
     let mut failures = Vec::new();
     for chunk in selected.chunks(max_jobs) {
@@ -590,7 +576,6 @@ fn run_feature_tests(root: &Path) -> Result<()> {
     let host = rustc_host(root)?;
     let manifest = root.join("Cargo.toml");
 
-    // Check real CFR writes, reads, deletion and error propagation.
     let mut cfr = Command::new("cargo");
     cfr.current_dir(root)
         .args(["test", "--locked", "--manifest-path"])

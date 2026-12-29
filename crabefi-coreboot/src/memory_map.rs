@@ -1,42 +1,19 @@
-//! Coreboot platform memory-map transformations.
-//!
-//! The framebuffer overlay is independent from coreboot table parsing so its
-//! interval handling can be exercised by host-side unit tests.
-
-/// Region operations needed by the framebuffer overlay.
 pub trait Region: Copy {
-    /// Memory-type discriminator carried by the region.
     type Kind: Copy + Eq;
 
-    /// Starting physical address.
     fn base(self) -> u64;
-    /// Region size in bytes.
     fn size(self) -> u64;
-    /// Memory type.
     fn kind(self) -> Self::Kind;
-    /// Construct a region from its components.
     fn from_parts(base: u64, size: u64, kind: Self::Kind) -> Self;
 }
 
-/// Failure while overlaying an MMIO range on the platform memory map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayError {
-    /// The supplied map length exceeds its backing array.
     InvalidRegionCount,
-    /// The framebuffer has no physical extent.
     EmptyFramebuffer,
-    /// The page-aligned framebuffer range overflows physical address space.
     FramebufferOverflow,
-    /// An existing platform memory region overflows physical address space.
     RegionOverflow(u64),
-    /// Two input regions overlap with different memory types.
-    ///
-    /// Same-kind overlaps are coalesced (they describe the same memory).
-    /// Different-kind overlaps have no safe resolution — guessing whether
-    /// RAM, reserved, or MMIO wins risks handing the OS a corrupt map — so
-    /// the overlay refuses instead of propagating the corruption.
     OverlappingRegions(u64),
-    /// Splitting and filling the map requires more descriptors than available.
     CapacityExceeded,
 }
 
@@ -75,13 +52,9 @@ fn push_memory_region<K: Copy + Eq, const N: usize>(
     Ok(())
 }
 
-/// Overlay a page-aligned framebuffer range as MMIO.
-///
 /// Gaps in the platform map that fall inside the active framebuffer are also
 /// reported as MMIO. Coreboot commonly omits PCI BAR apertures entirely, so an
 /// unreported gap cannot safely remain absent from the EFI memory map.
-///
-/// The operation is transactional: `out` is unchanged when an error occurs.
 pub fn overlay_framebuffer_region<R: Region, const N: usize>(
     out: &mut [R; N],
     count: usize,
@@ -118,8 +91,6 @@ pub fn overlay_framebuffer_region<R: Region, const N: usize>(
             kind: source.kind(),
         };
     }
-    // Inline insertion sort keeps this module standalone for `rustc --test`
-    // while avoiding core::slice::sort's monomorphization footprint.
     for i in 1..count {
         let mut j = i;
         while j > 0 && existing[j - 1].base > existing[j].base {
@@ -128,10 +99,6 @@ pub fn overlay_framebuffer_region<R: Region, const N: usize>(
         }
     }
 
-    // Normalize the input map before overlaying: coalesce same-kind overlaps
-    // (identical memory described twice) and reject different-kind overlaps,
-    // which have no safe precedence policy. Runs in the scratch copy, so the
-    // caller's map is still untouched on error.
     let mut merged_count = 0usize;
     for index in 0..count {
         let region = existing[index];

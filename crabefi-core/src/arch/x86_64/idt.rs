@@ -1,22 +1,3 @@
-//! Interrupt Descriptor Table (IDT) for x86_64
-//!
-//! This module sets up basic exception handlers to catch CPU faults
-//! and log diagnostic information.
-//!
-//! The handlers are naked assembly stubs (one per vector) instead of
-//! `extern "x86-interrupt"` functions so that the crate builds on stable
-//! Rust (the `abi_x86_interrupt` feature is still unstable). Each stub
-//! normalizes the stack to the `ExceptionFrame` layout — pushing a dummy
-//! error code for vectors that don't provide one — and jumps to a common
-//! stub that calls the Rust handler. The handler only logs and halts, so
-//! no register state needs to be preserved for a return that never happens.
-//!
-//! The table itself is a raw gate array rather than the `x86_64` crate's
-//! `InterruptDescriptorTable`: that type models handler ABIs in the type
-//! system and its index access panics for the error-code vectors, while
-//! at the hardware level every entry here is the same interrupt gate
-//! pointing at a stub.
-
 use core::arch::naked_asm;
 
 use spin::Once;
@@ -29,7 +10,6 @@ use x86_64::structures::DescriptorTablePointer;
 
 static IDT: Once<Idt> = Once::new();
 
-/// Exception names for logging
 static EXCEPTION_NAMES: [&str; 32] = [
     "Division Error (#DE)",
     "Debug (#DB)",
@@ -65,10 +45,6 @@ static EXCEPTION_NAMES: [&str; 32] = [
     "Reserved",
 ];
 
-/// Stack layout seen by [`exception_handler`] after a stub ran: the vector
-/// and (real or dummy) error code pushed by the stub, followed by the
-/// prefix of the frame the CPU pushed. Long mode also saves RSP/SS;
-/// those trailing fields are unused by this halt-only handler.
 #[repr(C)]
 struct ExceptionFrame {
     vector: u64,
@@ -78,8 +54,6 @@ struct ExceptionFrame {
     cpu_flags: u64,
 }
 
-/// Common entry point for all vector stubs: pass the normalized frame to
-/// the Rust handler with a SysV-aligned stack. The handler never returns.
 /// Exception entry does not clear RFLAGS.DF, but the SysV ABI requires it
 /// clear on function entry (string ops in the handler would run backwards).
 #[unsafe(naked)]
@@ -157,10 +131,6 @@ stub_error!(stub_29, 29u64);
 stub_error!(stub_30, 30u64);
 stub_no_error!(stub_31, 31u64);
 
-/// Handler stub address per exception vector, in vector order.
-///
-/// Built at runtime because function-pointer-to-integer casts are not
-/// allowed in `static` initializers.
 fn exception_stubs() -> [usize; 32] {
     [
         stub_0 as *const () as usize,
@@ -236,11 +206,9 @@ impl GateDescriptor {
     }
 }
 
-/// The exception IDT: one gate per architecturally defined vector (0–31).
 #[repr(C, align(16))]
 struct Idt([GateDescriptor; 32]);
 
-/// Initialize the IDT with exception handlers.
 pub fn init() {
     let idt = IDT.call_once(|| {
         let selector = CS::get_reg().0;
@@ -256,14 +224,12 @@ pub fn init() {
     };
     // SAFETY: `idt` lives in a `Once` cell for the rest of the firmware's
     // lifetime, and every gate points at a stub that conforms to the
-    // interrupt entry contract (see the module documentation).
+    // interrupt entry contract.
     unsafe { lidt(&pointer) };
 
     log::info!("IDT initialized with exception handlers");
 }
 
-/// Common exception handler - logs and halts.
-///
 /// # Safety
 ///
 /// Must only be called from `exception_common` with a pointer to the

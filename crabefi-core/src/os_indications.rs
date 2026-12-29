@@ -1,5 +1,3 @@
-//! One-shot requests in the UEFI global OsIndications variable.
-
 pub(crate) const BOOT_TO_FW_UI: u64 = 1;
 
 pub(crate) struct FirmwareUiAvailability {
@@ -11,12 +9,6 @@ pub(crate) struct FirmwareUiAvailability {
     pub serial_console: bool,
 }
 
-/// The text menu is always built, including settings without boot media.
-/// A framebuffer needs a ready keyboard, or a pointer with the graphical UI.
-/// A bidirectional native serial console supplies both input and output.
-/// An output-only platform DebugOutput is not sufficient.
-/// OS runtime NV writes must survive reset, not just writes from
-/// pre-ExitBootServices tools such as GRUB.
 pub(crate) const fn firmware_ui_supported(availability: FirmwareUiAvailability) -> bool {
     availability.writable_persistence
         && availability.runtime_persistence_ready
@@ -25,18 +17,15 @@ pub(crate) const fn firmware_ui_supported(availability: FirmwareUiAvailability) 
                 && (availability.keyboard || availability.graphical_pointer)))
 }
 
-/// Return the request with only FW_UI cleared, rejecting malformed values.
 fn cleared_request(data: &[u8]) -> Option<[u8; 8]> {
     let value = u64::from_le_bytes(data.try_into().ok()?);
     (value & BOOT_TO_FW_UI != 0).then(|| (value & !BOOT_TO_FW_UI).to_le_bytes())
 }
 
-/// Accept setup only when its one-shot clear was successfully persisted.
 fn consume_request(data: &[u8], persist_clear: impl FnOnce(&[u8; 8]) -> bool) -> bool {
     cleared_request(data).is_some_and(|cleared| persist_clear(&cleared))
 }
 
-/// Whether a well-formed request is pending, without consuming it.
 pub(crate) fn firmware_ui_request_pending() -> bool {
     use crate::efi::runtime_image::client::variables;
     use crabefi_efi_types::secure_boot::EFI_GLOBAL_VARIABLE_GUID;
@@ -47,9 +36,6 @@ pub(crate) fn firmware_ui_request_pending() -> bool {
         .is_some_and(|(attributes, data)| attributes == 7 && cleared_request(&data).is_some())
 }
 
-/// Consume only our bit, through the authoritative runtime variable facade,
-/// after import is complete. Never enter setup unless the clear was durable:
-/// a failed write must not turn every later reset into another setup request.
 pub(crate) fn take_firmware_ui_request(available: bool) -> bool {
     if !available {
         return false;
@@ -100,7 +86,6 @@ mod tests {
             serial_console: false,
         });
         assert!(!available);
-        // No runtime access is needed or allowed when setup has no input.
         assert!(!take_firmware_ui_request(available));
     }
 

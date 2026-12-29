@@ -1,17 +1,8 @@
-//! Borrowed reader for Distinguished Encoding Rules (DER).
-//!
-//! Only single-byte tags and definite lengths of at most four bytes are
-//! accepted, and every length must use its minimal encoding. Nothing panics on
-//! hostile input: every access is bounds-checked and failures surface as
-//! [`DecodeError`].
-
-/// Input is not the expected DER structure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeError;
 
 pub type Result<T> = core::result::Result<T, DecodeError>;
 
-/// Universal and context-specific tag bytes.
 pub mod tag {
     pub const BOOLEAN: u8 = 0x01;
     pub const INTEGER: u8 = 0x02;
@@ -27,34 +18,27 @@ pub mod tag {
 
     const CONSTRUCTED: u8 = 0x20;
 
-    /// Primitive context-specific tag `[number]`.
     pub const fn context(number: u8) -> u8 {
         0x80 | number
     }
 
-    /// Constructed context-specific tag `[number]`.
     pub const fn context_constructed(number: u8) -> u8 {
         context(number) | CONSTRUCTED
     }
 
-    /// Whether `tag` has the constructed bit set.
     pub const fn is_constructed(tag: u8) -> bool {
         tag & CONSTRUCTED != 0
     }
 }
 
-/// One tag-length-value element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tlv<'a> {
     pub tag: u8,
-    /// Content octets.
     pub value: &'a [u8],
-    /// Complete encoding including tag and length.
     pub encoded: &'a [u8],
 }
 
 impl<'a> Tlv<'a> {
-    /// Read the first element of `input`, returning it and the bytes after it.
     pub fn read(input: &'a [u8]) -> Result<(Self, &'a [u8])> {
         let (&tag, rest) = input.split_first().ok_or(DecodeError)?;
         if tag & 0x1f == 0x1f {
@@ -90,7 +74,6 @@ impl<'a> Tlv<'a> {
         ))
     }
 
-    /// Parse `input` as exactly one element.
     pub fn parse(input: &'a [u8]) -> Result<Self> {
         match Self::read(input)? {
             (tlv, []) => Ok(tlv),
@@ -98,7 +81,6 @@ impl<'a> Tlv<'a> {
         }
     }
 
-    /// Require the element to carry `tag`.
     pub fn expect(self, tag: u8) -> Result<Self> {
         if self.tag == tag {
             Ok(self)
@@ -107,18 +89,14 @@ impl<'a> Tlv<'a> {
         }
     }
 
-    /// Reader over the content octets of a constructed element with `tag`.
     pub fn contents(self, tag: u8) -> Result<Reader<'a>> {
         self.expect(tag).map(|tlv| Reader::new(tlv.value))
     }
 
-    /// The single element inside this one.
     pub fn inner(self) -> Result<Tlv<'a>> {
         Tlv::parse(self.value)
     }
 
-    /// Big-endian magnitude of a non-negative, minimally encoded INTEGER,
-    /// without the sign-disambiguating leading zero byte.
     pub fn unsigned_integer(self) -> Result<&'a [u8]> {
         match self.expect(tag::INTEGER)?.value {
             [] => Err(DecodeError),
@@ -129,7 +107,6 @@ impl<'a> Tlv<'a> {
         }
     }
 
-    /// Content of a BIT STRING without unused bits.
     pub fn bit_string_octets(self) -> Result<&'a [u8]> {
         match self.expect(tag::BIT_STRING)?.value {
             [0, octets @ ..] => Ok(octets),
@@ -137,17 +114,14 @@ impl<'a> Tlv<'a> {
         }
     }
 
-    /// Content of an OCTET STRING.
     pub fn octet_string(self) -> Result<&'a [u8]> {
         self.expect(tag::OCTET_STRING).map(|tlv| tlv.value)
     }
 
-    /// Encoded identifier of an OBJECT IDENTIFIER.
     pub fn oid(self) -> Result<&'a [u8]> {
         self.expect(tag::OID).map(|tlv| tlv.value)
     }
 
-    /// Value of a DER BOOLEAN (`0x00` or `0xff`).
     pub fn boolean(self) -> Result<bool> {
         match self.expect(tag::BOOLEAN)?.value {
             [0x00] => Ok(false),
@@ -157,10 +131,6 @@ impl<'a> Tlv<'a> {
     }
 }
 
-/// Sequential reader over concatenated elements.
-///
-/// Iteration yields each element in turn; a malformed element is yielded as
-/// an error and ends the iteration.
 #[derive(Clone, Copy, Debug)]
 pub struct Reader<'a> {
     remaining: &'a [u8],
@@ -175,24 +145,20 @@ impl<'a> Reader<'a> {
         self.remaining.is_empty()
     }
 
-    /// Tag of the next element, if any.
     pub fn peek_tag(&self) -> Option<u8> {
         self.remaining.first().copied()
     }
 
-    /// Read the next element.
     pub fn read(&mut self) -> Result<Tlv<'a>> {
         let (tlv, remaining) = Tlv::read(self.remaining)?;
         self.remaining = remaining;
         Ok(tlv)
     }
 
-    /// Read the next element, requiring `tag`.
     pub fn read_tag(&mut self, tag: u8) -> Result<Tlv<'a>> {
         self.read()?.expect(tag)
     }
 
-    /// Read the next element only if it carries `tag`.
     pub fn read_optional(&mut self, tag: u8) -> Result<Option<Tlv<'a>>> {
         if self.peek_tag() == Some(tag) {
             self.read().map(Some)
@@ -201,7 +167,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Require that every element has been read.
     pub fn finish(self) -> Result<()> {
         if self.is_empty() {
             Ok(())

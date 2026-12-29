@@ -1,27 +1,6 @@
-//! UHCI Register Definitions using tock-registers
-//!
-//! This module defines UHCI (USB 1.1) Universal Host Controller Interface
-//! registers using type-safe tock-registers bitfields.
-//!
-//! UHCI registers are port-I/O based (not MMIO), so instead of a `#[repr(C)]`
-//! register struct we provide a `UhciRegs` helper that constructs typed port
-//! register accessors on the fly from a runtime base address.
-//!
-//! # Register widths
-//! - USBCMD, USBSTS, USBINTR, FRNUM, PORTSC1, PORTSC2: 16-bit
-//! - FLBASEADD: 32-bit
-//! - SOFMOD: 8-bit (but usually accessed as 16-bit; we keep 32-bit for outl)
-//!
-//! # References
-//! - UHCI Design Guide Revision 1.1
-
 use tock_registers::register_bitfields;
 
 use crate::arch::x86::port_regs::{PortReadWrite16, PortReadWrite32};
-
-// ============================================================================
-// Register Offsets
-// ============================================================================
 
 /// USB Command register offset (16-bit)
 pub const USBCMD_OFFSET: u16 = 0x00;
@@ -39,10 +18,6 @@ pub const SOFMOD_OFFSET: u16 = 0x0C;
 pub const PORTSC1_OFFSET: u16 = 0x10;
 /// Port 2 Status/Control register offset (16-bit)
 pub const PORTSC2_OFFSET: u16 = 0x12;
-
-// ============================================================================
-// Register Bitfield Definitions
-// ============================================================================
 
 register_bitfields! [
     u16,
@@ -127,59 +102,40 @@ register_bitfields! [
     ]
 ];
 
-// ============================================================================
-// UHCI Port I/O Register Accessors
-// ============================================================================
-
-/// UHCI register accessors via port I/O
-///
-/// Since UHCI uses port-mapped I/O (not MMIO), we cannot use a `#[repr(C)]`
-/// struct cast. Instead, this struct stores the base I/O port address and
-/// provides methods that construct typed port register accessors on the fly.
 pub struct UhciRegs {
     base: u16,
 }
 
 impl UhciRegs {
-    /// Create a new UHCI register accessor for the given I/O base address
     pub const fn new(base: u16) -> Self {
         Self { base }
     }
 
-    /// USB Command register (16-bit RW)
     #[inline]
     pub fn usbcmd(&self) -> PortReadWrite16<USBCMD::Register> {
         PortReadWrite16::new(self.base + USBCMD_OFFSET)
     }
 
-    /// USB Status register (16-bit RW)
     #[inline]
     pub fn usbsts(&self) -> PortReadWrite16<USBSTS::Register> {
         PortReadWrite16::new(self.base + USBSTS_OFFSET)
     }
 
-    /// USB Interrupt Enable register (16-bit RW)
     #[inline]
     pub fn usbintr(&self) -> PortReadWrite16<USBINTR::Register> {
         PortReadWrite16::new(self.base + USBINTR_OFFSET)
     }
 
-    /// Frame Number register (16-bit RW)
     #[inline]
     pub fn frnum(&self) -> PortReadWrite16<FRNUM::Register> {
         PortReadWrite16::new(self.base + FRNUM_OFFSET)
     }
 
-    /// Frame List Base Address register (32-bit RW, no bitfields)
     #[inline]
     pub fn flbaseadd(&self) -> PortReadWrite32<()> {
         PortReadWrite32::new(self.base + FLBASEADD_OFFSET)
     }
 
-    /// Port Status/Control register for a given port (0 or 1)
-    ///
-    /// # Panics
-    /// Panics in debug mode if `port > 1`.
     #[inline]
     pub fn portsc(&self, port: u8) -> PortReadWrite16<PORTSC::Register> {
         debug_assert!(port <= 1, "UHCI only has 2 ports (0 and 1)");

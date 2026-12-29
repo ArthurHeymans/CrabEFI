@@ -1,20 +1,3 @@
-//! PE Authenticode Signature Verification
-//!
-//! This module implements Authenticode signature verification for PE executables,
-//! as required by UEFI Secure Boot.
-//!
-//! # Authenticode Hash Calculation
-//!
-//! The Authenticode hash excludes:
-//! - The Checksum field in the optional header
-//! - The Certificate Table entry in the data directories
-//! - The attribute certificate table (signature data at end of file)
-//!
-//! # References
-//!
-//! - Microsoft PE Authenticode specification
-//! - UEFI Specification Section 32 (Secure Boot)
-
 use super::AuthError;
 #[cfg(feature = "secure-boot")]
 use super::crypto::verify_pkcs7_signature_chain;
@@ -44,7 +27,6 @@ use sha2::{Digest, Sha384, Sha512};
 
 use crate::efi::digest::boot_sha256;
 
-/// WIN_CERTIFICATE header type for PKCS#7
 #[cfg(feature = "secure-boot")]
 const WIN_CERT_TYPE_PKCS_SIGNED_DATA: u16 = 0x0002;
 
@@ -55,48 +37,21 @@ fn is_supported_authenticode_algorithm(algorithm: u16) -> bool {
     )
 }
 
-/// PE file information extracted during parsing
 struct PeInfo {
-    /// Offset of checksum field from start of file
     checksum_offset: usize,
-    /// Offset of the certificate table data directory entry from the start of
-    /// the file, if the image has one.
     cert_table_entry_offset: Option<usize>,
-    /// Size of headers
     size_of_headers: usize,
-    /// Certificate table RVA (0 if none)
     cert_table_rva: u32,
-    /// Certificate table size (0 if none)
     cert_table_size: u32,
-    /// Sections sorted by PointerToRawData
     sections: Vec<SectionInfo>,
 }
 
-/// Section information for hashing
 #[derive(Clone)]
 struct SectionInfo {
-    /// Offset in file (PointerToRawData)
     file_offset: u32,
-    /// Size of raw data
     size_of_raw_data: u32,
 }
 
-/// Compute Authenticode digests for all requested hash algorithms.
-///
-/// This implements the PE/COFF hash algorithm (excluding the Checksum field,
-/// Certificate Table data directory entry, and the certificate data itself)
-/// for multiple hash algorithms simultaneously, as required by TCG measured
-/// boot. Each active PCR bank needs the authenticode hash in its algorithm.
-///
-/// # Arguments
-///
-/// * `pe_data` - The complete PE file data
-/// * `algorithms` - Slice of TPM algorithm IDs (e.g., `&[TPM_ALG_SHA256, TPM_ALG_SHA1]`)
-///
-/// # Returns
-///
-/// `(count, digests)` where `count` is the number of valid digests and
-/// `digests` is a fixed-size array of [`TaggedDigest`] values.
 pub fn compute_authenticode_digests(
     pe_data: &[u8],
     algorithms: &[u16],
@@ -130,13 +85,11 @@ pub fn compute_authenticode_digests(
     Ok((count, digests))
 }
 
-/// Compute authenticode hash for a single algorithm. Returns up to 64 bytes.
 fn compute_authenticode_hash_inner(
     pe_data: &[u8],
     info: &PeInfo,
     algorithm: u16,
 ) -> Result<[u8; 64], AuthError> {
-    // Build the list of byte ranges to hash (shared logic for all algorithms).
     let regions = authenticode_regions(pe_data, info)?;
 
     let mut result = [0u8; 64];
@@ -174,8 +127,6 @@ fn compute_authenticode_hash_inner(
     Ok(result)
 }
 
-/// Build the list of (start, end) byte ranges for authenticode hashing.
-///
 /// The authenticode hash covers the entire file except:
 /// 1. The 4-byte CheckSum field
 /// 2. The 8-byte Certificate Table data directory entry
@@ -183,20 +134,16 @@ fn compute_authenticode_hash_inner(
 fn authenticode_regions(pe_data: &[u8], info: &PeInfo) -> Result<Vec<(usize, usize)>, AuthError> {
     let mut regions = Vec::new();
 
-    // Region 1: From start to checksum field
     if info.checksum_offset > pe_data.len() {
         return Err(AuthError::InvalidHeader);
     }
     regions.push((0, info.checksum_offset));
 
-    // Skip checksum (4 bytes)
     let after_checksum = info
         .checksum_offset
         .checked_add(4)
         .ok_or(AuthError::InvalidHeader)?;
 
-    // Regions 2 and 3: The rest of the headers, without the certificate table
-    // entry if there is one.
     let after_entry = match info.cert_table_entry_offset {
         Some(entry) if entry < after_checksum => return Err(AuthError::InvalidHeader),
         Some(entry) => {
@@ -255,18 +202,6 @@ fn authenticode_regions(pe_data: &[u8], info: &PeInfo) -> Result<Vec<(usize, usi
     Ok(regions)
 }
 
-/// Compute the Authenticode PE hash
-///
-/// This implements the PE/COFF hash algorithm as specified in the Microsoft
-/// Authenticode specification and UEFI Secure Boot requirements.
-///
-/// # Arguments
-///
-/// * `pe_data` - The complete PE file data
-///
-/// # Returns
-///
-/// The SHA-256 hash of the image (excluding Authenticode-specific regions)
 pub fn compute_authenticode_hash(pe_data: &[u8]) -> Result<[u8; 32], AuthError> {
     let info = parse_pe_for_hash(pe_data)?;
     let digest = compute_authenticode_hash_inner(pe_data, &info, TPM_ALG_SHA256)?;
@@ -275,23 +210,18 @@ pub fn compute_authenticode_hash(pe_data: &[u8]) -> Result<[u8; 32], AuthError> 
     Ok(sha256)
 }
 
-/// Parse PE file to extract information needed for hash calculation
 fn parse_pe_for_hash(pe_data: &[u8]) -> Result<PeInfo, AuthError> {
-    // Use the shared PE parser from pe/mod.rs
     let headers = parse_headers(pe_data).map_err(|_| AuthError::InvalidHeader)?;
 
     // Calculate checksum offset (same offset from optional header for PE32 and PE32+)
     let checksum_offset = headers.checksum_offset();
 
-    // Calculate certificate table entry offset
     let cert_table_entry_offset = headers.data_directory_offset(IMAGE_DIRECTORY_ENTRY_SECURITY);
 
-    // Read certificate table info (RVA and size)
     let (cert_table_rva, cert_table_size) = headers
         .data_directory(IMAGE_DIRECTORY_ENTRY_SECURITY)
         .unwrap_or((0, 0));
 
-    // Collect sections and sort by file offset
     let mut sections: Vec<SectionInfo> = headers
         .sections()
         .filter(|s| s.size_of_raw_data > 0)
@@ -301,7 +231,6 @@ fn parse_pe_for_hash(pe_data: &[u8]) -> Result<PeInfo, AuthError> {
         })
         .collect();
 
-    // Sort sections by file offset
     crate::sort::sort_by_key(&mut sections, |s| s.file_offset);
 
     Ok(PeInfo {
@@ -314,7 +243,6 @@ fn parse_pe_for_hash(pe_data: &[u8]) -> Result<PeInfo, AuthError> {
     })
 }
 
-/// WIN_CERTIFICATE type carrying a WIN_CERTIFICATE_UEFI_GUID
 #[cfg(feature = "secure-boot")]
 const WIN_CERT_TYPE_EFI_GUID: u16 = 0x0EF1;
 
@@ -375,11 +303,6 @@ fn authenticode_signatures(pe_data: &[u8]) -> Result<Vec<&[u8]>, AuthError> {
     Ok(signatures)
 }
 
-/// Verify a PE image for Secure Boot against the current db and dbx.
-///
-/// * `Ok(true)` - Image is authorized for execution
-/// * `Ok(false)` - Image is NOT authorized
-/// * `Err(...)` - Malformed image or certificate table
 #[cfg(feature = "secure-boot")]
 pub fn verify_pe_image_secure_boot(pe_data: &[u8]) -> Result<bool, AuthError> {
     let db = db_database();
@@ -387,14 +310,6 @@ pub fn verify_pe_image_secure_boot(pe_data: &[u8]) -> Result<bool, AuthError> {
     verify_pe_image(pe_data, &db, &dbx)
 }
 
-/// UEFI 2.10 chapter 32 image verification, over every signature as in
-/// EDK2's DxeImageVerificationHandler:
-///
-/// 1. Reject if dbx could not be loaded completely, if the image hash is in
-///    dbx, or if any signature is revoked by dbx (see
-///    [`signature_forbidden`]), whatever the other signatures say.
-/// 2. Otherwise accept if any signature verifies against a certificate in db,
-///    or if the image hash is in db.
 #[cfg(feature = "secure-boot")]
 fn verify_pe_image(pe_data: &[u8], db: &KeyDatabase, dbx: &KeyDatabase) -> Result<bool, AuthError> {
     if !dbx.is_complete() {
@@ -435,8 +350,6 @@ fn verify_pe_image(pe_data: &[u8], db: &KeyDatabase, dbx: &KeyDatabase) -> Resul
     Ok(false)
 }
 
-/// Extract the Authenticode hash from the SpcIndirectDataContent in a PKCS#7 signature.
-///
 /// The SpcIndirectDataContent structure (Microsoft Authenticode) contains:
 /// ```text
 /// SpcIndirectDataContent ::= SEQUENCE {
@@ -447,9 +360,6 @@ fn verify_pe_image(pe_data: &[u8], db: &KeyDatabase, dbx: &KeyDatabase) -> Resul
 ///     }
 /// }
 /// ```
-///
-/// This function parses the eContent from the PKCS#7 SignedData and extracts
-/// the hash from the DigestInfo, which should match our computed Authenticode hash.
 #[cfg(feature = "secure-boot")]
 fn extract_spc_authenticode_hash(pkcs7_data: &[u8]) -> Result<Option<&[u8]>, AuthError> {
     let signed = SignedData::parse(pkcs7_data).map_err(|_| AuthError::InvalidHeader)?;
@@ -461,8 +371,6 @@ fn extract_spc_authenticode_hash(pkcs7_data: &[u8]) -> Result<Option<&[u8]>, Aut
         .map_err(|_| AuthError::InvalidHeader)
 }
 
-/// Digest from an eContent carrying SpcIndirectDataContent, either directly
-/// (the SEQUENCE itself) or wrapped in an OCTET STRING.
 #[cfg(feature = "secure-boot")]
 fn spc_digest(econtent: Tlv<'_>) -> Result<&[u8], DecodeError> {
     let spc = match econtent.tag {
@@ -480,9 +388,6 @@ fn spc_digest(econtent: Tlv<'_>) -> Result<&[u8], DecodeError> {
     Ok(digest)
 }
 
-/// Whether the SpcIndirectDataContent digest of `pkcs7` is this image's
-/// Authenticode hash. A signature over other content proves nothing about
-/// the image; checking it prevents signature transplants.
 #[cfg(feature = "secure-boot")]
 fn signature_covers_image(pkcs7: &[u8], image_hash: &[u8; 32]) -> bool {
     match extract_spc_authenticode_hash(pkcs7) {
@@ -502,10 +407,6 @@ fn signature_covers_image(pkcs7: &[u8], image_hash: &[u8; 32]) -> bool {
     }
 }
 
-/// EDK2 IsForbiddenByDbx: a signature is revoked when a certificate it
-/// carries is in dbx (as X.509 or as TBSCertificate hash), or when it
-/// verifies up to an X.509 certificate in dbx. An unparsable signature
-/// counts as revoked.
 #[cfg(feature = "secure-boot")]
 fn signature_forbidden(
     pkcs7: &[u8],
@@ -532,8 +433,6 @@ fn signature_forbidden(
         })
 }
 
-/// Whether `pkcs7` verifies up to a db certificate through a chain without
-/// dbx-revoked certificates.
 #[cfg(feature = "secure-boot")]
 fn signature_allowed(
     pkcs7: &[u8],
@@ -562,8 +461,6 @@ fn signature_allowed(
 mod tests {
     use super::*;
 
-    /// Images from testdata/gen_authenticode.py, both over the same image:
-    /// DUAL carries a rogue then a db-signer signature, REVERSED the other way.
     #[cfg(feature = "secure-boot")]
     mod multiple_signatures {
         use super::super::super::variables::KeyDatabaseEntry;
@@ -596,7 +493,6 @@ mod tests {
             KeyDatabase::new()
         }
 
-        /// EFI_CERT_X509_SHA256 entry: TBSCertificate hash, no revocation time.
         fn tbs_hash(certificate: &[u8]) -> Vec<u8> {
             let tbs = crabefi_pkcs7::x509::Certificate::parse(certificate)
                 .unwrap()
@@ -608,8 +504,6 @@ mod tests {
 
         #[test]
         fn an_image_without_a_certificate_directory_is_hashed_once() {
-            // The same image declaring four data directories: there is no
-            // certificate table entry, so only the checksum is left out.
             let mut image = DUAL.to_vec();
             let first = parse_headers(DUAL).unwrap().data_directory_offset(0);
             let count = first.unwrap() - 4;
@@ -630,20 +524,16 @@ mod tests {
             assert_eq!({ section.pointer_to_raw_data }, 0x200);
 
             assert_eq!({ section.size_of_raw_data }, 0x200);
-            // The second bytes of SizeOfRawData and PointerToRawData.
             let moved = |size, offset| {
                 let mut image = DUAL.to_vec();
                 image[headers.sections_offset + 17] = size;
                 image[headers.sections_offset + 21] = offset;
                 image
             };
-            // No file offset, inside the headers, and inside the certificates.
             for (size, offset) in [(2, 0), (2, 1), (3, 2)] {
                 assert!(compute_authenticode_hash(&moved(size, offset)).is_err());
             }
-            // A gap may only have zeros. The first one has the section's code.
             assert!(compute_authenticode_hash(&moved(1, 3)).is_err());
-            // SizeOfHeaders, before the checksum: 0x1f0 leaves out padding.
             let mut padding = DUAL.to_vec();
             padding[headers.checksum_offset() - 4] = 0xf0;
             padding[headers.checksum_offset() - 3] = 1;
@@ -661,7 +551,6 @@ mod tests {
             let headers = parse_headers(DUAL).unwrap();
             assert_eq!(headers.size_of_headers, 0x200);
             assert!(headers.sections_offset > 0x100);
-            // SizeOfHeaders is the field before the checksum: make it 0x100.
             let mut image = DUAL.to_vec();
             image[headers.checksum_offset() - 3] = 1;
             assert!(compute_authenticode_hash(&image).is_err());
@@ -671,8 +560,6 @@ mod tests {
         #[test]
         #[cfg(target_arch = "x86_64")]
         fn data_directories_outside_the_optional_header_are_rejected() {
-            // Leave 16 directories, but end the optional header before the
-            // first. No sections, as their headers would move too.
             let mut image = DUAL.to_vec();
             let headers = parse_headers(DUAL).unwrap();
             let optional_header = headers.opt_header_offset;
@@ -710,7 +597,6 @@ mod tests {
                 database(&[(EFI_CERT_X509_GUID, ROGUE)]),
                 database(&[(EFI_CERT_X509_SHA256_GUID, &rogue_tbs)]),
                 database(&[(EFI_CERT_X509_SHA256_GUID, &signer_tbs)]),
-                // The issuer of the db signer, which its signature does not carry.
                 database(&[(EFI_CERT_X509_GUID, DB_CA)]),
             ] {
                 for image in [DUAL, REVERSED] {
@@ -718,8 +604,6 @@ mod tests {
                 }
             }
 
-            // An image hash in db does not override a revoked signature, and
-            // an image hash in dbx overrides a valid one.
             let image_hash = compute_authenticode_hash(DUAL).unwrap();
             let hash_db = database(&[(EFI_CERT_SHA256_GUID, &image_hash)]);
             assert_eq!(verify_pe_image(DUAL, &hash_db, &empty()), Ok(true));

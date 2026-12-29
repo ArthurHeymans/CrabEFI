@@ -1,6 +1,3 @@
-//! Mask-aware DMA buffers with explicit translation, ownership synchronization,
-//! and a pluggable firmware [`PageAllocator`] backend.
-
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Range, RangeInclusive};
@@ -14,10 +11,8 @@ use zerocopy::{FromBytes, IntoBytes};
 
 use crate::arch::{DmaCacheOperation, DmaSyncError};
 
-/// Standard 4 KiB page size in bytes.
 pub const PAGE_SIZE: u64 = 4096;
 
-/// Standard 4 KiB page size as `usize`.
 pub const PAGE_SIZE_USIZE: usize = 4096;
 
 /// Firmware-provided physical page allocator backing DMA buffers and controller
@@ -36,11 +31,8 @@ pub const PAGE_SIZE_USIZE: usize = 4096;
 /// to the caller and remain mapped and reserved until released or until the
 /// firmware hands ownership to the OS (after all CPU accesses and DMA stop).
 pub unsafe trait PageAllocator: Sync {
-    /// Allocate `pages` contiguous 4 KiB-aligned pages with every byte at or
-    /// below `max_address`.
     fn allocate_pages(&self, pages: u64, max_address: u64) -> Option<u64>;
 
-    /// Allocate `pages` contiguous pages inside `range` with alignment `align`.
     fn allocate_pages_in_range(
         &self,
         pages: u64,
@@ -48,8 +40,6 @@ pub unsafe trait PageAllocator: Sync {
         align: u64,
     ) -> Option<u64>;
 
-    /// Release `pages` pages previously returned by this allocator.
-    ///
     /// # Safety
     ///
     /// The caller must own this exact live allocation and have ended all CPU
@@ -59,10 +49,8 @@ pub unsafe trait PageAllocator: Sync {
 
 static PAGE_ALLOCATOR: Mutex<Option<&'static dyn PageAllocator>> = Mutex::new(None);
 
-/// Register the global [`PageAllocator`] used by [`DmaBuffer`] and drivers.
-///
-/// Returns `false` if an allocator is already registered. Registration is
-/// permanent because controllers retain raw DMA addresses, not allocator handles.
+/// Registration is permanent because controllers retain raw DMA addresses, not
+/// allocator handles.
 #[must_use]
 pub fn set_page_allocator(allocator: &'static dyn PageAllocator) -> bool {
     let mut slot = PAGE_ALLOCATOR.lock();
@@ -78,7 +66,6 @@ fn with_allocator<R>(f: impl FnOnce(&'static dyn PageAllocator) -> R) -> Option<
     alloc.map(f)
 }
 
-/// Allocate `num_pages` contiguous 4 KiB pages anywhere in memory.
 pub fn allocate_pages(num_pages: u64) -> Option<&'static mut [u8]> {
     allocate_pages_max(num_pages, u64::MAX)
 }
@@ -88,7 +75,6 @@ pub fn allocate_pages_below_4g(num_pages: u64) -> Option<&'static mut [u8]> {
     allocate_pages_max(num_pages, u32::MAX as u64)
 }
 
-/// Allocate `num_pages` contiguous 4 KiB pages at or below `max_address`.
 pub fn allocate_pages_max(num_pages: u64, max_address: u64) -> Option<&'static mut [u8]> {
     let size = allocation_len(num_pages)?;
     let addr = with_allocator(|a| a.allocate_pages(num_pages, max_address))??;
@@ -101,8 +87,6 @@ pub fn allocate_pages_max(num_pages: u64, max_address: u64) -> Option<&'static m
     })
 }
 
-/// Free `num_pages` pages at `address` previously returned by the page allocator.
-///
 /// # Safety
 ///
 /// The caller must own the exact live allocation from this allocator. No Rust
@@ -123,33 +107,27 @@ fn allocation_len(pages: u64) -> Option<usize> {
 pub struct DmaMask(u64);
 
 impl DmaMask {
-    /// A 32-bit DMA address mask.
     pub const fn bits32() -> Self {
         Self(u32::MAX as u64)
     }
 
-    /// A 48-bit DMA address mask.
     pub const fn bits48() -> Self {
         Self((1u64 << 48) - 1)
     }
 
-    /// A full 64-bit DMA address mask.
     pub const fn bits64() -> Self {
         Self(u64::MAX)
     }
 
-    /// Construct a mask from its inclusive highest visible address.
     pub const fn from_max_address(max_address: u64) -> Self {
         Self(max_address)
     }
 
-    /// Return the inclusive highest visible address.
     pub const fn max_address(self) -> u64 {
         self.0
     }
 }
 
-/// Whether CPU caches are coherent with a DMA-capable device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmaCoherency {
     /// Hardware maintains CPU/device cache coherency.
@@ -161,13 +139,9 @@ pub enum DmaCoherency {
 /// One contiguous CPU-to-device DMA translation window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DmaDomain {
-    /// First CPU physical address in the window.
     pub cpu_base: u64,
-    /// Device-visible address corresponding to `cpu_base`.
     pub device_base: u64,
-    /// Window size in bytes.
     pub size: u64,
-    /// Cache ownership model for devices in this domain.
     pub coherency: DmaCoherency,
 }
 
@@ -187,25 +161,17 @@ impl DmaDomain {
     }
 }
 
-/// Direction of data movement relative to the CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmaDirection {
-    /// The device reads data produced by the CPU.
     ToDevice,
-    /// The device writes data consumed by the CPU.
     FromDevice,
-    /// Both CPU and device may produce data.
     Bidirectional,
 }
 
-/// DMA buffer allocation or synchronization failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DmaError {
-    /// A zero-sized, overflowing, or out-of-bounds request was supplied.
     InvalidRange,
-    /// No allocation fitting the device mask was available.
     OutOfResources,
-    /// Non-coherent cache maintenance is unavailable on this architecture.
     UnsupportedCoherency,
 }
 
@@ -218,11 +184,6 @@ impl From<DmaSyncError> for DmaError {
     }
 }
 
-/// Exclusively owned, page-backed identity-DMA allocation.
-///
-/// The buffer is `Send` but not `Sync`: [`cells`](Self::cells) hands out
-/// interior-mutable views from `&self`, so two threads sharing a buffer could
-/// race. Byte slices need `&mut self` so they cannot overlap a live cell.
 pub struct DmaBuffer {
     address: u64,
     device_address: u64,
@@ -233,7 +194,6 @@ pub struct DmaBuffer {
 }
 
 impl DmaBuffer {
-    /// Allocate a zeroed DMA buffer whose entire page allocation fits `mask`.
     pub fn allocate(
         byte_len: usize,
         mask: DmaMask,
@@ -262,7 +222,6 @@ impl DmaBuffer {
         Ok(buffer)
     }
 
-    /// Allocate inside an explicitly described DMA translation window.
     pub fn allocate_in_domain(
         byte_len: usize,
         mask: DmaMask,
@@ -303,44 +262,33 @@ impl DmaBuffer {
         Ok(buffer)
     }
 
-    /// Return the CPU physical address of the owned allocation.
     pub const fn cpu_address(&self) -> u64 {
         self.address
     }
 
-    /// Return the device-visible address after domain translation.
     pub const fn dma_address(&self) -> u64 {
         self.device_address
     }
 
-    /// Return the requested byte length (excluding page-rounding padding).
     pub const fn len(&self) -> usize {
         self.byte_len
     }
 
-    /// Return whether the requested length is zero (always false for a buffer).
     pub const fn is_empty(&self) -> bool {
         self.byte_len == 0
     }
 
-    /// Borrow the requested DMA bytes.
-    ///
-    /// Takes `&mut self` so no [`DmaCell`] from [`cells`](Self::cells) can
-    /// change the bytes while the slice lives.
     pub fn as_slice(&mut self) -> &[u8] {
         // SAFETY: DmaBuffer uniquely owns at least `byte_len` bytes at address,
         // and `&mut self` excludes live cells.
         unsafe { core::slice::from_raw_parts(self.address as *const u8, self.byte_len) }
     }
 
-    /// Mutably borrow the requested DMA bytes.
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         // SAFETY: `&mut self` guarantees exclusive CPU access to the allocation.
         unsafe { core::slice::from_raw_parts_mut(self.address as *mut u8, self.byte_len) }
     }
 
-    /// View the requested DMA bytes as cells the device may access
-    /// concurrently. A trailing partial `T` is not included.
     pub fn cells<T: FromBytes + IntoBytes>(&self) -> &[DmaCell<T>] {
         const {
             assert!(size_of::<T>() != 0);
@@ -357,16 +305,12 @@ impl DmaBuffer {
         }
     }
 
-    /// Mutably borrow a checked half-open subrange.
     pub fn range_mut(&mut self, range: Range<usize>) -> Result<&mut [u8], DmaError> {
         let (start, len) = checked_subrange(&range, self.byte_len).ok_or(DmaError::InvalidRange)?;
         Ok(&mut self.as_mut_slice()[start..start + len])
     }
 
     /// Round a prefix length `0..len` up to a valid sync boundary for this buffer.
-    ///
-    /// Only appropriate when the caller owns the entire buffer for one transfer
-    /// (such as a bounce or staging buffer) and keeps no live CPU data in `len..`.
     pub fn align_sync_len(&self, len: usize) -> Result<usize, DmaError> {
         if self.coherency == DmaCoherency::Coherent {
             return if len <= self.byte_len {
@@ -404,7 +348,6 @@ impl DmaBuffer {
         Ok((address, len))
     }
 
-    /// Synchronize a checked range before device ownership.
     pub fn sync_for_device(
         &self,
         range: Range<usize>,
@@ -423,7 +366,6 @@ impl DmaBuffer {
         crate::arch::dma_cache_for_device(address, len, operation).map_err(Into::into)
     }
 
-    /// Synchronize a checked range after CPU ownership resumes.
     pub fn sync_for_cpu(
         &self,
         range: Range<usize>,
@@ -475,7 +417,6 @@ impl Drop for DmaBuffer {
 pub struct DmaCell<T>(UnsafeCell<T>);
 
 impl<T: FromBytes + IntoBytes> DmaCell<T> {
-    /// Load the value with one volatile read.
     #[inline]
     #[expect(
         clippy::disallowed_methods,
@@ -487,7 +428,6 @@ impl<T: FromBytes + IntoBytes> DmaCell<T> {
         unsafe { self.0.get().read_volatile() }
     }
 
-    /// Store `value` with one volatile write.
     #[inline]
     #[expect(
         clippy::disallowed_methods,
@@ -498,9 +438,6 @@ impl<T: FromBytes + IntoBytes> DmaCell<T> {
         unsafe { self.0.get().write_volatile(value) }
     }
 
-    /// Load a value the device writes back, through a pointer the CPU may
-    /// only read, with one volatile read.
-    ///
     /// # Safety
     ///
     /// `ptr` must be non-null, aligned for `T` and valid for reads.
@@ -515,8 +452,6 @@ impl<T: FromBytes + IntoBytes> DmaCell<T> {
         unsafe { ptr.read_volatile() }
     }
 
-    /// View DMA memory the caller does not own through a [`DmaBuffer`].
-    ///
     /// # Safety
     ///
     /// `ptr` must be non-null, aligned for `T`, and valid for reads and
@@ -532,8 +467,6 @@ impl<T: FromBytes + IntoBytes> DmaCell<T> {
 }
 
 impl<T: FromBytes + IntoBytes, const N: usize> DmaCell<[T; N]> {
-    /// View an array cell as an array of element cells, so each element is
-    /// its own access.
     #[inline]
     pub fn as_array_of_cells(&self) -> &[DmaCell<T>; N] {
         // SAFETY: `DmaCell<[T; N]>` has the layout of `[T; N]`, which has the

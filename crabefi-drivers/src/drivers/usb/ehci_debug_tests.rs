@@ -83,7 +83,6 @@ fn active_debug_port_requires_all_ownership_bits_and_one_snapshot() {
     ));
 }
 
-/// Invalid command responses and addresses must never reach the MMIO callback.
 #[test]
 fn invalid_command_decode_and_addresses_do_not_read_mmio() {
     let mut bars = [pci::PciBar::default(); 6];

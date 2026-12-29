@@ -1,5 +1,3 @@
-//! Check additive firmware capabilities without workspace feature unification.
-
 use std::{path::Path, process::Command};
 
 use anyhow::{Context, Result, ensure};
@@ -60,7 +58,6 @@ pub(crate) fn check(root: &Path) -> Result<()> {
             "sha1",
         ],
     )?;
-    // The core's additive TPM feature may also be enabled by another consumer.
     cargo(root, "check", COREBOOT)
         .args([
             "--target",
@@ -74,8 +71,6 @@ pub(crate) fn check(root: &Path) -> Result<()> {
     let basic_auth = [BIGINT_AUTH, &["sha2"]].concat();
     deny_dependencies(root, RUNTIME, X86, "", &basic_auth)?;
 
-    // Guard normal dependencies only: host tests may use independent implementations.
-    // Cargo resolves target-specific edges separately, so check every runtime target.
     let runtime_auth = [LEGACY_AUTH, BIGINT_AUTH].concat();
     for target in TARGETS {
         deny_dependencies(root, RUNTIME, target, "full", &runtime_auth)?;
@@ -95,8 +90,6 @@ pub(crate) fn check(root: &Path) -> Result<()> {
             select_features(&mut check, features, no_defaults).checked_status()?;
         }
     }
-    // `crabefi-drivers/virtio` alone: another consumer may enable the
-    // driver without the core feature.
     for features in [
         "tpm",
         "secure-boot",

@@ -1,8 +1,3 @@
-//! QEMU Runner
-//!
-//! This module provides functionality to run CrabEFI in QEMU with various
-//! storage configurations and parse serial output for test results.
-
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use std::fs;
@@ -29,10 +24,7 @@ enum CaptureScenario {
     BootSmoke,
     Integration,
     RuntimeImageReplay,
-    /// capsule-test with capsule-on-disk-only: the firmware applies the
-    /// capsule and resets once.
     CapsuleOnDiskReplay,
-    /// boot-events-test: 33 boots with resets in one QEMU process.
     BootEventLog,
 }
 
@@ -47,8 +39,6 @@ impl CaptureScenario {
         }
     }
 
-    /// Integration runs use snapshot pflash so variable persistence works
-    /// without changing the ROM. The replay test also permits a warm reset.
     fn writable_flash(self) -> bool {
         self != Self::BootSmoke
     }
@@ -62,7 +52,6 @@ impl CaptureScenario {
 }
 
 fn add_x86_boot_args(cmd: &mut Command, firmware: &str, scenario: CaptureScenario) {
-    // Payload MM runs: like AMD ROM Armor 3, the flash only accepts writes from SMM.
     if std::env::var_os("CRABEFI_PAYLOAD_MM").is_some() {
         cmd.args(["-global", "driver=cfi.pflash01,property=secure,value=on"]);
         cmd.args([
@@ -86,7 +75,6 @@ fn add_x86_boot_args(cmd: &mut Command, firmware: &str, scenario: CaptureScenari
 
 use crate::fmap::{FMAP_AREA_SIZE, Fmap};
 
-/// Location of the FMAP area table and of the SMMSTORE area, if any.
 struct FmapAreas {
     count_offset: usize,
     count: u16,
@@ -165,48 +153,28 @@ fn prepare_runtime_test_flash(source: &Path) -> Result<tempfile::NamedTempFile> 
     Ok(flash)
 }
 
-/// Storage type for QEMU
 #[derive(Debug, Clone, Copy)]
 pub enum StorageType {
-    /// USB mass storage via xHCI
     Usb,
-    /// AHCI/SATA storage
     Ahci,
-    /// NVMe storage
     Nvme,
-    /// SDHCI (SD card)
     Sdhci,
-    /// Virtio block device over PCI
     Virtio,
 }
 
-/// QEMU configuration
 pub struct QemuConfig {
-    /// Path to coreboot ROM with CrabEFI payload
     pub coreboot_rom: String,
-    /// Path to TF-A flash image (aarch64 only, used as pflash0)
     pub tfa_flash: Option<String>,
-    /// Storage type to use
     pub storage: StorageType,
-    /// Run without graphical display
     pub headless: bool,
-    /// Disable KVM acceleration
     pub disable_kvm: bool,
-    /// Timeout in seconds (None = no timeout)
     pub timeout_secs: Option<u64>,
-    /// Target architecture
     pub arch: Arch,
-    /// QEMU machine type (aarch64 only)
     pub machine: Machine,
-    /// Extra QEMU device arguments (e.g., USB mouse for UI testing)
     pub extra_devices: Vec<String>,
-    /// Enable TPM 2.0 emulation via swtpm (x86_64 only).
     pub enable_tpm: bool,
 }
 
-/// Manages a swtpm process lifetime for TPM emulation.
-///
-/// The swtpm process is killed when this struct is dropped.
 pub struct SwtpmProcess {
     child: Child,
     _state_dir: tempfile::TempDir,
@@ -224,9 +192,7 @@ fn cleanup_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-/// Spawn a swtpm process and return the QEMU arguments to connect to it.
 fn spawn_swtpm() -> Result<(SwtpmProcess, Vec<String>)> {
-    // CRABEFI_TPM=crb: the CRB interface of firmware TPMs instead of TIS.
     let interface = match std::env::var("CRABEFI_TPM").as_deref() {
         Ok("crb") => "tpm-crb",
         Ok("tis") | Err(_) => "tpm-tis",
@@ -252,8 +218,6 @@ fn spawn_swtpm() -> Result<(SwtpmProcess, Vec<String>)> {
         .spawn()
         .context("failed to start swtpm (is it installed?)")?;
 
-    // Wait for the control socket. CI hosts can be slow immediately after
-    // process spawn, so poll instead of sleeping for a fixed short interval.
     for _ in 0..40 {
         if sock_path.exists() {
             break;
@@ -296,22 +260,17 @@ fn spawn_swtpm() -> Result<(SwtpmProcess, Vec<String>)> {
     ))
 }
 
-/// Test result from QEMU run
 #[derive(Debug)]
 pub struct TestResult {
-    /// Captured serial output
     pub output: String,
-    /// QEMU exited by itself with status 0, not killed by the timeout
     pub exited_cleanly: bool,
 }
 
-/// Build QEMU command with the given configuration
 fn build_qemu_command(
     config: &QemuConfig,
     disk_path: &Path,
     runtime_replay: bool,
 ) -> Result<(Command, Option<tempfile::NamedTempFile>)> {
-    // Check that coreboot ROM exists
     if !Path::new(&config.coreboot_rom).exists() {
         bail!(
             "coreboot ROM not found: {}\n\n\
@@ -354,7 +313,6 @@ fn build_qemu_command(
     Ok((command, None))
 }
 
-/// Build QEMU command for x86_64 (Q35)
 fn build_qemu_command_x86_64(
     config: &QemuConfig,
     disk_path: &Path,
@@ -363,14 +321,11 @@ fn build_qemu_command_x86_64(
 ) -> Result<Command> {
     let mut cmd = Command::new("qemu-system-x86_64");
 
-    // Basic machine setup
     cmd.args(["-machine", "q35"]);
     add_x86_boot_args(&mut cmd, firmware, scenario);
     cmd.args(["-m", "512M"]);
 
-    // Display and serial settings
     if config.headless {
-        // Use chardev for proper serial output capture
         cmd.args(["-display", "none"]);
         cmd.args(["-chardev", "stdio,id=char0,mux=on,signal=off"]);
         cmd.args(["-serial", "chardev:char0"]);
@@ -379,10 +334,8 @@ fn build_qemu_command_x86_64(
         cmd.args(["-serial", "stdio"]);
     }
 
-    // Storage configuration
     add_storage_args_x86_64(&mut cmd, config, disk_path, false);
 
-    // KVM acceleration
     if !config.disable_kvm && is_kvm_available() {
         cmd.args(["-enable-kvm", "-cpu", "host"]);
     } else {
@@ -390,24 +343,19 @@ fn build_qemu_command_x86_64(
         cmd.args(["-cpu", "max"]);
     }
 
-    // Debug options
     cmd.args(["-d", "guest_errors"]);
 
-    // Extra devices (e.g., USB mouse for UI testing)
     for arg in &config.extra_devices {
         cmd.arg(arg);
     }
 
-    // Capture stderr for QEMU errors
     cmd.stderr(Stdio::piped());
     cmd.stdout(Stdio::piped());
 
     Ok(cmd)
 }
 
-/// Build QEMU command for aarch64 (SBSA)
 fn build_qemu_command_aarch64_sbsa(config: &QemuConfig, disk_path: &Path) -> Result<Command> {
-    // Validate: no SDHCI on SBSA
     if matches!(config.storage, StorageType::Sdhci) {
         bail!("SDHCI storage is not supported on SBSA (aarch64)");
     }
@@ -423,13 +371,10 @@ fn build_qemu_command_aarch64_sbsa(config: &QemuConfig, disk_path: &Path) -> Res
 
     let mut cmd = Command::new("qemu-system-aarch64");
 
-    // Basic machine setup
     cmd.args(["-machine", "sbsa-ref"]);
     cmd.args(["-m", "1G"]);
     cmd.arg("-no-reboot");
 
-    // pflash drives: pflash0 = TF-A, pflash1 = coreboot ROM
-    // Use snapshot=on to avoid corrupting the images
     cmd.args([
         "-drive",
         &format!("if=pflash,format=raw,file={},snapshot=on", tfa_flash),
@@ -442,15 +387,12 @@ fn build_qemu_command_aarch64_sbsa(config: &QemuConfig, disk_path: &Path) -> Res
         ),
     ]);
 
-    // Display and serial settings
-    // SBSA uses PL011 UART — -nographic sends serial to stdio
     cmd.arg("-nographic");
     // SBSA machine includes bochs-display which needs a VGA BIOS ROM.
     // Suppress loading it — we're headless and the ROM may not be installed
     // (qemu-system-arm on Ubuntu doesn't ship x86 VGA ROMs).
     cmd.args(["-global", "bochs-display.romfile="]);
 
-    // Storage configuration
     add_storage_args_aarch64(&mut cmd, config, disk_path);
 
     // CPU: use Neoverse V1 (ARMv8.4-A with RNDR).  The "max" model
@@ -459,26 +401,21 @@ fn build_qemu_command_aarch64_sbsa(config: &QemuConfig, disk_path: &Path) -> Res
     // early Linux boot code that probes ID registers.
     cmd.args(["-cpu", "neoverse-v1"]);
 
-    // Debug options
     cmd.args(["-d", "guest_errors"]);
 
-    // Capture stderr for QEMU errors
     cmd.stderr(Stdio::piped());
     cmd.stdout(Stdio::piped());
 
     Ok(cmd)
 }
 
-/// Build QEMU command for aarch64 (virt — FDT-based, single ROM)
 fn build_qemu_command_aarch64_virt(config: &QemuConfig, disk_path: &Path) -> Result<Command> {
-    // Validate: no SDHCI on virt (no built-in SDHCI controller)
     if matches!(config.storage, StorageType::Sdhci) {
         bail!("SDHCI storage is not supported on aarch64 virt");
     }
 
     let mut cmd = Command::new("qemu-system-aarch64");
 
-    // Basic machine setup
     // secure=on enables TrustZone so TF-A (BL31) can run at EL3.
     // virtualization=on enables EL2 so coreboot's payload runs at EL2.
     cmd.args(["-machine", "virt,secure=on,virtualization=on"]);
@@ -486,7 +423,6 @@ fn build_qemu_command_aarch64_virt(config: &QemuConfig, disk_path: &Path) -> Res
     cmd.arg("-no-reboot");
     cmd.args(["-cpu", "cortex-a53"]);
 
-    // Flash: single coreboot ROM loaded as pflash (read-only).
     // The virt machine ROM starts at address 0x0.
     cmd.args([
         "-drive",
@@ -496,23 +432,18 @@ fn build_qemu_command_aarch64_virt(config: &QemuConfig, disk_path: &Path) -> Res
         ),
     ]);
 
-    // Display and serial: PL011 UART to stdio
     cmd.arg("-nographic");
 
-    // Storage configuration (same as SBSA, minus SDHCI)
     add_storage_args_aarch64(&mut cmd, config, disk_path);
 
-    // Debug options
     cmd.args(["-d", "guest_errors"]);
 
-    // Capture stderr for QEMU errors
     cmd.stderr(Stdio::piped());
     cmd.stdout(Stdio::piped());
 
     Ok(cmd)
 }
 
-/// Add storage arguments for x86_64
 fn add_storage_args_x86_64(
     cmd: &mut Command,
     config: &QemuConfig,
@@ -578,10 +509,8 @@ fn add_storage_args_x86_64(
     }
 }
 
-/// With `CRABEFI_MULTI_NS_NVME=1`, the first extra controller has ten namespaces.
 const EXTRA_NVME_NAMESPACES: u32 = 10;
 
-/// `CRABEFI_EXTRA_NVME=N`: N blank NVMe controllers, enumerated before the boot disk.
 fn extra_nvme_controllers() -> u32 {
     std::env::var("CRABEFI_EXTRA_NVME")
         .ok()
@@ -593,8 +522,6 @@ fn multi_namespace_nvme() -> bool {
     std::env::var("CRABEFI_MULTI_NS_NVME").as_deref() == Ok("1")
 }
 
-/// Put single-namespace controllers ahead of the only bootable disk on the PCI bus.
-/// The separate namespace-growth test adds ten namespaces to the first controller.
 fn add_extra_nvme_args(cmd: &mut Command) {
     for controller in 0..extra_nvme_controllers() {
         let id = format!("extra-nvme{controller}");
@@ -625,7 +552,6 @@ fn add_extra_nvme_args(cmd: &mut Command) {
     }
 }
 
-/// In addition to booting, require successful registration of every controller.
 fn check_nvme_controller_count(output: &str, extra: u32) -> Result<(), String> {
     let controllers = extra as usize + 1;
     let registered = output
@@ -643,8 +569,6 @@ fn check_nvme_controller_count(output: &str, extra: u32) -> Result<(), String> {
 
 fn check_nvme_namespace_publication(output: &str, extra: u32) -> Result<(), String> {
     let controllers = extra as usize + 1;
-    // Check each namespace, not just the total: two installs for one NSID
-    // must not conceal a missing NSID, or an unsuccessful installation.
     let mut installed = std::collections::BTreeSet::new();
     for line in output.lines() {
         let Some((_, marker)) = line.split_once("NVMe StorageSecurity installed: controller ")
@@ -680,7 +604,6 @@ fn check_nvme_namespace_publication(output: &str, extra: u32) -> Result<(), Stri
     Ok(())
 }
 
-/// Add storage arguments for aarch64 (SBSA)
 fn add_storage_args_aarch64(cmd: &mut Command, config: &QemuConfig, disk_path: &Path) {
     let disk_path_str = disk_path.to_string_lossy();
     match config.storage {
@@ -710,8 +633,6 @@ fn add_storage_args_aarch64(cmd: &mut Command, config: &QemuConfig, disk_path: &
             cmd.args(["-device", "nvme,serial=deadbeef,drive=nvme0"]);
         }
         StorageType::Sdhci => {
-            // This shouldn't be reached due to validation in build_qemu_command_aarch64,
-            // but handle gracefully
             unreachable!("SDHCI is not supported on SBSA");
         }
         StorageType::Virtio => {
@@ -724,9 +645,7 @@ fn add_storage_args_aarch64(cmd: &mut Command, config: &QemuConfig, disk_path: &
     }
 }
 
-/// Check if KVM is available
 fn is_kvm_available() -> bool {
-    // The mode bits do not say whether this user may open it.
     std::fs::File::options()
         .read(true)
         .write(true)
@@ -734,15 +653,12 @@ fn is_kvm_available() -> bool {
         .is_ok()
 }
 
-/// Run QEMU interactively (for `xtask run`)
 pub fn run_qemu(config: &QemuConfig, disk_path: Option<&Path>, runtime_replay: bool) -> Result<()> {
-    // Create a temporary disk if none provided
     let temp_disk;
     let disk = if let Some(path) = disk_path {
         path.to_path_buf()
     } else {
         temp_disk = tempfile::NamedTempFile::new()?;
-        // Create a minimal test disk
         crate::disk::create_test_disk(
             temp_disk.path().to_string_lossy().as_ref(),
             None,
@@ -753,7 +669,6 @@ pub fn run_qemu(config: &QemuConfig, disk_path: Option<&Path>, runtime_replay: b
 
     let (mut cmd, _runtime_flash) = build_qemu_command(config, &disk, runtime_replay)?;
 
-    // Start swtpm for TPM emulation if requested.
     let _swtpm = if config.enable_tpm {
         match spawn_swtpm() {
             Ok((swtpm, tpm_args)) => {
@@ -772,7 +687,6 @@ pub fn run_qemu(config: &QemuConfig, disk_path: Option<&Path>, runtime_replay: b
         None
     };
 
-    // For interactive mode, use inherited stdio
     cmd.stdin(Stdio::inherit());
     cmd.stdout(Stdio::inherit());
     cmd.stderr(Stdio::inherit());
@@ -789,9 +703,7 @@ pub fn run_qemu(config: &QemuConfig, disk_path: Option<&Path>, runtime_replay: b
     println!("==========================================\n");
 
     let status = cmd.status().context("failed to run QEMU")?;
-    // _swtpm dropped here
 
-    // isa-debug-exit encodes the runtime test's success byte (0x10) as 33.
     if !status.success() && !(runtime_replay && status.code() == Some(33)) {
         bail!("QEMU exited with status: {:?}", status.code());
     }
@@ -799,12 +711,6 @@ pub fn run_qemu(config: &QemuConfig, disk_path: Option<&Path>, runtime_replay: b
     Ok(())
 }
 
-/// Boot headless QEMU and capture the emulated display once the UI is up.
-///
-/// Uses the QEMU human monitor over a unix socket: `screendump` works with
-/// `-display none`, so no compositor or windowing system is needed.  The
-/// moment to capture is detected by watching the serial log for the boot
-/// manager's menu messages.
 pub fn run_screenshot(
     config: &QemuConfig,
     disk_path: Option<&Path>,
@@ -825,7 +731,6 @@ pub fn run_screenshot(
         bail!("screenshot output must have a .png or .ppm extension");
     }
 
-    // Create a temporary disk if none provided (same default as run_qemu)
     let temp_disk;
     let disk = if let Some(path) = disk_path {
         path.to_path_buf()
@@ -849,12 +754,8 @@ pub fn run_screenshot(
     cmd.args(["-bios", &config.coreboot_rom]);
     cmd.args(["-m", "512M"]);
     cmd.arg("-no-reboot");
-    // No display backend at all — the emulated VGA still exists and the
-    // monitor can screendump it.
     cmd.args(["-display", "none"]);
-    // Serial to a file so we can watch for the menu marker.
     cmd.args(["-serial", &format!("file:{}", serial_log.display())]);
-    // Human monitor on a unix socket for screendump.
     cmd.args([
         "-monitor",
         &format!("unix:{},server,nowait", mon_sock.display()),
@@ -886,8 +787,6 @@ pub fn run_screenshot(
     result
 }
 
-/// Run one human monitor command and wait until QEMU has finished it.
-///
 /// QEMU 8.2 drops a command when the client disconnects right after sending it.
 fn monitor_command(socket: &Path, command: &str) -> Result<()> {
     use std::io::Write;
@@ -917,8 +816,6 @@ fn wait_for_monitor_prompt(monitor: &mut impl std::io::Read) -> Result<()> {
     Ok(())
 }
 
-/// Wait for the UI marker on serial, then trigger `screendump` via the
-/// monitor socket and move the result to `out`.
 fn capture_when_ready(
     child: &mut Child,
     serial_log: &Path,
@@ -937,18 +834,14 @@ fn capture_when_ready(
         if let Some(status) = child.try_wait()? {
             bail!("QEMU exited before the UI appeared: {}", status);
         }
-        if let Ok(text) = std::fs::read_to_string(serial_log) {
-            // ponytail: these two markers cover the boot menu and the
-            // no-media screen; add more markers for other screens.
-            if text.contains("Showing boot menu...") || text.contains("No bootable media found!") {
-                break;
-            }
+        if let Ok(text) = std::fs::read_to_string(serial_log)
+            && (text.contains("Showing boot menu...") || text.contains("No bootable media found!"))
+        {
+            break;
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 
-    // Let the UI finish its first full paint (the boot menu has a 5s
-    // countdown by default, so don't dawdle).
     std::thread::sleep(std::time::Duration::from_millis(700));
 
     monitor_command(mon_sock, &format!("screendump {}", ppm.display()))?;
@@ -986,12 +879,9 @@ fn storage_security_test_passed(output: &str) -> bool {
         && !output.contains("[FAIL]")
 }
 
-/// How an early-stop marker is matched against captured QEMU output.
 #[derive(Clone, Copy, Debug)]
 enum StopMarker<'a> {
-    /// Match anywhere in the captured output.
     Substring(&'a str),
-    /// Match only as a standalone trimmed line (e.g. to ignore kernel cmdline).
     ExactLine(&'a str),
 }
 
@@ -1004,12 +894,6 @@ impl StopMarker<'_> {
     }
 }
 
-/// Serial markers that indicate a test app has finished and QEMU can be stopped
-/// early instead of waiting out the full timeout.
-///
-/// Apps that exit QEMU themselves (such as `image-exit-test`, `directory-test`,
-/// and `runtime-image-test`) return an empty slice so QEMU is allowed to exit
-/// cleanly on its own.
 fn early_stop_markers(app_name: &str) -> &'static [StopMarker<'static>] {
     match app_name {
         "hello" | "basic-data-test" => &[StopMarker::Substring("EFI app executed successfully!")],
@@ -1050,7 +934,6 @@ fn early_stop_markers(app_name: &str) -> &'static [StopMarker<'static>] {
     }
 }
 
-/// Run integration tests in QEMU
 pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Result<()> {
     if app_name == "fwui-test" {
         return fwui::run(config, disk_path);
@@ -1076,12 +959,10 @@ pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Resul
         app_name, config.arch
     );
 
-    // Run QEMU and capture output
     println!("Running tests in QEMU...\n");
     let stop_markers = early_stop_markers(app_name);
     let result = run_qemu_with_capture(config, disk_path, scenario, stop_markers)?;
 
-    // Keep firmware memory metrics visible in successful CI runs.
     for line in result
         .output
         .lines()
@@ -1090,7 +971,6 @@ pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Resul
         println!("{line}");
     }
 
-    // Analyze results
     println!("\n=== Test Results ===");
     println!("Output captured: {} bytes", result.output.len());
 
@@ -1114,15 +994,6 @@ pub fn run_tests(config: &QemuConfig, disk_path: &Path, app_name: &str) -> Resul
     Ok(())
 }
 
-/// Run the UEFI SCT smoke subset and parse its serial/log output.
-///
-/// # Arguments
-/// * `config` - QEMU configuration
-/// * `disk_path` - Disk image containing the UEFI Shell and SCT package
-///
-/// # Returns
-/// `Ok(())` only if every selected test has an explicit successful result and
-/// complete assertion counters, with no errors or warnings.
 pub fn run_uefi_sct_smoke_tests(
     config: &QemuConfig,
     disk_path: &Path,
@@ -1135,7 +1006,6 @@ pub fn run_uefi_sct_smoke_tests(
         sequence.names.len()
     );
     fs::create_dir_all(report_dir)?;
-    // Fresh evidence for every run, without deleting a caller-supplied directory.
     let report_dir = tempfile::Builder::new()
         .prefix("sct-")
         .tempdir_in(report_dir)?
@@ -1208,20 +1078,6 @@ pub fn run_uefi_sct_smoke_tests(
     Ok(())
 }
 
-/// Run a Windows Boot Manager smoke test and parse its serial output.
-///
-/// The disk image is supplied by the caller because Windows and WinPE binaries
-/// are not redistributable by CrabEFI. The image should be configured to print
-/// a deterministic marker to COM1 after Windows or WinPE reaches userspace.
-///
-/// # Arguments
-/// * `config` - QEMU configuration
-/// * `disk_path` - Raw Windows/WinPE disk image
-/// * `success_markers` - Serial markers; any one marker indicates success
-///
-/// # Returns
-/// `Ok(())` if Windows reaches one of the configured markers without obvious
-/// boot-manager or loader failures.
 pub fn run_windows_boot_smoke_test(
     config: &QemuConfig,
     disk_path: &Path,
@@ -1369,7 +1225,6 @@ fn extract_sct_log(disk_path: &Path, src: &str) -> Result<Option<String>> {
     Ok(Some(text))
 }
 
-/// Run QEMU and capture serial output
 fn run_qemu_with_capture(
     config: &QemuConfig,
     disk_path: &Path,
@@ -1394,8 +1249,6 @@ fn run_qemu_with_capture(
     }
 }
 
-/// Run a QEMU command while supervising its output, stopping early once any
-/// marker in `stop_markers` has appeared and output has been quiet briefly.
 fn run_qemu_supervised(
     cmd: &mut Command,
     timeout_secs: u64,
@@ -1432,7 +1285,6 @@ fn run_qemu_supervised(
     let stdout_thread = spawn_reader(Box::new(stdout_pipe), false, tx.clone());
     let stderr_thread = spawn_reader(Box::new(stderr_pipe), true, tx);
 
-    // Match GNU `timeout 0s`: zero disables the deadline.
     let deadline = (timeout_secs > 0).then(|| Instant::now() + Duration::from_secs(timeout_secs));
     let quiet_grace = Duration::from_secs(1);
     let max_post_marker = Duration::from_secs(3);
@@ -1452,7 +1304,6 @@ fn run_qemu_supervised(
                     stdout.extend_from_slice(&chunk);
                 }
                 last_output = Instant::now();
-                // Drain any additional buffered chunks without blocking.
                 while let Ok((is_stderr, chunk)) = rx.try_recv() {
                     if is_stderr {
                         stderr.extend_from_slice(&chunk);
@@ -1513,7 +1364,6 @@ fn run_qemu_supervised(
     Ok(format_captured_output(&stdout, &stderr, exited_cleanly))
 }
 
-/// Run QEMU with capture for x86_64
 fn run_qemu_with_capture_x86_64(
     config: &QemuConfig,
     disk_path: &Path,
@@ -1523,7 +1373,6 @@ fn run_qemu_with_capture_x86_64(
 ) -> Result<TestResult> {
     let mut cmd = Command::new("qemu-system-x86_64");
 
-    // Build the rest of QEMU args
     cmd.args(["-machine", "q35"]);
     let writable_flash = scenario.writable_flash();
     let runtime_flash = if writable_flash {
@@ -1542,16 +1391,13 @@ fn run_qemu_with_capture_x86_64(
     add_x86_boot_args(&mut cmd, firmware, scenario);
     cmd.args(["-m", "2G"]);
 
-    // Serial settings for capture
     cmd.args(["-display", "none"]);
     cmd.args(["-chardev", "stdio,id=char0,mux=on,signal=off"]);
     cmd.args(["-serial", "chardev:char0"]);
     cmd.args(["-mon", "chardev=char0,mode=readline"]);
 
-    // Storage configuration
     add_storage_args_x86_64(&mut cmd, config, disk_path, false);
 
-    // KVM acceleration
     if !config.disable_kvm && is_kvm_available() {
         cmd.args(["-enable-kvm", "-cpu", "host"]);
     } else {
@@ -1560,14 +1406,10 @@ fn run_qemu_with_capture_x86_64(
 
     cmd.args(["-d", "guest_errors"]);
 
-    // Extra devices
     for arg in &config.extra_devices {
         cmd.arg(arg);
     }
 
-    // TPM emulation via swtpm. Capture-mode tests that request TPM must fail
-    // early if swtpm cannot start; otherwise the TCG test could silently pass
-    // in software-only mode and never exercise the TIS/SubmitCommand path.
     let _swtpm = if config.enable_tpm {
         let (swtpm, tpm_args) = spawn_swtpm()?;
         for arg in &tpm_args {
@@ -1578,18 +1420,15 @@ fn run_qemu_with_capture_x86_64(
         None
     };
 
-    // _swtpm is dropped after QEMU exits, killing the swtpm process
     run_qemu_supervised(&mut cmd, timeout, stop_markers)
 }
 
-/// Run QEMU with capture for aarch64 (SBSA)
 fn run_qemu_with_capture_aarch64_sbsa(
     config: &QemuConfig,
     disk_path: &Path,
     timeout: u64,
     stop_markers: &[StopMarker<'_>],
 ) -> Result<TestResult> {
-    // Validate: no SDHCI on SBSA
     if matches!(config.storage, StorageType::Sdhci) {
         bail!("SDHCI storage is not supported on SBSA (aarch64)");
     }
@@ -1601,12 +1440,10 @@ fn run_qemu_with_capture_aarch64_sbsa(
 
     let mut cmd = Command::new("qemu-system-aarch64");
 
-    // Machine setup
     cmd.args(["-machine", "sbsa-ref"]);
     cmd.args(["-m", "1G"]);
     cmd.arg("-no-reboot");
 
-    // pflash drives
     cmd.args([
         "-drive",
         &format!("if=pflash,format=raw,file={},snapshot=on", tfa_flash),
@@ -1619,15 +1456,11 @@ fn run_qemu_with_capture_aarch64_sbsa(
         ),
     ]);
 
-    // Serial: -nographic for PL011 to stdio
     cmd.arg("-nographic");
-    // Suppress bochs-display VGA BIOS ROM (not shipped with qemu-system-arm)
     cmd.args(["-global", "bochs-display.romfile="]);
 
-    // Storage configuration
     add_storage_args_aarch64(&mut cmd, config, disk_path);
 
-    // CPU: use Neoverse V1 (see above)
     cmd.args(["-cpu", "neoverse-v1"]);
 
     cmd.args(["-d", "guest_errors"]);
@@ -1635,7 +1468,6 @@ fn run_qemu_with_capture_aarch64_sbsa(
     run_qemu_supervised(&mut cmd, timeout, stop_markers)
 }
 
-/// Run QEMU with capture for aarch64 (virt — FDT-based, single ROM)
 fn run_qemu_with_capture_aarch64_virt(
     config: &QemuConfig,
     disk_path: &Path,
@@ -1648,13 +1480,11 @@ fn run_qemu_with_capture_aarch64_virt(
 
     let mut cmd = Command::new("qemu-system-aarch64");
 
-    // Machine setup
     cmd.args(["-machine", "virt,secure=on,virtualization=on"]);
     cmd.args(["-m", "1G"]);
     cmd.arg("-no-reboot");
     cmd.args(["-cpu", "cortex-a53"]);
 
-    // Flash: single coreboot ROM
     cmd.args([
         "-drive",
         &format!(
@@ -1663,10 +1493,8 @@ fn run_qemu_with_capture_aarch64_virt(
         ),
     ]);
 
-    // Serial: -nographic for PL011 to stdio
     cmd.arg("-nographic");
 
-    // Storage configuration
     add_storage_args_aarch64(&mut cmd, config, disk_path);
 
     cmd.args(["-d", "guest_errors"]);
@@ -1674,7 +1502,6 @@ fn run_qemu_with_capture_aarch64_virt(
     run_qemu_supervised(&mut cmd, timeout, stop_markers)
 }
 
-/// Build QEMU command for riscv64 (QEMU virt)
 fn build_qemu_command_riscv64(config: &QemuConfig, disk_path: &Path) -> Result<Command> {
     if matches!(config.storage, StorageType::Sdhci) {
         bail!("SDHCI storage is not supported on riscv64 virt");
@@ -1682,7 +1509,6 @@ fn build_qemu_command_riscv64(config: &QemuConfig, disk_path: &Path) -> Result<C
 
     let mut cmd = Command::new("qemu-system-riscv64");
 
-    // Basic machine setup
     cmd.args(["-machine", "virt"]);
     cmd.args(["-m", "1024M"]);
     cmd.arg("-no-reboot");
@@ -1698,23 +1524,18 @@ fn build_qemu_command_riscv64(config: &QemuConfig, disk_path: &Path) -> Result<C
         ),
     ]);
 
-    // Serial: 16550 UART to stdio via -nographic
     cmd.arg("-nographic");
 
-    // Storage configuration
     add_storage_args_riscv64(&mut cmd, config, disk_path);
 
-    // Debug options
     cmd.args(["-d", "guest_errors"]);
 
-    // Capture output
     cmd.stderr(Stdio::piped());
     cmd.stdout(Stdio::piped());
 
     Ok(cmd)
 }
 
-/// Add storage arguments for riscv64
 fn add_storage_args_riscv64(cmd: &mut Command, config: &QemuConfig, disk_path: &Path) {
     let disk_path_str = disk_path.to_string_lossy();
     match config.storage {
@@ -1758,7 +1579,6 @@ fn add_storage_args_riscv64(cmd: &mut Command, config: &QemuConfig, disk_path: &
     }
 }
 
-/// Run QEMU with capture for riscv64 (QEMU virt)
 fn run_qemu_with_capture_riscv64(
     config: &QemuConfig,
     disk_path: &Path,
@@ -1771,12 +1591,10 @@ fn run_qemu_with_capture_riscv64(
 
     let mut cmd = Command::new("qemu-system-riscv64");
 
-    // Machine setup
     cmd.args(["-machine", "virt"]);
     cmd.args(["-m", "1024M"]);
     cmd.arg("-no-reboot");
 
-    // coreboot ROM: -bios + pflash
     cmd.args(["-bios", &config.coreboot_rom]);
     cmd.args([
         "-drive",
@@ -1786,10 +1604,8 @@ fn run_qemu_with_capture_riscv64(
         ),
     ]);
 
-    // Serial: -nographic for 16550 UART to stdio
     cmd.arg("-nographic");
 
-    // Storage configuration
     add_storage_args_riscv64(&mut cmd, config, disk_path);
 
     cmd.args(["-d", "guest_errors"]);
@@ -1797,15 +1613,12 @@ fn run_qemu_with_capture_riscv64(
     run_qemu_supervised(&mut cmd, timeout, stop_markers)
 }
 
-/// Format captured QEMU stdout/stderr into a TestResult
 fn format_captured_output(stdout: &[u8], stderr: &[u8], exited_cleanly: bool) -> TestResult {
     let stdout = String::from_utf8_lossy(stdout);
     let stderr = String::from_utf8_lossy(stderr);
 
-    // Combine stdout and stderr
     let combined = format!("{stdout}\n{stderr}");
 
-    // Strip ANSI escape codes
     let ansi_re =
         Regex::new(r"\x1b\[[0-9;]*[mHJK]|\x1b\[\?[0-9]*[hl]|\x1b\[2J|\x1b\[\?25[hl]").unwrap();
     let clean_output = ansi_re.replace_all(&combined, "").to_string();
@@ -1841,7 +1654,6 @@ mod tests {
         .unwrap();
         assert!(check_nvme_namespace_publication(&output, 1).is_ok());
 
-        // Start with a passing fixture so missing IDs can't mask this check.
         let duplicate =
             format!("{output}NVMe StorageSecurity installed: controller 0, namespace 1\n");
         assert!(

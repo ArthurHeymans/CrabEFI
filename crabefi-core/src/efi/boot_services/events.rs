@@ -1,9 +1,3 @@
-//! EFI Boot Services event and timer management.
-//!
-//! Event slots, timers, event-group signaling, and the measured-boot
-//! hooks surrounding image start. The [`super`] table owns the function
-//! pointers; this module owns the slot state machine.
-
 use super::super::guid_fmt::GuidFmt;
 use super::super::tables::{
     EventNotifyHandler, EventSlot, LiveEvent, MAX_EVENTS, TimerSchedule, TimerType, tables,
@@ -12,17 +6,14 @@ use super::super::tables::{
 use core::ffi::c_void;
 use r_efi::efi::{self, Guid, Status, Tpl};
 
-/// Event types
 const EVT_TIMER: u32 = 0x80000000;
 const EVT_RUNTIME: u32 = 0x40000000;
 const EVT_NOTIFY_WAIT: u32 = 0x00000100;
 const EVT_NOTIFY_SIGNAL: u32 = 0x00000200;
 pub(super) const EVT_SIGNAL_EXIT_BOOT_SERVICES: u32 = 0x00000201;
 
-/// Special event ID for keyboard input
 pub const KEYBOARD_EVENT_ID: usize = 1;
 
-/// Special event ID for pointer (mouse) input
 #[cfg(feature = "ui")]
 pub const POINTER_EVENT_ID: usize = 2;
 
@@ -30,10 +21,6 @@ pub const POINTER_EVENT_ID: usize = 2;
 const FIRST_DYNAMIC_EVENT_ID: usize = POINTER_EVENT_ID + 1;
 #[cfg(not(feature = "ui"))]
 const FIRST_DYNAMIC_EVENT_ID: usize = KEYBOARD_EVENT_ID + 1;
-
-// ============================================================================
-// Boot-time event functions; runtime events are not supported.
-// ============================================================================
 
 const fn boot_event_type_supported(event_type: u32) -> bool {
     let notify_bits = EVT_NOTIFY_WAIT | EVT_NOTIFY_SIGNAL;
@@ -111,7 +98,6 @@ pub(super) extern "efiapi" fn create_event(
         return Status::INVALID_PARAMETER;
     }
     let notifies = event_type & (EVT_NOTIFY_WAIT | EVT_NOTIFY_SIGNAL) != 0;
-    // Notification parameters are ignored for ordinary/timer-only events.
     let notify = if notifies {
         let Some(function) = notify_function else {
             return Status::INVALID_PARAMETER;
@@ -129,7 +115,6 @@ pub(super) extern "efiapi" fn create_event(
         None
     };
 
-    // Allocate a reusable event slot from centralized state.
     with_tables_mut(|efi_state| {
         let Some(event_id) = find_free_event_slot(&efi_state.events) else {
             log::error!("  -> OUT_OF_RESOURCES (no more event slots)");
@@ -138,7 +123,6 @@ pub(super) extern "efiapi" fn create_event(
 
         let generation = next_event_generation(efi_state.events[event_id].generation());
 
-        // Store event info including notify callback.
         efi_state.events[event_id] = EventSlot::Live(LiveEvent {
             generation,
             event_type,
@@ -191,7 +175,6 @@ pub(super) extern "efiapi" fn set_timer(
             return Status::INVALID_PARAMETER;
         };
 
-        // Verify this is a timer event
         if entry.event_type & EVT_TIMER == 0 {
             log::debug!("  -> INVALID_PARAMETER (not a timer event)");
             return Status::INVALID_PARAMETER;
@@ -215,7 +198,6 @@ pub(super) extern "efiapi" fn set_timer(
     })
 }
 
-/// A queued expiration belongs to the old schedule, not its replacement.
 fn replace_timer(entry: &mut LiveEvent, schedule: TimerSchedule) {
     entry.timer = schedule;
     entry.signaled = false;
@@ -226,7 +208,6 @@ fn replace_timer(entry: &mut LiveEvent, schedule: TimerSchedule) {
 
 fn notify_wait_event(event: efi::Event) {
     with_tables_mut(|state| {
-        // A timer callback may have closed this event and reused its slot.
         if let Some(id) = dynamic_event_id_for_handle(&state.events, event)
             && let Some(entry) = state.events[id].as_live_mut()
             && !entry.signaled
@@ -253,12 +234,9 @@ pub(super) extern "efiapi" fn wait_for_event(
         return Status::INVALID_PARAMETER;
     }
 
-    // Get the list of events to wait on
     let events_to_wait = unsafe { core::slice::from_raw_parts(event, number_of_events) };
 
-    // Poll for events (keyboard input, timers, signaled events)
     loop {
-        // Check each event
         for (i, &evt) in events_to_wait.iter().enumerate() {
             match check_event(evt) {
                 Status::SUCCESS => {
@@ -273,14 +251,12 @@ pub(super) extern "efiapi" fn wait_for_event(
             }
         }
 
-        // Small delay to avoid busy-waiting too aggressively
         for _ in 0..1000 {
             core::hint::spin_loop();
         }
     }
 }
 
-/// Re-scan live slots after each foreign call: it may close or reuse any slot.
 fn drain_notifications() {
     while let Some((event, handler)) = with_tables_mut(|state| {
         let current = super::CURRENT_TPL.get();
@@ -353,8 +329,6 @@ pub(super) extern "efiapi" fn close_event(event: efi::Event) -> Status {
 
     with_tables_mut(|efi_state| {
         if close_dynamic_event(&mut efi_state.events, event) {
-            // A registration outlives its event otherwise, and would keep
-            // signaling a closed event slot on every matching install.
             efi_state
                 .protocol_notifies
                 .retain(|notify| notify.event != event);
@@ -380,9 +354,6 @@ pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
     };
     log::trace!("BS.CheckEvent(event={:?}, slot={})", event, event_id);
 
-    // Poll hardware without holding a table borrow: platform input can reenter.
-    // Background discovery can register new input devices. It does not
-    // publish Block I/O handles for storage added while this app runs.
     crate::efi::poll_idle();
     let ready = match event_id {
         KEYBOARD_EVENT_ID => crate::efi::protocols::console::keyboard_check_ready(),
@@ -397,7 +368,6 @@ pub(super) extern "efiapi" fn check_event(event: efi::Event) -> Status {
     with_tables_mut(|efi_state| consume_event_signal(&mut efi_state.events, event, ready))
 }
 
-/// Revalidate after foreign callbacks before consuming a signal.
 fn consume_event_signal(events: &mut [EventSlot], event: efi::Event, ready: bool) -> Status {
     let Some(event_id) = event_id_for_handle(events, event) else {
         return Status::INVALID_PARAMETER;
@@ -411,13 +381,10 @@ fn consume_event_signal(events: &mut [EventSlot], event: efi::Event, ready: bool
     }
 }
 
-/// Advance each schedule once before running callbacks, including zero-period timers.
 pub(super) fn advance_timers() {
     if super::super::allocator::boot_services_active() {
         with_tables_mut(|state| {
             for entry in state.events.iter_mut().filter_map(EventSlot::as_live_mut) {
-                // Polling inside a handler must not continually requeue a
-                // zero-period timer at the same or a lower priority.
                 if matches!(entry.timer, TimerSchedule::Periodic { .. })
                     && entry
                         .notify
@@ -449,7 +416,6 @@ fn advance_timer(timer: &mut TimerSchedule) -> bool {
     true
 }
 
-/// EFI_EVENT_GROUP_READY_TO_BOOT GUID
 const EFI_EVENT_GROUP_READY_TO_BOOT: Guid = Guid::from_fields(
     0x7CE88FB3,
     0x4BD7,
@@ -487,11 +453,6 @@ fn signal_matching(matches: impl Fn(&LiveEvent) -> bool) {
     drain_notifications();
 }
 
-/// Measure the beginning of an EFI boot application attempt.
-///
-/// The first attempt performs the ReadyToBoot measured-boot sequence and
-/// signals the ReadyToBoot event group. Subsequent attempts only add the boot
-/// action event so separators are not duplicated.
 pub(crate) fn measure_efi_application_start(is_application: bool) {
     if !is_application {
         return;
@@ -507,9 +468,6 @@ pub(crate) fn measure_efi_application_start(is_application: bool) {
     });
 
     if should_signal {
-        // TCG measured boot: measure pre-OS handoff state, boot variables,
-        // boot action, and separators before the first boot attempt, per TCG
-        // PFP / EDK2 ReadyToBoot ordering.
         #[cfg(feature = "tpm")]
         super::super::tcg::measured_boot::measure_handoff_tables_all();
         #[cfg(feature = "tpm")]
@@ -520,8 +478,6 @@ pub(crate) fn measure_efi_application_start(is_application: bool) {
             "Calling EFI Application from Boot Option",
         );
 
-        // Measure separator events into PCR 0-6.
-        // PCR 7 already has its separator from Secure Boot variable measurement.
         #[cfg(feature = "tpm")]
         super::super::tcg::measured_boot::measure_all_separators_all();
 
@@ -535,7 +491,6 @@ pub(crate) fn measure_efi_application_start(is_application: bool) {
     }
 }
 
-/// Measure return from an EFI boot application attempt.
 pub(crate) fn measure_efi_application_return(is_application: bool) {
     if is_application && tables().ready_to_boot_signaled {
         #[cfg(feature = "tpm")]
@@ -573,7 +528,6 @@ pub(super) extern "efiapi" fn create_event_ex(
         return Status::INVALID_PARAMETER;
     }
 
-    // Create the event with full parameters
     let status = create_event(
         event_type,
         notify_tpl,
@@ -680,10 +634,6 @@ mod tests {
         }
     }
 
-    /// Regression test for SignalEvent on static events: exercises the same
-    /// `signal_event_entry` helper `signal_event` calls, so switching the
-    /// implementation back to `dynamic_event_id_for_handle` fails this test
-    /// instead of silently regressing to INVALID_PARAMETER.
     #[test]
     fn signal_helper_accepts_static_events() {
         let mut events: [EventSlot; MAX_EVENTS] = core::array::from_fn(EventSlot::for_slot);
@@ -807,7 +757,6 @@ mod tests {
         });
         let replacement_handle = event_handle(first, second_generation);
 
-        // Model a notify callback closing itself and signaling its replacement.
         signal_event_entry(&mut events, replacement_handle).unwrap();
         assert_eq!(
             consume_event_signal(&mut events, stale_handle, false),

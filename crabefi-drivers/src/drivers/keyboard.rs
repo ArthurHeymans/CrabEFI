@@ -1,18 +1,3 @@
-//! PS/2 Keyboard Driver (i8042 Controller)
-//!
-//! This module provides a driver for the Intel 8042 keyboard controller,
-//! which is the standard PS/2 keyboard interface on x86 systems.
-//!
-//! # Scancode Translation
-//!
-//! The keyboard is configured to use scancode set 1 (or set 2 with controller
-//! translation enabled), which is the IBM PC/AT compatible format.
-//!
-//! # References
-//!
-//! - libpayload: `payloads/libpayload/drivers/i8042/keyboard.c`
-//! - OSDev Wiki: https://wiki.osdev.org/PS/2_Keyboard
-
 use spin::Mutex;
 use tock_registers::interfaces::{Readable, Writeable};
 
@@ -20,53 +5,30 @@ use super::i8042::{Config, ConfigByte, Controller, Status, StatusByte, ports};
 use crate::arch::x86::port_regs::{PortAliased8, PortReadWrite8};
 use crate::time::Timeout;
 
-// ============================================================================
-// Commands and responses
-// ============================================================================
-
 /// Controller commands (written to port 0x64)
 mod cmd {
-    /// Read controller configuration byte
     pub const READ_CONFIG: u8 = 0x20;
-    /// Write controller configuration byte
     pub const WRITE_CONFIG: u8 = 0x60;
-    /// Disable auxiliary (mouse) port
     pub const DISABLE_AUX: u8 = 0xA7;
-    /// Controller self-test
     pub const SELF_TEST: u8 = 0xAA;
-    /// Test keyboard port
     pub const TEST_KB: u8 = 0xAB;
-    /// Disable keyboard port
     pub const DISABLE_KB: u8 = 0xAD;
 }
 
 /// Keyboard commands (written to port 0x60)
 mod kb_cmd {
-    /// Disable scanning and restore defaults
     pub const DISABLE: u8 = 0xF5;
-    /// Select scancode set (followed by the set number)
     pub const SCAN_SET: u8 = 0xF0;
-    /// Enable scanning
     pub const ENABLE: u8 = 0xF4;
-    /// Reset and self-test
     pub const RESET: u8 = 0xFF;
 }
 
-/// Keyboard response codes
 mod response {
-    /// Command acknowledged
     pub const ACK: u8 = 0xFA;
-    /// Resend last command
     pub const RESEND: u8 = 0xFE;
-    /// Self-test passed
     pub const SELF_TEST_PASS: u8 = 0xAA;
 }
 
-// ============================================================================
-// PS/2 Port Registers
-// ============================================================================
-
-/// PS/2 controller I/O port registers
 struct PS2Ports {
     /// Data port (0x60) - read/write keyboard data
     data: PortReadWrite8<()>,
@@ -75,7 +37,6 @@ struct PS2Ports {
 }
 
 impl PS2Ports {
-    /// Create PS/2 port register set
     const fn new() -> Self {
         Self {
             data: PortReadWrite8::new(ports::DATA),
@@ -102,18 +63,11 @@ impl Controller for PS2Ports {
     }
 }
 
-// ============================================================================
-// Keyboard State
-// ============================================================================
-
 /// Maximum time (ms) to wait for the keyboard BAT (Basic Assurance Test)
 /// response after sending the RESET command.
 ///
 /// Laptop EC-emulated keyboards (ThinkPad H8 etc.) may need up to a second
 /// to respond. Allow the same total reset window as SeaBIOS (1 s ACK + 4 s BAT).
-/// If the deadline expires we enable scanning anyway — some firmware payload
-/// environments do the same ("just configure and go") because the EC may not
-/// be ready to respond at all when we start.
 const BAT_SPINUP_TIMEOUT_MS: u64 = 5000;
 
 /// Maximum number of `RESET` retries after `RESEND` (0xFE) before giving up.
@@ -123,31 +77,14 @@ const BAT_SPINUP_TIMEOUT_MS: u64 = 5000;
 /// for the entire `BAT_SPINUP_TIMEOUT_MS` window.
 const MAX_BAT_RESET_RETRIES: u8 = 3;
 
-/// Two-phase initialization state for the PS/2 keyboard.
-///
-/// Phase 1 (synchronous, in `init()`):
-///   Controller detection, self-test, port test, config setup.
-///   Fast — takes microseconds.
-///
-/// Phase 2 (deferred, driven by polling):
-///   Keyboard RESET (0xFF) + BAT self-test (expects 0xAA back).
-///   Can take seconds on slow keyboards. Checked lazily on each
-///   `has_key()` / `try_read_key()` call so boot is not blocked.
 #[derive(Clone, Copy)]
 enum InitState {
-    /// No controller detected or init not yet called.
     NotStarted,
-    /// Controller self-test passed. RESET (0xFF) has been sent; waiting
-    /// for ACK + BAT result (0xAA). Deadline is an absolute TSC value.
     WaitingForBat { deadline: u64, resends: u8 },
-    /// Keyboard fully initialized and ready for scancodes.
     Ready,
-    /// Initialization failed (controller absent, self-test failed, or
-    /// scanning could not be configured). No further attempts will be made.
     Failed,
 }
 
-/// Modifier key state
 #[derive(Clone, Copy, Default)]
 struct Modifiers {
     shift: bool,
@@ -156,17 +93,11 @@ struct Modifiers {
     caps_lock: bool,
 }
 
-/// Keyboard driver state
 struct KeyboardState {
-    /// Two-phase initialization state
     init_state: InitState,
-    /// Current modifier key state
     modifiers: Modifiers,
-    /// Whether we're in an extended scancode sequence (0xE0 prefix)
     extended: bool,
-    /// Remaining payload bytes to skip for an 0xE1 (Pause/Break) sequence
     pause_skip: u8,
-    /// PS/2 port registers
     ports: PS2Ports,
 }
 
@@ -186,7 +117,6 @@ impl KeyboardState {
         }
     }
 
-    /// Whether the keyboard is fully initialized and ready for scancodes.
     fn is_ready(&self) -> bool {
         matches!(self.init_state, InitState::Ready)
     }
@@ -212,24 +142,8 @@ impl KeyboardState {
     }
 }
 
-/// Global keyboard state
 static KEYBOARD: Mutex<KeyboardState> = Mutex::new(KeyboardState::new());
 
-// ============================================================================
-// Public API
-// ============================================================================
-
-/// Initialize the PS/2 keyboard controller (phase 1) and start deferred
-/// keyboard reset (phase 2).
-///
-/// Phase 1 runs synchronously and is fast (microseconds): controller
-/// detection, self-test, port test, configuration.
-///
-/// Phase 2 sends the keyboard RESET command (0xFF) and returns immediately.
-/// The BAT (Basic Assurance Test) response is checked lazily on each
-/// `has_key()` / `try_read_key()` poll, so boot is never blocked waiting
-/// for a slow keyboard. AUX discovery is deferred too, until this transaction
-/// releases the shared controller.
 pub fn init() {
     let mut kb = KEYBOARD.lock();
 
@@ -239,16 +153,13 @@ pub fn init() {
 
     log::debug!("Initializing PS/2 keyboard controller");
 
-    // Check if controller exists (0xFF means no hardware)
+    // 0xFF means no hardware
     if kb.ports.status_cmd.get() == 0xFF {
         log::warn!("No PS/2 keyboard controller found");
         kb.init_state = InitState::Failed;
         return;
     }
 
-    // ---- Phase 1: controller-side init (synchronous, fast) ----
-
-    // Disable both ports during initialization
     if !kb.send_controller_cmd(cmd::DISABLE_KB)
         || !kb.send_controller_cmd(cmd::DISABLE_AUX)
         || !kb.flush_output()
@@ -258,7 +169,6 @@ pub fn init() {
         return;
     }
 
-    // Perform controller self-test
     if !kb.send_controller_cmd(cmd::SELF_TEST) {
         log::warn!("PS/2 controller self-test command failed");
         kb.init_state = InitState::Failed;
@@ -288,7 +198,6 @@ pub fn init() {
         return;
     }
 
-    // Test keyboard port
     if !kb.send_controller_cmd(cmd::TEST_KB) {
         log::warn!("PS/2 keyboard port test command failed");
         kb.init_state = InitState::Failed;
@@ -308,7 +217,6 @@ pub fn init() {
         return;
     }
 
-    // Read and modify controller configuration while both ports are inhibited.
     if !kb.send_controller_cmd(cmd::READ_CONFIG) {
         log::warn!("Failed to read PS/2 controller config");
         kb.init_state = InitState::Failed;
@@ -347,14 +255,6 @@ pub fn init() {
 
     kb.ports.data.set(config.get());
 
-    // ---- Phase 2: keyboard-side reset (deferred) ----
-    //
-    // Send RESET (0xFF) to the keyboard. The keyboard will respond with
-    // ACK (0xFA) then perform its BAT, eventually sending 0xAA (pass)
-    // or 0xFC (fail). On slow keyboards this can take seconds.
-    //
-    // We don't wait here — poll_bat_completion() checks for the result
-    // on every has_key()/try_read_key() call.
     if !kb.wait_input_ready() {
         log::warn!("PS/2 keyboard not ready for RESET command");
         kb.init_state = InitState::Failed;
@@ -388,35 +288,12 @@ fn aux_init_allowed(state: InitState) -> bool {
     matches!(state, InitState::Ready | InitState::Failed)
 }
 
-/// Drive the deferred keyboard BAT state machine forward.
-///
-/// Called from `has_key()`, `try_read_key()`, and `cleanup()` on every poll.
-/// Does not block. Transitions to `Ready` or `Failed` when the BAT completes,
-/// fails, or times out.
-///
-/// # AUX byte routing
-/// AUX (mouse/touchpad) bytes that arrive while we wait for BAT are forwarded
-/// to the mouse driver rather than discarded. On ThinkPads and other laptops
-/// the EC may start sending touchpad data before the keyboard BAT completes —
-/// SeaBIOS `ps2_recvbyte` shows the same pattern: check `I8042_STR_AUXDATA`
-/// before deciding what to do with a byte.
-///
-/// # Timeout behaviour
-/// On deadline expiry we enable scanning without a successful BAT. This mirrors
-/// firmware-payload behaviour that "just configure and go" — if the controller
-/// passed self-test the keyboard is most likely functional regardless of whether
-/// the EC responded to RESET in time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatDecision {
-    /// Keep waiting for BAT completion.
     KeepWaiting,
-    /// BAT passed (0xAA) — configure scanning and mark Ready.
     Passed,
-    /// Retry RESET with updated resend counter.
     RetryReset { next_resends: u8 },
-    /// Proceed to configure scanning without a BAT pass.
     EnableWithoutBat,
-    /// Keyboard absent or BAT self-test failed — stop probing.
     Failed,
 }
 
@@ -435,7 +312,6 @@ fn classify_bat_response(status: StatusByte, byte: u8, resends: u8, expired: boo
             }
         }
         0xFC | 0xFD => BatDecision::Failed,
-        // An ACK or a byte that says nothing about the BAT.
         _ if expired => BatDecision::EnableWithoutBat,
         _ => BatDecision::KeepWaiting,
     }
@@ -513,11 +389,7 @@ fn poll_bat_completion(kb: &mut KeyboardState) {
         return;
     }
 
-    // No data yet — check deadline.
     if deadline.is_expired() {
-        // The keyboard did not respond in time. Proceed without BAT: the
-        // controller passed self-test so the keyboard is most likely functional
-        // (EC may simply not have been ready yet).
         log::debug!(
             "PS/2 keyboard BAT timeout ({}ms), enabling scanning without BAT",
             BAT_SPINUP_TIMEOUT_MS,
@@ -526,8 +398,6 @@ fn poll_bat_completion(kb: &mut KeyboardState) {
     }
 }
 
-/// Complete keyboard initialization after BAT (or after BAT timeout
-/// fallback). Enables scanning and transitions to `Ready`.
 fn finish_init(kb: &mut KeyboardState) {
     // Establish the scan set explicitly; do not rely on an EC's RESET defaults.
     // AUX is still inhibited, so its replies cannot steal these ACKs.
@@ -561,7 +431,6 @@ fn configure_keyboard(mut send: impl FnMut(u8) -> bool) -> bool {
 pub fn cleanup() {
     let mut kb = KEYBOARD.lock();
 
-    // Drive the BAT state machine one last time before handoff.
     poll_bat_completion(&mut kb);
 
     // Skip only if init() was never called (no hardware was probed).
@@ -650,7 +519,6 @@ pub mod efi_toggle_state {
     pub const CAPS_LOCK_ACTIVE: u8 = 0x04;
 }
 
-/// Modifier and toggle state of the PS/2 keyboard, without VALID bits.
 fn key_state() -> crate::platform::KeyState {
     use efi_shift_state::*;
     use efi_toggle_state::*;
@@ -672,14 +540,7 @@ fn key_state() -> crate::platform::KeyState {
     }
 }
 
-/// Try to read a key from the PS/2 keyboard
-///
-/// Returns Some((scan_code, unicode_char)) if a key is available, None otherwise.
-/// The scan_code and unicode_char follow EFI conventions:
-/// - For printable characters: scan_code = 0, unicode_char = ASCII code
-/// - For special keys: scan_code = EFI scan code, unicode_char = 0
 fn try_read_key() -> Option<(u16, u16)> {
-    // Drive deferred BAT, then try PS/2 keyboard
     let mut kb = KEYBOARD.lock();
     poll_bat_completion(&mut kb);
 
@@ -689,13 +550,11 @@ fn try_read_key() -> Option<(u16, u16)> {
 
     let status = kb.ports.status();
 
-    // Check if keyboard data is available (not mouse data)
     if !status.is_set(Status::OUTPUT_FULL) {
         return None;
     }
 
     if status.is_set(Status::AUX_DATA) {
-        // Mouse data — forward to PS/2 mouse driver instead of discarding
         let byte = kb.ports.data.get();
         #[cfg(feature = "ui")]
         crate::drivers::mouse::push_aux_byte(byte);
@@ -706,15 +565,9 @@ fn try_read_key() -> Option<(u16, u16)> {
 
     let scancode = kb.ports.data.get();
 
-    // Handle the scancode
     process_scancode(&mut kb, scancode)
 }
 
-// ============================================================================
-// Scancode Processing
-// ============================================================================
-
-/// Process a scancode and return the corresponding EFI key
 fn process_scancode(kb: &mut KeyboardState, scancode: u8) -> Option<(u16, u16)> {
     // Consume the two payload bytes following an 0xE1 (Pause/Break) prefix
     // without letting 0x1D/0x9D corrupt the Ctrl modifier state.
@@ -728,39 +581,32 @@ fn process_scancode(kb: &mut KeyboardState, scancode: u8) -> Option<(u16, u16)> 
         return None;
     }
 
-    // Extended scancode prefix
     if scancode == 0xE0 {
         kb.extended = true;
         return None;
     }
 
-    // Key release (high bit set)
     let is_release = (scancode & 0x80) != 0;
     let code = scancode & 0x7F;
 
     let extended = kb.extended;
     kb.extended = false;
 
-    // Handle modifier keys
     if !extended {
         match code {
             0x2A | 0x36 => {
-                // Left/Right Shift
                 kb.modifiers.shift = !is_release;
                 return None;
             }
             0x1D => {
-                // Left Control
                 kb.modifiers.ctrl = !is_release;
                 return None;
             }
             0x38 => {
-                // Left Alt
                 kb.modifiers.alt = !is_release;
                 return None;
             }
             0x3A if !is_release => {
-                // Caps Lock toggle
                 kb.modifiers.caps_lock = !kb.modifiers.caps_lock;
                 return None;
             }
@@ -769,12 +615,10 @@ fn process_scancode(kb: &mut KeyboardState, scancode: u8) -> Option<(u16, u16)> 
     } else {
         match code {
             0x1D => {
-                // Right Control
                 kb.modifiers.ctrl = !is_release;
                 return None;
             }
             0x38 => {
-                // Right Alt
                 kb.modifiers.alt = !is_release;
                 return None;
             }
@@ -782,12 +626,10 @@ fn process_scancode(kb: &mut KeyboardState, scancode: u8) -> Option<(u16, u16)> 
         }
     }
 
-    // Only process key presses, not releases
     if is_release {
         return None;
     }
 
-    // Convert scancode to EFI key
     if extended {
         scancode_to_efi_extended(code)
     } else {
@@ -795,9 +637,7 @@ fn process_scancode(kb: &mut KeyboardState, scancode: u8) -> Option<(u16, u16)> 
     }
 }
 
-/// Convert extended scancode (after 0xE0 prefix) to EFI key
 fn scancode_to_efi_extended(code: u8) -> Option<(u16, u16)> {
-    // EFI scan codes
     const SCAN_UP: u16 = 0x01;
     const SCAN_DOWN: u16 = 0x02;
     const SCAN_RIGHT: u16 = 0x03;
@@ -826,9 +666,7 @@ fn scancode_to_efi_extended(code: u8) -> Option<(u16, u16)> {
     Some((scan_code, 0))
 }
 
-/// Convert normal scancode to EFI key
 fn scancode_to_efi_normal(kb: &KeyboardState, code: u8) -> Option<(u16, u16)> {
-    // EFI scan codes for function keys
     const SCAN_F1: u16 = 0x0B;
     const SCAN_F2: u16 = 0x0C;
     const SCAN_F3: u16 = 0x0D;
@@ -843,7 +681,6 @@ fn scancode_to_efi_normal(kb: &KeyboardState, code: u8) -> Option<(u16, u16)> {
     const SCAN_F12: u16 = 0x16;
     const SCAN_ESC: u16 = 0x17;
 
-    // Function keys and Escape
     let scan_code = match code {
         0x01 => SCAN_ESC,
         0x3B => SCAN_F1,
@@ -865,12 +702,10 @@ fn scancode_to_efi_normal(kb: &KeyboardState, code: u8) -> Option<(u16, u16)> {
         return Some((scan_code, 0));
     }
 
-    // Regular character keys
     let shift = kb.modifiers.shift;
     let caps = kb.modifiers.caps_lock;
     let ctrl = kb.modifiers.ctrl;
 
-    // US keyboard layout - unshifted characters
     #[rustfmt::skip]
     static UNSHIFTED: [u8; 89] = [
         0,    0x1B, b'1', b'2', b'3', b'4', b'5', b'6',     // 0x00-0x07
@@ -887,7 +722,6 @@ fn scancode_to_efi_normal(kb: &KeyboardState, code: u8) -> Option<(u16, u16)> {
         0,                                                  // 0x58
     ];
 
-    // US keyboard layout - shifted characters
     #[rustfmt::skip]
     static SHIFTED: [u8; 89] = [
         0,    0x1B, b'!', b'@', b'#', b'$', b'%', b'^',     // 0x00-0x07
@@ -918,7 +752,6 @@ fn scancode_to_efi_normal(kb: &KeyboardState, code: u8) -> Option<(u16, u16)> {
         return None;
     }
 
-    // Apply caps lock to letters
     if caps && ch.is_ascii_alphabetic() {
         if shift {
             ch = ch.to_ascii_lowercase();
@@ -927,7 +760,6 @@ fn scancode_to_efi_normal(kb: &KeyboardState, code: u8) -> Option<(u16, u16)> {
         }
     }
 
-    // Apply control modifier
     if ctrl && ch.is_ascii_alphabetic() {
         ch = ch.to_ascii_lowercase() - b'a' + 1;
     }
@@ -935,7 +767,6 @@ fn scancode_to_efi_normal(kb: &KeyboardState, code: u8) -> Option<(u16, u16)> {
     Some((0, ch as u16))
 }
 
-/// The i8042 keyboard port as a keyboard.
 pub(crate) struct Ps2Keyboard;
 
 impl super::keyboard_common::KeyboardDevice for Ps2Keyboard {
@@ -1030,12 +861,10 @@ mod tests {
     #[test]
     fn pause_break_e1_sequence_does_not_corrupt_ctrl_modifier() {
         let mut kb = KeyboardState::new();
-        // Pause/Break with Ctrl unpressed must not toggle Ctrl on.
         for b in [0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5] {
             assert_eq!(process_scancode(&mut kb, b), None);
             assert!(!kb.modifiers.ctrl);
         }
-        // Pause/Break while Left Ctrl is held must not release Ctrl.
         assert_eq!(process_scancode(&mut kb, 0x1D), None);
         assert!(kb.modifiers.ctrl);
         for b in [0xE1, 0x1D, 0x45, 0xE1, 0x9D, 0xC5] {

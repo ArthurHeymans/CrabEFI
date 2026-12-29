@@ -1,8 +1,5 @@
-//! Identity of the firmware-owned boot event log variable.
-
 pub use crate::settings::SETTINGS_GUID as SETTINGS_VARIABLE_GUID;
 
-/// Boot event log; only firmware writes it, before the first boot option.
 pub const EVENT_LOG_VARIABLE_NAME: &[u16] = &[
     b'C' as u16,
     b'r' as u16,
@@ -21,7 +18,6 @@ pub const EVENT_LOG_VARIABLE_NAME: &[u16] = &[
     b'g' as u16,
 ];
 
-/// ELOG wire-format constants shared by firmware and host log readers.
 pub mod elog {
     pub const SIGNATURE: [u8; 4] = *b"ELOG";
     pub const VERSION: u8 = 1;
@@ -32,7 +28,6 @@ pub mod elog {
     pub const TYPE_EOL: u8 = 0xff;
 }
 
-/// Return whether a variable is the firmware-owned boot event log.
 pub fn is_event_log_variable(guid: &[u8; 16], name: &[u16]) -> bool {
     if guid != &SETTINGS_VARIABLE_GUID {
         return false;

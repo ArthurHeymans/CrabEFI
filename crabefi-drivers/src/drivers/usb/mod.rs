@@ -1,22 +1,3 @@
-//! USB drivers for CrabEFI
-//!
-//! This module provides USB host controller and device class drivers:
-//!
-//! # Host Controllers
-//! - xHCI (USB 3.0) - Primary controller for modern systems
-//! - EHCI (USB 2.0) - High-speed USB 2.0 controller
-//! - OHCI (USB 1.1) - Full/Low-speed USB 1.x controller
-//! - UHCI (USB 1.1) - Intel's USB 1.x controller
-//!
-//! # Device Classes
-//! - Mass Storage (Bulk-Only Transport with SCSI)
-//! - HID Keyboard (Boot Protocol)
-//!
-//! # Architecture
-//!
-//! All host controllers implement the `UsbController` trait from the `core`
-//! module, allowing device class drivers to work with any controller type.
-
 pub mod controller;
 pub mod ehci;
 pub mod ehci_regs;
@@ -49,13 +30,6 @@ fn allocate_dma32(pages: u64) -> Result<u32, UsbError> {
     u32::try_from(memory.as_mut_ptr().expose_provenance()).map_err(|_| UsbError::AllocationFailed)
 }
 
-// ============================================================================
-// Controller Type Abstraction
-// ============================================================================
-
-/// An initialized USB host controller.
-///
-/// Controllers differ a lot in size, so each has its own heap allocation.
 pub enum HostController {
     #[cfg(feature = "xhci")]
     Xhci(Box<XhciController>),
@@ -93,7 +67,6 @@ impl HostController {
         }
     }
 
-    /// Stop the controller for OS handoff.
     fn cleanup(&mut self) {
         match self {
             #[cfg(feature = "xhci")]
@@ -105,7 +78,6 @@ impl HostController {
         }
     }
 
-    /// Stop a controller that could not be registered.
     fn discard(self) {
         match self {
             #[cfg(feature = "xhci")]
@@ -115,18 +87,11 @@ impl HostController {
     }
 }
 
-/// All USB controllers. An index stays valid: controllers are never removed.
 static CONTROLLERS: ControllerRegistry<HostController> = ControllerRegistry::new("USB");
 
-/// Set once [`cleanup()`] has stopped every controller for OS handoff.
 static STOPPED: crate::cell::LocalCell<bool> = crate::cell::LocalCell::new(false);
 
-/// Changes when the set of available USB disks changes.
 static STORAGE_REVISION: crate::cell::LocalCell<u32> = crate::cell::LocalCell::new(0);
-
-// ============================================================================
-// Initialization
-// ============================================================================
 
 /// USB 1.1 companion controllers (UHCI/OHCI) currently initializing, by PCI
 /// segment/bus/device.
@@ -142,7 +107,6 @@ fn companion_slot(address: pci::PciAddress) -> (u16, u8, u8) {
     (address.segment(), address.bus(), address.device())
 }
 
-/// Why a USB host controller did not come up.
 #[derive(Debug)]
 pub enum UsbInitError {
     #[cfg(feature = "xhci")]
@@ -150,16 +114,12 @@ pub enum UsbInitError {
     Ehci(UsbError),
     Ohci(UsbError),
     Uhci(UsbError),
-    /// This build has no driver for the programming interface.
     Unsupported {
         prog_if: u8,
     },
 }
 
-/// Bring up a USB host controller without registering it.
 pub async fn init_controller(dev: &pci::PciDevice) -> Result<HostController, UsbInitError> {
-    /// Helper macro to reduce per-controller-type boilerplate.
-    /// Logs init and calls the constructor.
     macro_rules! init_usb_controller {
         ($name:expr, $ty:ty, $variant:ident, $error:path) => {{
             log::info!(
@@ -225,7 +185,6 @@ async fn init_uhci(dev: &pci::PciDevice) -> Result<HostController, UsbInitError>
     })
 }
 
-/// Register a controller from [`init_controller`] for device access.
 pub fn register_controller(
     address: pci::PciAddress,
     controller: HostController,
@@ -239,25 +198,15 @@ pub fn register_controller(
     Ok(())
 }
 
-/// Shutdown all USB controllers
-///
-/// Delegates to the existing cleanup() function which properly stops
-/// each controller type for OS handoff.
 pub fn shutdown() {
     cleanup();
 }
 
-/// Run the normal bus tasks after all companion controllers have been bound.
-/// In particular, UHCI must not touch its ports before EHCI sets CONFIGFLAG.
+/// UHCI must not touch its ports before EHCI sets CONFIGFLAG.
 pub fn settle_buses() {
     crate::exec::block_on(port::settle());
 }
 
-/// Clean up all USB controllers before ExitBootServices
-///
-/// This must be called before handing off to the OS to ensure Linux's
-/// USB drivers can properly initialize the controllers. Following
-/// libpayload's shutdown patterns for each controller type.
 pub fn cleanup() {
     if STOPPED.get() {
         return;
@@ -271,12 +220,10 @@ pub fn cleanup() {
     log::info!("USB cleanup complete");
 }
 
-/// Get the number of controllers
 pub fn controller_count() -> usize {
     CONTROLLERS.count()
 }
 
-/// Revision of the set of USB disks, for consumers with cached entries.
 pub fn storage_revision() -> u32 {
     STORAGE_REVISION.get()
 }
@@ -340,11 +287,6 @@ fn unbind_device(controller: usize, address: u8) {
     }
 }
 
-// ============================================================================
-// Controller Access
-// ============================================================================
-
-/// Execute a function with a controller
 pub fn with_controller<F, R>(index: usize, f: F) -> Option<R>
 where
     F: FnOnce(&mut dyn UsbController) -> R,
@@ -369,10 +311,6 @@ fn with_xhci<R>(index: usize, f: impl FnOnce(&mut XhciController) -> R) -> Optio
         .flatten()
 }
 
-// ============================================================================
-// UsbController impl for XhciController (for compatibility)
-// ============================================================================
-
 #[cfg(feature = "xhci")]
 impl UsbController for XhciController {
     fn controller_type(&self) -> &'static str {
@@ -396,8 +334,6 @@ impl UsbController for XhciController {
         index: u16,
         data: Option<&mut [u8]>,
     ) -> Result<usize, self::controller::UsbError> {
-        // Call the xHCI-specific control transfer via inherent method
-        // Convert XhciError to UsbError
         let result =
             xhci::do_control_transfer(self, device, request_type, request, value, index, data);
         result.map_err(|e| match e {

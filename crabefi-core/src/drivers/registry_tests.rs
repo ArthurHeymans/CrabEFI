@@ -1,9 +1,6 @@
-//! Controller registry growth beyond the old fixed per-driver capacity.
-
 use super::{ControllerRegistry, RegisterError};
 use crate::efi::allocator::{HOST_TEST_PAGES, with_host_pages};
 
-/// Stand-in controller: big enough to span pages like the real ones.
 struct Controller {
     id: usize,
     _state: [u8; 5000],
@@ -11,7 +8,6 @@ struct Controller {
 
 #[test]
 fn registry_keeps_every_controller() {
-    // The Tyan S8030 has six NVMe drives; the old registries held four.
     const CONTROLLERS: usize = 10;
     let mut registry = ControllerRegistry::<Controller>::new("test");
     with_host_pages(|| {
@@ -35,8 +31,6 @@ fn registry_keeps_every_controller() {
         });
         assert_eq!(seen, CONTROLLERS);
 
-        // The production registry keeps its controllers for the boot lifetime;
-        // return this stand-in registry's pages to the shared test allocator.
         // SAFETY: stand-in controllers have no hardware or outstanding users.
         unsafe { registry.drain_and_free() };
     });
@@ -53,7 +47,7 @@ fn registry_reports_a_full_heap() {
                 _state: [0; 5000],
             },
             |controller| {
-                assert_eq!(registry.count(), 0); // Cleanup must run unlocked.
+                assert_eq!(registry.count(), 0);
                 discarded = Some(controller.id);
             },
         )

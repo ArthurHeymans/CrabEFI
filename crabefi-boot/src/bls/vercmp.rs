@@ -1,9 +1,4 @@
-//! Natural version comparison following the UAPI Boot Loader Specification.
-//!
 //! Reference: <https://uapi-group.org/specifications/specs/version_format_specification/>
-//!
-//! Pure `&[u8]` comparison using integer indices with zero allocations and no
-//! panicking indexing so it verifies quickly with Kani.
 #![deny(
     clippy::indexing_slicing,
     clippy::panic,
@@ -19,7 +14,6 @@ fn is_valid_version_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'~' | b'^' | b'.' | b'-')
 }
 
-/// Advance `idx` past any bytes that are not valid version characters.
 fn skip_invalid(s: &[u8], mut idx: usize) -> usize {
     while let Some(&b) = s.get(idx) {
         if is_valid_version_byte(b) {
@@ -30,7 +24,6 @@ fn skip_invalid(s: &[u8], mut idx: usize) -> usize {
     idx
 }
 
-/// Advance `idx` while bytes satisfy `pred`, returning the end index.
 fn scan_while(s: &[u8], mut idx: usize, pred: fn(u8) -> bool) -> usize {
     while let Some(&b) = s.get(idx) {
         if !pred(b) {
@@ -41,7 +34,6 @@ fn scan_while(s: &[u8], mut idx: usize, pred: fn(u8) -> bool) -> usize {
     idx
 }
 
-/// Advance `idx` past leading ASCII `'0'` bytes within `idx..end`.
 fn skip_leading_zeros(s: &[u8], mut idx: usize, end: usize) -> usize {
     while idx < end && s.get(idx) == Some(&b'0') {
         idx = idx.saturating_add(1);
@@ -49,7 +41,6 @@ fn skip_leading_zeros(s: &[u8], mut idx: usize, end: usize) -> usize {
     idx
 }
 
-/// Compare two equal-length subranges `a[ia..ia+len]` and `b[ib..ib+len]` byte-by-byte.
 fn cmp_subrange(
     a: &[u8],
     mut ia: usize,
@@ -69,16 +60,12 @@ fn cmp_subrange(
     Ordering::Equal
 }
 
-/// Compare two version strings using UAPI / systemd natural version ordering.
-///
 /// Precedence order per the UAPI Version Format Specification:
 /// `~` < end-of-string < `-` < `^` < `.` < letters (`A-Z`, `a-z`) < digits (`0-9`).
-/// Digit runs are compared numerically (`Generation 9 < Generation 10`, `01 == 1`).
 pub fn vercmp(a: &str, b: &str) -> Ordering {
     vercmp_bytes(a.as_bytes(), b.as_bytes())
 }
 
-/// Byte-slice entry point for [`vercmp`].
 pub fn vercmp_bytes(a: &[u8], b: &[u8]) -> Ordering {
     let (mut ia, mut ib) = (0usize, 0usize);
 
@@ -88,38 +75,32 @@ pub fn vercmp_bytes(a: &[u8], b: &[u8]) -> Ordering {
 
         match (a.get(ia), b.get(ib)) {
             (None, None) => return Ordering::Equal,
-            // 1. `~` sorts before everything, including end-of-string.
             (Some(b'~'), Some(b'~')) => {
                 ia = ia.saturating_add(1);
                 ib = ib.saturating_add(1);
             }
             (Some(b'~'), _) => return Ordering::Less,
             (_, Some(b'~')) => return Ordering::Greater,
-            // 2. End-of-string sorts before everything except `~`.
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
-            // 3. `-` sorts before `^`, `.`, letters, and digits.
             (Some(b'-'), Some(b'-')) => {
                 ia = ia.saturating_add(1);
                 ib = ib.saturating_add(1);
             }
             (Some(b'-'), _) => return Ordering::Less,
             (_, Some(b'-')) => return Ordering::Greater,
-            // 4. `^` sorts before `.`, letters, and digits.
             (Some(b'^'), Some(b'^')) => {
                 ia = ia.saturating_add(1);
                 ib = ib.saturating_add(1);
             }
             (Some(b'^'), _) => return Ordering::Less,
             (_, Some(b'^')) => return Ordering::Greater,
-            // 5. `.` sorts before letters and digits.
             (Some(b'.'), Some(b'.')) => {
                 ia = ia.saturating_add(1);
                 ib = ib.saturating_add(1);
             }
             (Some(b'.'), _) => return Ordering::Less,
             (_, Some(b'.')) => return Ordering::Greater,
-            // 6. Digit runs vs digit runs (numeric comparison).
             (Some(ba), Some(bb)) if ba.is_ascii_digit() && bb.is_ascii_digit() => {
                 let end_a = scan_while(a, ia, |c| c.is_ascii_digit());
                 let end_b = scan_while(b, ib, |c| c.is_ascii_digit());
@@ -143,7 +124,6 @@ pub fn vercmp_bytes(a: &[u8], b: &[u8]) -> Ordering {
             (Some(ba), Some(bb)) if !ba.is_ascii_digit() && bb.is_ascii_digit() => {
                 return Ordering::Less;
             }
-            // 7. Letter runs vs letter runs (lexicographical ASCII).
             (Some(_), Some(_)) => {
                 let end_a = scan_while(a, ia, |c| c.is_ascii_alphabetic());
                 let end_b = scan_while(b, ib, |c| c.is_ascii_alphabetic());
@@ -167,7 +147,6 @@ mod tests {
 
     #[test]
     fn matches_uapi_version_format_spec_examples() {
-        // Equal pairs from the UAPI Version Format Specification.
         for (a, b) in [
             ("11", "11"),
             ("systemd-123", "systemd-123"),
@@ -179,7 +158,6 @@ mod tests {
             assert_eq!(vercmp(a, b), Ordering::Equal, "{a:?} == {b:?}");
         }
 
-        // Strictly ordered pairs from the UAPI Version Format Specification.
         for (a, b) in [
             ("bar-123", "foo-123"),
             ("123", "123a"),

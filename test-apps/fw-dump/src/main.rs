@@ -1,22 +1,8 @@
-//! Firmware Dump EFI Application
-//!
-//! Dumps UEFI memory map, ACPI tables, and SMBIOS tables to the serial/console
-//! in parseable formats for comparing firmware implementations.
-//!
-//! Output format:
-//! - Memory map: human-readable table
-//! - ACPI: `acpidump`-compatible hex format (feed to `acpidump -o dump.dat && iasl -d dump.dat`)
-//! - SMBIOS: hex dump of the entry point and structure table
-
 #![no_std]
 #![no_main]
 
 use core::panic::PanicInfo;
 use r_efi::efi::{self, Char16, Guid, Handle, MemoryDescriptor, Status, SystemTable};
-
-// ============================================================================
-// Console output helpers
-// ============================================================================
 
 struct Console {
     con_out: *mut efi::protocols::simple_text_output::Protocol,
@@ -30,13 +16,12 @@ impl Console {
     }
 
     fn print_str(&self, s: &str) {
-        // Convert ASCII to UCS-2 in small batches
         let mut buf = [0u16; 128];
         for chunk in s.as_bytes().chunks(126) {
             for (i, &b) in chunk.iter().enumerate() {
                 buf[i] = b as u16;
             }
-            buf[chunk.len()] = 0; // null terminate
+            buf[chunk.len()] = 0;
             unsafe {
                 ((*self.con_out).output_string)(self.con_out, buf.as_ptr() as *mut Char16);
             }
@@ -97,10 +82,6 @@ impl Console {
     }
 }
 
-// ============================================================================
-// GUID constants
-// ============================================================================
-
 const ACPI_20_TABLE_GUID: Guid = Guid::from_fields(
     0x8868e871,
     0xe4f1,
@@ -138,32 +119,27 @@ const SMBIOS_TABLE_GUID: Guid = Guid::from_fields(
 );
 
 fn guid_eq(a: &Guid, b: &Guid) -> bool {
-    // Compare the raw bytes of the GUIDs
     let a_bytes = unsafe { core::slice::from_raw_parts(a as *const Guid as *const u8, 16) };
     let b_bytes = unsafe { core::slice::from_raw_parts(b as *const Guid as *const u8, 16) };
     a_bytes == b_bytes
 }
 
-// ============================================================================
-// Memory map dump
-// ============================================================================
-
 const MEM_TYPE_NAMES: &[&str] = &[
-    "Reserved",      // 0
-    "LoaderCode",    // 1
-    "LoaderData",    // 2
-    "BSCode",        // 3
-    "BSData",        // 4
-    "RTCode",        // 5
-    "RTData",        // 6
-    "Conventional",  // 7
-    "Unusable",      // 8
-    "ACPIReclaim",   // 9
-    "ACPINvs",       // 10
-    "MMIO",          // 11
-    "MMIOPortSpace", // 12
-    "PalCode",       // 13
-    "Persistent",    // 14
+    "Reserved",
+    "LoaderCode",
+    "LoaderData",
+    "BSCode",
+    "BSData",
+    "RTCode",
+    "RTData",
+    "Conventional",
+    "Unusable",
+    "ACPIReclaim",
+    "ACPINvs",
+    "MMIO",
+    "MMIOPortSpace",
+    "PalCode",
+    "Persistent",
 ];
 
 fn mem_type_name(t: u32) -> &'static str {
@@ -183,7 +159,6 @@ fn dump_memory_map(con: &Console, system_table: *mut SystemTable) {
         return;
     }
 
-    // First call to get required size
     let mut map_size: usize = 0;
     let mut map_key: usize = 0;
     let mut desc_size: usize = 0;
@@ -204,10 +179,8 @@ fn dump_memory_map(con: &Console, system_table: *mut SystemTable) {
         return;
     }
 
-    // Add extra space for the allocation itself
     map_size += 4 * desc_size;
 
-    // Allocate buffer
     let mut buffer: *mut core::ffi::c_void = core::ptr::null_mut();
     let status = unsafe { ((*bs).allocate_pool)(efi::LOADER_DATA, map_size, &mut buffer) };
     if status != Status::SUCCESS || buffer.is_null() {
@@ -215,7 +188,6 @@ fn dump_memory_map(con: &Console, system_table: *mut SystemTable) {
         return;
     }
 
-    // Get the actual memory map
     let status = unsafe {
         ((*bs).get_memory_map)(
             &mut map_size,
@@ -258,7 +230,6 @@ fn dump_memory_map(con: &Console, system_table: *mut SystemTable) {
                 .read_unaligned()
         };
 
-        // Index
         if (i as u64) < 10 {
             con.print_str("  ");
         } else if (i as u64) < 100 {
@@ -267,10 +238,8 @@ fn dump_memory_map(con: &Console, system_table: *mut SystemTable) {
         con.print_dec(i as u64);
         con.print_str("  ");
 
-        // Type name (padded)
         let tname = mem_type_name(entry.r#type);
         con.print_str(tname);
-        // Pad to 16 chars
         let pad = if tname.len() < 16 {
             16 - tname.len()
         } else {
@@ -280,19 +249,15 @@ fn dump_memory_map(con: &Console, system_table: *mut SystemTable) {
             con.print_str(" ");
         }
 
-        // PhysStart
         con.print_hex_u64(entry.physical_start);
         con.print_str(" ");
 
-        // VirtStart
         con.print_hex_u64(entry.virtual_start);
         con.print_str(" ");
 
-        // Pages
         con.print_hex_u64(entry.number_of_pages);
         con.print_str(" ");
 
-        // Attribute
         con.print_hex_u64(entry.attribute);
 
         con.newline();
@@ -303,21 +268,15 @@ fn dump_memory_map(con: &Console, system_table: *mut SystemTable) {
     unsafe { ((*bs).free_pool)(buffer) };
 }
 
-// ============================================================================
-// ACPI dump (acpidump-compatible format)
-// ============================================================================
-
-/// RSDP prefix present in every ACPI revision.
 #[repr(C, packed)]
 struct Rsdp {
-    signature: [u8; 8], // "RSD PTR "
+    signature: [u8; 8],
     checksum: u8,
     oem_id: [u8; 6],
     revision: u8,
     rsdt_address: u32,
 }
 
-/// RSDP layout for ACPI 2.0 and later.
 #[repr(C, packed)]
 struct ExtendedRsdp {
     base: Rsdp,
@@ -327,7 +286,6 @@ struct ExtendedRsdp {
     reserved: [u8; 3],
 }
 
-/// ACPI table header
 #[repr(C, packed)]
 struct AcpiHeader {
     signature: [u8; 4],
@@ -342,11 +300,6 @@ struct AcpiHeader {
 }
 
 fn dump_acpi_table_hex(con: &Console, addr: u64, len: u32, sig: &[u8; 4]) {
-    // Print header line like acpidump: "  DSDT @ 0x00000000DEADBEEF (length 0x1234)"
-    // Then hex dump in format:
-    //   0000: XX XX XX XX XX XX XX XX XX XX XX XX XX XX XX XX  ................
-
-    // Signature as string
     let sig_chars: [u8; 4] = *sig;
     for &b in &sig_chars {
         let mut buf = [b as u16, 0];
@@ -364,23 +317,19 @@ fn dump_acpi_table_hex(con: &Console, addr: u64, len: u32, sig: &[u8; 4]) {
     con.print_dec(len as u64);
     con.print_str(" bytes)\r\n");
 
-    // Hex dump
     let data = unsafe { core::slice::from_raw_parts(addr as *const u8, len as usize) };
     let mut offset: u32 = 0;
     for chunk in data.chunks(16) {
-        // Offset
         con.print_hex_u16((offset >> 16) as u16);
         con.print_hex_u16(offset as u16);
         con.print_str(": ");
 
-        // Hex bytes
         for (j, &b) in chunk.iter().enumerate() {
             con.print_hex_u8(b);
             if j < 15 {
                 con.print_str(" ");
             }
         }
-        // Pad if short line
         for _ in chunk.len()..16 {
             con.print_str("   ");
         }
@@ -402,7 +351,6 @@ fn dump_acpi(con: &Console, system_table: *mut SystemTable) {
         return;
     }
 
-    // Find ACPI RSDP (prefer 2.0)
     let mut rsdp_addr: u64 = 0;
     let mut rsdp_ver: u8 = 0;
 
@@ -442,7 +390,6 @@ fn dump_acpi(con: &Console, system_table: *mut SystemTable) {
     };
     dump_acpi_table_hex(con, rsdp_addr, rsdp_len, b"RSDP");
 
-    // Get XSDT or RSDT
     let (sdt_addr, is_xsdt) = if xsdt_addr != 0 {
         (xsdt_addr, true)
     } else {
@@ -454,13 +401,11 @@ fn dump_acpi(con: &Console, system_table: *mut SystemTable) {
         return;
     }
 
-    // Read and dump XSDT/RSDT header
     let sdt_hdr = unsafe { (sdt_addr as *const AcpiHeader).read_unaligned() };
     let sdt_len = sdt_hdr.length;
     let sdt_sig = sdt_hdr.signature;
     dump_acpi_table_hex(con, sdt_addr, sdt_len, &sdt_sig);
 
-    // Parse table pointers from XSDT/RSDT
     let header_size = core::mem::size_of::<AcpiHeader>() as u32;
     let entries_size = sdt_len - header_size;
     let ptr_size: u32 = if is_xsdt { 8 } else { 4 };
@@ -491,7 +436,6 @@ fn dump_acpi(con: &Console, system_table: *mut SystemTable) {
         let sig = hdr.signature;
         let len = hdr.length;
 
-        // Sanity check
         if len < 36 || len > 0x100000 {
             con.print_str("  Skipping table with bad length ");
             con.print_hex_u32(len);
@@ -502,7 +446,6 @@ fn dump_acpi(con: &Console, system_table: *mut SystemTable) {
         dump_acpi_table_hex(con, table_addr, len, &sig);
     }
 
-    // Also dump DSDT if we find FADT
     for i in 0..num_tables {
         let ptr_offset = (header_size + i * ptr_size) as usize;
         let table_addr: u64 = if is_xsdt {
@@ -543,10 +486,6 @@ fn dump_acpi(con: &Console, system_table: *mut SystemTable) {
     con.print_str("======== END ACPI ========\r\n");
 }
 
-// ============================================================================
-// SMBIOS dump
-// ============================================================================
-
 fn dump_smbios(con: &Console, system_table: *mut SystemTable) {
     con.print_str("======== SMBIOS ========\r\n");
 
@@ -558,7 +497,6 @@ fn dump_smbios(con: &Console, system_table: *mut SystemTable) {
         return;
     }
 
-    // Find SMBIOS (prefer 3.0)
     let mut smbios_addr: u64 = 0;
     let mut smbios_ver: u8 = 0;
 
@@ -612,7 +550,6 @@ fn dump_smbios(con: &Console, system_table: *mut SystemTable) {
         con.print_dec(max_size as u64);
         con.newline();
 
-        // Dump the structure table (limit to max_size or 8KB)
         let dump_size = if max_size > 8192 { 8192 } else { max_size };
         if table_addr != 0 && dump_size > 0 {
             con.print_str("Structure Table:\r\n");
@@ -678,10 +615,6 @@ fn dump_smbios(con: &Console, system_table: *mut SystemTable) {
     con.print_str("======== END SMBIOS ========\r\n");
 }
 
-// ============================================================================
-// Configuration table dump
-// ============================================================================
-
 fn dump_config_tables(con: &Console, system_table: *mut SystemTable) {
     con.print_str("======== CONFIGURATION TABLES ========\r\n");
 
@@ -702,7 +635,6 @@ fn dump_config_tables(con: &Console, system_table: *mut SystemTable) {
             con.print_str("  [");
             con.print_dec(i as u64);
             con.print_str("] GUID=");
-            // Print as standard GUID format
             con.print_hex_u32(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
             con.print_str("-");
             con.print_hex_u16(u16::from_le_bytes([b[4], b[5]]));
@@ -718,7 +650,6 @@ fn dump_config_tables(con: &Console, system_table: *mut SystemTable) {
             con.print_str(" Addr=0x");
             con.print_hex_u64(entry.vendor_table as u64);
 
-            // Label known GUIDs
             if guid_eq(g, &ACPI_20_TABLE_GUID) {
                 con.print_str(" (ACPI 2.0)");
             } else if guid_eq(g, &ACPI_TABLE_GUID) {
@@ -736,10 +667,6 @@ fn dump_config_tables(con: &Console, system_table: *mut SystemTable) {
     con.print_str("======== END CONFIGURATION TABLES ========\r\n");
 }
 
-// ============================================================================
-// System table info
-// ============================================================================
-
 fn dump_system_info(con: &Console, system_table: *mut SystemTable) {
     con.print_str("======== SYSTEM TABLE ========\r\n");
 
@@ -752,7 +679,6 @@ fn dump_system_info(con: &Console, system_table: *mut SystemTable) {
     con.newline();
 
     con.print_str("FirmwareVendor=");
-    // Read UCS-2 string
     if !st.firmware_vendor.is_null() {
         let mut p = st.firmware_vendor;
         unsafe {
@@ -782,10 +708,6 @@ fn dump_system_info(con: &Console, system_table: *mut SystemTable) {
 
     con.print_str("======== END SYSTEM TABLE ========\r\n");
 }
-
-// ============================================================================
-// Entry point
-// ============================================================================
 
 #[no_mangle]
 pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut SystemTable) -> Status {
@@ -820,7 +742,7 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
     // Stall for 10 seconds so serial output can flush
     let bs = unsafe { (*system_table).boot_services };
     if !bs.is_null() {
-        unsafe { ((*bs).stall)(10_000_000) }; // 10 seconds in microseconds
+        unsafe { ((*bs).stall)(10_000_000) };
     }
 
     Status::SUCCESS

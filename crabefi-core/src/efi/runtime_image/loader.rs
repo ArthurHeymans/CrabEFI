@@ -1,5 +1,3 @@
-//! Checked normalized-image loader and physical relocator.
-
 use crabefi_runtime_abi::{
     LoadedSection, MAX_EXTERNAL_RANGES, RelocationImport, RuntimeHandoff, ValidatedImage,
     architecture, relocation_kind, section_flags,

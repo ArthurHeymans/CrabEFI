@@ -1,5 +1,3 @@
-//! CrabEFI separately linked EFI runtime image with stack-bounded RSA verification.
-
 #![cfg_attr(all(not(test), target_os = "none"), no_std)]
 #![cfg_attr(all(not(test), target_os = "none"), no_main)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -27,7 +25,6 @@ mod tables;
 #[cfg(all(not(test), target_os = "none"))]
 use core::panic::PanicInfo;
 
-/// Source-selected capabilities read by the normalizer from the linked ELF.
 #[used]
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".runtime.capabilities")]
@@ -66,15 +63,6 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
     }
 }
 
-/// Stable panic sink used by the audited runtime build.
-///
-/// The runtime ELF retains panic support for its freestanding panic lang item,
-/// so the audit examines direct callers and permits this sink only from that
-/// support code. Any service path reaching a panic helper fails the build.
-///
-/// The payload MM image has a stricter contract: no code may reach the panic
-/// handler, so the linker drops it together with this sink. crabefi-coreboot
-/// rejects an MM ELF that still links either one.
 #[cfg(all(not(test), target_os = "none"))]
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -85,7 +73,6 @@ fn crabefi_runtime_panic_is_possible() {
 #[cfg(all(not(test), not(target_os = "none")))]
 fn main() {}
 
-/// Status returned across the image boundary for an export's result.
 fn export_status(result: Result<(), efi::Status>) -> usize {
     efi::status(result).as_usize()
 }
@@ -208,7 +195,6 @@ unsafe fn import_variable(import: Option<&VariableImport>) -> Result<(), efi::St
     )
 }
 
-/// Initialize retained staging and publish its capsule pointer.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_image_prepare_retained_staging() -> usize {
     export_status(state::lease_in(&[Phase::Importing]).and_then(|mut lease| {
@@ -223,7 +209,6 @@ pub extern "C" fn runtime_image_prepare_retained_staging() -> usize {
     }))
 }
 
-/// Replay and durably consume retained deferred writes.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_image_replay_deferred() -> usize {
     export_status(
@@ -232,7 +217,6 @@ pub extern "C" fn runtime_image_replay_deferred() -> usize {
     )
 }
 
-/// Confirm that boot can consume staged capsules and persist their results.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_image_enable_capsule_delivery() -> usize {
     export_status(state::lease_in(&[Phase::Importing]).and_then(|mut lease| {
@@ -249,7 +233,6 @@ pub extern "C" fn runtime_image_enable_capsule_delivery() -> usize {
     }))
 }
 
-/// Derive final policy and reject all subsequent boot imports.
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_image_complete_import() -> usize {
     export_status(state::lease_in(&[Phase::Importing]).map(|mut lease| {
@@ -349,9 +332,6 @@ pub unsafe extern "C" fn runtime_image_prepare_ebs(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn runtime_image_seal() -> usize {
-    // MM must switch to the runtime view first: otherwise the OS could still
-    // write boot-services-only variables through it. Failure is fatal like any
-    // seal failure.
     #[cfg(all(target_arch = "x86_64", not(feature = "mm")))]
     if proxy::active() && proxy::exit_boot_services() != efi::Status::SUCCESS {
         return export_status(Err(efi::Status::DEVICE_ERROR));
@@ -445,7 +425,6 @@ mod tests {
         };
         for phase in [Phase::BootActive, Phase::SealedPhysical, Phase::Virtual] {
             state::lease().unwrap().advance(phase);
-            // Explicit API expectations, not a second copy of the validator.
             for (attributes, boot, runtime) in [
                 (bs, ok, invalid),
                 (bs | rt, ok, ok),

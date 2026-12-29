@@ -1,15 +1,3 @@
-//! Directory Enumeration Test Application
-//!
-//! This EFI application tests that CrabEFI correctly returns Long File Names
-//! when enumerating directory contents via the SimpleFileSystem protocol.
-//! It also exercises durable FAT writes, shared handles, truncation and deletion
-//! on the test harness's disposable disk.
-//!
-//! It opens \EFI\Linux\ and reads every directory entry, printing each
-//! filename. The test harness checks that filenames longer than 64 characters
-//! are returned intact (regression test for the heapless::String<64> truncation
-//! bug).
-
 #![no_std]
 #![no_main]
 
@@ -18,11 +6,8 @@ use core::panic::PanicInfo;
 use r_efi::efi::{self, Char16, Handle, Status, SystemTable};
 use r_efi::protocols::simple_file_system;
 
-// EFI_FILE_PROTOCOL GUIDs / constants
 const EFI_FILE_MODE_READ: u64 = 0x0000000000000001;
 
-/// Minimal EFI_FILE_INFO layout (we only care about Size, Attribute, and the
-/// FileName that follows the fixed header).
 #[repr(C)]
 struct FileInfo {
     size: u64,
@@ -32,16 +17,12 @@ struct FileInfo {
     last_access_time: [u8; 16],
     modification_time: [u8; 16],
     attribute: u64,
-    // FileName (CHAR16[]) follows immediately
 }
 
 const EFI_FILE_DIRECTORY: u64 = 0x0000000000000010;
 
-/// Scratch buffer for File.Read on directory handles.
-/// 1 KiB is plenty for a single EFI_FILE_INFO + 255-char filename.
 static mut INFO_BUF: [u8; 1024] = [0u8; 1024];
 
-/// UTF-16 → ASCII scratch buffer for printing filenames.
 static mut NAME_BUF: [u8; 512] = [0u8; 512];
 
 fn info_buf_ptr() -> *mut u8 {
@@ -55,8 +36,6 @@ fn name_buf_ptr() -> *mut u8 {
 }
 
 static mut CON_OUT: *mut r_efi::protocols::simple_text_output::Protocol = core::ptr::null_mut();
-
-// ── helpers ──────────────────────────────────────────────────────────────
 
 fn print(s: &str) {
     let con_out = unsafe { CON_OUT };
@@ -94,7 +73,6 @@ fn println(s: &str) {
     print("\n");
 }
 
-/// Convert up to `units` CHAR16s to ASCII in NAME_BUF, stopping at NUL.
 unsafe fn char16_to_ascii(ptr: *const Char16, units: usize) -> usize {
     let buf = name_buf_ptr();
     let mut i = 0;
@@ -110,8 +88,6 @@ unsafe fn char16_to_ascii(ptr: *const Char16, units: usize) -> usize {
     i
 }
 
-// ── test logic ───────────────────────────────────────────────────────────
-
 fn mutation_smoke_test(root: *mut r_efi::protocols::file::Protocol) -> Result<bool, &'static str> {
     use r_efi::protocols::file;
     let mut name = [b'a' as Char16; 256];
@@ -126,7 +102,6 @@ fn mutation_smoke_test(root: *mut r_efi::protocols::file::Protocol) -> Result<bo
             Err(message)
         }
     };
-    // Callback pointers and buffers are owned by this test for the full call.
     unsafe {
         let mut guid = file::SYSTEM_INFO_ID;
         let mut size = info_buf_len();
@@ -252,8 +227,6 @@ fn mutation_smoke_test(root: *mut r_efi::protocols::file::Protocol) -> Result<bo
         check(((*reader).close)(reader), "close deleted handle")?;
         check(((*writer).delete)(writer), "delete replacement")?;
 
-        // Leave a closed, flushed sentinel for independent host-side readback.
-        // It preserves the same zero-filled gap exercised above.
         let mut name = [0u16; 14];
         for (unit, byte) in name.iter_mut().zip(b"CRABWRITE.BIN") {
             *unit = (*byte).into();
@@ -296,7 +269,6 @@ fn mutation_smoke_test(root: *mut r_efi::protocols::file::Protocol) -> Result<bo
     Ok(true)
 }
 
-/// Open a SFS volume via BootServices, enumerate a directory, print every name.
 fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
     let bs = unsafe { (*system_table).boot_services };
     if bs.is_null() {
@@ -304,7 +276,6 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
         return false;
     }
 
-    // 1. Locate SimpleFileSystem handle(s)
     let mut handles: [Handle; 16] = [core::ptr::null_mut(); 16];
     let mut buf_size = core::mem::size_of_val(&handles);
     let mut sfs_guid = simple_file_system::PROTOCOL_GUID;
@@ -328,7 +299,6 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
         return false;
     }
 
-    // 2. Open the SFS protocol on the first handle
     let mut sfs_ptr: *mut c_void = core::ptr::null_mut();
     let status = unsafe {
         ((*bs).open_protocol)(
@@ -337,7 +307,7 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
             &mut sfs_ptr,
             image_handle,
             core::ptr::null_mut(),
-            0x00000002, // GET_PROTOCOL
+            0x00000002,
         )
     };
     if status != Status::SUCCESS || sfs_ptr.is_null() {
@@ -346,7 +316,6 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
     }
     let sfs = sfs_ptr as *mut simple_file_system::Protocol;
 
-    // 3. OpenVolume → root directory
     let mut root: *mut r_efi::protocols::file::Protocol = core::ptr::null_mut();
     let status = unsafe { ((*sfs).open_volume)(sfs, &mut root) };
     if status != Status::SUCCESS || root.is_null() {
@@ -355,7 +324,6 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
     }
     println("[PASS] OpenVolume succeeded");
 
-    // 4. Open \EFI\Linux directory
     let dir_path_arr: [Char16; 11] = [
         '\\' as Char16,
         'E' as Char16,
@@ -385,7 +353,6 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
     }
     println("[PASS] Open(\\EFI\\Linux) succeeded");
 
-    // 5. Read directory entries – the core of the test
     let mut all_ok = true;
     let mut found_long = false;
     let mut found_short = false;
@@ -401,7 +368,6 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
 
         if status != Status::SUCCESS {
             print("[FAIL] File.Read returned error on entry ");
-            // print entry_count as decimal
             let mut tmp = [0u8; 20];
             let n = fmt_dec(entry_count as u64, &mut tmp);
             print(unsafe { core::str::from_utf8_unchecked(&tmp[..n]) });
@@ -410,14 +376,12 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
             break;
         }
 
-        // read_size == 0 means end-of-directory
         if read_size == 0 {
             break;
         }
 
         entry_count += 1;
 
-        // Extract filename from EFI_FILE_INFO without reading past File.Read's reply.
         let header_len = core::mem::size_of::<FileInfo>();
         let unit_len = core::mem::size_of::<Char16>();
         if !(header_len + unit_len..=info_buf_len()).contains(&read_size) {
@@ -439,7 +403,6 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
             core::str::from_utf8_unchecked(core::slice::from_raw_parts(name_buf_ptr(), name_len))
         };
 
-        // Skip "." and ".."
         if name_str == "." || name_str == ".." {
             continue;
         }
@@ -457,9 +420,7 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
         print(unsafe { core::str::from_utf8_unchecked(&tmp[..n]) });
         println(")");
 
-        // Check for the specific long filename (71 chars)
         if name_str.len() > 64 {
-            // Verify it ends with ".efi"
             if name_str.len() >= 4 {
                 let suffix = &name_str[name_str.len() - 4..];
                 if suffix.eq_ignore_ascii_case(".efi") {
@@ -473,14 +434,12 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
                 }
             }
         }
-        // Check for the shorter filename
         if name_str.eq_ignore_ascii_case("nixos-6.6.0.efi") {
             println("[PASS] short_filename: Found nixos-6.6.0.efi");
             found_short = true;
         }
     }
 
-    // Close the directory handle before mutating the filesystem.
     if unsafe { ((*linux_dir).close)(linux_dir) } != Status::SUCCESS {
         println("[FAIL] close enumeration directory");
         all_ok = false;
@@ -503,7 +462,6 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
 
     println("");
 
-    // Summarise
     if entry_count == 0 {
         println("[FAIL] entry_count: No entries found in \\EFI\\Linux");
         all_ok = false;
@@ -530,7 +488,6 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
     all_ok
 }
 
-/// Format a u64 as decimal into buf, return number of bytes written.
 fn fmt_dec(mut v: u64, buf: &mut [u8; 20]) -> usize {
     if v == 0 {
         buf[0] = b'0';
@@ -543,12 +500,9 @@ fn fmt_dec(mut v: u64, buf: &mut [u8; 20]) -> usize {
         v /= 10;
     }
     let len = 20 - idx;
-    // Shift to start
     buf.copy_within(idx..20, 0);
     len
 }
-
-// ── entry point ──────────────────────────────────────────────────────────
 
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemTable) -> Status {
@@ -570,8 +524,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         println("Directory enumeration test FAILED!");
     }
 
-    // Exit QEMU gracefully after every handle has closed so the host can
-    // inspect the backing disk, rather than relying on timeout's SIGKILL.
     unsafe {
         let runtime = (*system_table).runtime_services;
         if !runtime.is_null() {

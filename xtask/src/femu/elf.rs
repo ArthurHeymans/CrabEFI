@@ -1,5 +1,3 @@
-//! ELF64 loader and validator for CrabEFI `femu` validation runs.
-
 use std::fs;
 use std::path::Path;
 
@@ -15,26 +13,19 @@ struct OwnedSegment {
     memsz: usize,
 }
 
-/// How the ELF expects to be entered, from its `.note.crabefi` entry ABI note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EntryAbi {
-    /// coreboot's 32-bit protected-mode call, table pointer at `[esp+4]`.
     Coreboot,
-    /// The u-root/LinuxBoot long-mode entry, table pointer in RDI.
     Entry64,
 }
 
-/// CrabEFI note types and the versions this harness implements
-/// (`docs/X86_ENTRY_ABI.md`).
 const ENTRY_ABI_NOTE: NoteType = NoteType(1);
 const MEMORY_BOOT_NOTE: NoteType = NoteType(2);
 const VERSION_1: [u8; 4] = 1u32.to_le_bytes();
 
-/// Validated ELF64 image loaded once and shared across all `femu` workers.
 pub(crate) struct LoadedElf {
     entry: u64,
     abi: EntryAbi,
-    /// Carries the memory-boot handoff note u-root requires.
     memory_boot: bool,
     segments: Vec<OwnedSegment>,
 }
@@ -122,7 +113,6 @@ impl LoadedElf {
         self.memory_boot
     }
 
-    /// Whether any loaded byte lies in `range`.
     pub(crate) fn overlaps(&self, range: std::ops::Range<u64>) -> bool {
         self.segments
             .iter()

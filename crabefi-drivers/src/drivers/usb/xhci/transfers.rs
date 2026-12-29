@@ -1,5 +1,3 @@
-//! xHCI control transfers and descriptors.
-
 use super::XhciError;
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDirection, DmaMask};
@@ -108,10 +106,8 @@ impl super::XhciController {
             .get_slot_mut(slot_id)
             .and_then(|slot| slot.transfer_rings[0].as_mut())
             .ok_or(XhciError::DeviceNotFound)?;
-        // Save cycle state before enqueuing the first (deferred) TRB
         let first_trb_cycle = ring.cycle;
 
-        // Setup Stage TRB — enqueued with DEFERRED cycle bit
         let mut setup = transfer::SetupStage::new();
         setup
             .set_request_type(request_type)
@@ -127,7 +123,7 @@ impl super::XhciController {
                 transfer::TransferType::Out
             });
 
-        let first_trb_addr = ring.enqueue(setup, true); // defer_cycle = true
+        let first_trb_addr = ring.enqueue(setup, true);
 
         let data_trb_addr = bounce.as_ref().map(|buffer| {
             let mut data_trb = transfer::DataStage::new();
@@ -145,7 +141,6 @@ impl super::XhciController {
             ring.enqueue(data_trb, false)
         });
 
-        // Status Stage TRB
         let mut status = transfer::StatusStage::new();
         if data_len == 0 || !is_in {
             status.set_direction();
@@ -154,14 +149,12 @@ impl super::XhciController {
 
         let status_trb_addr = ring.enqueue(status, false);
 
-        // Commit the deferred first TRB — atomically makes the entire TD live
         ring.commit_deferred_trb(first_trb_addr, first_trb_cycle);
 
         // Publish the DMA transfer ring before its MMIO doorbell.
         barrier::mmio_write();
         self.ring_doorbell(slot_id, DCI_EP0);
 
-        // Wait for completion
         match self.wait_control_transfer(slot_id, first_trb_addr, data_trb_addr, status_trb_addr) {
             Ok(total_residual) => {
                 let transferred = data_len.saturating_sub(total_residual as usize);
@@ -211,7 +204,6 @@ impl super::XhciController {
         }
     }
 
-    /// Update a full-speed device's EP0 max packet size.
     pub(super) fn update_full_speed_ep0_max_packet(
         &mut self,
         slot_id: u8,

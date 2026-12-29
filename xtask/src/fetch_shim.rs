@@ -1,8 +1,3 @@
-//! Fetch Ubuntu 24.04's signed shim for `secure-boot-auth-test`'s opt-in steps.
-//!
-//! Downloads `shim-signed` 1.58+15.8-0ubuntu1 (noble), verifies its SHA-256,
-//! and extracts only the signed shim binaries without running package scripts.
-
 use std::fs;
 use std::io::Write;
 use std::path::Path;

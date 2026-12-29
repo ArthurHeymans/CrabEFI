@@ -1,26 +1,4 @@
-//! EFI TCG2 Protocol (TPM 2.0) implementation.
-//!
-//! This module implements `EFI_TCG2_PROTOCOL` as defined in the TCG EFI
-//! Protocol Specification, Family "2.0". It provides:
-//!
-//! - `GetCapability`: Report TPM presence, supported hash algorithms, etc.
-//! - `GetEventLog`: Return pointers to the crypto-agile event log.
-//! - `HashLogExtendEvent`: Hash data, extend hardware PCRs, and log an event.
-//! - `SubmitCommand`: Forward raw TPM commands when hardware is present, otherwise return UNSUPPORTED.
-//! - `GetActivePcrBanks`: Return active PCR bank bitmap.
-//! - `SetActivePcrBanks` / `GetResultOfSetActivePcrBanks`: Report immutable boot-time bank state.
-//!
-//! # Log-only mode
-//!
-//! If no hardware/platform TPM backend is available, the protocol may still be
-//! installed so callers can discover a firmware-provided event log, but it does
-//! not advertise TPM presence and rejects PCR-extending operations. This avoids
-//! presenting software-only PCR state as attestable hardware TPM state.
-//!
-//! # Reference
-//!
-//! - TCG EFI Protocol Specification, Family "2.0", Level 00, Revision 00.13
-//! - EDK2 `SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.c`
+//! Reference: TCG EFI Protocol Specification, Family "2.0", Level 00, Revision 00.13
 
 #[cfg(test)]
 #[path = "tcg2_tests.rs"]
@@ -40,14 +18,6 @@ use crate::efi::tcg::types::*;
 use crate::efi::utils::allocate_protocol_value_with_log;
 use crate::platform::{Tpm2Device, TpmDigest, TpmError, TpmPcrBanks};
 
-// ============================================================================
-// Global TCG2 state
-// ============================================================================
-
-/// Global TCG2 state shared between all protocol function calls.
-///
-/// Boxed so the uninitialized `None` state is a zero-initialized pointer in
-/// `.bss` rather than a non-zero niche in `.data`.
 static TCG2_STATE: Mutex<Option<Box<Tcg2State>>> = Mutex::new(None);
 
 enum Tpm2Backend {
@@ -128,16 +98,9 @@ fn checked_slice_len(len: u64) -> Option<usize> {
         .filter(|len| *len <= isize::MAX as usize)
 }
 
-/// Internal state for the TCG2 protocol.
 struct Tcg2State {
-    /// Crypto-agile event log (TPM 2.0 format). Its algorithms are the active
-    /// PCR banks.
     event_log: CryptoAgileEventLog,
-    /// Optional hardware TPM device.
-    /// When present, PCR extends go to hardware and SubmitCommand is forwarded.
     hardware_tpm: Option<Tpm2Backend>,
-    /// Whether GetEventLog has been called by an OS loader.
-    /// Subsequent events must also be mirrored to the TCG2 Final Events Table.
     get_event_log_called: bool,
 }
 
@@ -151,32 +114,18 @@ impl Tcg2State {
     }
 }
 
-/// Initialize the TCG2 state.
-///
-/// Must be called before the protocol is installed. The `existing_log`
-/// parameter allows prepopulating the event log with data from a previous
-/// firmware phase (e.g., coreboot's CBMEM TCPA log). Invalid existing logs
-/// are rejected without modifying `buffer`, which may be the original area.
-///
-/// # Arguments
-/// * `buffer` - Pre-allocated buffer for the event log.
-/// * `existing_log` - Optional pre-existing log data to prepend.
-/// * `enable_sha1` - Whether to activate the SHA-1 PCR bank.
 pub fn init_state(
     buffer: &'static mut [u8],
     existing_log: Option<&[u8]>,
     enable_sha1: bool,
 ) -> Result<(), TcgError> {
     let (alg_count, algorithms, selected_log) = software_log_selection(existing_log, enable_sha1);
-    // A rejected prior log must never be replaced with a fresh SpecID event:
-    // the destination may be the platform's ACPI-backed log area itself.
     if existing_log.is_some() && selected_log.is_none() {
         return Err(TcgError::InternalError);
     }
     start_log(buffer, selected_log, &algorithms[..alg_count], None)
 }
 
-/// Continue `existing_log`, or start a fresh one, and publish the state.
 fn start_log(
     buffer: &'static mut [u8],
     existing_log: Option<&[u8]>,
@@ -195,8 +144,6 @@ fn start_log(
     Ok(())
 }
 
-/// Start the log of a hardware TPM, whose active PCR banks decide its
-/// algorithms.
 fn start_hardware_log(
     buffer: &'static mut [u8],
     existing_log: Option<&[u8]>,
@@ -220,20 +167,11 @@ fn start_hardware_log(
         return Err(TcgError::UnsupportedAlgorithm);
     }
 
-    // Continue a previous firmware log only when its SpecID algorithm set
-    // exactly matches the TPM's active banks. Otherwise no event log can replay
-    // every active PCR consistently, so hardware-backed measured boot is rejected.
     let (alg_count, algorithms, existing_log) =
         hardware_log_selection(existing_log, active_algorithms)?;
     start_log(buffer, existing_log, &algorithms[..alg_count], Some(tpm))
 }
 
-/// Initialize with a hardware TPM device.
-///
-/// Similar to [`init_state`] but probes for a TPM at the given MMIO base
-/// address. If a hardware TPM is found, PCR extends are sent to hardware
-/// and `SubmitCommand` forwards raw TPM commands.
-///
 /// # Safety
 ///
 /// `tpm_base` must point to a valid TIS MMIO region (e.g., `0xFED40000`).
@@ -242,14 +180,12 @@ pub unsafe fn init_state_with_hardware(
     existing_log: Option<&[u8]>,
     tpm_base: u64,
 ) -> Result<(), TcgError> {
-    // Probe for hardware TPM.
     let tpm = unsafe { TpmTis::probe(tpm_base)? };
     start_hardware_log(buffer, existing_log, Tpm2Backend::Tis(tpm))?;
     log::info!("TCG2 state initialized with TIS hardware TPM");
     Ok(())
 }
 
-/// Initialize with a platform-provided TPM 2.0 device.
 pub fn init_state_with_platform_tpm(
     buffer: &'static mut [u8],
     existing_log: Option<&[u8]>,
@@ -407,13 +343,10 @@ fn extend_and_maybe_log(
     let Some(ref mut tpm) = state.hardware_tpm else {
         return Err(TcgError::InternalError);
     };
-    // Every active bank must be extended, or the log could not replay it.
     let has_digest = |algorithm: &u16| digests.iter().any(|d| d.algorithm == *algorithm);
     if !state.event_log.algorithms().iter().all(has_digest) {
         return Err(TcgError::UnsupportedAlgorithm);
     }
-    // Extend first: EFI_VOLUME_FULL means "extended, but not logged". A full
-    // log must not let anything run without a trace in the PCRs.
     tpm.pcr_extend(pcr_index, digests)?;
 
     if log_event {
@@ -431,9 +364,6 @@ fn extend_and_maybe_log(
     Ok(())
 }
 
-/// Measure a non-PE event through TCG2 state.
-///
-/// Returns `None` if the TCG2 protocol is not installed.
 pub fn measure_event(
     pcr_index: u32,
     event_type: u32,
@@ -454,9 +384,6 @@ pub fn measure_event(
     ))
 }
 
-/// Precompute PE/COFF Authenticode digests for active TCG2 banks.
-///
-/// Returns `None` if the TCG2 protocol is not installed.
 pub fn precompute_pe_image_digests(
     pe_data: &[u8],
 ) -> Option<Result<(usize, [TaggedDigest; 5]), TcgError>> {
@@ -469,9 +396,6 @@ pub fn precompute_pe_image_digests(
     )
 }
 
-/// Measure a PE/COFF image through TCG2 state with precomputed digests.
-///
-/// Returns `None` if the TCG2 protocol is not installed.
 pub fn measure_pe_image_digests_event(
     pcr_index: u32,
     event_type: u32,
@@ -503,9 +427,6 @@ pub fn measure_pe_image_digests_event(
     })())
 }
 
-/// Measure a PE/COFF image through TCG2 state using Authenticode hashing.
-///
-/// Returns `None` if the TCG2 protocol is not installed.
 pub fn measure_pe_image_event(
     pcr_index: u32,
     event_type: u32,
@@ -520,11 +441,6 @@ pub fn measure_pe_image_event(
     }
 }
 
-// ============================================================================
-// Protocol function pointers (extern "efiapi")
-// ============================================================================
-
-/// `EFI_TCG2_PROTOCOL.GetCapability`
 extern "efiapi" fn tcg2_get_capability(
     this: *mut Tcg2ProtocolFfi,
     protocol_capability: *mut Tcg2BootServiceCapability,
@@ -556,7 +472,6 @@ extern "efiapi" fn tcg2_get_capability(
         let version_1_0_size =
             core::mem::offset_of!(Tcg2BootServiceCapability, number_of_pcr_banks) as u8;
 
-        // Use hardware TPM info when available.
         let (manufacturer_id, max_cmd, max_resp) = match &state.hardware_tpm {
             Some(tpm) => (
                 tpm.manufacturer_id(),
@@ -580,8 +495,6 @@ extern "efiapi" fn tcg2_get_capability(
             active_pcr_banks: active_bitmap,
         };
 
-        // The caller passes the size of their buffer in .size.
-        // We must not write beyond that.
         if caller_size < full_size {
             if caller_size >= version_1_0_size {
                 let mut compatible = capability.clone();
@@ -606,7 +519,6 @@ extern "efiapi" fn tcg2_get_capability(
     Status::SUCCESS
 }
 
-/// `EFI_TCG2_PROTOCOL.GetEventLog`
 extern "efiapi" fn tcg2_get_event_log(
     this: *mut Tcg2ProtocolFfi,
     event_log_format: u32,
@@ -620,7 +532,6 @@ extern "efiapi" fn tcg2_get_event_log(
         return Status::INVALID_PARAMETER;
     }
 
-    // We only support the crypto-agile (TCG2) event log format.
     if event_log_format != EFI_TCG2_EVENT_LOG_FORMAT_TCG_2 {
         log::debug!("  -> INVALID_PARAMETER (unsupported log format)");
         return Status::INVALID_PARAMETER;
@@ -642,10 +553,6 @@ extern "efiapi" fn tcg2_get_event_log(
     }
 
     if !event_log_last_entry.is_null() {
-        // Return pointer to the start of the last event in the log.
-        // Linux's tpm_read_log_efi() uses (last_entry - first_entry) +
-        // last_entry_size to determine the log size. If no events have
-        // been appended (only the SpecID header), return 0.
         unsafe {
             *event_log_last_entry = match state.event_log.last_entry_offset() {
                 Some(off) => log_data.as_ptr() as u64 + off as u64,
@@ -670,14 +577,10 @@ extern "efiapi" fn tcg2_get_event_log(
     Status::SUCCESS
 }
 
-/// `EFI_TCG2_PROTOCOL.HashLogExtendEvent`
-///
-/// Hash the provided data, extend the specified PCR in all active banks,
-/// and append an event to the crypto-agile event log.
 extern "efiapi" fn tcg2_hash_log_extend_event(
     this: *mut Tcg2ProtocolFfi,
     flags: u64,
-    data_to_hash: u64, // PhysicalAddress
+    data_to_hash: u64,
     data_to_hash_len: u64,
     event: *const c_void,
 ) -> Status {
@@ -685,7 +588,6 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
         return Status::INVALID_PARAMETER;
     }
 
-    // Read the event header to get PCR index, event type, and event data.
     // SAFETY: caller guarantees `event` points to a valid EFI_TCG2_EVENT.
     // The structure is packed by the TCG2 protocol definition, so fields must
     // be copied with unaligned reads.
@@ -703,9 +605,6 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
         flags,
     );
 
-    // EDK2 treats EV_NO_ACTION indices above the PCR range as TPM NV indices.
-    // CrabEFI does not implement that optional path, so reject them rather than
-    // logging a zero-digest event that was never extended anywhere.
     if pcr_index as usize >= PCR_COUNT {
         return Status::INVALID_PARAMETER;
     }
@@ -731,9 +630,6 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
         None => return Status::DEVICE_ERROR,
     };
 
-    // Calculate event data offset and size after validating the caller-provided
-    // event header. EV_NO_ACTION is log-only and can be accepted without an
-    // attestable TPM backend.
     let event_data_size = (event_size - header_total_size as u32) as usize;
     let event_data = if event_data_size > 0 {
         // SAFETY: the event data follows the fixed-size header in the caller's
@@ -746,8 +642,6 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
         &[]
     };
 
-    // EV_NO_ACTION is log-only by specification. EDK2 records zero digests and
-    // deliberately skips TPM PCR extension for this event type.
     if event_type == EV_NO_ACTION {
         let algorithms = state.event_log.algorithms();
         let alg_count = algorithms.len();
@@ -795,7 +689,6 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
         return Status::INVALID_PARAMETER;
     };
 
-    // Hash the data to be measured.
     let data_slice = if data_to_hash_len > 0 {
         // SAFETY: caller guarantees the physical address range is valid.
         unsafe { core::slice::from_raw_parts(data_to_hash as *const u8, data_to_hash_len) }
@@ -803,9 +696,6 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
         &[]
     };
 
-    // Hash the data with all active algorithms.
-    // When TCG2_PE_COFF_IMAGE is set, use Authenticode hash (excludes
-    // checksum, cert table entry, and certificate data) per the TCG PFP spec.
     let (digest_count, digests) = if flags & TCG2_PE_COFF_IMAGE != 0 && !data_slice.is_empty() {
         match compute_authenticode_digests(data_slice, state.event_log.algorithms()) {
             Ok(result) => result,
@@ -842,10 +732,6 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
     }
 }
 
-/// `EFI_TCG2_PROTOCOL.SubmitCommand`
-///
-/// Forwards raw TPM commands to hardware TPM if available.
-/// Returns DEVICE_ERROR when no physical TPM backend is available.
 extern "efiapi" fn tcg2_submit_command(
     this: *mut Tcg2ProtocolFfi,
     input_parameter_block_size: u32,
@@ -921,7 +807,6 @@ extern "efiapi" fn tcg2_submit_command(
     }
 }
 
-/// `EFI_TCG2_PROTOCOL.GetActivePcrBanks`
 extern "efiapi" fn tcg2_get_active_pcr_banks(
     this: *mut Tcg2ProtocolFfi,
     active_pcr_banks: *mut u32,
@@ -946,13 +831,6 @@ extern "efiapi" fn tcg2_get_active_pcr_banks(
     Status::SUCCESS
 }
 
-/// `EFI_TCG2_PROTOCOL.SetActivePcrBanks`
-///
-/// Active PCR banks are fixed at initialization.
-///
-/// CrabEFI does not currently implement a physical-presence/reboot-backed
-/// TPM2_PCR_Allocate flow. The current active set is accepted as a no-op;
-/// requests to switch to any other set are rejected without modifying TPM state.
 extern "efiapi" fn tcg2_set_active_pcr_banks(
     this: *mut Tcg2ProtocolFfi,
     active_pcr_banks: u32,
@@ -982,7 +860,6 @@ extern "efiapi" fn tcg2_set_active_pcr_banks(
     }
 }
 
-/// `EFI_TCG2_PROTOCOL.GetResultOfSetActivePcrBanks`
 extern "efiapi" fn tcg2_get_result_of_set_active_pcr_banks(
     this: *mut Tcg2ProtocolFfi,
     operation_present: *mut u32,
@@ -992,7 +869,6 @@ extern "efiapi" fn tcg2_get_result_of_set_active_pcr_banks(
         return Status::INVALID_PARAMETER;
     }
 
-    // No pending SetActivePcrBanks operation.
     if !operation_present.is_null() {
         unsafe {
             *operation_present = 0;
@@ -1007,14 +883,6 @@ extern "efiapi" fn tcg2_get_result_of_set_active_pcr_banks(
     Status::SUCCESS
 }
 
-// ============================================================================
-// Protocol struct (matches EFI_TCG2_PROTOCOL ABI)
-// ============================================================================
-
-/// FFI-compatible `EFI_TCG2_PROTOCOL` structure.
-///
-/// Layout matches the TCG EFI Protocol Specification and `uefi-raw`'s
-/// `Tcg2Protocol` struct.
 #[repr(C)]
 pub struct Tcg2ProtocolFfi {
     pub get_capability: extern "efiapi" fn(*mut Self, *mut Tcg2BootServiceCapability) -> Status,
@@ -1028,15 +896,6 @@ pub struct Tcg2ProtocolFfi {
         extern "efiapi" fn(*mut Self, *mut u32, *mut u32) -> Status,
 }
 
-// ============================================================================
-// Public API
-// ============================================================================
-
-/// Create and initialize the TCG2 Protocol.
-///
-/// Returns a pointer to the protocol instance, or null on allocation failure.
-/// The protocol's internal state must be initialized via [`init_state`] before
-/// calling this.
 pub fn create_protocol() -> *mut c_void {
     let ptr = allocate_protocol_value_with_log(
         "TCG2Protocol",

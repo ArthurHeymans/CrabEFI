@@ -1,5 +1,3 @@
-//! Strict PS/2 / i8042 KBC + Synaptics Touchpad validation suite running CrabEFI in `femu`.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -27,13 +25,8 @@ pub(crate) const SUITE: Suite = Suite {
 
 #[derive(Clone, Copy)]
 enum Scenario {
-    /// Text menu: wait for boot menu, inject Pause/Break + extended arrows + CapsLock + `'s'`,
-    /// verify Secure Boot menu transition (`Esc/Q: Back`).
     KbdSecureBootMenu,
-    /// Text menu: persistent keyboard init failure — verify boot reaches menu without hanging.
     KbdPersistentFailure,
-    /// Graphical UI (`--features ui` + framebuffer): wait for AUX init / graphical menu, inject
-    /// device-specific pointer packets + `'s'` or verify AUX state & keyboard restoration.
     UiPointerAndKbd {
         inject_standard_mouse: bool,
         inject_intellimouse: bool,
@@ -61,8 +54,6 @@ fn build_i8042_profile(
     let fb = if with_fb {
         CbFramebuffer::xrgb32(FB_ADDR, 640, 480)
     } else {
-        // 320x240 keeps CrabEFI in the interactive text no-media menu (`no_media_text`)
-        // without triggering full graphical rendering.
         CbFramebuffer::xrgb32(FB_ADDR, 320, 240)
     };
     let coreboot = CorebootConfig {
@@ -83,7 +74,6 @@ fn build_i8042_profile(
                     } else if ctx.insns - phase_insns >= 100_000
                         && ctx.serial.contains("PS/2 keyboard initialized")
                     {
-                        // Exercise Pause/Break (0xE1), extended nav keys (0xE0), CapsLock, then 's'.
                         let mut k = kbc_hook.borrow_mut();
                         let _ = k.inject_pause_break();
                         let _ = k.inject_kbd_extended_key(set2::DOWN);
@@ -122,7 +112,6 @@ fn build_i8042_profile(
                 if inject_early_aux_before_bat && !early_aux_sent {
                     let mut k = kbc_hook.borrow_mut();
                     if k.kbd_resets_received() > 0 {
-                        // Inject spurious AUX byte while keyboard BAT is still in flight.
                         k.inject_raw_aux_byte(0x08);
                         early_aux_sent = true;
                     }
@@ -141,7 +130,6 @@ fn build_i8042_profile(
                         {
                             let mut k = kbc_hook.borrow_mut();
                             if inject_standard_mouse {
-                                // Move + quick click (press then release between polls).
                                 k.aux_mut().push_relative_packet(0x00, 12, -8, 0);
                                 k.aux_mut().push_relative_packet(0x01, 0, 0, 0);
                                 k.aux_mut().push_relative_packet(0x00, 0, 0, 0);
@@ -150,7 +138,6 @@ fn build_i8042_profile(
                                 k.aux_mut().push_relative_packet(0x01, 0, 0, 1);
                                 k.aux_mut().push_relative_packet(0x00, 0, 0, 0);
                             } else if inject_synaptics {
-                                // Touchpad contact + motion + ClickPad press, plus TrackPoint PT packet.
                                 k.aux_mut()
                                     .push_synaptics_abs(1800, 1600, 60, false, false, false);
                                 k.aux_mut()

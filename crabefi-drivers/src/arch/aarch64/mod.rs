@@ -1,5 +1,3 @@
-//! aarch64 hardware primitives for drivers.
-
 pub mod cache;
 
 /// Read the current counter value from the ARM Generic Timer.

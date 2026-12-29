@@ -1,8 +1,5 @@
-//! X.509 UTCTime/GeneralizedTime decoding and Unix-time conversion.
-
 use crate::der::{DecodeError, Result, Tlv, tag};
 
-/// A validated UTC calendar date and time of day.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DateTime {
     pub year: u16,
@@ -14,9 +11,6 @@ pub struct DateTime {
 }
 
 impl DateTime {
-    /// Decode a UTCTime (`YYMMDDHHMMSSZ`, years 1950-2049) or GeneralizedTime
-    /// (`YYYYMMDDHHMMSS[.fff]Z`) element. Fractional seconds are validated
-    /// and discarded.
     pub fn parse(time: Tlv<'_>) -> Result<Self> {
         let mut digits = Digits(time.value);
         let year = match time.tag {
@@ -60,10 +54,7 @@ impl DateTime {
             && self.second < 60
     }
 
-    /// Seconds since 1970-01-01T00:00:00Z (negative before the epoch).
     pub fn unix_timestamp(&self) -> i64 {
-        // Days-from-civil (Howard Hinnant): shift March to month 0 so leap
-        // days fall at the end of the year.
         let month = i64::from(self.month);
         let (year, month) = if month <= 2 {
             (i64::from(self.year) - 1, month + 9)
@@ -103,7 +94,6 @@ impl Digits<'_> {
         Ok(u16::from(self.two()?) * 100 + u16::from(self.two()?))
     }
 
-    /// Skip `.d{1,9}` without a trailing zero, if present.
     fn skip_fraction(&mut self) -> Result<()> {
         let Some((b'.', rest)) = self.0.split_first() else {
             return Ok(());

@@ -1,11 +1,4 @@
-//! EFI Device Path From Text Protocol
-//!
-//! Implements `EFI_DEVICE_PATH_FROM_TEXT_PROTOCOL` which converts text strings
-//! to device path nodes and full device paths. Used by GRUB2 and systemd-boot
-//! to parse device path strings from configuration.
-//!
 //! Reference: UEFI Specification 2.10, Section 10.6.5
-//! Reference: EDK2 `MdePkg/Library/UefiDevicePathLib/DevicePathFromText.c`
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -29,9 +22,6 @@ use crate::fs::gpt::PartitionSignature;
 
 pub const DEVICE_PATH_FROM_TEXT_GUID: Guid = device_path_from_text::PROTOCOL_GUID;
 
-/// Copy the text a caller passed, up to its NUL. `None` if there is none,
-/// more than fits a path, or the heap cannot hold it.
-///
 /// # Safety
 /// `text` must be null or point to a NUL-terminated UTF-16 string.
 unsafe fn caller_text(text: *const Char16) -> Option<String> {
@@ -40,7 +30,6 @@ unsafe fn caller_text(text: *const Char16) -> Option<String> {
     }
     // SAFETY: the caller guarantees every character up to the NUL.
     let unit = |i| unsafe { ptr::read_unaligned(text.add(i)) };
-    // A file name takes as much space in a path as in the text.
     let len = (0..MAX_DEVICE_PATH_SIZE / size_of::<Char16>()).find(|&i| unit(i) == 0)?;
     if len == 0 {
         return None;
@@ -54,7 +43,6 @@ unsafe fn caller_text(text: *const Char16) -> Option<String> {
     Some(out)
 }
 
-/// Parse a decimal number, or a hexadecimal one after `0x`. Rejects signs.
 fn number<T: TryFrom<u64>>(text: &str) -> Option<T> {
     let value = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
         Some(digits) => hex_u64(digits)?,
@@ -68,7 +56,6 @@ fn number<T: TryFrom<u64>>(text: &str) -> Option<T> {
     value.try_into().ok()
 }
 
-/// Parse `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX` to the bytes of an EFI GUID.
 fn guid(text: &str) -> Option<[u8; 16]> {
     let mut parts = text.split('-');
     let mut part = |digits| {
@@ -92,7 +79,6 @@ fn guid(text: &str) -> Option<[u8; 16]> {
     Some(*guid.as_bytes())
 }
 
-/// Bounded, fallible byte writer for a node or device path under construction.
 struct Writer {
     buf: Vec<u8>,
     max_len: usize,
@@ -127,16 +113,13 @@ impl Writer {
     }
 }
 
-/// The arguments of a node, `Keyword(a,b,c)`.
 struct Args<'a>(Split<'a, char>);
 
 impl<'a> Args<'a> {
-    /// The next argument, empty when it is missing.
     fn text(&mut self) -> &'a str {
         self.0.next().unwrap_or_default().trim()
     }
 
-    /// The next argument as a number, or `default` when it is missing.
     fn number_or<T: TryFrom<u64>>(&mut self, default: T) -> Option<T> {
         match self.text() {
             "" => Some(default),
@@ -148,7 +131,6 @@ impl<'a> Args<'a> {
         self.number_or(T::default())
     }
 
-    /// The next argument as an EUI-64, `XX-XX-XX-XX-XX-XX-XX-XX`.
     fn eui64(&mut self) -> Option<[u8; 8]> {
         let mut eui64 = [0; 8];
         let text = self.text();
@@ -168,7 +150,6 @@ impl<'a> Args<'a> {
     }
 }
 
-/// Parse `HD(Partition,Type,Signature,Start,Size)`.
 fn hard_drive(args: &mut Args) -> Option<HardDriveNode> {
     let partition = args.number()?;
     let kind = args.text();
@@ -191,7 +172,6 @@ fn hard_drive(args: &mut Args) -> Option<HardDriveNode> {
         };
         return Some(node(PartitionSignature::Mbr(sig)));
     }
-    // The type is a number, and the signature has no text form (matches EDK2).
     let mut node = node(PartitionSignature::None);
     node.signature_type = if kind.is_empty() { 0 } else { number(kind)? };
     Some(node)
@@ -203,11 +183,6 @@ enum NodeMatch {
     Invalid,
 }
 
-/// Parse a node of a known type, `Keyword(args)`. Keywords match in any case.
-///
-/// Returns `Unknown` only when no keyword matches, and `Invalid` when a
-/// recognized keyword has unbalanced parentheses, invalid arguments, or does
-/// not fit in `out`.
 fn push_known_node(text: &str, out: &mut Writer) -> NodeMatch {
     let Some((keyword, rest)) = text.split_once('(') else {
         return NodeMatch::Unknown;
@@ -266,10 +241,6 @@ fn push_known_node(text: &str, out: &mut Writer) -> NodeMatch {
     }
 }
 
-/// Append one node. Text of no known type is a file path.
-///
-/// `None` when a known keyword has invalid arguments, a file path is too long
-/// for a node, or the output cannot grow.
 fn push_node(text: &str, out: &mut Writer) -> Option<()> {
     match push_known_node(text, out) {
         NodeMatch::Written => Some(()),
@@ -284,10 +255,6 @@ fn node(text: &str) -> Option<Vec<u8>> {
     Some(out.buf)
 }
 
-/// Parse a path: nodes end at `/`, instances at `,`, outside parentheses.
-///
-/// `None` when a node is invalid, the path would exceed
-/// [`MAX_DEVICE_PATH_SIZE`], or the heap cannot hold it.
 pub(crate) fn path(text: &str) -> Option<Vec<u8>> {
     let mut out = Writer::new(MAX_DEVICE_PATH_SIZE - size_of::<Header>());
     let mut rest = text;
@@ -308,17 +275,11 @@ pub(crate) fn path(text: &str) -> Option<Vec<u8>> {
         if after.starts_with(',') {
             out.push(EndNode::INSTANCE.as_bytes())?;
         }
-        // Skip the separator, which is one byte.
         rest = after.get(1..).unwrap_or_default();
     }
     out.finish()
 }
 
-// ============================================================================
-// Protocol function implementations
-// ============================================================================
-
-/// `ConvertTextToDeviceNode` — parse text into a single allocated device node.
 extern "efiapi" fn convert_text_to_device_node(
     text_device_node: *const Char16,
 ) -> *mut device_path::Protocol {
@@ -327,7 +288,6 @@ extern "efiapi" fn convert_text_to_device_node(
     publish_built(text.and_then(|text| node(&text)))
 }
 
-/// `ConvertTextToDevicePath` — parse text into a full device path.
 extern "efiapi" fn convert_text_to_device_path(
     text_device_path: *const Char16,
 ) -> *mut device_path::Protocol {
@@ -336,13 +296,6 @@ extern "efiapi" fn convert_text_to_device_path(
     publish_built(text.and_then(|text| path(&text)))
 }
 
-// ============================================================================
-// Protocol creation
-// ============================================================================
-
-/// Create a Device Path From Text protocol instance.
-///
-/// Returns a pointer suitable for `install_protocol`, or null on allocation failure.
 pub fn create_protocol() -> *mut c_void {
     let proto = allocate_protocol_value_with_log(
         "DevicePathFromText",
@@ -400,7 +353,6 @@ mod tests {
             assert_eq!(node(bad), None, "{bad}");
             assert_eq!(path(bad), None, "{bad}");
         }
-        // Unrecognized keyword still falls back to a FilePath node.
         let fp = node("Foo(1)").expect("unknown keyword falls back to file path");
         let parsed = Node::parse(&fp).expect("valid node");
         assert_eq!(

@@ -1,10 +1,3 @@
-//! Secure Boot authenticated-variable and image-verification test.
-//!
-//! Interprets `\sbtest\plan.txt` (written by `gen_fixtures.py`) against the
-//! fixtures next to it on the ESP. The plan is split into stages separated
-//! by cold resets; the current stage is kept in a private NV variable. Every
-//! check prints `SBAUTH PASS <id>` or `SBAUTH FAIL <id>` for the host harness.
-
 #![no_std]
 #![no_main]
 
@@ -35,7 +28,6 @@ const SECURITY_DB: Guid = Guid::from_fields(
     0xbc,
     &[0xda, 0xd0, 0x0e, 0x67, 0x65, 0x6f],
 );
-/// Test-owned vendor GUID, matching `PRIV_GUID` in gen_fixtures.py.
 const TEST_GUID: Guid = Guid::from_fields(
     0x2b7c7c5e,
     0x0d0a,
@@ -93,10 +85,6 @@ macro_rules! say {
         let _ = writeln!(Console, $($arg)*);
     }};
 }
-
-// ---------------------------------------------------------------------------
-// Memory and files
-// ---------------------------------------------------------------------------
 
 struct Buffer {
     ptr: *mut u8,
@@ -210,10 +198,6 @@ fn read_file(name: &str) -> Option<Buffer> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Variables
-// ---------------------------------------------------------------------------
-
 struct Variable {
     name: [u16; 40],
     guid: Guid,
@@ -299,8 +283,6 @@ impl Variable {
     }
 }
 
-/// Visit every EFI_SIGNATURE_DATA (owner + data) with its list's type.
-/// Returns false on a malformed signature database.
 fn for_each_signature(database: &[u8], mut visit: impl FnMut(&[u8], &[u8])) -> bool {
     let mut rest = database;
     while !rest.is_empty() {
@@ -339,10 +321,6 @@ fn fnv1a(data: &[u8]) -> u64 {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Status helpers
-// ---------------------------------------------------------------------------
-
 const STATUS_NAMES: &[(&str, Status)] = &[
     ("SUCCESS", Status::SUCCESS),
     ("INVALID_PARAMETER", Status::INVALID_PARAMETER),
@@ -371,9 +349,7 @@ impl fmt::Display for Name {
 #[derive(Clone, Copy)]
 enum Expect {
     Exact(Status),
-    /// Any error status; the spec does not pin a code.
     Error,
-    /// Not checked (cleanup steps).
     Any,
 }
 
@@ -422,10 +398,6 @@ fn parse_number(text: &str) -> Option<usize> {
         None => text.parse().ok(),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Plan interpreter
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct Results {
@@ -620,8 +592,6 @@ fn step_mode(results: &mut Results, id: &str, args: &[&str]) {
 
 const HANDLE_SENTINEL: usize = 0x5b5b_0001;
 
-/// LoadImage from a memory buffer. The handle starts as a sentinel so a
-/// returned NULL and an untouched output can be told apart.
 fn load_image(file: &str) -> Option<(Status, Handle)> {
     let image = read_file(file)?;
     let mut handle = HANDLE_SENTINEL as Handle;
@@ -677,7 +647,6 @@ fn step_load(results: &mut Results, id: &str, args: &[&str]) {
             );
         }
         ("verify", None) => {
-            // Verification only: never start third-party images such as shim.
             if status == Status::SUCCESS {
                 unsafe { (boot_services().unload_image)(handle) };
             }
@@ -692,7 +661,6 @@ fn step_load(results: &mut Results, id: &str, args: &[&str]) {
                 unsafe { (boot_services().unload_image)(handle) };
                 return results.check(id, false, format_args!("LoadImage SUCCESS"));
             }
-            // SECURITY_VIOLATION may come with a loaded, never-startable image.
             let started = if status == Status::SECURITY_VIOLATION && usable(handle) {
                 let exit = start_image(handle);
                 unsafe { (boot_services().unload_image)(handle) };
@@ -736,8 +704,6 @@ fn step_load_status(results: &mut Results, id: &str, args: &[&str]) {
     );
 }
 
-/// Alternate a raw NV variable between two values until the host kills
-/// QEMU; `SBAUTH WRITE n` follows each completed write.
 fn step_stress(results: &mut Results, id: &str, alias: &str, files: [&str; 2], count: &str) {
     let (Some(variable), Some(first), Some(second), Some(count)) = (
         Variable::named(alias),
@@ -801,7 +767,6 @@ fn run() -> Status {
     let Some(stage_variable) = Variable::named("stage") else {
         return Status::ABORTED;
     };
-    // The host selects the power-loss stages through the ESP.
     let stage = read_file("stage.txt")
         .and_then(|text| {
             core::str::from_utf8(text.as_ref())
@@ -859,7 +824,6 @@ fn run() -> Status {
             ["stress", id, alias, first, second, count] => {
                 step_stress(&mut results, id, alias, [first, second], count)
             }
-            // Optional assets, such as a downloaded shim, may be absent.
             ["opt", "load", id, file, args @ ..] => {
                 if read_file(file).is_none() {
                     say!("SBAUTH SKIP {}: {} not on the ESP", id, file);

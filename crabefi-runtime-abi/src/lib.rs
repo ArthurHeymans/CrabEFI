@@ -1,10 +1,3 @@
-//! Pointer-free ABI shared by the CrabEFI boot and runtime images.
-//!
-//! All persistent records use fixed-width integers and byte arrays. Rust
-//! references, slices, enums, trait objects, and function pointers are not part
-//! of the ABI. Records in the image file are unaligned little-endian structs
-//! that are valid for any bytes, so parsing them only needs range checks.
-
 #![no_std]
 #![deny(unsafe_code)]
 

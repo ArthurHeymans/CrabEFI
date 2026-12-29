@@ -1,8 +1,3 @@
-//! Secure Boot Settings Menu
-//!
-//! This module provides a user interface for managing Secure Boot settings,
-//! including viewing status, enabling/disabling Secure Boot, and managing keys.
-
 use crate::drivers::serial as serial_driver;
 use crate::efi::auth::{self, boot as secure_boot};
 use crate::framebuffer_console::{
@@ -13,10 +8,8 @@ use crate::time::delay_ms;
 use core::fmt::Write;
 use heapless::String;
 
-/// Menu title
 const MENU_TITLE: &str = "Secure Boot Settings";
 
-/// Menu options
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuOption {
     ToggleSecureBoot,
@@ -59,12 +52,12 @@ impl MenuOption {
 
     fn is_enabled(&self, setup_mode: bool) -> bool {
         match self {
-            MenuOption::ToggleSecureBoot => true, // Preference is valid in Setup Mode too
-            MenuOption::EnrollDefaultKeys => setup_mode, // Can only enroll in Setup Mode
-            MenuOption::EnrollCustomPK => setup_mode, // Can only enroll in Setup Mode
-            MenuOption::ImportDbxUpdate => true,  // Can import dbx anytime
-            MenuOption::ClearAllKeys => true,     // Always available
-            MenuOption::ReturnToBootMenu => true, // Always available
+            MenuOption::ToggleSecureBoot => true,
+            MenuOption::EnrollDefaultKeys => setup_mode,
+            MenuOption::EnrollCustomPK => setup_mode,
+            MenuOption::ImportDbxUpdate => true,
+            MenuOption::ClearAllKeys => true,
+            MenuOption::ReturnToBootMenu => true,
         }
     }
 }
@@ -78,19 +71,14 @@ const MENU_OPTIONS: [MenuOption; 6] = [
     MenuOption::ReturnToBootMenu,
 ];
 
-/// Show the Secure Boot settings menu
-///
-/// This displays Secure Boot status and allows the user to manage settings.
 pub fn show_secure_boot_menu() {
-    // Get framebuffer for rendering
     let fb_info = crate::handoff::framebuffer();
     let mut fb_console = fb_info.as_ref().map(FramebufferConsole::new);
 
     let mut selected = 0usize;
-    let mut status_message: Option<(&str, bool)> = None; // (message, is_success)
+    let mut status_message: Option<(&str, bool)> = None;
 
     loop {
-        // Get current state
         let view = View {
             selected,
             setup_mode: auth::is_setup_mode(),
@@ -99,7 +87,6 @@ pub fn show_secure_boot_menu() {
         };
         view.draw(&mut fb_console, status_message.take());
 
-        // Wait for input
         loop {
             if let Some(key) = menu_common::read_key() {
                 match key {
@@ -125,7 +112,6 @@ pub fn show_secure_boot_menu() {
                             break;
                         }
 
-                        // Execute the action
                         match option {
                             MenuOption::ToggleSecureBoot => {
                                 status_message = Some(toggle_secure_boot_action());
@@ -158,7 +144,6 @@ pub fn show_secure_boot_menu() {
                                 });
                             }
                             MenuOption::ClearAllKeys => {
-                                // Confirm before clearing
                                 if confirm_action(&mut fb_console, "Clear ALL Secure Boot keys?") {
                                     match secure_boot::clear_all_keys() {
                                         Ok(()) => {
@@ -203,7 +188,6 @@ pub fn show_secure_boot_menu() {
     }
 }
 
-/// Shared action for graphical and text setup; report persistence failures.
 pub(crate) fn toggle_secure_boot_action() -> (&'static str, bool) {
     match auth::toggle_secure_boot() {
         Ok(
@@ -218,7 +202,6 @@ pub(crate) fn toggle_secure_boot_action() -> (&'static str, bool) {
     }
 }
 
-/// Effective state displayed independently from the requested preference.
 pub(crate) fn secure_boot_state_label(state: auth::SecureBootState) -> &'static str {
     match state {
         auth::SecureBootState::UserMode { enforcing: true } => "ACTIVE",
@@ -228,25 +211,20 @@ pub(crate) fn secure_boot_state_label(state: auth::SecureBootState) -> &'static 
     }
 }
 
-/// Enroll default keys through the authoritative runtime variable store.
 fn enroll_default_keys() -> Result<(), &'static str> {
     secure_boot::enroll_and_persist_default_keys().map_err(|_| "Failed to enroll keys")
 }
 
-/// Enroll custom PK from ESP
 pub(crate) fn enroll_custom_pk() -> Result<&'static str, &'static str> {
     use crate::efi::auth::key_files;
 
     match key_files::enroll_pk_from_file() {
-        Ok(source) => {
-            // Return a success message with the source
-            match source {
-                "NVMe" => Ok("Custom PK enrolled from NVMe ESP!"),
-                "SATA" => Ok("Custom PK enrolled from SATA ESP!"),
-                "SD" => Ok("Custom PK enrolled from SD card ESP!"),
-                _ => Ok("Custom PK enrolled successfully!"),
-            }
-        }
+        Ok(source) => match source {
+            "NVMe" => Ok("Custom PK enrolled from NVMe ESP!"),
+            "SATA" => Ok("Custom PK enrolled from SATA ESP!"),
+            "SD" => Ok("Custom PK enrolled from SD card ESP!"),
+            _ => Ok("Custom PK enrolled successfully!"),
+        },
         Err(error) => Err(custom_pk_error(error)),
     }
 }
@@ -262,13 +240,11 @@ pub(crate) fn custom_pk_error(error: auth::AuthError) -> &'static str {
     }
 }
 
-/// Import dbx (forbidden signature database) update from ESP
 pub(crate) fn import_dbx_update() -> Result<&'static str, &'static str> {
     use crate::efi::auth::dbx_update;
 
     match dbx_update::enroll_dbx_from_file() {
         Ok(result) => {
-            // Log the details
             log::info!(
                 "dbx update imported: {} SHA-256 hashes, {} certificates from {}",
                 result.sha256_count,
@@ -276,7 +252,6 @@ pub(crate) fn import_dbx_update() -> Result<&'static str, &'static str> {
                 result.source
             );
 
-            // Return a success message with the source
             match result.source {
                 "NVMe" => Ok("dbx update imported from NVMe ESP!"),
                 "SATA" => Ok("dbx update imported from SATA ESP!"),
@@ -324,24 +299,18 @@ pub(crate) fn dbx_error(error: auth::AuthError) -> &'static str {
     }
 }
 
-/// Show a confirmation dialog
 fn confirm_action(fb_console: &mut Option<FramebufferConsole>, message: &str) -> bool {
     menu_common::confirm_dialog(fb_console, message, "Press Y to confirm, N to cancel")
 }
 
-/// What one pass over the menu shows.
 struct View {
     selected: usize,
     setup_mode: bool,
-    /// The saved preference, which action labels and toggles follow.
-    /// Enforcement is rendered separately and remains off in Setup Mode.
     secure_boot_enabled: bool,
-    /// Enrolled PK, KEK, db and dbx entries.
     key_counts: (usize, usize, usize, usize),
 }
 
 impl View {
-    /// Clear the screen and draw the complete menu.
     fn draw(&self, fb_console: &mut Option<FramebufferConsole>, status: Option<(&str, bool)>) {
         menu_common::clear_screen(fb_console);
         let cols = fb_console.as_ref().map(|c| c.cols()).unwrap_or(80) as usize;
@@ -378,7 +347,6 @@ fn draw_header(fb_console: &mut Option<FramebufferConsole>, cols: usize) {
     menu_common::draw_header(MENU_TITLE, fb_console, cols);
 }
 
-/// Draw the status section
 fn draw_status(
     fb_console: &mut Option<FramebufferConsole>,
     start_row: usize,
@@ -393,7 +361,6 @@ fn draw_status(
     };
     let sb_str = secure_boot_state_label(state);
 
-    // Mode color: yellow for setup, green for user
     let mode_color = if setup_mode {
         Color::new(255, 255, 0)
     } else {
@@ -407,15 +374,14 @@ fn draw_status(
         | auth::SecureBootState::UserMode { enforcing: false } => Color::new(255, 100, 100),
     };
 
-    // Serial output
     let _ = write!(SerialWriter, "\x1b[{};1H", start_row + 1);
     serial_driver::write_str("\x1b[1m  Current Status:\x1b[0m\r\n\r\n");
 
     serial_driver::write_str("    Mode:        ");
     if setup_mode {
-        serial_driver::write_str("\x1b[33m"); // Yellow
+        serial_driver::write_str("\x1b[33m");
     } else {
-        serial_driver::write_str("\x1b[32m"); // Green
+        serial_driver::write_str("\x1b[32m");
     }
     serial_driver::write_str(mode_str);
     serial_driver::write_str("\x1b[0m\r\n");
@@ -423,14 +389,14 @@ fn draw_status(
     serial_driver::write_str("    Secure Boot: ");
     match state {
         auth::SecureBootState::UserMode { enforcing: true } => {
-            serial_driver::write_str("\x1b[32m"); // Green
+            serial_driver::write_str("\x1b[32m");
         }
         auth::SecureBootState::SetupMode { requested: true } => {
-            serial_driver::write_str("\x1b[33m"); // Pending enrollment
+            serial_driver::write_str("\x1b[33m");
         }
         auth::SecureBootState::SetupMode { requested: false }
         | auth::SecureBootState::UserMode { enforcing: false } => {
-            serial_driver::write_str("\x1b[31m"); // Red
+            serial_driver::write_str("\x1b[31m");
         }
     }
     serial_driver::write_str(sb_str);
@@ -442,7 +408,6 @@ fn draw_status(
         pk_count, kek_count, db_count, dbx_count
     );
 
-    // Framebuffer output
     if let Some(console) = fb_console {
         console.set_position(2, start_row as u32);
         console.set_fg_color(Color::new(255, 255, 255));
@@ -472,7 +437,6 @@ fn draw_status(
     }
 }
 
-/// Draw menu options
 fn draw_options(
     fb_console: &mut Option<FramebufferConsole>,
     start_row: usize,
@@ -480,7 +444,6 @@ fn draw_options(
     setup_mode: bool,
     secure_boot_enabled: bool,
 ) {
-    // Serial: position cursor
     let _ = write!(SerialWriter, "\x1b[{};1H", start_row + 1);
     serial_driver::write_str("\x1b[1m  Actions:\x1b[0m\r\n\r\n");
 
@@ -489,21 +452,19 @@ fn draw_options(
         let is_enabled = option.is_enabled(setup_mode);
         let label = option.label(secure_boot_enabled, setup_mode);
 
-        // Serial output
         if is_selected {
-            serial_driver::write_str("\x1b[7m"); // Inverse
+            serial_driver::write_str("\x1b[7m");
         }
         if !is_enabled {
-            serial_driver::write_str("\x1b[90m"); // Gray
+            serial_driver::write_str("\x1b[90m");
         }
 
         let marker = if is_selected { " > " } else { "   " };
         let _ = write!(SerialWriter, "  {} {}", marker, label);
 
-        serial_driver::write_str("\x1b[0m"); // Reset
-        serial_driver::write_str("\x1b[K\r\n"); // Clear to EOL
+        serial_driver::write_str("\x1b[0m");
+        serial_driver::write_str("\x1b[K\r\n");
 
-        // Framebuffer output
         if let Some(console) = fb_console {
             let row = (start_row + 2 + i) as u32;
             console.set_position(2, row);
@@ -511,14 +472,13 @@ fn draw_options(
             if is_selected {
                 console.set_colors(HIGHLIGHT_FG, HIGHLIGHT_BG);
             } else if !is_enabled {
-                console.set_fg_color(Color::new(128, 128, 128)); // Gray
+                console.set_fg_color(Color::new(128, 128, 128));
             } else {
                 console.set_colors(DEFAULT_FG, DEFAULT_BG);
             }
 
             let _ = write!(console, " {} {} ", marker, label);
 
-            // Fill rest of line
             let (col, _) = console.position();
             let cols = console.cols();
             for _ in col..cols.saturating_sub(2) {
@@ -530,7 +490,6 @@ fn draw_options(
     }
 }
 
-/// Draw help text
 fn draw_help(fb_console: &mut Option<FramebufferConsole>, row: usize, cols: usize) {
     menu_common::draw_help(
         row,
@@ -540,7 +499,6 @@ fn draw_help(fb_console: &mut Option<FramebufferConsole>, row: usize, cols: usiz
     );
 }
 
-/// Draw a status message
 fn draw_status_message(
     fb_console: &mut Option<FramebufferConsole>,
     row: usize,

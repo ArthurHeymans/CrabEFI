@@ -1,5 +1,3 @@
-//! Build, audit, and normalize the separately linked runtime image.
-
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,7 +41,6 @@ pub struct RuntimeArtifact {
     pub digest: [u8; 32],
 }
 
-/// Build and install the normalized image used by Cargo-only library consumers.
 pub fn bundle(arch: Arch, secure_boot: bool) -> Result<()> {
     let artifact = build_with_capabilities(arch, secure_boot)?;
     let destination = bundle_directory(arch, secure_boot);
@@ -67,7 +64,6 @@ fn bundle_directory(arch: Arch, secure_boot: bool) -> PathBuf {
     .join(arch.dir_name())
 }
 
-/// Check every architecture/profile pair without replacing checked-in files.
 pub fn check_bundle(rebuild: bool) -> Result<()> {
     for arch in [Arch::X86_64, Arch::Aarch64, Arch::Riscv64] {
         for secure_boot in [false, true] {
@@ -160,7 +156,6 @@ fn atomic_write(destination: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn build(arch: Arch) -> Result<RuntimeArtifact> {
-    // Standalone coreboot payloads explicitly retain their full feature set.
     build_with_capabilities(arch, true)
 }
 
@@ -228,7 +223,6 @@ pub fn build_with_capabilities(arch: Arch, secure_boot: bool) -> Result<RuntimeA
     normalize(&elf_path, &output, arch, secure_boot)
 }
 
-/// Read capabilities from source-owned ELF data, never infer them from a filename.
 fn runtime_capabilities(file: &object::File<'_>) -> Result<u64> {
     let symbol = file
         .symbols()
@@ -265,8 +259,6 @@ fn runtime_rustflags(arch: Arch, map_path: &Path) -> OsString {
         arguments.extend([OsString::from("-Z"), OsString::from("fixed-x18=yes")]);
     }
     arguments.extend([
-        // A jump table is an indirect branch the stack audit cannot follow.
-        // Without them, every indirect transfer is a genuine call.
         OsString::from("-C"),
         OsString::from("jump-tables=no"),
         OsString::from("-C"),
@@ -347,9 +339,6 @@ fn normalize(
             Ok(Segment {
                 address,
                 memory_size,
-                // The normalized image is copied rather than mmap'd; its ABI
-                // protection/allocation granule is uniformly 4 KiB even when
-                // an ELF target advertises a larger maximum page size.
                 alignment: PAGE_SIZE,
                 data: segment.data()?.to_vec(),
                 flags,
@@ -370,8 +359,6 @@ fn normalize(
             bail!("runtime ELF PT_LOAD segments overlap");
         }
     }
-    // The non-overlap check establishes that the last segment ends last.
-    // Bound the rounded extent before allocating any leading zero padding.
     let last = segments.last().context("missing runtime image segments")?;
     let image_size = last
         .address
@@ -496,7 +483,6 @@ fn normalize(
         .collect();
     write_json(output.join("sections.json"), &json!(section_report))?;
     write_json(output.join("relocations.json"), &json!(relocation_report))?;
-    // Sum executable sections, including architecture-specific text sections.
     let text_size = file
         .sections()
         .filter(|section| {
@@ -800,8 +786,6 @@ fn instruction_is_forbidden_in_transition_tail(
     if arch == Arch::Riscv64
         && (matches!(instruction.mnemonic, "jr" | "tail") || instruction.mnemonic == "jalr")
     {
-        // Non-linking register jumps are just as unsafe as calls after the
-        // transition tail has changed relocation targets.
         return Ok(true);
     }
     instruction_is_call(arch, instruction)
@@ -912,9 +896,6 @@ fn run_audit_tools(elf: &Path, output: &Path, arch: Arch, relocation_slots: usiz
     let call_audit = audit_indirect_calls(arch, &text)?;
     let indirect_calls = call_audit.indirect;
     let register_indirect_calls = call_audit.register_indirect;
-    // PIC code may call compiler-builtins through relocation slots and has one
-    // explicit BootActive bridge call. The packed-arena move operation can load
-    // a GOT slot into a register first, so permit one additional register call.
     let allowed_indirect_calls = relocation_slots + 2;
     let violations =
         (indirect_calls > allowed_indirect_calls || register_indirect_calls > 2) as usize;
@@ -997,8 +978,6 @@ fn audit_reachable_panic_calls(text: &str) -> Vec<String> {
         "handle_alloc_error",
         "crabefi_runtime_panic_is_possible",
     ];
-    // Direct calls plus the tail-call form each architecture uses for
-    // noreturn destinations such as panic handlers.
     const TRANSFER_MNEMONICS: &[&str] = &[
         "call", "callq", "jmp", "jmpq", "b", "br", "braa", "bl", "jal", "jalr", "j", "jr", "tail",
     ];

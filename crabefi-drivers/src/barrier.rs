@@ -1,10 +1,3 @@
-//! Hardware memory barriers used by CrabEFI's DMA and MMIO handoffs.
-//!
-//! Keeping the barrier policy here makes the distinction between ordinary
-//! atomic synchronization and ordering visible to devices explicit at call
-//! sites. Cache maintenance remains the responsibility of the architecture
-//! cache modules; these helpers only order accesses around that maintenance.
-
 #[cfg(not(target_arch = "x86"))]
 use mem_barrier::{BarrierKind, BarrierType, mem_barrier};
 
@@ -28,13 +21,11 @@ pub fn consume_from_device() {
     mem_barrier(BarrierKind::Dma, BarrierType::Read);
 }
 
-/// Compatibility alias for existing DMA completion paths.
 #[inline]
 pub fn dma_read() {
     consume_from_device();
 }
 
-/// Compatibility alias for existing DMA submission paths.
 #[inline]
 pub fn dma_write() {
     publish_to_device();

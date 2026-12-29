@@ -1,66 +1,22 @@
-//! Unified Mouse Cursor Abstraction
-//!
-//! Turns the combined report of every [`super::pointer`] device into a single
-//! cursor position with acceleration and speed control.
-//!
-//! This follows the same pattern as libpayload's `drivers/mouse_cursor.c`:
-//! relative deltas from all input sources are accumulated, optionally
-//! accelerated, and converted to an absolute cursor position.
-//!
-//! # Coordinate Model
-//!
-//! - Internal accumulators use 1/256 fixed-point for sub-pixel precision
-//! - Public API returns integer pixel coordinates
-//! - Absolute position is clamped to screen boundaries
-
 use spin::Mutex;
 
-// ============================================================================
-// Configuration
-// ============================================================================
-
-/// Default acceleration threshold (in raw delta units).
-///
-/// If the distance of a single mouse poll exceeds this value,
-/// the speed multiplier is applied.
 const DEFAULT_ACCELERATION_THRESHOLD: u32 = 16;
 
-/// Default speed multiplier (in 1/256 fixed-point units).
-///
-/// ~2.6x acceleration when above threshold. Equivalent to 0x299
-/// from libpayload.
 const DEFAULT_SPEED: u32 = 0x299;
 
-/// Base multiplier for non-accelerated movement (1x in 1/256 fixed-point).
 const BASE_SPEED: u32 = 256;
 
-// ============================================================================
-// Cursor State
-// ============================================================================
-
-/// Mouse cursor state
 struct CursorState {
-    /// Whether the cursor system is initialized
     initialized: bool,
-    /// Current absolute X position (pixels)
     abs_x: i32,
-    /// Current absolute Y position (pixels)
     abs_y: i32,
-    /// Screen width (pixels)
     screen_w: u32,
-    /// Screen height (pixels)
     screen_h: u32,
-    /// Acceleration threshold (raw delta units)
     acceleration: u32,
-    /// Speed multiplier (1/256 fixed-point)
     speed: u32,
-    /// Accumulated button state from all sources
     buttons: u32,
-    /// Previous frame's button state (for edge detection)
     prev_buttons: u32,
-    /// Pending click events (rising-edge: 0→1 transitions, consumed on read)
     click_pending: u32,
-    /// Accumulated scroll delta
     scroll: i32,
 }
 
@@ -84,25 +40,14 @@ impl CursorState {
 
 static CURSOR: Mutex<CursorState> = Mutex::new(CursorState::new());
 
-// ============================================================================
-// Public API
-// ============================================================================
-
-/// Initialize the mouse cursor system.
-///
-/// # Arguments
-/// * `screen_width` - Display width in pixels
-/// * `screen_height` - Display height in pixels
 pub fn init(screen_width: u32, screen_height: u32) {
     let mut cursor = CURSOR.lock();
     cursor.screen_w = screen_width;
     cursor.screen_h = screen_height;
-    // Start cursor at center of screen
     cursor.abs_x = screen_width as i32 / 2;
     cursor.abs_y = screen_height as i32 / 2;
     cursor.initialized = true;
 
-    // Initialize PS/2 mouse (x86 only)
     #[cfg(target_arch = "x86_64")]
     super::mouse::init();
 
@@ -115,14 +60,10 @@ pub fn init(screen_width: u32, screen_height: u32) {
     );
 }
 
-/// Poll all mouse input sources and update cursor position.
-///
-/// Should be called from the main event loop.
 pub fn poll() {
     if !CURSOR.lock().initialized {
         return;
     }
-    // Device callbacks run without the cursor lock held.
     super::pointer::poll();
     let super::pointer::PointerReport {
         dx: total_dx,
@@ -142,8 +83,6 @@ pub fn poll() {
         return;
     }
 
-    // Descriptor-defined axes can span all of i32. Their squared sum fits
-    // u64, but not signed i64; do not truncate it before choosing acceleration.
     let distance_sq =
         u64::from(total_dx.unsigned_abs()).pow(2) + u64::from(total_dy.unsigned_abs()).pow(2);
     let threshold_sq = u64::from(cursor.acceleration).pow(2);
@@ -153,7 +92,6 @@ pub fn poll() {
         BASE_SPEED
     };
 
-    // Update absolute position with clamping
     if let Some((x, y)) = absolute {
         cursor.abs_x = absolute_pixel(x, cursor.screen_w);
         cursor.abs_y = absolute_pixel(y, cursor.screen_h);
@@ -162,7 +100,6 @@ pub fn poll() {
         cursor.abs_y = relative_pixel(cursor.abs_y, total_dy, multiplier, cursor.screen_h);
     }
 
-    // Edge detection: record rising edges (0→1) as pending clicks
     let rising = combined_buttons & !cursor.prev_buttons;
     cursor.click_pending |= rising;
     cursor.prev_buttons = combined_buttons;
@@ -180,15 +117,11 @@ pub(crate) fn absolute_pixel(value: u16, extent: u32) -> i32 {
         / u64::from(u16::MAX)) as i32
 }
 
-/// Get the current absolute cursor position.
-///
-/// Returns `(x, y)` in pixel coordinates.
 pub fn position() -> (i32, i32) {
     let cursor = CURSOR.lock();
     (cursor.abs_x, cursor.abs_y)
 }
 
-/// Get and reset the accumulated scroll delta.
 pub fn get_scroll() -> i32 {
     let mut cursor = CURSOR.lock();
     let dz = cursor.scroll;
@@ -196,45 +129,32 @@ pub fn get_scroll() -> i32 {
     dz
 }
 
-/// Get the current button state.
-///
 /// Bit 0=left, 1=right, 2=middle, 3=btn4, 4=btn5.
 pub fn buttons() -> u32 {
     CURSOR.lock().buttons
 }
 
-/// Check if the left mouse button was just clicked (edge-triggered).
-///
-/// Returns `true` exactly once per press-down transition (0→1).
-/// The click is consumed on read — subsequent calls return `false`
-/// until the button is released and pressed again.
 pub fn left_clicked() -> bool {
     let mut cursor = CURSOR.lock();
     let clicked = (cursor.click_pending & 1) != 0;
-    cursor.click_pending &= !1; // consume the click
+    cursor.click_pending &= !1;
     clicked
 }
 
-/// Check if the cursor system is initialized.
 pub fn is_initialized() -> bool {
     CURSOR.lock().initialized
 }
 
-/// Set cursor speed multiplier (1/256 fixed-point).
-///
-/// 256 = 1x (no acceleration), 512 = 2x, etc.
 pub fn set_speed(speed: u32) {
     CURSOR.lock().speed = speed;
 }
 
-/// Set cursor position directly (e.g., for touchscreen/absolute input).
 pub fn set_position(x: i32, y: i32) {
     let mut cursor = CURSOR.lock();
     cursor.abs_x = x.clamp(0, cursor.screen_w as i32 - 1);
     cursor.abs_y = y.clamp(0, cursor.screen_h as i32 - 1);
 }
 
-/// Get screen dimensions.
 pub fn screen_size() -> (u32, u32) {
     let cursor = CURSOR.lock();
     (cursor.screen_w, cursor.screen_h)

@@ -1,5 +1,3 @@
-//! Strict PCI / PCIe fabric and config-space validation suite running CrabEFI in `femu`.
-
 use femu_bus::Clock;
 use femu_pc::coreboot::CorebootConfig;
 use femu_pc::test_board::TestBoard;
@@ -25,10 +23,7 @@ pub(crate) const SUITE: Suite = Suite {
     profiles: PROFILES,
 };
 
-/// Populates a dense >64-function multi-bus topology with sparse multi-function
-/// devices, hidden functions (no MF bit / missing fn 0), and sticky W1C status bits.
 fn populate_large_topology(board: &mut TestBoard) {
-    // Bus 0 -> Bus 1..=2 non-display bridge (DMA devices behind it).
     board.pci.add_bridge(
         Bdf::new(0, 0x1c, 0),
         1,
@@ -41,7 +36,6 @@ fn populate_large_topology(board: &mut TestBoard) {
             ..StrictFunctionConfig::default()
         },
     );
-    // Bus 0 -> Bus 3 display bridge (discrete GPU on bus 3; must stay enabled).
     board.pci.add_bridge(
         Bdf::new(0, 0x1c, 1),
         3,
@@ -55,7 +49,6 @@ fn populate_large_topology(board: &mut TestBoard) {
         },
     );
 
-    // Bus 0 integrated display controller (class 0x03_00_00): MUST remain enabled.
     let igd = board.pci.add_function(
         Bdf::new(0, 0x02, 0),
         Identity {
@@ -76,7 +69,6 @@ fn populate_large_topology(board: &mut TestBoard) {
     igd.set_io_bar(4, 0x3000, 64);
     igd.set_initial_command(CMD_IO_ENABLE | CMD_MEM_ENABLE | CMD_BUS_MASTER);
 
-    // Bus 3 discrete display controller behind bridge 00:1c.1: MUST remain enabled.
     let dgpu = board.pci.add_function(
         Bdf::new(3, 0x00, 0),
         Identity {
@@ -98,7 +90,6 @@ fn populate_large_topology(board: &mut TestBoard) {
     dgpu.set_ext_dword(0x100, 0x1401_0001); // PCIe AER Extended Cap
     dgpu.set_initial_command(CMD_IO_ENABLE | CMD_MEM_ENABLE | CMD_BUS_MASTER);
 
-    // Sparse multi-function device on Bus 0 dev 0x04: fn 0 (MF=1) + fn 3 + fn 7.
     for (idx, func_no) in [0u8, 3, 7].into_iter().enumerate() {
         let f = board.pci.add_function(
             Bdf::new(0, 0x04, func_no),
@@ -120,8 +111,6 @@ fn populate_large_topology(board: &mut TestBoard) {
         f.set_initial_command(CMD_MEM_ENABLE | CMD_BUS_MASTER);
     }
 
-    // Hidden function #1: Bus 0 dev 0x05 fn 0 lacks MF bit (header_type = 0x00),
-    // yet fn 3 is present and actively bus-mastering.
     let f0 = board.pci.add_function(
         Bdf::new(0, 0x05, 0),
         Identity {
@@ -157,7 +146,6 @@ fn populate_large_topology(board: &mut TestBoard) {
     );
     hidden_no_mf.set_initial_command(CMD_MEM_ENABLE | CMD_BUS_MASTER);
 
-    // Hidden function #2: Bus 0 dev 0x06 has NO fn 0, yet fn 5 is present and bus-mastering.
     let hidden_orphan = board.pci.add_function(
         Bdf::new(0, 0x06, 5),
         Identity {
@@ -176,7 +164,6 @@ fn populate_large_topology(board: &mut TestBoard) {
     );
     hidden_orphan.set_initial_command(CMD_MEM_ENABLE | CMD_BUS_MASTER);
 
-    // Nested bridge on Bus 1 -> Bus 2 (exercises 2-level bridge traversal under 00:1c.0).
     board.pci.add_bridge(
         Bdf::new(1, 0x00, 0),
         2,
@@ -190,8 +177,6 @@ fn populate_large_topology(board: &mut TestBoard) {
         },
     );
 
-    // Populate >64 visible functions across buses 1 and 2 (31 devices x 2 functions on bus 1,
-    // plus 16 devices on bus 2 => 80+ functions total, well beyond any 64-device cap).
     for dev_no in 1..32u8 {
         for func_no in [0u8, 1u8] {
             let f = board.pci.add_function(
@@ -246,10 +231,7 @@ fn populate_large_topology(board: &mut TestBoard) {
     }
 }
 
-/// Adds hardware quirk functions: all-ones BARs, 64-bit BARs with upper-32
-/// zero/non-zero, illegal 64-bit BAR5, invalid 0xFFFF Command, and virtual-time CRS.
 fn populate_quirk_devices(board: &mut TestBoard) {
-    // 1) All-ones BARs + valid 64-bit BAR with upper-32 zero and upper-32 non-zero.
     let bar_quirk = board.pci.add_function(
         Bdf::new(0, 0x07, 0),
         Identity {
@@ -292,7 +274,6 @@ fn populate_quirk_devices(board: &mut TestBoard) {
     bar5_quirk.set_mmio32_bar(0, 0xd300_0000, 0x4000);
     bar5_quirk.set_initial_command(CMD_MEM_ENABLE | CMD_BUS_MASTER);
 
-    // 3) Invalid Command register (0xFFFF): writing to Command flags InvalidCommandWrite.
     let _inv_cmd = board.pci.add_function(
         Bdf::new(0, 0x09, 0),
         Identity {
@@ -310,7 +291,6 @@ fn populate_quirk_devices(board: &mut TestBoard) {
         },
     );
 
-    // 4) PCIe CRS Software Visibility: timed virtual-time CRS (50ms) + stuck CRS.
     let crs_ok = board.pci.add_function(
         Bdf::new(0, 0x0a, 0),
         Identity {
@@ -432,7 +412,6 @@ fn build_cam_w1c_bars_quirks(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     finish_pci(board, None, false, 4, false)
 }
 
-/// The FADT names a PM timer that never counts: a port nothing answers.
 fn build_stuck_pm_timer(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     const NOTHING: u16 = 0x608;
     let mut board = TestBoard::new(RAM_BYTES, clock);
@@ -443,7 +422,6 @@ fn build_stuck_pm_timer(clock: Clock, _esp: &[u8]) -> BuiltProfile {
         coreboot: Some(CorebootConfig {
             acpi_rsdp: Some(installed.rsdp_addr),
             reserved: vec![installed.reserved],
-            // Otherwise CrabEFI does not need the timer.
             tsc_khz: 0,
             ..CorebootConfig::default()
         }),

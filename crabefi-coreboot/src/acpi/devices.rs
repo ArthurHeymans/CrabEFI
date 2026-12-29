@@ -1,14 +1,3 @@
-//! Platform discovery from ACPI, for profiles that drive hardware.
-//!
-//! Uses the [`acpi`] crate (with `alloc` + `aml` features) for:
-//! - **Table walking** — RSDP → XSDT/RSDT → typed table access
-//! - **MADT** — GIC distributor and redistributor base addresses (aarch64)
-//! - **MCFG** — PCIe ECAM configuration space base and size
-//! - **SPCR** — Serial port (UART) base address
-//! - **FADT → DSDT** — Full AML interpreter for platform device discovery
-//!   (`_HID`, `_CRS` resource templates with all memory descriptor types)
-//!   and I2C peripherals for CrabEFI's drivers
-
 use acpi::{AcpiTables, Handle, Handler, PciAddress, PhysicalMapping};
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -26,20 +15,13 @@ mod peripherals;
 #[cfg(test)]
 mod tests;
 
-/// What ACPI describes for `init_platform()`.
 pub struct Discovery {
     pub info: PlatformInfo,
     pub peripherals: Vec<Peripheral>,
 }
 
-// ---------------------------------------------------------------------------
-// Handler — bridges the `acpi` crate to CrabEFI's hardware
-// ---------------------------------------------------------------------------
-
-/// ACPI handler for a firmware environment with identity-mapped physical memory.
 #[derive(Clone, Default)]
 struct CrabEfiHandler {
-    /// PCI configuration space, once MCFG has been parsed.
     ecam: Option<Rc<EcamAccess>>,
 }
 
@@ -48,8 +30,6 @@ struct CrabEfiHandler {
     reason = "the acpi crate's Handler is the accessor: AML picks address and width"
 )]
 impl Handler for CrabEfiHandler {
-    // --- Physical memory mapping (identity-mapped) ---
-
     unsafe fn map_physical_region<T>(
         &self,
         physical_address: usize,
@@ -64,11 +44,7 @@ impl Handler for CrabEfiHandler {
         }
     }
 
-    fn unmap_physical_region<T>(_region: &PhysicalMapping<Self, T>) {
-        // Identity-mapped: nothing to unmap.
-    }
-
-    // --- MMIO reads/writes (volatile) ---
+    fn unmap_physical_region<T>(_region: &PhysicalMapping<Self, T>) {}
 
     fn read_u8(&self, address: usize) -> u8 {
         unsafe { core::ptr::read_volatile(address as *const u8) }
@@ -94,8 +70,6 @@ impl Handler for CrabEfiHandler {
     fn write_u64(&self, address: usize, value: u64) {
         unsafe { core::ptr::write_volatile(address as *mut u64, value) }
     }
-
-    // --- Port I/O ---
 
     fn read_io_u8(&self, port: u16) -> u8 {
         #[cfg(target_arch = "x86_64")]
@@ -161,8 +135,6 @@ impl Handler for CrabEfiHandler {
         }
     }
 
-    // --- PCI configuration space (ECAM) ---
-
     fn read_pci_u8(&self, address: PciAddress, offset: u16) -> u8 {
         self.ecam
             .as_ref()
@@ -197,15 +169,12 @@ impl Handler for CrabEfiHandler {
         }
     }
 
-    // --- Timing ---
-
     fn nanos_since_boot(&self) -> u64 {
         let cnt = crabefi::time::read_counter();
         let freq = crabefi::time::counter_frequency();
         if freq == 0 {
             return 0;
         }
-        // Avoid overflow: split into whole seconds + remainder.
         (cnt / freq) * 1_000_000_000 + (cnt % freq) * 1_000_000_000 / freq
     }
 
@@ -225,8 +194,6 @@ impl Handler for CrabEfiHandler {
         self.stall(milliseconds * 1000);
     }
 
-    // --- AML mutexes (single-threaded firmware: no-ops) ---
-
     fn create_mutex(&self) -> Handle {
         Handle(0)
     }
@@ -238,16 +205,6 @@ impl Handler for CrabEfiHandler {
     fn release(&self, _mutex: Handle) {}
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
-/// Discover platform hardware from ACPI tables.
-///
-/// Walks the RSDP at `rsdp_addr` and uses the `acpi` crate for typed table
-/// access (MADT, MCFG, SPCR) and its AML interpreter for DSDT platform
-/// device discovery.
-///
 /// # Safety
 ///
 /// `rsdp_addr` must point to a valid ACPI RSDP in physical memory, and all
@@ -258,7 +215,6 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
     let mut info = PlatformInfo::new();
     let mut connections = Vec::new();
     let mut mmio = Vec::new();
-    // 1. Parse the RSDP → XSDT/RSDT table chain.
     let tables =
         match unsafe { AcpiTables::from_rsdp(CrabEfiHandler::default(), rsdp_addr as usize) } {
             Ok(t) => t,
@@ -271,7 +227,6 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
             }
         };
 
-    // 2. Extract info from individual tables (before AcpiPlatform takes ownership).
     parse_madt(&tables, &mut info);
     parse_mcfg(&tables, &mut info);
     parse_spcr(&tables, &mut info);
@@ -299,14 +254,10 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
         }
     }
 
-    // AML reaches PCI configuration space through the MCFG allocations.
     let handler = CrabEfiHandler {
         ecam: EcamAccess::new(info.ecam_regions()).map(Rc::new),
     };
 
-    // 3. Only build the full AML interpreter when a DSDT or SSDT mentions at
-    // least one device ID CrabEFI has a driver for (or a TIS TPM when the TPM2
-    // table does not already describe a CRB TPM).
     // SAFETY: the caller's table contract.
     let need_tis_tpm = unsafe { need_tis_tpm(rsdp_addr) };
     if aml_tables_may_contain_supported_device(&tables, &handler, need_tis_tpm) {
@@ -323,7 +274,6 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
         log::info!("ACPI: no DSDT/SSDT mentions a supported device ID; skipping AML interpreter");
     }
 
-    // --- Log results ---
     log::info!("ACPI platform discovery:");
     if let Some((base, _)) = info.interrupt_controller {
         log::info!("  GICD: {:#x}", base);
@@ -373,10 +323,6 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
     Discovery { info, peripherals }
 }
 
-// ---------------------------------------------------------------------------
-// MADT — GIC distributor and redistributor (aarch64)
-// ---------------------------------------------------------------------------
-
 fn parse_madt(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
     use acpi::sdt::madt::{Madt, MadtEntry};
 
@@ -409,10 +355,6 @@ fn parse_madt(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// MCFG — PCIe ECAM
-// ---------------------------------------------------------------------------
 
 /// MCFG cannot say that a bridge departs from the specification, so go by the
 /// SoC its OEM fields name, as Linux does.
@@ -453,10 +395,6 @@ fn parse_mcfg(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SPCR — Serial port UART
-// ---------------------------------------------------------------------------
-
 fn parse_spcr(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
     use acpi::sdt::spcr::Spcr;
 
@@ -476,20 +414,11 @@ fn parse_spcr(tables: &AcpiTables<CrabEfiHandler>, info: &mut PlatformInfo) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// DSDT — platform device discovery via AML interpreter
-// ---------------------------------------------------------------------------
-
-/// TIS TPM `_HID`s that discovery records for measured boot. Profiles
-/// without measured boot record none.
 #[cfg(all(target_arch = "x86_64", feature = "firmware"))]
 use super::tpm::TIS_TPM_IDS;
 #[cfg(not(all(target_arch = "x86_64", feature = "firmware")))]
 const TIS_TPM_IDS: &[&str] = &[];
 
-/// Whether a TIS TPM alone justifies building the AML interpreter: only when
-/// measured boot needs one and the TPM2 table describes no CRB TPM.
-///
 /// # Safety
 /// `rsdp_addr` and the tables it references must be identity mapped.
 unsafe fn need_tis_tpm(rsdp_addr: u64) -> bool {
@@ -507,9 +436,6 @@ fn is_tis_tpm(ids: &[alloc::string::String]) -> bool {
     ids.iter().any(|id| TIS_TPM_IDS.contains(&id.as_str()))
 }
 
-/// Returns `true` only when `_STA` evaluates cleanly to an integer with
-/// present/enabled/functioning bits (`0x0b`) not all set. Evaluation errors
-/// fall through so TIS TPM discovery matches pre-existing behavior.
 fn is_explicitly_absent(
     interpreter: &acpi::aml::Interpreter<CrabEfiHandler>,
     path: &acpi::aml::namespace::AmlName,
@@ -528,8 +454,6 @@ fn is_explicitly_absent(
     )
 }
 
-/// Collect paths of `Device` nodes that define `_HID` without cloning the
-/// entire AML namespace tree.
 fn collect_hid_device_paths(
     interpreter: &acpi::aml::Interpreter<CrabEfiHandler>,
 ) -> Vec<acpi::aml::namespace::AmlName> {
@@ -552,9 +476,6 @@ fn collect_hid_device_paths(
     paths
 }
 
-/// Walk the AML namespace and extract platform devices with `_HID` + `_CRS`,
-/// the MMIO devices and the connections of I2C devices that a CrabEFI driver
-/// supports.
 fn discover_namespace_devices(
     interpreter: &acpi::aml::Interpreter<CrabEfiHandler>,
     info: &mut PlatformInfo,
@@ -586,19 +507,14 @@ fn discover_namespace_devices(
         }
 
         if is_i2c {
-            // `peripherals::connection` checks `_STA`, `_PSC`, `_PR0`, and `_CRS`.
             connections.extend(peripherals::connection(interpreter, &path, ids));
             continue;
         }
 
-        // Honor _STA when it evaluates to an explicit absent/disabled integer.
-        // Evaluation errors fall through for TIS TPMs; MMIO peripherals still
-        // require `peripherals::present` below.
         if is_explicitly_absent(interpreter, &path) {
             continue;
         }
 
-        // --- _CRS ---
         let Ok(crs_path) = crs_name.resolve(&path) else {
             continue;
         };
@@ -619,7 +535,6 @@ fn discover_namespace_devices(
             }
         };
 
-        // Extract first MMIO region and first IRQ.
         let mut mmio_base = 0u64;
         let mut mmio_size = 0u64;
         let mut irq = None;
@@ -656,8 +571,6 @@ fn discover_namespace_devices(
             continue;
         }
 
-        // Only store MMIO devices. A full list must not stop the traversal,
-        // which also finds I2C devices.
         if is_mmio
             && peripherals::present(interpreter, &path)
             && peripherals::powered(interpreter, &path)
@@ -726,19 +639,11 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-/// Whether raw AML bytecode mentions `id` either as an ASCII string or as a
-/// 4-byte `EisaId` integer constant.
 fn aml_stream_mentions_id(stream: &[u8], id: &str) -> bool {
     contains_subslice(stream, id.as_bytes())
         || encode_eisaid(id).is_some_and(|eisa| contains_subslice(stream, &eisa))
 }
 
-/// Fast zero-allocation pre-scan over the DSDT and all SSDTs: returns `false`
-/// when no table contains any supported peripheral or TIS TPM identifier,
-/// allowing `discover_platform` to skip constructing the full AML interpreter.
-///
-/// Assumes firmware emits supported `_HID`/`_CID` values as literal ASCII
-/// strings or 4-byte `EisaId` constants rather than computing them at runtime.
 fn aml_tables_may_contain_supported_device(
     tables: &AcpiTables<CrabEfiHandler>,
     handler: &CrabEfiHandler,
@@ -774,8 +679,6 @@ fn aml_tables_may_contain_supported_device(
         })
 }
 
-/// Decode an EISA ID integer (as stored in AML `_HID`) into a 7-char string
-/// like `"PNP0D10"`. Returns the number of bytes written.
 fn decode_eisaid_into(val: u64, buf: &mut [u8; 16]) -> usize {
     let id = (val as u32).swap_bytes();
 
@@ -801,12 +704,9 @@ fn decode_eisaid_into(val: u64, buf: &mut [u8; 16]) -> usize {
     }
 }
 
-/// Extract the last NameSeg from an AmlName as a 4-byte device name.
 fn extract_device_name(path: &acpi::aml::namespace::AmlName) -> [u8; 4] {
-    // AmlName::as_string() gives e.g. `\_SB.COM0`. Take the last 4 chars.
     let s = path.as_string();
     let last_seg = s.rsplit('.').next().unwrap_or(&s);
-    // Strip leading backslash if it's a root-level device.
     let last_seg = last_seg.trim_start_matches('\\');
     let bytes = last_seg.as_bytes();
     let mut name = [b'_'; 4];

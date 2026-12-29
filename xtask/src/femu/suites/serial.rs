@@ -1,5 +1,3 @@
-//! Strict Serial / UART validation suite running CrabEFI in `femu`.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -89,7 +87,6 @@ fn build_amd_fch_mmio(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     mount_idle_uhci(&mut board, clock.clone());
     let mut cfg = StrictUartConfig::amd_fch_dw8250();
-    // Faster virtual char time so menu redraws stay snappy while still exercising USR.BUSY.
     cfg.char_time_ns = 10_000;
     let uart = Rc::new(RefCell::new(StrictUart::new(
         cfg,
@@ -107,7 +104,6 @@ fn build_amd_fch_mmio(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let step_hook = Box::new(move |ctx: &StepContext<'_>| -> StepAction {
         match phase {
             0 if ctx.serial.contains("Enter: Boot") => {
-                // Inject 's' to enter Secure Boot menu over 32-bit MMIO UART.
                 uart_hook
                     .borrow_mut()
                     .schedule_rx_byte(ctx.now_ns + 1_000_000, b's');
@@ -115,7 +111,6 @@ fn build_amd_fch_mmio(clock: Clock, _esp: &[u8]) -> BuiltProfile {
             }
             1 if ctx.serial.contains("Esc/Q: Back") => {
                 phase_marker_count = ctx.serial.count("Esc/Q: Back");
-                // Split CSI Down sequence (ESC [ B) across 3 ms virtual gaps.
                 uart_hook.borrow_mut().schedule_rx_bytes_spaced(
                     ctx.now_ns + 1_000_000,
                     3_000_000,
@@ -266,7 +261,6 @@ fn build_ansi_split_and_bare_esc(clock: Clock, _esp: &[u8]) -> BuiltProfile {
                 phase = 1;
             }
             1 if ctx.serial.contains("Esc/Q: Back") => {
-                // Phase 1 -> 2: Split CSI Down (ESC, +4ms, '[', +4ms, 'B').
                 phase_marker_count = ctx.serial.count("Esc/Q: Back");
                 uart_hook.borrow_mut().schedule_rx_bytes_spaced(
                     ctx.now_ns + 2_000_000,
@@ -276,7 +270,6 @@ fn build_ansi_split_and_bare_esc(clock: Clock, _esp: &[u8]) -> BuiltProfile {
                 phase = 2;
             }
             2 if ctx.serial.count("Esc/Q: Back") > phase_marker_count => {
-                // Phase 2 -> 3: Split SS3 Up (ESC, +4ms, 'O', +4ms, 'A').
                 phase_marker_count = ctx.serial.count("Esc/Q: Back");
                 uart_hook.borrow_mut().schedule_rx_bytes_spaced(
                     ctx.now_ns + 2_000_000,
@@ -286,9 +279,6 @@ fn build_ansi_split_and_bare_esc(clock: Clock, _esp: &[u8]) -> BuiltProfile {
                 phase = 3;
             }
             3 if ctx.serial.count("Esc/Q: Back") > phase_marker_count => {
-                // Phase 3 -> 4: Bare ESC (0x1b) followed by silence (>30ms timeout)
-                // must return to main Boot Menu, and a subsequent 's' at +80ms must
-                // not be swallowed and must re-enter Secure Boot.
                 phase_marker_count = ctx.serial.count("Esc/Q: Back");
                 boot_menu_count = ctx.serial.count("Enter: Boot");
                 let mut u = uart_hook.borrow_mut();
@@ -340,7 +330,6 @@ fn build_ansi_stale_and_rx_errors(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let step_hook = Box::new(move |ctx: &StepContext<'_>| -> StepAction {
         match phase {
             0 if ctx.serial.contains("Enter: Boot") => {
-                // Inject framing-error 's' and break 0x00: must be discarded.
                 let mut u = uart_hook.borrow_mut();
                 u.schedule_rx_error(ctx.now_ns + 1_000_000, b's', LSR_FE);
                 u.schedule_rx_error(ctx.now_ns + 3_000_000, 0x00, LSR_BI);
@@ -354,16 +343,12 @@ fn build_ansi_stale_and_rx_errors(clock: Clock, _esp: &[u8]) -> BuiltProfile {
                             .to_owned(),
                     );
                 }
-                // Inject stale incomplete CSI ("ESC [") then pause 50ms (>30ms timeout),
-                // then send 's'. The incomplete CSI must expire cleanly and 's' must work.
                 let mut u = uart_hook.borrow_mut();
                 u.schedule_rx_bytes_spaced(ctx.now_ns + 1_000_000, 2_000_000, b"\x1b[");
                 u.schedule_rx_byte(ctx.now_ns + 55_000_000, b's');
                 phase = 2;
             }
             2 if ctx.serial.contains("Esc/Q: Back") => {
-                // Inside Secure Boot: inject a 24-byte burst (exceeds 16-byte RX FIFO,
-                // triggering LSR.OE) followed by 'q' to exit back to Boot Menu.
                 boot_menu_count = ctx.serial.count("Enter: Boot");
                 let mut u = uart_hook.borrow_mut();
                 u.schedule_rx(ctx.now_ns + 2_000_000, RxEvent::Burst(vec![b'x'; 24]));

@@ -1,10 +1,3 @@
-//! Build signed FMP capsules with CrabEFI's trailing RMAP manifest.
-//!
-//! Produces a UEFI capsule accepted by CrabEFI without depending on EDK2's
-//! Python `GenerateCapsule`. Note: this uses CrabEFI's trailing newline-list
-//! RMAP format (see `crabefi-core/src/efi/capsule/rmap.rs`), not the EDK2
-//! PR #12053 `RMAP` trailer format.
-
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -48,7 +41,6 @@ pub(crate) const fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
     ]
 }
 
-/// Parse a canonical hyphenated UUID string into EFI mixed-endian bytes.
 fn parse_guid(text: &str) -> Result<[u8; 16], String> {
     let parts: Vec<&str> = text.split('-').collect();
     if parts.len() != 5 {
@@ -110,8 +102,6 @@ pub(crate) fn openssl(args: impl IntoIterator<Item = impl AsRef<OsStr>>, what: &
     Ok(())
 }
 
-/// Ensure the signer leaf certificate uses RSA, which CrabEFI's PKCS#7
-/// verifier requires (`crabefi-core/src/efi/auth/crypto.rs`).
 fn require_rsa_signer(cert: &Path) -> Result<()> {
     let output = Command::new("openssl")
         .args([
@@ -315,8 +305,6 @@ fn wrap_capsule(spec: &CapsuleSpec<'_>, payload: &[u8], pkcs7: &[u8]) -> Result<
     Ok(capsule)
 }
 
-/// Build and RSA-PKCS#7-sign an FMP capsule carrying `spec.regions` in order
-/// with CrabEFI's trailing RMAP manifest.
 pub(crate) fn build_fmp_capsule(spec: &CapsuleSpec<'_>) -> Result<Vec<u8>> {
     ensure!(
         spec.lsv <= spec.fw_version,

@@ -1,6 +1,3 @@
-//! Failures at every flash operation of the variable log, on a NOR-like medium:
-//! programming only clears bits, erasing works on whole blocks.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -14,7 +11,6 @@ const BLOCK: u32 = 4096;
 const SIZE: usize = 8 * BLOCK as usize;
 const HALF: usize = SIZE / 2;
 
-/// How much of an operation happens.
 #[derive(Clone, Copy, Debug)]
 enum Part {
     None,
@@ -22,7 +18,6 @@ enum Part {
     Half,
     FirstBlock,
     AllButOne,
-    /// An erase does not work from start to end.
     AllButStart,
     All,
 }
@@ -43,13 +38,9 @@ struct Flash {
     accesses: usize,
     erases: usize,
     off: bool,
-    /// Lose power during this program or erase.
     cut: Option<(usize, Part)>,
-    /// Report an error for this program or erase, but stay on.
     fault: Option<(usize, Part)>,
-    /// Fail this access once, reads included.
     glitch: Option<usize>,
-    /// Also fail the access after `fault`.
     second_failure: bool,
 }
 
@@ -78,7 +69,6 @@ impl Chip {
         self.0.borrow().writes
     }
 
-    /// Whether this access goes through.
     fn access(&self) -> bool {
         let mut flash = self.0.borrow_mut();
         flash.accesses += 1;
@@ -143,7 +133,6 @@ impl Media for Chip {
 
 type Log = VariableLog<Chip>;
 type Outcome<T = ()> = Result<T, Error<()>>;
-/// Name, value and the year of its timestamp.
 type Variable = (String, Vec<u8>, u16);
 
 const GUID: [u8; 16] = [7; 16];
@@ -202,8 +191,6 @@ fn live(log: &mut Log) -> Vec<Variable> {
     found
 }
 
-/// What the next boot finds. coreboot's reader, which knows nothing of the
-/// spare, has to agree.
 fn after_boot(chip: &Chip) -> Vec<Variable> {
     let chip = Chip::new(chip.bytes());
     let found = live(&mut open(&chip).unwrap());
@@ -211,7 +198,6 @@ fn after_boot(chip: &Chip) -> Vec<Variable> {
     for (name, value, _) in &found {
         let mut read = vec![0; value.len()];
         let len = read_variable_data_from_region(&bytes, &GUID, &utf16(name), &mut read);
-        // The images of older firmware have variables of other vendors.
         assert!(len.is_none_or(|_| read == *value), "{name}");
         assert!(
             len.is_some() || !matches!(&name[..], "A" | "B" | "C" | "D" | "next"),
@@ -230,14 +216,11 @@ fn store(variables: &[Variable]) -> Vec<u8> {
     chip.bytes()
 }
 
-/// Old values of A up to `last`, 3000 bytes each.
 fn history(last: u8) -> Vec<Variable> {
     let old = (0..=last).map(|value| var("A", value, 3000));
     [var("B", 2, 700)].into_iter().chain(old).collect()
 }
 
-/// Lose power at every operation of `change`, again at every operation of the
-/// next boot, and check what the boot after that finds.
 fn every_power_loss(start: &[u8], change: impl Fn(&mut Log) -> Outcome) {
     let whole = Chip::new(start.to_vec());
     let mut log = open(&whole).unwrap();
@@ -282,7 +265,6 @@ fn a_write_and_a_deletion_are_atomic() {
     let start = store(&[var("A", 1, 100), var("B", 2, 700)]);
     every_power_loss(&start, |log| save(log, &var("A", 3, 300)));
     every_power_loss(&start, |log| log.retire(&GUID, &utf16("A")));
-    // Losing power may keep the large value. Then that one has to fit in a spare.
     let large = store(&[var("A", 0, 9000), var("A", 1, 9000), var("B", 2, 2000)]);
     every_power_loss(&large, |log| save(log, &var("A", 3, 200)));
 }
@@ -296,7 +278,6 @@ fn an_interrupted_first_boot_leaves_a_usable_store() {
         save(&mut open(&chip).unwrap(), &var("A", 1, 10)).unwrap();
         assert_eq!(after_boot(&chip), [var("A", 1, 10)], "{part:?}");
     }
-    // Something else is not formatted over, even if there is little of it.
     let other = Chip::new([vec![0x5a; 100], vec![0xff; SIZE - 100]].concat());
     assert!(matches!(open(&other), Err(Error::Corrupt)));
     assert_eq!(other.writes(), 0);
@@ -307,11 +288,8 @@ fn a_compaction_is_atomic() {
     let used = VARIABLE_DATA_OFFSET + history(3).iter().map(size).sum::<u32>();
     let up_to = |end: usize| end - used as usize - 64;
     let starts = [
-        // The spare goes behind the long log.
         (store(&history(8)), 3000),
-        // Or to the middle, if a large value does not fit behind a short one.
         (store(&history(3)), 9000),
-        // Right behind the log it would hide the log's end.
         (
             store(&[history(3), vec![var("A", 4, up_to(HALF))]].concat()),
             9000,
@@ -326,9 +304,6 @@ fn a_compaction_is_atomic() {
     }
 }
 
-/// The 64 KiB SMMSTORE of a Q35 guest that lost power while it ran the firmware
-/// from before the spare copy: its log runs through the middle, and its last
-/// write is torn.
 #[test]
 fn a_store_of_older_firmware_is_taken_over() {
     let start = include_bytes!("testdata/store-before-spare-copy.bin");
@@ -358,8 +333,6 @@ fn a_store_of_older_firmware_is_taken_over() {
     every_power_loss(start, |log| save(log, &var("A", 1, 3000)));
 }
 
-/// Written by the first payload MM build, which lost power while it erased the
-/// primary: its headers are still there, its records are not.
 #[test]
 fn an_interrupted_cleanup_of_the_first_payload_mm_build_is_finished() {
     let start = include_bytes!("testdata/payload-mm-cut-in-cleanup.bin");
@@ -377,13 +350,10 @@ fn an_interrupted_cleanup_of_the_first_payload_mm_build_is_finished() {
     every_power_loss(start, |log| save(log, &var("A", 1, 3000)));
 }
 
-/// Its live records fill the half to the last byte, so that the spare starts where
-/// the end of the primary is looked for.
 #[test]
 fn a_full_store_of_the_first_payload_mm_build_is_taken_over() {
     let cut = include_bytes!("testdata/payload-mm-full-cut-in-cleanup.bin");
     let half = cut.len() / 2;
-    // What the build has when its cleanup is done.
     let clean = [&cut[half..], &vec![0xff; half]].concat();
     for start in [&cut[..], &clean] {
         let found = after_boot(&Chip::new(start.to_vec()));
@@ -396,7 +366,6 @@ fn a_full_store_of_the_first_payload_mm_build_is_taken_over() {
         let refused = append(&mut log, &var("A", 1, 4), Overflow::Allow);
         assert_eq!(refused, Err(Error::Full));
 
-        // The live records and the new one then take less than half.
         let make_room = |chip: &Chip| {
             let mut log = open(chip)?;
             log.retire(&GUID, &utf16("BootOrder"))?;
@@ -414,7 +383,6 @@ fn a_full_store_of_the_first_payload_mm_build_is_taken_over() {
                 .filter(|(_, value, _)| value.len() > 6)
                 .collect();
             assert_eq!(kept.len(), 3, "{cut:?}");
-            // Unless it is saved already, there is still room for it.
             if !after_boot(&torn).contains(&var("A", 1, 4)) {
                 make_room(&Chip::new(torn.bytes())).unwrap();
             }
@@ -422,12 +390,9 @@ fn a_full_store_of_the_first_payload_mm_build_is_taken_over() {
     }
 }
 
-/// A read, program or erase that fails once must not make a later write drop
-/// the records it could not see.
 #[test]
 fn a_single_failed_access_loses_nothing() {
     let old_firmware = include_bytes!("testdata/store-before-spare-copy.bin");
-    // Power was lost when only the spare was complete.
     let compacted = store(&history(8));
     let only_spare = (0..)
         .map(|at| {
@@ -461,11 +426,8 @@ fn a_single_failed_access_loses_nothing() {
     }
 }
 
-/// A program or erase reports an error, whatever it did, and then power is lost
-/// while the caller tries again.
 #[test]
 fn a_failed_operation_and_a_power_loss_keep_a_readable_store() {
-    // What the first payload MM build has when its cleanup is done, then filled up.
     let old_build = include_bytes!("testdata/payload-mm-cut-in-cleanup.bin");
     let half = old_build.len() / 2;
     let chip = Chip::new([&old_build[half..], &vec![0xff; half]].concat());
@@ -478,7 +440,6 @@ fn a_failed_operation_and_a_power_loss_keep_a_readable_store() {
             break full;
         }
     };
-    // The first write compacts all but one of these.
     for (start, len) in [
         (store(&history(8)), 3000),
         (store(&history(3)), 9000),
@@ -496,7 +457,6 @@ fn a_failed_operation_and_a_power_loss_keep_a_readable_store() {
         let run = |fault, cut| {
             let chip = Chip::failing(start.clone(), fault, cut);
             let mut log = open(&chip).unwrap();
-            // The caller goes on with what it was told.
             let saved = save(&mut log, &first).is_ok();
             let told = if saved { with(&first) } else { before.clone() };
             let retry = chip.writes();
@@ -519,8 +479,6 @@ fn a_failed_operation_and_a_power_loss_keep_a_readable_store() {
     }
 }
 
-/// The caller goes on with the old value after an error. So the log has to find
-/// out whether the change happened, even if the first look fails, too.
 #[test]
 fn a_reported_failure_did_not_happen() {
     let start = store(&[var("A", 1, 10), var("B", 2, 10)]);
@@ -551,14 +509,11 @@ fn a_reported_failure_did_not_happen() {
     }
 }
 
-/// Nobody can tell what is behind a damaged record, so nothing may be erased.
 #[test]
 fn a_store_with_a_damaged_record_is_left_alone() {
     let first = VARIABLE_DATA_OFFSET as usize;
     let used = first + history(3).iter().map(size).sum::<u32>() as usize;
     let aligned = [history(3), vec![var("A", 4, HALF - used - 64)], history(1)].concat();
-    // The start of a record becomes zeros or blank, also where a spare can be, or
-    // all of the record in front of that becomes zeros.
     for (start, at, damage) in [
         (store(&history(8)), first, vec![0; 2]),
         (store(&history(8)), first, vec![0xff; 2]),
@@ -576,7 +531,6 @@ fn a_store_with_a_damaged_record_is_left_alone() {
     }
 }
 
-/// A bit that no state uses must not make a variable disappear.
 #[test]
 fn a_stray_bit_in_a_state_loses_nothing() {
     let start = store(&history(8));
@@ -588,7 +542,6 @@ fn a_stray_bit_in_a_state_loses_nothing() {
     assert_eq!(after_boot(&chip), [var("A", 9, 3000), var("B", 2, 700)]);
 }
 
-/// A caller that must not risk the only copy never fills the store that far.
 #[test]
 fn a_value_that_leaves_no_room_for_the_spare_is_up_to_the_caller() {
     let chip = Chip::new(store(&[var("A", 1, 9000)]));
@@ -598,12 +551,9 @@ fn a_value_that_leaves_no_room_for_the_spare_is_up_to_the_caller() {
     assert_eq!(live(&mut log), [var("A", 1, 9000)]);
     append(&mut log, &large, Overflow::Allow).unwrap();
     assert_eq!(after_boot(&chip), [var("A", 1, 9000), large]);
-    // There is room to append, but not to compact afterwards.
     assert_eq!(save(&mut log, &var("C", 3, 3000)), Err(Error::Full));
 }
 
-/// The OS chooses a variable's data. What looks like a spare could take over the
-/// store, or block every later compaction.
 #[test]
 fn variable_data_cannot_pass_for_a_spare() {
     let smaller = Chip::new(vec![0xff; HALF]);
@@ -625,8 +575,6 @@ fn variable_data_cannot_pass_for_a_spare() {
         }
     }
 
-    // Older firmware did not refuse it. Then nothing may clear the primary's
-    // headers first, or the planted store would be all there is.
     let chip = Chip::new(start);
     let mut old = VariableLog::open(chip.clone(), SIZE as u32, SIZE as u32).unwrap();
     append(&mut old, &new, Overflow::Allow).unwrap();
@@ -644,7 +592,6 @@ fn variable_data_cannot_pass_for_a_spare() {
     }
 }
 
-/// Its last bytes cannot be erased. The store stays usable until it is full.
 #[test]
 fn a_region_that_ends_inside_a_block_is_never_erased() {
     let chip = Chip::new(vec![0xff; SIZE + BLOCK as usize / 2 + 1]);
@@ -657,7 +604,6 @@ fn a_region_that_ends_inside_a_block_is_never_erased() {
     assert_eq!(after_boot(&chip), [var("A", last, 6000)]);
 }
 
-/// In SMM the whole machine waits for these reads.
 #[test]
 fn a_save_does_not_read_the_store_over_and_over() {
     let chip = Chip::new(vec![0xff; 256 * 1024]);
@@ -671,8 +617,6 @@ fn a_save_does_not_read_the_store_over_and_over() {
     }
 }
 
-/// Saves, deletions, failures, power losses and boots in any order, compared
-/// with a model of what must be there.
 #[test]
 fn random_histories_match_a_model() {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -687,7 +631,6 @@ fn random_histories_match_a_model() {
         let blocks = [4, 5, 8, 9][round % 4];
         let half = blocks / 2 * BLOCK;
         let mut bytes = vec![0xff; (blocks * BLOCK) as usize];
-        // Every state that the store may be in.
         let mut allowed = vec![Vec::<Variable>::new()];
         for boot in 0..40 {
             let chip = Chip::new(bytes);

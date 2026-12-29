@@ -1,5 +1,3 @@
-//! Bounded worker-pool execution engine for `femu` validation profiles.
-
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::rc::Rc;
@@ -24,11 +22,9 @@ mod writes;
 const POST_HANDOFF_WINDOW_NS: u64 = 50_000_000;
 const POST_HANDOFF_MAX_STEPS: usize = 64;
 
-/// A selected `(suite_name, profile)` pair queued for execution.
 #[derive(Clone, Copy)]
 pub(crate) struct SelectedProfile {
     pub(crate) suite: &'static str,
-    /// The suite's EFI application, if it does not use the default ESP.
     pub(crate) efi_app: Option<&'static str>,
     pub(crate) profile: &'static Profile,
 }
@@ -38,8 +34,6 @@ enum SerialBacking {
     Capture(SerialCapture),
 }
 
-/// Shared byte buffer wired to either the board's COM1 [`Uart`] or its
-/// [`SerialCapture`] so serial output can be scanned incrementally.
 pub(crate) struct SerialWatcher {
     backing: SerialBacking,
 }
@@ -81,12 +75,10 @@ impl SerialWatcher {
         }
     }
 
-    /// Searches the captured serial bytes for `needle`.
     pub(crate) fn contains(&self, needle: &str) -> bool {
         self.with_bytes(|bytes| contains_bytes(bytes, needle.as_bytes()))
     }
 
-    /// Counts non-overlapping occurrences of `needle` in the captured serial log.
     pub(crate) fn count(&self, needle: &str) -> usize {
         if needle.is_empty() {
             return 0;
@@ -107,7 +99,6 @@ impl SerialWatcher {
         })
     }
 
-    /// Converts the complete captured serial log once at end-of-run.
     fn text(&self) -> String {
         match &self.backing {
             SerialBacking::Buffer(buf) => String::from_utf8_lossy(&buf.borrow()).into_owned(),
@@ -116,8 +107,6 @@ impl SerialWatcher {
     }
 }
 
-/// Cursor-tracked scanner over [`SerialWatcher`] that only inspects newly
-/// appended bytes (plus a small overlap so markers split across polls match).
 struct IncrementalScanner {
     cursor: usize,
 }
@@ -153,7 +142,6 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Runs all selected profiles across a bounded `std::thread::scope` pool.
 pub(crate) fn run_all(
     selected: &[SelectedProfile],
     elf: &LoadedElf,

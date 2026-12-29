@@ -1,5 +1,3 @@
-//! Exercise the variadic ABI and callback visibility using actual firmware services.
-
 use core::ffi::c_void;
 use core::ptr::null_mut;
 use r_efi::efi::{self, BootServices, Guid, Handle, Status};
@@ -16,7 +14,6 @@ struct Context {
 }
 
 extern "efiapi" fn observe(_event: efi::Event, context: *mut c_void) {
-    // The event is closed before this stack-owned context goes out of scope.
     let context = unsafe { &mut *context.cast::<Context>() };
     context.calls += 1;
     let mut interface = null_mut();
@@ -36,8 +33,6 @@ extern "efiapi" fn observe(_event: efi::Event, context: *mut c_void) {
 }
 
 pub fn run(bs: *mut BootServices, agent: Handle) -> bool {
-    // r-efi exposes the fixed prefix; spell out all arguments to exercise the
-    // firmware's variadic trampoline (including arguments on the x64 stack).
     type Install = extern "efiapi" fn(
         *mut Handle,
         *mut Guid,
@@ -112,7 +107,6 @@ pub fn run(bs: *mut BootServices, agent: Handle) -> bool {
         ok &= ((*bs).close_protocol)(context.handle, &mut { A }, agent, context.handle)
             == Status::SUCCESS;
     }
-    // Ordinary opens must be visible and closeable, but never pin the interface.
     let mut interface = null_mut();
     unsafe {
         for _ in 0..2 {

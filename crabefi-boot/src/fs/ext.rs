@@ -1,5 +1,3 @@
-//! Read-only ext2/3/4 adapter. The parser never sees the rest of the disk.
-
 use alloc::boxed::Box;
 use ext4_view::{Ext4, Ext4Read};
 use heapless::String;
@@ -32,7 +30,6 @@ fn same_fixed_media(expected: BlockDeviceInfo, live: BlockDeviceInfo) -> bool {
         && expected.num_blocks == live.num_blocks
 }
 
-/// The ext2/3/4 superblock fields this adapter checks itself.
 #[repr(C)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct Superblock {
@@ -42,7 +39,6 @@ struct Superblock {
     free_blocks: U32,
     free_inodes: U32,
     first_data_block: U32,
-    /// Block size as a power of two, less ten.
     log_block_size: U32,
     log_cluster_size: U32,
     blocks_per_group: U32,
@@ -59,9 +55,6 @@ struct Superblock {
 }
 const _: () = assert!(size_of::<Superblock>() == 1024);
 
-// ext4-view allocates its cache and group descriptors from these fields before
-// it visits any files. Refuse oversized layouts and journal replay up front.
-// This isn't a hard allocator limit for the rest of the parser.
 fn supported_superblock(superblock: &Superblock, partition_bytes: u64) -> bool {
     const NEEDS_RECOVERY: u32 = 0x0004;
     if superblock.magic.get() != 0xef53 || superblock.incompatible.get() & NEEDS_RECOVERY != 0 {
@@ -82,8 +75,6 @@ fn supported_superblock(superblock: &Superblock, partition_bytes: u64) -> bool {
         && (blocks - first).div_ceil(per_group) <= MAX_BLOCK_GROUPS
 }
 
-// Ext4Read owns its input, so keep a device identity and reborrow the device
-// per read instead of storing a borrowed controller in the parser.
 struct PartitionReader {
     storage: StorageId,
     range: BlockRange,
@@ -198,7 +189,6 @@ impl ExtFilesystem {
                 && name != ".."
                 && matches(name, entry.file_type().map_err(ReadError::Ext)?)
             {
-                // ext limits a name to 255 bytes.
                 if let Ok(name) = String::try_from(name) {
                     names.try_reserve(1).map_err(|_| {
                         log::error!("ext: out of heap listing {directory}");
@@ -319,7 +309,6 @@ mod tests {
         fn read_blocks(&mut self, lba: u64, count: u32, out: &mut [u8]) -> Result<(), BlockError> {
             self.validate_read(lba, count, out)?;
             self.reads += 1;
-            // Fill each block with its absolute LBA so the test can verify translation.
             for (i, block) in out
                 .chunks_exact_mut(self.media.block_size as usize)
                 .enumerate()

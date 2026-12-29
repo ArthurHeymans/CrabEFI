@@ -1,12 +1,3 @@
-//! Signer bindings of private authenticated variables, kept like EDK2's
-//! AuthVariableLib: "certdb" (NV|BS|RT|AT) for non-volatile and "certdbv"
-//! (BS|RT|AT) for volatile variables, under gEfiCertDbGuid.
-//!
-//! Layout: UINT32 total size, then per variable a [`NodeHeader`], CHAR16
-//! Name[], UINT8 CertData[]. CertData is the 32-byte
-//! [`PrivateSigner`](super::crypto::PrivateSigner) digest; EDK2's older
-//! whole-certificate entries never match one.
-
 use crabefi_efi_types::secure_boot::name_matches;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U32};
 
@@ -15,7 +6,6 @@ use crate::{
     store::VariableTransaction,
 };
 
-/// gEfiCertDbGuid {d9bee56e-75dc-49d9-b4d7-b534210f637a}.
 pub const GUID: [u8; 16] = [
     0x6e, 0xe5, 0xbe, 0xd9, 0xdc, 0x75, 0xd9, 0x49, 0xb4, 0xd7, 0xb5, 0x34, 0x21, 0x0f, 0x63, 0x7a,
 ];
@@ -38,24 +28,19 @@ const VOLATILE_NAME: &[u16] = &[
 ];
 pub const DIGEST_SIZE: usize = 32;
 
-/// `AUTH_CERT_DB_DATA`
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct NodeHeader {
     guid: [u8; 16],
-    /// Size of the node with its name and data.
     size: U32,
-    /// UTF-16 units, without a terminator.
     name_len: U32,
     data_size: U32,
 }
 
-/// Whether a variable is one of the binding databases.
 pub fn is_cert_db(guid: &[u8; 16], name: &[u16]) -> bool {
     *guid == GUID && (name_matches(name, NAME) || name_matches(name, VOLATILE_NAME))
 }
 
-/// The database holding bindings of (non-)volatile variables.
 pub fn name(nonvolatile: bool) -> &'static [u16] {
     if nonvolatile { NAME } else { VOLATILE_NAME }
 }
@@ -73,7 +58,6 @@ pub fn attributes(nonvolatile: bool) -> VariableAttributes {
 
 struct Node<'a> {
     guid: &'a [u8; 16],
-    /// UTF-16LE name bytes.
     name: &'a [u8],
     data: &'a [u8],
     size: usize,
@@ -93,7 +77,6 @@ impl Node<'_> {
     }
 }
 
-/// The nodes of `db`, or `None` when its list size does not match.
 fn nodes(db: &[u8]) -> Option<&[u8]> {
     if db.is_empty() {
         return Some(&[]);
@@ -102,7 +85,6 @@ fn nodes(db: &[u8]) -> Option<&[u8]> {
     (size.get() as usize == db.len()).then_some(nodes)
 }
 
-/// The node at the start of `nodes`, `None` when malformed.
 fn node(nodes: &[u8]) -> Option<Node<'_>> {
     let (header, tail) = NodeHeader::ref_from_prefix(nodes).ok()?;
     let size = header.size.get() as usize;
@@ -120,8 +102,6 @@ fn node(nodes: &[u8]) -> Option<Node<'_>> {
     })
 }
 
-/// The binding of (`guid`, `name`) in `db`. A malformed database binds
-/// nothing, so updates of private variables fail closed.
 pub fn find<'a>(db: &'a [u8], guid: &[u8; 16], name: &[u16]) -> Option<&'a [u8]> {
     let mut rest = nodes(db)?;
     while !rest.is_empty() {
@@ -134,8 +114,6 @@ pub fn find<'a>(db: &'a [u8], guid: &[u8; 16], name: &[u16]) -> Option<&'a [u8]>
     None
 }
 
-/// Stage `db` without the node of (`guid`, `name`), plus one binding it to
-/// `digest` when given. Returns the staged length.
 pub fn stage(
     transaction: &mut VariableTransaction,
     db: &[u8],

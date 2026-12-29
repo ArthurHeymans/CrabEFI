@@ -1,29 +1,19 @@
-//! xHCI transfer/event ring buffer.
-
 use super::{ControlDma, RawTrb, XhciError, read_event_trb};
 use crate::barrier;
 use crate::dma::{DmaCell, DmaDirection};
 use core::ptr;
 use xhci::ring::trb::{self, Link};
 
-/// Ring buffer for TRBs
 pub struct TrbRing {
-    /// Backing DMA allocation (retained across timeouts unless freed explicitly).
     dma: Option<ControlDma>,
-    /// Device-visible DMA base address of the ring.
     pub(super) dma_base: u64,
-    /// Current enqueue pointer index
     pub(super) enqueue_idx: usize,
-    /// Current dequeue pointer index
     pub(super) dequeue_idx: usize,
-    /// Number of TRBs in the ring
     pub(super) size: usize,
-    /// Current cycle bit
     pub(super) cycle: bool,
 }
 
 impl TrbRing {
-    /// Create an empty/uninitialized TrbRing (for placeholder use)
     pub(super) const fn empty() -> Self {
         Self {
             dma: None,
@@ -35,7 +25,6 @@ impl TrbRing {
         }
     }
 
-    /// Create a new command/transfer ring with a link TRB at the end.
     pub(super) fn new(dma: ControlDma, size: usize) -> Result<Self, XhciError> {
         if size == 0 {
             // SAFETY: ring was never exposed to hardware.
@@ -45,11 +34,8 @@ impl TrbRing {
         let base = dma.cpu_address();
         let dma_base = dma.dma_address();
 
-        // Initialize all TRBs to 0
         unsafe { core::slice::from_raw_parts_mut(base as *mut u8, size * 16).fill(0) };
 
-        // Set up the upstream Link TRB at the end to wrap around using the
-        // device-visible DMA address.
         let mut link = Link::new();
         link.set_ring_segment_pointer(dma_base).set_toggle_cycle();
         let link_addr = (base + ((size - 1) * trb::BYTES) as u64) as *mut RawTrb;
@@ -72,7 +58,6 @@ impl TrbRing {
         })
     }
 
-    /// Create a new event ring (no link TRB, consumer-side cycle tracking).
     pub(super) fn new_event_ring(dma: ControlDma, size: usize) -> Result<Self, XhciError> {
         if size == 0 {
             // SAFETY: ring was never exposed to hardware.
@@ -99,7 +84,7 @@ impl TrbRing {
             enqueue_idx: 0,
             dequeue_idx: 0,
             size,
-            cycle: true, // Expect cycle = 1 from hardware initially
+            cycle: true,
         })
     }
 

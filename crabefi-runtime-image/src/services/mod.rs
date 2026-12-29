@@ -1,8 +1,3 @@
-//! Image-local EFI Runtime Services entry points.
-//!
-//! Each `extern "efiapi"` service is a thin shim that converts the `Result` of
-//! its implementation into the returned status.
-
 mod address;
 mod capsule;
 mod reset;

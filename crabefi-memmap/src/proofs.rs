@@ -1,12 +1,3 @@
-//! Bounded proofs of the page-ownership arithmetic over all 64-bit inputs.
-//!
-//! Whole operations on [`MemoryMap`] are too large for CBMC: one symbolic
-//! AllocatePages from a single concrete descriptor takes six minutes, and from
-//! an arbitrary three-descriptor map it exceeds 45 GB. The operations are
-//! checked against a page-level oracle by the property tests in
-//! `tests/sequences.rs`; these harnesses prove the range arithmetic those
-//! operations are built from, including at the top of the address space.
-
 use super::*;
 use MemoryType::*;
 use page_ownership::PageAddr;
@@ -39,8 +30,6 @@ fn any_page() -> PageAddr {
     page.unwrap()
 }
 
-/// The split geometry used by descriptors and ownership records agrees for
-/// every symbolic range, up to the top of the address space.
 #[kani::proof]
 #[kani::unwind(4)]
 #[kani::solver(cadical)]
@@ -75,8 +64,6 @@ fn descriptor_and_owner_splits_agree() {
     }
 }
 
-/// Splitting an ownership record keeps every page it owned, owned once, with
-/// the same metadata outside the split range and the replacement's inside.
 #[kani::proof]
 #[kani::unwind(4)]
 fn owner_split_keeps_every_page_owned_once() {
@@ -121,7 +108,6 @@ fn owner_split_keeps_every_page_owned_once() {
             (owner.memory_type, owner.restore_attribute)
         );
     }
-    // Parts are in address order and never empty.
     let mut previous: Option<PageRange> = None;
     for part in parts.iter().flatten() {
         assert!(!part.range.is_empty());
@@ -130,10 +116,6 @@ fn owner_split_keeps_every_page_owned_once() {
     }
 }
 
-/// A whole-range free across several records succeeds exactly when the
-/// records tile the range, share one type and restore attribute, and no other
-/// record touches it. Otherwise freeing would release another owner's pages,
-/// or a legitimate free would be refused.
 #[kani::proof]
 #[kani::unwind(5)]
 fn exact_cover_requires_an_exact_tiling() {
@@ -145,9 +127,6 @@ fn exact_cover_requires_an_exact_tiling() {
     kani::assume(range.is_some());
     let range = range.unwrap();
     let cover = exact_cover(owners, range);
-    // Completeness: any prefix of a permutation of `owners` that tiles `range`
-    // with uniform type and restore attribute, while every remaining record is
-    // disjoint from `range`, must produce a cover.
     let order: [usize; 3] = match kani::any::<u8>() {
         0 => [0, 1, 2],
         1 => [0, 2, 1],
@@ -195,7 +174,6 @@ fn exact_cover_requires_an_exact_tiling() {
     if let Some(cover) = cover {
         assert_eq!(cover.range, range);
         if holds(range, page) {
-            // Exactly one record owns each page, with the cover's metadata.
             assert_eq!(holders().count(), 1);
             let holder = holders().next().unwrap();
             assert!(range.contains(holder.range));

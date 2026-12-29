@@ -1,15 +1,10 @@
-//! Enter an `entry64` ELF the way u-root's kexec does (`docs/X86_ENTRY_ABI.md`).
-
 use femu_bus::{Device, Width};
 use femu_pc::Machine;
 use femu_pc::test_board::TestBoard;
 use femu_x86::{gpr, seg};
 
-/// PML4 and PDPT of the caller's identity map, in low RAM the payload may
-/// reuse once it has loaded its own tables.
 const PML4: u64 = 0x2_0000;
 const PDPT: u64 = PML4 + 0x1000;
-/// The pages above, which the payload must not load into.
 pub(crate) const SCRATCH: std::ops::Range<u64> = PML4..PDPT + 0x1000;
 /// 1 GiB pages covering RAM and the MMIO below 4 GiB.
 const MAPPED_GIB: u64 = 4;
@@ -25,9 +20,6 @@ const EFER_LMA: u64 = 1 << 10;
 /// Flat 64-bit ring-0 code segment descriptor.
 const CODE64: u64 = 0x00af_9a00_0000_ffff;
 
-/// Turn a machine prepared for coreboot's 32-bit payload call into the
-/// entry64 state: long mode, identity mapped, interrupts off, and the
-/// coreboot table pointer in RDI instead of at `[esp+4]`.
 pub(crate) fn enter_long_mode(machine: &mut Machine<TestBoard>) {
     let cpu = &mut machine.cpus[0];
     let ram = &mut machine.system.chipset.ram;

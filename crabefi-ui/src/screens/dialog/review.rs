@@ -17,9 +17,6 @@ use crate::screens::{
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Identity-before-consent review. Normally `intro`/`outro` stay fixed and
-/// sections page by whole blocks; on short screens they join the pages.
-/// Confirm stays unavailable until every line was actually on screen.
 pub async fn review(
     fb: &crate::Surface,
     backdrop: Backdrop<'_>,
@@ -33,7 +30,6 @@ pub async fn review(
     let mut cursor = CursorRenderer::new();
     let mut page = 0usize;
     let mut focused = 0usize;
-    // Shown lines per (paged entry, visual line); reset when the layout changes.
     let mut shown: Vec<Vec<bool>> = Vec::new();
     let mut layout_key = None;
     loop {
@@ -64,7 +60,6 @@ pub async fn review(
                 .max()
                 .unwrap_or(0)
         };
-        // Short screens: page the summary too, rather than squeeze identities.
         let compact = avail.saturating_sub(normal_fixed) < tallest.max(m.line * 3);
         let entries: Vec<ReviewSection> = if compact {
             let mut all = block_sections(intro);
@@ -251,8 +246,6 @@ pub async fn review(
                         cursor.hide(fb);
                         return false;
                     }
-                    // Unseen identities: confirm moves to the first page that
-                    // still has unseen lines instead of committing.
                     Some(_) if !all_seen => {
                         page = unseen_pages(&pages, &shown).next().unwrap_or(page);
                         break;

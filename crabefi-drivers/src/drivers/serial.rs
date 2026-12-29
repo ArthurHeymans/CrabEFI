@@ -1,13 +1,3 @@
-//! Serial port driver
-//!
-//! Supports two backends:
-//! - **x86 port I/O**: 16550 UART at traditional I/O port addresses (COM1 etc.)
-//! - **MMIO**: 16550-compatible or PL011 UART via memory-mapped registers
-//!
-//! The backend is selected at runtime from platform-provided serial
-//! configuration. On aarch64 platforms (e.g., QEMU SBSA with PL011), only MMIO
-//! is available. Some SoC UARTs are memory-mapped with a 4-byte register stride.
-
 use core::fmt::{self, Write};
 
 use crate::cell::Local;
@@ -24,37 +14,25 @@ use super::serial_regs::uart16550::{FCR, LCR, MCR, Uart16550Regs};
 /// Maximum iterations to wait for TX ready (prevents infinite loop on missing hardware)
 const TX_TIMEOUT_ITERATIONS: u32 = 100_000;
 
-/// Serial port state: hardware driver and optional debug mirror.
 struct SerialState {
-    /// Active serial port driver (16550 UART, PL011, or platform-provided primary output).
     driver: Option<AnySerial>,
-    /// Optional mirror for debug output such as a firmware memory console.
     debug_sink: Option<PlatformSerial>,
 }
 
-/// The serial subsystem. Nothing outside this module borrows it, so writing
-/// from inside a `log!` macro can never conflict with other state borrows.
 static SERIAL: Local<SerialState> = Local::new(SerialState {
     driver: None,
     debug_sink: None,
 });
 
-// ============================================================================
-// 16550 UART Backend (x86 port I/O + MMIO fallback)
-// ============================================================================
-
-/// Backend for accessing 16550 UART registers
 #[derive(Clone, Copy)]
 pub(crate) enum Uart16550Backend {
-    /// x86 I/O port-based access
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    PortIo { base: u16 },
-    /// Memory-mapped register access (16550-compatible).
+    PortIo {
+        base: u16,
+    },
     Mmio(Uart16550Mmio),
 }
 
-/// Access width of one memory-mapped 16550 register.
-///
 /// Derived from the platform register stride: stride 4 or more uses 32-bit
 /// accesses (each 8-bit register occupies a 32-bit slot on many SoC UARTs),
 /// stride 2 uses 16-bit accesses, anything else 8-bit accesses.
@@ -97,12 +75,6 @@ pub(crate) struct Uart16550Mmio {
 }
 
 impl Uart16550Mmio {
-    /// Map the UART at `base` with `reg_stride` bytes between registers.
-    ///
-    /// Returns `None` when the register block is null, wraps, lies above
-    /// 4 GiB on 32-bit targets, or has registers misaligned for the access
-    /// width.
-    ///
     /// # Safety
     ///
     /// `base` must be the UART's register block, mapped for the firmware's
@@ -148,17 +120,12 @@ impl Uart16550Mmio {
         }
     }
 
-    /// Whether this UART has the DesignWare 8250 `USR` register.
     fn has_dw_usr(&self) -> bool {
         self.width == Uart16550MmioWidth::Word
     }
 }
 
 impl Uart16550Backend {
-    /// Read an 8-bit UART register by index (0-7).
-    ///
-    /// For I/O ports, issues `inb(base + reg)`.
-    /// For MMIO, reads register `reg` with the width chosen at construction.
     #[inline]
     fn read(&self, reg: usize) -> u8 {
         match self {
@@ -170,10 +137,6 @@ impl Uart16550Backend {
         }
     }
 
-    /// Write an 8-bit UART register by index (0-7).
-    ///
-    /// For I/O ports, issues `outb(base + reg, value)`.
-    /// For MMIO, writes register `reg` with the width chosen at construction.
     #[inline]
     fn write(&self, reg: usize, value: u8) {
         match self {
@@ -184,7 +147,6 @@ impl Uart16550Backend {
             Uart16550Backend::Mmio(mmio) => mmio.write(reg, value),
         }
     }
-    /// Read `LSR` (Line Status Register).
     #[inline]
     fn read_lsr(&self) -> u8 {
         match self {
@@ -194,7 +156,6 @@ impl Uart16550Backend {
         }
     }
 
-    /// Read `RBR` (Receive Buffer Register).
     #[inline]
     fn read_data(&self) -> u8 {
         match self {
@@ -204,7 +165,6 @@ impl Uart16550Backend {
         }
     }
 
-    /// Write `THR` (Transmit Holding Register).
     #[inline]
     fn write_data(&self, byte: u8) {
         match self {
@@ -215,7 +175,6 @@ impl Uart16550Backend {
     }
 }
 
-// Register offsets for the MMIO fallback path (no tock-registers for MMIO 16550)
 mod offsets {
     pub const DATA: usize = 0;
     pub const IER: usize = 1;
@@ -245,7 +204,6 @@ const LSR_TEMT: u8 = 0x40;
 /// LCR bit: DLAB (MMIO fallback)
 const LCR_DLAB: u8 = 0x80;
 
-/// Initialization policy for MMIO 16550 UARTs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MmioInitPolicy {
     /// Program the baud divisor, 8N1 line format, FIFO, and modem control
@@ -258,7 +216,6 @@ pub enum MmioInitPolicy {
     Inherit,
 }
 
-/// Compute the 16-bit 16550 baud-rate divisor, rejecting zero baud and oversized divisors.
 fn compute_divisor(baud: u32, input_hertz: u32) -> Option<u16> {
     if baud == 0 {
         return None;
@@ -323,10 +280,8 @@ fn write_lcr_verified_with(
     false
 }
 
-/// A 16550-compatible serial port
 pub struct SerialPort {
     pub(crate) backend: Uart16550Backend,
-    /// Whether this port has been detected as functional
     pub(crate) functional: bool,
     /// Validated byte latched by [`Self::can_receive`] so `LSR` error bits
     /// (which are read-to-clear in hardware) are never lost between a readiness
@@ -382,15 +337,11 @@ impl SerialPort {
         )
     }
 
-    /// Check if a serial port exists at this address
-    ///
-    /// Uses the scratch register test: write a value, read it back.
     fn detect(&mut self) -> bool {
         match self.backend {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => {
                 let regs = Uart16550Regs::new(base);
-                // Write and read back test patterns via scratch register
                 regs.scratch().set(0x55);
                 if regs.scratch().get() != 0x55 {
                     return false;
@@ -399,7 +350,6 @@ impl SerialPort {
                 if regs.scratch().get() != 0xAA {
                     return false;
                 }
-                // Check that LSR doesn't return 0xFF (unpopulated port)
                 self.read_lsr() != 0xFF
             }
             Uart16550Backend::Mmio(_) => {
@@ -409,23 +359,10 @@ impl SerialPort {
         }
     }
 
-    /// Initialize the serial port with the given baud rate (16550 mode),
-    /// programming MMIO UART registers from scratch.
-    ///
-    /// # Arguments
-    /// * `baud` - Baud rate (e.g. 115200)
-    /// * `input_hertz` - UART input clock frequency.  When non-zero the divisor
-    ///   is computed as `input_hertz / (16 * baud)` (handles non-standard
-    ///   clocks such as the 48 MHz oscillator on many AMD SoCs).  When zero the
-    ///   legacy formula `115200 / baud` is used (assumes the standard 1.8432 MHz
-    ///   crystal where 1 843 200 / 16 = 115 200).
-    ///
-    /// Returns true if initialization succeeded, false if no serial port detected.
     pub fn init_16550(&mut self, baud: u32, input_hertz: u32) -> bool {
         self.init_16550_with_policy(baud, input_hertz, MmioInitPolicy::Program)
     }
 
-    /// Initialize the serial port with an explicit [`MmioInitPolicy`].
     pub fn init_16550_with_policy(
         &mut self,
         baud: u32,
@@ -451,13 +388,10 @@ impl SerialPort {
                 // Clear DLAB before writing IER so pre-existing DLAB cannot clobber DLM.
                 regs.lcr().write(LCR::WLS::Bits8);
 
-                // Disable interrupts
                 regs.ier().set(0);
 
-                // Enable DLAB to set baud rate divisor
                 regs.lcr().write(LCR::DLAB::SET);
 
-                // Set divisor low/high bytes
                 let [low, high] = divisor.to_le_bytes();
                 regs.data().set(low);
                 regs.dlm().set(high);
@@ -544,13 +478,11 @@ impl SerialPort {
         true
     }
 
-    /// Write a byte to the serial port
     pub fn write_byte(&mut self, byte: u8) {
         if !self.functional {
             return;
         }
 
-        // Wait for transmit buffer to be empty, with timeout.
         // Do not disable `functional` on a single runtime `LSR == 0xFF` sample:
         // a real 16550 with an errored RX FIFO head, OE, and idle TX legitimately
         // returns 0xFF, and `read_lsr()` preserves its RX error bits for RX.
@@ -570,7 +502,6 @@ impl SerialPort {
         self.backend.write_data(byte);
     }
 
-    /// Try to read a byte from the serial port (non-blocking)
     pub fn try_read_byte(&mut self) -> Option<u8> {
         if !self.functional {
             return None;
@@ -581,8 +512,6 @@ impl SerialPort {
         self.read_next_valid_byte()
     }
 
-    /// Check if the serial port has a valid received byte ready.
-    ///
     /// Uses the same single `LSR` + `RBR` read path as [`Self::try_read_byte`]
     /// and latches the validated byte internally so read-to-clear `LSR` error
     /// bits (`FE`/`PE`/`BI`) are never lost before reading.
@@ -597,7 +526,6 @@ impl SerialPort {
         self.peeked_byte.is_some()
     }
 
-    /// Check if the serial port is ready to send data
     pub fn can_send(&mut self) -> bool {
         if !self.functional {
             return false;
@@ -618,14 +546,7 @@ impl Write for SerialPort {
     }
 }
 
-// ============================================================================
-// PL011 UART support (aarch64)
-// ============================================================================
-
 #[cfg(target_arch = "aarch64")]
-/// PL011 serial port backend using tock-registers MMIO struct
-///
-/// Separate from the 16550 backend because register layout differs significantly.
 pub(crate) struct Pl011Port {
     regs: &'static pl011::Pl011Registers,
     functional: bool,
@@ -642,7 +563,7 @@ impl Pl011Port {
         let regs = unsafe { base.as_ref() };
         Some(Self {
             regs,
-            functional: true, // TF-A already initialized it
+            functional: true,
         })
     }
 
@@ -650,7 +571,6 @@ impl Pl011Port {
         if !self.functional {
             return;
         }
-        // Wait for TX FIFO not full
         let mut timeout = TX_TIMEOUT_ITERATIONS;
         while self.regs.fr.is_set(FR::TXFF) {
             timeout -= 1;
@@ -689,14 +609,6 @@ impl Write for Pl011Port {
     }
 }
 
-// ============================================================================
-// Platform-provided serial backend (for init_platform() path)
-// ============================================================================
-
-/// Adapter that wraps a platform-provided `DebugOutput` trait object.
-///
-/// Stores a raw pointer because the platform object is owned by the caller of
-/// `init_platform()`, which never returns.
 struct PlatformSerial {
     /// Raw pointer to the platform's debug output trait object.
     /// Valid for the entire firmware lifetime (caller guarantees this).
@@ -704,25 +616,20 @@ struct PlatformSerial {
 }
 
 impl PlatformSerial {
-    /// Create a platform serial adapter from a raw `DebugOutput` pointer.
-    ///
     fn new(inner: *mut dyn crate::platform::DebugOutput) -> Self {
         Self { inner }
     }
 
-    /// Write a single byte to the platform debug output.
     fn write_byte(&mut self, byte: u8) {
         // SAFETY: Single-threaded firmware. Pointer is valid for firmware lifetime.
         unsafe { &mut *self.inner }.write_byte(byte);
     }
 
-    /// Try to read a byte (non-blocking).
     fn try_read_byte(&mut self) -> Option<u8> {
         // SAFETY: Single-threaded firmware.
         unsafe { &mut *self.inner }.try_read_byte()
     }
 
-    /// Check if input is available.
     fn has_input(&self) -> bool {
         // SAFETY: Single-threaded firmware.
         unsafe { &*self.inner }.has_input()
@@ -736,21 +643,14 @@ impl Write for PlatformSerial {
     }
 }
 
-// ============================================================================
-// Unified serial port wrapper
-// ============================================================================
-
-/// Runtime-selected serial port type
 enum AnySerial {
     Uart16550(SerialPort),
     #[cfg(target_arch = "aarch64")]
     Pl011(Pl011Port),
-    /// Platform-provided debug output (used by `init_platform()` path).
     Platform(PlatformSerial),
 }
 
 impl AnySerial {
-    /// Write a string to the active serial backend.
     fn write_str(&mut self, s: &str) -> fmt::Result {
         match self {
             Self::Uart16550(serial) => serial.write_str(s),
@@ -760,7 +660,6 @@ impl AnySerial {
         }
     }
 
-    /// Write one byte to the active serial backend.
     fn write_byte(&mut self, byte: u8) {
         match self {
             Self::Uart16550(serial) => serial.write_byte(byte),
@@ -770,8 +669,6 @@ impl AnySerial {
         }
     }
 
-    /// Whether this is a live, bidirectional native console. A DebugOutput
-    /// adapter may be output-only; pending input is not a capability query.
     fn supports_console_input(&self) -> bool {
         match self {
             Self::Uart16550(serial) => serial.functional,
@@ -781,7 +678,6 @@ impl AnySerial {
         }
     }
 
-    /// Check whether the active serial backend has pending input.
     fn has_input(&mut self) -> bool {
         match self {
             Self::Uart16550(serial) => serial.can_receive(),
@@ -791,7 +687,6 @@ impl AnySerial {
         }
     }
 
-    /// Try to read one byte from the active serial backend.
     fn try_read_byte(&mut self) -> Option<u8> {
         match self {
             Self::Uart16550(serial) => serial.try_read_byte(),
@@ -811,40 +706,21 @@ impl Write for SerialFormatter {
     }
 }
 
-// ============================================================================
-// Global API
-// ============================================================================
-
-/// Standard COM1 port address (x86)
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub const COM1: u16 = 0x3F8;
 
-/// Serial port configuration supplied by platform code.
 #[derive(Clone, Copy, Debug)]
 pub struct SerialConfig {
-    /// Whether the UART registers are MMIO-mapped (`true`) or I/O port mapped (`false`).
     pub mmio: bool,
-    /// MMIO physical base address or x86 I/O port base.
     pub baseaddr: u64,
-    /// Configured baud rate.
     pub baud: u32,
-    /// MMIO register stride in bytes. Zero means a 1-byte stride.
     pub regwidth: u32,
-    /// UART input clock in Hz, or zero to use the driver default.
     pub input_hertz: u32,
-    /// Policy for initializing an MMIO 16550 UART.
     pub mmio_init_policy: MmioInitPolicy,
 }
 
-/// Initialize serial port from platform-provided configuration.
-///
-/// Uses [`SerialConfig::mmio`] to choose I/O port vs MMIO access,
-/// [`SerialConfig::regwidth`] for the MMIO register stride, and
-/// [`SerialConfig::input_hertz`] for an accurate baud divisor.
 pub fn init_from_config(info: &SerialConfig) {
     if info.mmio {
-        // MMIO UART - could be 16550 or PL011
-        // On aarch64 SBSA platforms, it's typically PL011
         #[cfg(target_arch = "aarch64")]
         if let Some(mut port) = Pl011Port::new(info.baseaddr) {
             let _ = port.write_str("\r\n[CrabEFI] PL011 serial initialized\r\n");
@@ -852,7 +728,6 @@ pub fn init_from_config(info: &SerialConfig) {
             return;
         }
 
-        // MMIO 16550 (or 16550-compatible).
         // `regwidth` tells us how far apart registers are; default to 1-byte
         // stride when the platform doesn't specify it (regwidth == 0).
         let reg_stride = if info.regwidth > 0 { info.regwidth } else { 1 };
@@ -871,7 +746,6 @@ pub fn init_from_config(info: &SerialConfig) {
             SERIAL.borrow_mut().driver = Some(AnySerial::Uart16550(serial));
         }
     } else {
-        // I/O port UART (x86 only)
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             let Some(base) = u16::try_from(info.baseaddr)
@@ -897,17 +771,11 @@ pub fn init_from_config(info: &SerialConfig) {
         }
         #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
         {
-            // I/O port serial not supported on non-x86
             let _ = info;
         }
     }
 }
 
-/// Initialize serial output from a raw pointer to a platform `DebugOutput`.
-///
-/// Used by `init_platform()` to inject an external serial driver (e.g., from
-/// fstart's PL011 or NS16550 driver) without using built-in UART probing.
-///
 /// # Safety
 ///
 /// `raw` must point to a valid `DebugOutput` that lives for the entire
@@ -916,13 +784,6 @@ pub unsafe fn init_from_platform_raw(raw: *mut dyn crate::platform::DebugOutput)
     SERIAL.borrow_mut().driver = Some(AnySerial::Platform(PlatformSerial::new(raw)));
 }
 
-/// Add a platform-provided mirror for all serial/console output.
-///
-/// Unlike [`init_from_platform_raw()`], this does not replace the active UART.
-/// It tees every subsequent byte/string written through the serial subsystem to
-/// `raw` as well as to the primary serial driver. Platform payloads use this for
-/// firmware memory consoles such as coreboot's CBMEM console.
-///
 /// # Safety
 ///
 /// `raw` must point to a valid `DebugOutput` that lives for the entire firmware
@@ -931,10 +792,6 @@ pub unsafe fn add_platform_debug_sink_raw(raw: *mut dyn crate::platform::DebugOu
     SERIAL.borrow_mut().debug_sink = Some(PlatformSerial::new(raw));
 }
 
-/// Write a string to the serial port and optional debug mirror.
-///
-/// Output is dropped if the serial state is already borrowed, which can only
-/// happen when a driver itself panics mid-write.
 pub fn write_str(s: &str) {
     let Some(mut serial_state) = SERIAL.try_borrow_mut() else {
         return;
@@ -947,12 +804,10 @@ pub fn write_str(s: &str) {
     }
 }
 
-/// Write formatted output to the serial port and optional debug mirror.
 pub fn write_fmt(args: fmt::Arguments) {
     let _ = SerialFormatter.write_fmt(args);
 }
 
-/// Write a single byte to the serial port and optional debug mirror.
 pub fn write_byte(byte: u8) {
     let Some(mut serial_state) = SERIAL.try_borrow_mut() else {
         return;
@@ -965,8 +820,6 @@ pub fn write_byte(byte: u8) {
     }
 }
 
-/// Whether a known bidirectional console is available, even with no pending key.
-/// Used for capabilities which require an indefinite interactive session.
 pub fn supports_console_input() -> bool {
     SERIAL
         .borrow()
@@ -975,9 +828,7 @@ pub fn supports_console_input() -> bool {
         .is_some_and(AnySerial::supports_console_input)
 }
 
-/// Check if there is input available on the serial port.
 pub fn has_input() -> bool {
-    // The debug mirror is output-only, so it is intentionally ignored for input.
     SERIAL
         .borrow_mut()
         .driver
@@ -985,7 +836,6 @@ pub fn has_input() -> bool {
         .is_some_and(AnySerial::has_input)
 }
 
-/// Try to read a byte from the serial port (non-blocking).
 pub fn try_read() -> Option<u8> {
     SERIAL
         .borrow_mut()
@@ -994,7 +844,6 @@ pub fn try_read() -> Option<u8> {
         .and_then(AnySerial::try_read_byte)
 }
 
-/// Macro for printing to serial
 #[macro_export]
 macro_rules! serial_print {
     ($($arg:tt)*) => {
@@ -1002,7 +851,6 @@ macro_rules! serial_print {
     };
 }
 
-/// Macro for printing to serial with newline
 #[macro_export]
 macro_rules! serial_println {
     () => ($crate::serial_print!("\n"));

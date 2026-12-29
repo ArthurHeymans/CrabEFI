@@ -1,36 +1,23 @@
-//! Pure NVMe queue, namespace, timeout, and PRP calculations.
-
-/// Maximum number of commands tracked by the polling driver per queue.
 pub const MAX_TRACKED_COMMANDS: usize = 64;
 
-/// One pending NVMe command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingCommand {
-    /// Command identifier assigned to the submission.
     pub cid: u16,
-    /// Whether the original waiter expired before completion.
     pub timed_out: bool,
 }
 
-/// Pure queue bookkeeping for one NVMe submission/completion queue pair.
 #[derive(Debug)]
 pub struct QueueState {
-    /// Actual controller-supported queue depth.
     pub depth: u16,
-    /// Submission queue head last reported by a completion.
     pub sq_head: u16,
-    /// Next submission queue slot.
     pub sq_tail: u16,
-    /// Next completion queue entry.
     pub cq_head: u16,
-    /// Expected completion phase.
     pub cq_phase: bool,
     next_cid: u16,
     pending: [Option<PendingCommand>; MAX_TRACKED_COMMANDS],
 }
 
 impl QueueState {
-    /// Construct empty queue state for a validated depth.
     pub const fn new(depth: u16) -> Self {
         Self {
             depth,
@@ -43,17 +30,14 @@ impl QueueState {
         }
     }
 
-    /// Number of commands that have been submitted but not completed.
     pub fn pending_count(&self) -> usize {
         self.pending.iter().flatten().count()
     }
 
-    /// Return the tracked pending commands.
     pub fn pending(&self) -> impl Iterator<Item = PendingCommand> + '_ {
         self.pending.iter().flatten().copied()
     }
 
-    /// Reserve a collision-free CID and submission slot.
     pub fn reserve(&mut self) -> Option<(u16, u16)> {
         if self.depth < 2
             || self.depth as usize > MAX_TRACKED_COMMANDS
@@ -82,7 +66,6 @@ impl QueueState {
         Some((cid, slot))
     }
 
-    /// Mark the command as timed out without freeing its CID or queue capacity.
     pub fn mark_timed_out(&mut self, cid: u16) -> bool {
         if let Some(entry) = self
             .pending
@@ -97,7 +80,6 @@ impl QueueState {
         }
     }
 
-    /// Return whether a completion can safely update this queue's state.
     pub fn accepts_completion(&self, cid: u16, sq_head: u16) -> bool {
         sq_head < self.depth
             && self
@@ -107,7 +89,6 @@ impl QueueState {
                 .any(|pending| pending.cid == cid)
     }
 
-    /// Retire a completed CID and record controller-reported SQ progress.
     pub fn retire(&mut self, cid: u16, sq_head: u16) -> Option<PendingCommand> {
         if !self.accepts_completion(cid, sq_head) {
             return None;
@@ -120,7 +101,6 @@ impl QueueState {
         entry.take()
     }
 
-    /// Advance the completion head and toggle phase on wrap.
     pub fn advance_cq(&mut self) {
         self.cq_head = advance_index(self.cq_head, self.depth);
         if self.cq_head == 0 {
@@ -129,12 +109,10 @@ impl QueueState {
     }
 }
 
-/// Return whether a controller capability range accepts CrabEFI's 4 KiB page.
 pub const fn supports_4k_page(mps_min: u8, mps_max: u8) -> bool {
     mps_min == 0 && mps_min <= mps_max
 }
 
-/// Clamp a desired queue depth to CAP.MQES + 1 and the tracker capacity.
 pub const fn effective_queue_depth(driver_limit: u16, mqes_zero_based: u16) -> u16 {
     let controller_limit = mqes_zero_based.saturating_add(1);
     let limit = if driver_limit < controller_limit {
@@ -149,12 +127,10 @@ pub const fn effective_queue_depth(driver_limit: u16, mqes_zero_based: u16) -> u
     }
 }
 
-/// Advance a ring index for a nonzero depth.
 pub const fn advance_index(index: u16, depth: u16) -> u16 {
     if index + 1 == depth { 0 } else { index + 1 }
 }
 
-/// Decode and validate one namespace LBA format.
 pub const fn decode_lba_size(flbas: u8, nlbaf: u8, formats: &[u32; 16]) -> Option<u32> {
     let index = (flbas & 0x0f) as usize;
     // This IdentifyNamespace representation contains only LBAF 0..15. Reject
@@ -171,7 +147,6 @@ pub const fn decode_lba_size(flbas: u8, nlbaf: u8, formats: &[u32; 16]) -> Optio
     1u32.checked_shl(exponent)
 }
 
-/// Maximum bytes addressable by PRP1 plus one PRP-list page.
 pub const fn max_prp_transfer(page_size: usize) -> Option<usize> {
     page_size.checked_mul(1 + page_size / 8)
 }
@@ -191,7 +166,6 @@ pub const fn max_data_transfer_bytes(mdts: u8, min_page_size: usize) -> Option<u
     Some(min_page_size.saturating_mul(multiplier))
 }
 
-/// Return a progressing sector chunk bounded by the staging allocation and NLB field.
 pub const fn sectors_per_chunk(block_size: usize, staging_len: usize) -> Option<u32> {
     if block_size == 0 || staging_len < block_size {
         return None;
@@ -204,18 +178,13 @@ pub const fn sectors_per_chunk(block_size: usize, staging_len: usize) -> Option<
     })
 }
 
-/// PRP pointers for an aligned contiguous transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrpPointers {
-    /// First data page.
     pub prp1: u64,
-    /// Zero, the second data page, or the PRP-list page.
     pub prp2: u64,
-    /// Number of entries written to the PRP list.
     pub list_entries: usize,
 }
 
-/// Build PRP pointers for a page-aligned contiguous staging buffer.
 pub fn build_prps(
     data_address: u64,
     transfer_len: usize,
@@ -263,12 +232,10 @@ pub fn build_prps(
     })
 }
 
-/// Convert CAP.TO units to a nonzero millisecond controller timeout.
 pub const fn cap_timeout_ms(cap_to: u64) -> u64 {
     if cap_to == 0 { 500 } else { cap_to * 500 }
 }
 
-/// Convert CRTO units to milliseconds while retaining the CAP.TO minimum.
 pub const fn ready_timeout_ms(cap_to: u64, crto: Option<u64>) -> u64 {
     let cap = cap_timeout_ms(cap_to);
     match crto {
@@ -303,8 +270,6 @@ mod tests {
         assert!(queue.retire(late, queue.depth).is_none());
         assert_eq!(queue.sq_head, original_head);
 
-        // A poll batch must be able to retire a stale completion before the
-        // requested CID and continue through another completion after it.
         let completions = [(late, 1), (requested, 2), (other, 3)];
         let mut found_requested = false;
         for (cid, sq_head) in completions {

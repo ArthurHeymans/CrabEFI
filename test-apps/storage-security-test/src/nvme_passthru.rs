@@ -1,15 +1,9 @@
-//! NVMe Pass Through Protocol test module
-//!
-//! Tests the EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL implementation.
-
 use core::ffi::c_void;
 use r_efi::efi::{Event, Guid, Handle, Status};
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 
 use crate::{console, efi_helpers};
 
-/// NVM Express Pass Thru Protocol GUID
-/// {52C78312-8EDC-4233-98F2-1A1AA5E388A5}
 pub const NVM_EXPRESS_PASS_THRU_GUID: Guid = Guid::from_fields(
     0x52c78312,
     0x8edc,
@@ -19,10 +13,8 @@ pub const NVM_EXPRESS_PASS_THRU_GUID: Guid = Guid::from_fields(
     &[0x1a, 0x1a, 0xa5, 0xe3, 0x88, 0xa5],
 );
 
-/// Queue type for admin commands
 pub const NVME_ADMIN_QUEUE: u8 = 0x00;
 
-/// NVM Express Pass Thru Mode
 #[repr(C)]
 pub struct NvmExpressPassThruMode {
     pub attributes: u32,
@@ -30,7 +22,6 @@ pub struct NvmExpressPassThruMode {
     pub nvme_version: u32,
 }
 
-/// NVM Express Command Structure
 #[repr(C)]
 pub struct NvmExpressCommand {
     pub cdw0: u32,
@@ -47,7 +38,6 @@ pub struct NvmExpressCommand {
     pub cdw15: u32,
 }
 
-/// NVM Express Completion Structure
 #[repr(C)]
 pub struct NvmExpressCompletion {
     pub dw0: u32,
@@ -56,7 +46,6 @@ pub struct NvmExpressCompletion {
     pub dw3: u32,
 }
 
-/// NVM Express Pass Thru Command Packet
 #[repr(C)]
 pub struct NvmExpressPassThruCommandPacket {
     pub command_timeout: u64,
@@ -70,7 +59,6 @@ pub struct NvmExpressPassThruCommandPacket {
     pub nvme_completion: *mut NvmExpressCompletion,
 }
 
-/// NVM Express Pass Thru Protocol
 #[repr(C)]
 pub struct NvmExpressPassThruProtocol {
     pub mode: *mut NvmExpressPassThruMode,
@@ -94,7 +82,6 @@ pub struct NvmExpressPassThruProtocol {
     ) -> Status,
 }
 
-/// The device path node of a namespace leads back to it.
 fn check_device_path(protocol: *mut NvmExpressPassThruProtocol, nsid: u32) -> Result<(), Status> {
     let mut node = core::ptr::null_mut();
     let mut found = 0;
@@ -112,9 +99,7 @@ fn check_device_path(protocol: *mut NvmExpressPassThruProtocol, nsid: u32) -> Re
     Ok(())
 }
 
-/// Test NVMe Pass Through Protocol
 pub fn test_nvme_pass_thru() -> Result<bool, Status> {
-    // Find all handles with NVMe Pass Through Protocol
     let mut handles: [Handle; 16] = [core::ptr::null_mut(); 16];
     let count = efi_helpers::locate_handle_buffer(&NVM_EXPRESS_PASS_THRU_GUID, &mut handles)?;
 
@@ -139,7 +124,6 @@ pub fn test_nvme_pass_thru() -> Result<bool, Status> {
         console().print_dec(i as u64);
         console().print(": ");
 
-        // Open the protocol
         let protocol: *mut NvmExpressPassThruProtocol =
             efi_helpers::open_protocol(handle, &NVM_EXPRESS_PASS_THRU_GUID);
 
@@ -148,7 +132,6 @@ pub fn test_nvme_pass_thru() -> Result<bool, Status> {
             return Err(Status::DEVICE_ERROR);
         }
 
-        // Check mode info
         unsafe {
             let mode = (*protocol).mode;
             if !mode.is_null() {
@@ -162,8 +145,7 @@ pub fn test_nvme_pass_thru() -> Result<bool, Status> {
             }
         }
 
-        // Enumerate namespaces
-        let mut nsid: u32 = 0xFFFFFFFF; // Start enumeration
+        let mut nsid: u32 = 0xFFFFFFFF;
         let mut ns_count = 0u32;
 
         loop {

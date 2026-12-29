@@ -1,11 +1,3 @@
-//! HID over I2C (ACPI `PNP0C50`): touchpads, mice and keyboards.
-//!
-//! The device's report descriptor decides what it is. Mouse collections
-//! drive the pointer, which also covers precision touchpads in their power-on
-//! mouse mode, and keyboard collections drive the keyboard through the same
-//! key handling as USB boot keyboards. Touchscreens and multi-touch
-//! digitizer reports are not interpreted.
-
 use super::hid_report::{Keyboard, Mouse, matches};
 use super::keyboard_common::KeyboardDevice;
 use super::pointer::{PointerDevice, PointerReport};
@@ -18,14 +10,12 @@ use core::cell::RefCell;
 use embedded_hal::i2c::I2c;
 use zerocopy::{FromBytes, Immutable, KnownLayout, little_endian::U16};
 
-/// ACPI identifiers of HID-over-I2C devices.
 pub(crate) const IDS: &[&str] = &["PNP0C50", "ACPI0C50"];
 
 const OPCODE_RESET: u8 = 0x01;
 const OPCODE_SET_POWER: u8 = 0x08;
 const POWER_ON: u8 = 0x00;
 const POWER_SLEEP: u8 = 0x01;
-/// Bound the work of one poll.
 const REPORTS_PER_POLL: usize = 8;
 const MAX_REPORT_DESCRIPTOR: usize = 4096;
 const MAX_INPUT: usize = 512;
@@ -62,7 +52,6 @@ pub enum Error<E> {
     InvalidReport,
 }
 
-/// One HID-over-I2C device, shared by its pointer and keyboard functions.
 pub struct HidI2c<I> {
     bus: I,
     address: u8,
@@ -71,26 +60,19 @@ pub struct HidI2c<I> {
     max_input: usize,
     mouse: Option<Mouse>,
     keyboard: Option<Keyboard>,
-    /// Coalesce motion only within one button level, never across a click.
     reports: heapless::Deque<PointerReport, 16>,
     buttons: u32,
     keys: BootKeys,
     enabled: bool,
 }
 
-/// What to do with new reports while the pointer queue is full.
 #[derive(Clone, Copy, PartialEq)]
 enum WhenFull {
-    /// Leave them in the device, to not lose a click.
     Wait,
-    /// Read them, as there may be keys, and drop the oldest pointer report.
-    /// Nobody may be reading the pointer.
     DropOldest,
 }
 
 impl<I: I2c> HidI2c<I> {
-    /// Fetch the HID descriptor at `register`, reset and power on the device
-    /// and parse its report descriptor.
     pub fn open(
         mut bus: I,
         address: u8,
@@ -178,7 +160,6 @@ impl<I: I2c> HidI2c<I> {
             .map_err(Error::Bus)
     }
 
-    /// Read the pending input reports into the pointer motion and key buffer.
     fn poll(&mut self, when_full: WhenFull) {
         let mut input = [0; MAX_INPUT];
         let input = &mut input[..self.max_input];
@@ -188,7 +169,6 @@ impl<I: I2c> HidI2c<I> {
                 break;
             }
             if let Err(error) = self.read_report(input) {
-                // A broken device must not stall every input poll.
                 log::warn!(
                     "HID I2C device at {:#x} disabled: {:?}",
                     self.address,
@@ -206,7 +186,6 @@ impl<I: I2c> HidI2c<I> {
     fn read_report(&mut self, input: &mut [u8]) -> Result<(), Error<I::Error>> {
         self.bus.read(self.address, input).map_err(Error::Bus)?;
         let length = usize::from(u16::from_le_bytes([input[0], input[1]]));
-        // A zero length announces a reset and carries no report.
         if length == 0 {
             return Ok(());
         }
@@ -254,7 +233,6 @@ impl<I: I2c> HidI2c<I> {
     }
 }
 
-/// The pointer function of a shared HID device.
 struct HidPointer<I>(Rc<RefCell<HidI2c<I>>>);
 
 impl<I: I2c> PointerDevice for HidPointer<I> {
@@ -274,7 +252,6 @@ impl<I: I2c> PointerDevice for HidPointer<I> {
     }
 }
 
-/// The keyboard function of a shared HID device.
 struct HidKeyboard<I>(Rc<RefCell<HidI2c<I>>>);
 
 impl<I: I2c> KeyboardDevice for HidKeyboard<I> {
@@ -299,7 +276,6 @@ impl<I: I2c> KeyboardDevice for HidKeyboard<I> {
     }
 }
 
-/// Bind a described HID-over-I2C device as pointer and/or keyboard.
 pub(crate) fn bind(device: I2cPeripheral) {
     let opened = match (device.interrupt, device.hid_descriptor_register) {
         (None, _) => Err(Error::NoInterrupt),

@@ -1,5 +1,3 @@
-//! Pure SD/MMC response and card-geometry helpers.
-
 /// Normalize SDHCI's stripped 136-bit response registers into canonical
 /// `[MSW, ..., LSW]` words containing CSD/CID bits 127:0.
 pub fn normalize_r2(raw: [u32; 4]) -> [u32; 4] {
@@ -34,7 +32,6 @@ pub fn extract_bits(response: &[u32; 4], start: u32, size: u32) -> Option<u32> {
     Some(value & mask)
 }
 
-/// Parse an SD CSD and return the capacity in 512-byte logical blocks.
 pub fn parse_sd_csd(csd: &[u32; 4]) -> Option<u64> {
     match extract_bits(csd, 126, 2)? {
         0 => parse_legacy_capacity(csd),
@@ -45,7 +42,6 @@ pub fn parse_sd_csd(csd: &[u32; 4]) -> Option<u64> {
     }
 }
 
-/// Parse a legacy MMC CSD and return the capacity in 512-byte logical blocks.
 pub fn parse_mmc_csd(csd: &[u32; 4]) -> Option<u64> {
     parse_legacy_capacity(csd)
 }
@@ -65,12 +61,10 @@ fn parse_legacy_capacity(csd: &[u32; 4]) -> Option<u64> {
     block_count.checked_mul(block_len)?.checked_div(512)
 }
 
-/// Whether CMD6 check-mode status advertises high-speed function 1.
 pub fn cmd6_supports_high_speed(status: &[u8; 64]) -> bool {
     status[13] & (1 << 1) != 0
 }
 
-/// Return the selected access-mode function from CMD6 switch-mode status.
 pub fn cmd6_selected_function(status: &[u8; 64]) -> u8 {
     status[16] & 0x0f
 }

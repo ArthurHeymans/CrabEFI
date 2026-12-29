@@ -1,12 +1,3 @@
-//! EFI NVM Express Pass Through Protocol
-//!
-//! This module implements the EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL which provides
-//! raw NVMe command access for applications requiring direct controller access.
-//!
-//! The protocol allows sending arbitrary admin and I/O commands to NVMe controllers,
-//! which is necessary for TCG Opal self-encrypting drive management and other
-//! advanced storage operations.
-
 use core::ffi::c_void;
 
 use r_efi::efi::{Event, Guid, Status};
@@ -20,8 +11,6 @@ use crate::efi::protocols::device_path_utilities;
 use crate::efi::protocols::device_path_view::Node;
 use crate::efi::utils::allocate_protocol_value_with_log;
 
-/// NVM Express Pass Thru Protocol GUID
-/// {52C78312-8EDC-4233-98F2-1A1AA5E388A5}
 pub const NVM_EXPRESS_PASS_THRU_GUID: Guid = Guid::from_fields(
     0x52c78312,
     0x8edc,
@@ -31,86 +20,47 @@ pub const NVM_EXPRESS_PASS_THRU_GUID: Guid = Guid::from_fields(
     &[0x1a, 0x1a, 0xa5, 0xe3, 0x88, 0xa5],
 );
 
-// ============================================================================
-// Attribute Flags
-// ============================================================================
-
-/// Protocol supports physical NVMe devices
 pub const ATTRIBUTES_PHYSICAL: u32 = 0x0001;
-/// Protocol supports logical NVMe namespaces
 pub const ATTRIBUTES_LOGICAL: u32 = 0x0002;
-/// Protocol supports non-blocking I/O
 pub const ATTRIBUTES_NONBLOCKIO: u32 = 0x0004;
-/// Protocol supports NVM command set
 pub const ATTRIBUTES_CMD_SET_NVM: u32 = 0x0008;
 
-/// Queue type for admin commands
 pub const NVME_ADMIN_QUEUE: u8 = 0x00;
-/// Queue type for I/O commands
 pub const NVME_IO_QUEUE: u8 = 0x01;
 
 const SECURITY_SEND: u8 = 0x81;
 const SECURITY_RECEIVE: u8 = 0x82;
 
-/// `NvmExpressCommand::flags`: `cdw11` counts.
 const CDW11_VALID: u8 = 0x08;
 
-// ============================================================================
-// Protocol Data Structures
-// ============================================================================
-
-/// NVM Express Pass Thru Mode
-///
-/// Describes the capabilities of the NVMe Pass Thru protocol instance.
 #[repr(C)]
 pub struct NvmExpressPassThruMode {
-    /// Attribute flags indicating protocol capabilities
     pub attributes: u32,
-    /// I/O alignment requirement (must be power of 2)
     pub io_align: u32,
     /// NVMe version (from VS register)
     pub nvme_version: u32,
 }
 
-/// NVM Express Command Structure
-///
-/// Represents an NVMe command to be sent via pass-through.
 #[repr(C)]
 pub struct NvmExpressCommand {
     /// Command Dword 0: Opcode[7:0], Fused[9:8], Reserved[15:10], CID[31:16]
     pub cdw0: u32,
-    /// Flags indicating which CDWs are valid
     pub flags: u8,
-    /// Reserved
     pub _reserved: [u8; 3],
-    /// Namespace ID
     pub nsid: u32,
-    /// Command Dword 2
     pub cdw2: u32,
-    /// Command Dword 3
     pub cdw3: u32,
-    /// Command Dword 10
     pub cdw10: u32,
-    /// Command Dword 11
     pub cdw11: u32,
-    /// Command Dword 12
     pub cdw12: u32,
-    /// Command Dword 13
     pub cdw13: u32,
-    /// Command Dword 14
     pub cdw14: u32,
-    /// Command Dword 15
     pub cdw15: u32,
 }
 
-/// NVM Express Completion Structure
-///
-/// Represents the completion status from an NVMe command.
 #[repr(C)]
 pub struct NvmExpressCompletion {
-    /// Dword 0 - Command specific result
     pub dw0: u32,
-    /// Dword 1 - Reserved
     pub dw1: u32,
     /// Dword 2 - SQ Head Pointer[15:0], SQ Identifier[31:16]
     pub dw2: u32,
@@ -118,53 +68,35 @@ pub struct NvmExpressCompletion {
     pub dw3: u32,
 }
 
-/// NVM Express Pass Thru Command Packet
-///
-/// Contains all information needed to execute an NVMe command.
 #[repr(C)]
 pub struct NvmExpressPassThruCommandPacket {
-    /// Timeout in 100ns units (0 = wait forever)
     pub command_timeout: u64,
-    /// Transfer buffer for data
     pub transfer_buffer: *mut c_void,
-    /// Transfer buffer length
     pub transfer_length: u32,
-    /// Metadata buffer (optional)
     pub metadata_buffer: *mut c_void,
-    /// Metadata buffer length
     pub metadata_length: u32,
-    /// Queue type (NVME_ADMIN_QUEUE or NVME_IO_QUEUE)
     pub queue_type: u8,
-    /// Reserved
     pub _reserved: [u8; 3],
-    /// Pointer to NVMe command
     pub nvme_cmd: *mut NvmExpressCommand,
-    /// Pointer to NVMe completion (output)
     pub nvme_completion: *mut NvmExpressCompletion,
 }
 
-/// NVM Express Pass Thru Protocol
 #[repr(C)]
 pub struct NvmExpressPassThruProtocol {
-    /// Protocol mode information
     pub mode: *mut NvmExpressPassThruMode,
-    /// Pass through function
     pub pass_thru: extern "efiapi" fn(
         this: *mut NvmExpressPassThruProtocol,
         namespace_id: u32,
         packet: *mut NvmExpressPassThruCommandPacket,
         event: Event,
     ) -> Status,
-    /// Get next namespace function
     pub get_next_namespace:
         extern "efiapi" fn(this: *mut NvmExpressPassThruProtocol, namespace_id: *mut u32) -> Status,
-    /// Build device path function
     pub build_device_path: extern "efiapi" fn(
         this: *mut NvmExpressPassThruProtocol,
         namespace_id: u32,
         device_path: *mut *mut DevicePathProtocol,
     ) -> Status,
-    /// Get namespace from device path
     pub get_namespace: extern "efiapi" fn(
         this: *mut NvmExpressPassThruProtocol,
         device_path: *mut DevicePathProtocol,
@@ -172,10 +104,8 @@ pub struct NvmExpressPassThruProtocol {
     ) -> Status,
 }
 
-/// Internal context for NVMe Pass Thru protocol instance
 #[derive(Clone, Copy)]
 struct NvmePassThruContext {
-    /// Controller index in the global controller list
     controller_index: usize,
 }
 
@@ -183,16 +113,10 @@ use super::instance::Registry;
 
 static INSTANCES: Registry<NvmExpressPassThruProtocol, NvmePassThruContext> = Registry::new();
 
-/// Get context for a protocol instance
 fn get_context(protocol: *mut NvmExpressPassThruProtocol) -> Option<NvmePassThruContext> {
     INSTANCES.get(protocol)
 }
 
-// ============================================================================
-// Protocol Functions
-// ============================================================================
-
-/// Execute an NVMe command via pass-through
 extern "efiapi" fn nvme_pass_thru(
     this: *mut NvmExpressPassThruProtocol,
     namespace_id: u32,
@@ -226,7 +150,6 @@ extern "efiapi" fn nvme_pass_thru(
         packet.queue_type
     );
 
-    // Only security commands are supported.
     let receive = match (packet.queue_type, opcode) {
         (NVME_ADMIN_QUEUE, SECURITY_RECEIVE) => true,
         (NVME_ADMIN_QUEUE, SECURITY_SEND) => false,
@@ -237,7 +160,6 @@ extern "efiapi" fn nvme_pass_thru(
         _ => return Status::INVALID_PARAMETER,
     };
 
-    // Their length is in CDW11. The buffer can be larger.
     let length = if cmd.flags & CDW11_VALID != 0 {
         cmd.cdw11
     } else {
@@ -290,9 +212,6 @@ extern "efiapi" fn nvme_pass_thru(
     Status::SUCCESS
 }
 
-/// Get the next namespace ID
-///
-/// Used to enumerate namespaces. Pass 0xFFFFFFFF to get the first namespace.
 extern "efiapi" fn nvme_get_next_namespace(
     this: *mut NvmExpressPassThruProtocol,
     namespace_id: *mut u32,
@@ -320,7 +239,6 @@ extern "efiapi" fn nvme_get_next_namespace(
         );
 
         if current_nsid == 0xFFFFFFFF {
-            // Return first namespace
             if let Some(ns) = namespaces.first() {
                 unsafe { *namespace_id = ns.nsid };
                 return Status::SUCCESS;
@@ -328,7 +246,6 @@ extern "efiapi" fn nvme_get_next_namespace(
             return Status::NOT_FOUND;
         }
 
-        // Find current namespace and return the next one
         for (i, ns) in namespaces.iter().enumerate() {
             if ns.nsid == current_nsid {
                 if let Some(next) = namespaces.get(i + 1) {
@@ -344,7 +261,6 @@ extern "efiapi" fn nvme_get_next_namespace(
     .unwrap_or(Status::DEVICE_ERROR)
 }
 
-/// Whether the controller has the namespace `nsid`.
 fn has_namespace(ctx: &NvmePassThruContext, nsid: u32) -> bool {
     nvme::with_controller(ctx.controller_index, |controller| {
         controller.get_namespace(nsid).is_some()
@@ -352,7 +268,6 @@ fn has_namespace(ctx: &NvmePassThruContext, nsid: u32) -> bool {
     .unwrap_or(false)
 }
 
-/// Build the device path node of a namespace
 extern "efiapi" fn nvme_build_device_path(
     this: *mut NvmExpressPassThruProtocol,
     namespace_id: u32,
@@ -384,7 +299,6 @@ extern "efiapi" fn nvme_build_device_path(
     Status::SUCCESS
 }
 
-/// Get the namespace ID from a device path node
 extern "efiapi" fn nvme_get_namespace(
     this: *mut NvmExpressPassThruProtocol,
     device_path: *mut DevicePathProtocol,
@@ -411,23 +325,16 @@ extern "efiapi" fn nvme_get_namespace(
     Status::SUCCESS
 }
 
-// ============================================================================
-// Protocol Creation
-// ============================================================================
-
 pub(super) fn discard_unpublished(protocol: *mut NvmExpressPassThruProtocol) {
     INSTANCES.remove_with(protocol, |protocol, _| {
         let _ = crate::efi::allocator::free_pool(protocol.mode as *mut u8);
     });
 }
 
-/// Create an NVM Express Pass Thru Protocol instance.
-/// Returns null on failure.
 pub fn create_nvme_pass_thru_protocol(
     controller_index: usize,
     pci: PciAddress,
 ) -> *mut NvmExpressPassThruProtocol {
-    // Get controller to read version
     let nvme_version =
         match nvme::with_controller(controller_index, |controller| controller.nvme_version()) {
             Some(version) => version,
@@ -437,12 +344,11 @@ pub fn create_nvme_pass_thru_protocol(
             }
         };
 
-    // Allocate mode structure
     let mode_ptr = allocate_protocol_value_with_log(
         "NvmExpressPassThruMode",
         NvmExpressPassThruMode {
             attributes: ATTRIBUTES_PHYSICAL | ATTRIBUTES_LOGICAL | ATTRIBUTES_CMD_SET_NVM,
-            io_align: 4, // 4-byte alignment
+            io_align: 4,
             nvme_version,
         },
     );
@@ -451,7 +357,6 @@ pub fn create_nvme_pass_thru_protocol(
         return core::ptr::null_mut();
     }
 
-    // Allocate protocol structure
     let protocol_ptr = INSTANCES.allocate(
         "NvmExpressPassThruProtocol",
         NvmePassThruContext { controller_index },

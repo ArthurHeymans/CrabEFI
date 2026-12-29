@@ -1,14 +1,3 @@
-//! EFI Simple Text Input Ex Protocol
-//!
-//! This module implements EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL, which extends
-//! the basic Simple Text Input protocol with:
-//! - Key state reporting (shift/ctrl/alt/logo modifiers, toggle keys)
-//! - Key notification callbacks (register for specific key combinations)
-//! - SetState for controlling toggle key LEDs
-//!
-//! The protocol shares the keyboard event (KEYBOARD_EVENT_ID) with the
-//! basic Simple Text Input protocol, and is installed on the same console handle.
-
 use crate::drivers::keyboard_common as keyboard;
 use crate::efi::boot_services::KEYBOARD_EVENT_ID;
 use crate::efi::protocols::console;
@@ -18,43 +7,20 @@ use r_efi::efi::{Boolean, Event, Handle, Status};
 use r_efi::protocols::simple_text_input::InputKey;
 use r_efi::protocols::simple_text_input_ex;
 
-// ============================================================================
-// Protocol GUID
-// ============================================================================
-
-/// Simple Text Input Ex Protocol GUID supplied by `r-efi`.
 pub const SIMPLE_TEXT_INPUT_EX_PROTOCOL_GUID: r_efi::efi::Guid =
     simple_text_input_ex::PROTOCOL_GUID;
 
-// ============================================================================
-// Protocol Structures (matching UEFI spec)
-// ============================================================================
-
-/// Key state ABI supplied by `r-efi`.
 pub type KeyState = simple_text_input_ex::KeyState;
-/// Key data ABI supplied by `r-efi`.
 pub type KeyData = simple_text_input_ex::KeyData;
-/// Key notification callback ABI supplied by `r-efi`.
 pub type KeyNotifyFunction = simple_text_input_ex::KeyNotifyFunction;
-/// Simple Text Input Ex protocol ABI supplied by `r-efi`.
 pub type SimpleTextInputExProtocol = simple_text_input_ex::Protocol;
 
-// ============================================================================
-// Key Notification Registry
-// ============================================================================
-
-/// Maximum number of registered key notifications
 const MAX_KEY_NOTIFY: usize = 16;
 
-/// A registered key notification entry
 struct KeyNotifyEntry {
-    /// Whether this slot is in use
     active: bool,
-    /// The key pattern to match (scan_code + unicode_char)
     key: InputKey,
-    /// Shift state to match (0 = match any)
     shift_state: u32,
-    /// The callback function
     callback: Option<KeyNotifyFunction>,
 }
 
@@ -72,13 +38,8 @@ impl KeyNotifyEntry {
     }
 }
 
-/// Global key notification registry
 static KEY_NOTIFY_REGISTRY: spin::Mutex<[KeyNotifyEntry; MAX_KEY_NOTIFY]> =
     spin::Mutex::new([const { KeyNotifyEntry::empty() }; MAX_KEY_NOTIFY]);
-
-// ============================================================================
-// Protocol Implementation
-// ============================================================================
 
 extern "efiapi" fn text_input_ex_reset(
     _this: *mut SimpleTextInputExProtocol,
@@ -101,14 +62,11 @@ extern "efiapi" fn text_input_ex_read_key_stroke(
 
     crate::efi::poll_idle();
 
-    // Read the key with the console borrowed, then release it before running
-    // notification callbacks, which may call back into the console protocols.
     let key =
         console::with_state_mut(|console_state| console::try_read_key(&mut console_state.input));
 
     match key {
         Some(((scan_code, unicode_char), state)) => {
-            // A key can wait for a while: its modifiers are those of then.
             let shift_state = state.shift_state | keyboard::efi_shift_state::SHIFT_STATE_VALID;
             let toggle_state = state.toggle_state | keyboard::efi_toggle_state::TOGGLE_STATE_VALID;
             unsafe {
@@ -131,7 +89,6 @@ extern "efiapi" fn text_input_ex_read_key_stroke(
             Status::SUCCESS
         }
         None => {
-            // No key available — still report the current state per spec
             let (shift_state, toggle_state) = keyboard::get_efi_key_state();
             unsafe {
                 (*key_data).key.scan_code = 0;
@@ -155,8 +112,6 @@ extern "efiapi" fn text_input_ex_set_state(
     let toggle = unsafe { *key_toggle_state };
     log::debug!("SimpleTextInputEx.SetState(toggle={:#x})", toggle);
 
-    // We can't actually control keyboard LEDs from firmware easily,
-    // so just accept the request. This matches the EDK2 terminal driver behavior.
     Status::SUCCESS
 }
 
@@ -180,7 +135,6 @@ extern "efiapi" fn text_input_ex_register_key_notify(
 
     let mut registry = KEY_NOTIFY_REGISTRY.lock();
 
-    // Find a free slot
     for (i, entry) in registry.iter_mut().enumerate() {
         if !entry.active {
             entry.active = true;
@@ -188,7 +142,6 @@ extern "efiapi" fn text_input_ex_register_key_notify(
             entry.shift_state = kd.key_state.key_shift_state;
             entry.callback = key_notification_function;
 
-            // Return slot index + 1 as the handle (avoid null)
             let handle = (i + 1) as *mut c_void;
             unsafe {
                 *notify_handle = handle;
@@ -202,7 +155,6 @@ extern "efiapi" fn text_input_ex_register_key_notify(
     Status::OUT_OF_RESOURCES
 }
 
-/// `r-efi` types the callback as never null, but a caller can pass null.
 // SAFETY: `Option<fn>` has the ABI of `fn`, with `None` as null.
 const REGISTER_KEY_NOTIFY: simple_text_input_ex::ProtocolRegisterKeyNotify = unsafe {
     core::mem::transmute::<
@@ -238,21 +190,17 @@ extern "efiapi" fn text_input_ex_unregister_key_notify(
     Status::SUCCESS
 }
 
-/// A pending key notification to dispatch outside the lock
 struct PendingNotify {
     callback: KeyNotifyFunction,
     key_data: KeyData,
 }
 
-/// Dispatch key notifications for a key press
 fn dispatch_key_notifications(
     scan_code: u16,
     unicode_char: u16,
     shift_state: u32,
     toggle_state: u8,
 ) {
-    // Collect callbacks to invoke outside the lock
-    // Use MaybeUninit to avoid zeroed() warning on function pointers
     let mut callbacks: [core::mem::MaybeUninit<PendingNotify>; MAX_KEY_NOTIFY] =
         [const { core::mem::MaybeUninit::uninit() }; MAX_KEY_NOTIFY];
     let mut count = 0;
@@ -268,11 +216,9 @@ fn dispatch_key_notifications(
                 None => continue,
             };
 
-            // Match key pattern: if registered key has non-zero scan/unicode, it must match
             let key_matches = (entry.key.scan_code == 0 && entry.key.unicode_char == 0)
                 || (entry.key.scan_code == scan_code && entry.key.unicode_char == unicode_char);
 
-            // Match shift state: if registered shift state has VALID bit, compare
             let shift_matches = (entry.shift_state & keyboard::efi_shift_state::SHIFT_STATE_VALID)
                 == 0
                 || (entry.shift_state & !keyboard::efi_shift_state::SHIFT_STATE_VALID)
@@ -298,7 +244,6 @@ fn dispatch_key_notifications(
         }
     }
 
-    // Invoke callbacks outside the lock
     for entry in callbacks.iter().take(count) {
         // Safety: we only read entries that were written above
         let pending = unsafe { entry.assume_init_ref() };
@@ -309,13 +254,6 @@ fn dispatch_key_notifications(
     }
 }
 
-// ============================================================================
-// Protocol Creation
-// ============================================================================
-
-/// Create a Simple Text Input Ex Protocol instance
-///
-/// Returns a pointer to the allocated protocol, or null on failure.
 pub fn create_protocol() -> *mut c_void {
     let ptr = allocate_protocol_value_with_log(
         "SimpleTextInputExProtocol",

@@ -1,4 +1,1 @@
-//! Resource limits for authenticated-variable parsing and RSA verification.
-
-/// Maximum accepted PKCS#7 authenticated-variable envelope size.
 pub const MAX_AUTHENTICATED_ENVELOPE_SIZE: usize = 48 * 1024;

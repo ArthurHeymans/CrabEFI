@@ -1,7 +1,3 @@
-//! Byte-oriented EFI file-information encoding, including flexible UTF-16 tails.
-//! The headers have explicit layout and initialized padding; callers need not
-//! provide buffers aligned for the corresponding EFI C structures.
-
 use core::ffi::c_void;
 use core::mem::{offset_of, size_of};
 use r_efi::efi::Status;
@@ -48,8 +44,6 @@ pub(super) struct FileInfoUpdate {
     pub(super) attributes: u64,
 }
 
-/// Decode SetInfo without aligned references or trusting the flexible tail.
-/// A header-only request retains the current name, as existing callers expect.
 pub(super) fn read_file_info(buffer: &[u8], current_name: &str) -> Result<FileInfoUpdate, Status> {
     let (header, _) =
         FileInfoHeader::read_from_prefix(buffer).map_err(|_| Status::BAD_BUFFER_SIZE)?;
@@ -140,9 +134,6 @@ pub(super) unsafe fn write_system_info(
     unsafe { write_info(buffer, buffer_size, header.as_bytes(), label) }
 }
 
-/// Encode EFI_FILE_SYSTEM_VOLUME_LABEL: only a terminated UTF-16 string,
-/// with no Size field or filesystem-information header.
-///
 /// # Safety
 /// `buffer_size` must point to a writable `usize`. A non-null `buffer` must
 /// cover the number of writable bytes declared by `buffer_size`.

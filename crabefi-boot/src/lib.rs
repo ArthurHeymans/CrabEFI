@@ -1,6 +1,3 @@
-//! Shared boot discovery, filesystems, BLS/GRUB parsers, and direct Linux
-//! `bzImage` loading used by both `CrabEFI` and `crabios`.
-
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 

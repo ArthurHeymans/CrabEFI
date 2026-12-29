@@ -20,7 +20,6 @@ fn interpreter() -> Interpreter<CrabEfiHandler> {
     // SAFETY: complete, aligned RAM-backed fake register page; no real I/O.
     let event = unsafe { MappedGas::map_gas(gas, &handler) }.unwrap();
     let control = unsafe { MappedGas::map_gas(gas, &handler) }.unwrap();
-    // The interpreter API requires Arc; the handler stays on this thread.
     #[expect(
         clippy::arc_with_non_send_sync,
         reason = "single-threaded host test harness"
@@ -37,7 +36,6 @@ fn interpreter() -> Interpreter<CrabEfiHandler> {
         },
     });
     let interpreter = Interpreter::new(handler, 2, registers, None);
-    // The checked-in AML is generated from the adjacent, reviewable ASL.
     interpreter
         .load_table(&include_bytes!("../../../tests/fixtures/peripherals.aml")[36..])
         .unwrap();
@@ -72,7 +70,6 @@ fn resolves_relative_sources_and_distinguishes_identically_named_controllers() {
             edge: false
         }
     );
-    // A resource source naming no controller is not described.
     let path = name("\\_SB.I2C2.MISS");
     assert!(peripherals::connection(&interpreter, &path, Vec::new()).is_none());
 }
@@ -106,7 +103,6 @@ fn hid_devices_carry_their_descriptor_register_from_dsm() {
         vec!["SYNA0001".to_string(), "PNP0C50".to_string()]
     );
     assert_eq!(device.hid_descriptor_register, Some(0x20));
-    // Other devices have no HID descriptor.
     assert_eq!(
         touchpad(&interpreter).unwrap().hid_descriptor_register,
         None

@@ -1,6 +1,3 @@
-//! Strict DesignWare I2C + HID-over-I2C + ELAN touchpad + AMD GPIO validation suite
-//! running CrabEFI (`--features ui`) in `femu`.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -325,8 +322,6 @@ fn attach_mmio_peripherals(board: &mut TestBoard, gpio: &Rc<RefCell<AmdGpio>>, d
         .expect("DesignWare I2C MMIO range");
 }
 
-/// HID-over-I2C combo keyboard + mouse with 60ms power-on settle check, delayed 0x0000
-/// reset sentinel, active-low AMD GPIO pin, and live `'s'` keystroke menu transition.
 fn build_hid_combo_keyboard(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut gpio_inner = AmdGpio::new(64);
@@ -348,7 +343,6 @@ fn build_hid_combo_keyboard(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     );
     attach_mmio_peripherals(&mut board, &gpio, dw);
 
-    // Small 320x200 framebuffer enters `no_media_text` (fast serial text menu polling read_key).
     let coreboot = install_i2c_acpi(
         &mut board,
         CbFramebuffer::xrgb32(FB_ADDR, 320, 200),
@@ -385,8 +379,6 @@ fn build_hid_combo_keyboard(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     })
 }
 
-/// Shared DesignWare I2C bus with native 34-byte ELAN touchpad (`ELAN0000`, Vilboz hover quirk
-/// + TrackPoint `0x5e` packet) AND quirky unsigned-range (0..65535) HID-over-I2C absolute mouse.
 fn build_shared_bus_elan34_and_quirky_hid(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut gpio_inner = AmdGpio::new(64);
@@ -467,8 +459,6 @@ fn build_shared_bus_elan34_and_quirky_hid(clock: Clock, _esp: &[u8]) -> BuiltPro
     })
 }
 
-/// High-precision 39-byte ELAN touchpad (`pattern = 0x0200`, report ID `0x60`) wired to an
-/// edge-triggered AMD GPIO pin with `WakeSts` pre-set to verify W1C preserves wake status.
 fn build_elan39_edge_gpio(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut gpio_inner = AmdGpio::new(64);
@@ -534,12 +524,6 @@ fn build_elan39_edge_gpio(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     })
 }
 
-/// Fault-injection gauntlet on a shared DesignWare I2C bus:
-/// - Probe address NACK (`0x20`)
-/// - Bad reset sentinel (`0x21`)
-/// - Shared-bus speed mismatch (`0x16` requesting 100 kHz on 400 kHz bus)
-/// - Malformed oversized input report during runtime polling (`0x2d` disabled cleanly)
-/// - Healthy HID-over-I2C keyboard (`0x2c`) still delivers `'s'` to enter Secure Boot menu.
 fn build_fault_injection_gauntlet(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut gpio_inner = AmdGpio::new(64);

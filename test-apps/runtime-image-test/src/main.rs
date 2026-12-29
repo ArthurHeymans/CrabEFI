@@ -1,8 +1,5 @@
-//! Pre-EBS structural test for the mandatory separate runtime image.
-
 #![no_std]
 #![no_main]
-// The UEFI ABI declares efi_main safe while passing firmware-owned raw tables.
 #![expect(
     clippy::not_unsafe_ptr_arg_deref,
     reason = "UEFI passes a valid system table to the application entry point"
@@ -149,9 +146,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
         if status != Status::SUCCESS {
             return status;
         }
-        // Inject a validation failure, then retry with the untouched identity
-        // plan. Success on the retry proves failed SVAM did not partially
-        // relocate image state or consume the one-shot transition.
         let first = unsafe { map.read_unaligned() };
         let mut invalid = first;
         invalid.number_of_pages = 0;
@@ -303,8 +297,6 @@ const DEFERRED_NAME: [u16; 11] = [
     b'd' as u16,
     0,
 ];
-/// A private authenticated variable (fixtures from crabefi-runtime-image):
-/// created at boot, appended to at runtime, so replay re-verifies an append.
 #[cfg(target_arch = "x86_64")]
 const PRIVATE_GUID: efi::Guid = efi::Guid::from_fields(
     0x2b7c7c5e,
@@ -338,7 +330,6 @@ const PRIVATE_ATTRIBUTES: u32 = efi::VARIABLE_NON_VOLATILE
     | efi::VARIABLE_RUNTIME_ACCESS
     | efi::VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS;
 
-/// A boot-services-only variable that runtime writes must not change.
 #[cfg(target_arch = "x86_64")]
 const BOOT_ONLY_NAME: [u16; 11] = [
     b'R' as u16,
@@ -456,10 +447,6 @@ fn create_private_variable(runtime: *mut efi::RuntimeServices) -> bool {
     status == Status::SUCCESS
 }
 
-/// Append to the private variable after ExitBootServices: replay applies the
-/// journalled envelope on the next boot. CMOS byte 0x7e arms the
-/// replay-test-reset-after-persist payload to reset between persisting it
-/// and acknowledging it; the append must still be applied exactly once.
 #[cfg(target_arch = "x86_64")]
 fn append_private_variable(runtime: *mut efi::RuntimeServices) -> bool {
     let status = set_private_variable(
@@ -483,7 +470,6 @@ fn cmos_replay_fault(value: u8) {
     }
 }
 
-/// The append replayed once: create wrote "A", the append "C".
 #[cfg(target_arch = "x86_64")]
 fn private_variable_appended_once(runtime: *mut efi::RuntimeServices) -> bool {
     let mut value = [0u8; 2];
@@ -511,8 +497,6 @@ fn set_boot_only_variable(runtime: *mut efi::RuntimeServices) -> bool {
     }
 }
 
-/// After ExitBootServices, an append, an overwrite or a deletion of a
-/// boot-services-only variable must fail, whatever attributes the OS passes.
 #[cfg(target_arch = "x86_64")]
 fn boot_only_variable_rejects_runtime_writes(runtime: *mut efi::RuntimeServices) -> bool {
     let attempts = [
@@ -553,8 +537,6 @@ fn boot_only_variable_rejects_runtime_writes(runtime: *mut efi::RuntimeServices)
     true
 }
 
-/// The boot-services-only variable kept its value and attributes across the
-/// runtime write attempts and the deferred replay.
 #[cfg(target_arch = "x86_64")]
 fn boot_only_variable_unchanged(runtime: *mut efi::RuntimeServices) -> bool {
     let mut name = BOOT_ONLY_NAME;
@@ -668,7 +650,6 @@ fn replayed_runtime_writes(runtime: *mut efi::RuntimeServices) -> bool {
     boot_only_variable_unchanged(runtime) && private_variable_appended_once(runtime)
 }
 
-/// The capsule staged at runtime was applied on the next boot.
 #[cfg(target_arch = "x86_64")]
 fn capsule_result_recorded(runtime: *mut efi::RuntimeServices) -> bool {
     let mut capsule_result = [0u8; 44];
@@ -758,9 +739,6 @@ fn make_identity_virtual_map(
         // output_count never exceeds index, so overlapping compaction is valid.
         let source = unsafe { map.cast::<u8>().add(index * stride) };
         let mut descriptor = unsafe { (source as *const efi::MemoryDescriptor).read_unaligned() };
-        // Match native x86 Linux: alongside runtime descriptors, include boot
-        // services code/data as compatibility mappings for firmware that still
-        // touches those regions after ExitBootServices.
         let linux_boot_services_mapping = matches!(
             descriptor.r#type,
             efi::BOOT_SERVICES_CODE | efi::BOOT_SERVICES_DATA
@@ -857,9 +835,6 @@ fn in_runtime_descriptor(
     })
 }
 
-/// Set, append to, read and delete a variable. Volatile variables are
-/// read-only after ExitBootServices, so `after_exit` uses a non-volatile one
-/// and checks that a volatile one cannot be created.
 fn exercise_variables(runtime: *mut efi::RuntimeServices, after_exit: bool) -> bool {
     let attributes = if after_exit {
         efi::VARIABLE_NON_VOLATILE | efi::VARIABLE_BOOTSERVICE_ACCESS | efi::VARIABLE_RUNTIME_ACCESS

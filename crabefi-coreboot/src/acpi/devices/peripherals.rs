@@ -1,8 +1,3 @@
-//! Describe ACPI I2C devices to CrabEFI's peripheral drivers.
-//!
-//! A device's `I2cSerialBus` and `GpioInt` resource sources are resolved by
-//! namespace path, never by four-character basename. Controllers are taken
-//! over as coreboot left them: no clocks, pads or power are changed.
 use super::{CrabEfiHandler, connections};
 use acpi::aml::{
     Interpreter,
@@ -19,7 +14,6 @@ use crabefi::peripheral::{
 };
 use embedded_hal_bus::i2c::RcDevice;
 
-/// An MMIO controller found through a resource source.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Controller {
     pub path: AmlName,
@@ -28,8 +22,6 @@ pub(super) struct Controller {
     pub size: u64,
 }
 
-/// An I2C device and the controllers it is wired to, before any hardware
-/// access.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Connection {
     pub ids: Vec<String>,
@@ -40,19 +32,14 @@ pub(super) struct Connection {
     pub hid_descriptor_register: Option<u16>,
 }
 
-/// A `GpioInt` pin of a GPIO controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Line {
     pub pin: u16,
     pub active_low: bool,
-    /// Edge- rather than level-triggered.
     pub edge: bool,
 }
 
-/// Take over a firmware-initialized I2C controller.
 type AttachI2c = unsafe fn(base: u64, size: u64, speed_hz: u32) -> Option<I2cBus>;
-/// Open one input pin of a GPIO controller.
-/// Open a `GpioInt` of a GPIO controller as it was configured.
 type OpenInterrupt = unsafe fn(base: u64, size: u64, line: &Line) -> Option<Interrupt>;
 
 const I2C_CONTROLLERS: &[(&str, AttachI2c)] = &[("AMDI0010", designware)];
@@ -72,7 +59,6 @@ unsafe fn designware(base: u64, size: u64, speed_hz: u32) -> Option<I2cBus> {
     }
 }
 
-/// The pad's interrupt status, which coreboot configures the pad to latch.
 struct AmdLatch(crabefi_hw::amd_gpio::GpioPin);
 
 impl InterruptLatch for AmdLatch {
@@ -204,7 +190,6 @@ fn id(object: &Object) -> Option<String> {
     }
 }
 
-/// `_HID` followed by every `_CID`, in order of preference.
 pub(super) fn ids(interpreter: &Interpreter<CrabEfiHandler>, path: &AmlName) -> Vec<String> {
     let hid = evaluate(interpreter, path, "_HID").ok().flatten();
     let cid = evaluate(interpreter, path, "_CID").ok().flatten();
@@ -215,8 +200,6 @@ pub(super) fn ids(interpreter: &Interpreter<CrabEfiHandler>, path: &AmlName) -> 
     hid.iter().filter_map(|hid| id(hid)).chain(cids).collect()
 }
 
-/// The single writable MMIO window of a present, powered controller whose
-/// `_HID` is one of `supported`.
 fn controller(
     interpreter: &Interpreter<CrabEfiHandler>,
     path: AmlName,
@@ -228,7 +211,6 @@ fn controller(
     let hid = probe_member(interpreter, &path, "_HID", Vec::new())?;
     let hid = id(&hid).filter(|hid| supported.into_iter().any(|known| known == hid))?;
     let crs = probe_member(interpreter, &path, "_CRS", Vec::new())?;
-    // The acpi crate's descriptor parser assumes complete headers.
     let Object::Buffer(bytes) = &*crs else {
         return None;
     };
@@ -264,7 +246,6 @@ fn controller(
     })
 }
 
-/// Resolve an I2C device's connections without touching hardware.
 pub(super) fn connection(
     interpreter: &Interpreter<CrabEfiHandler>,
     path: &AmlName,
@@ -310,8 +291,6 @@ pub(super) fn connection(
                 log::info!("ACPI: {}: unsupported GPIO controller {}", path, gpio_path);
                 return None;
             };
-            // Independent register blocks; never reinterpret the pin as a
-            // CPU interrupt or an MMIO address.
             if bus.base < gpio.base + gpio.size && gpio.base < bus.base + bus.size {
                 return None;
             }
@@ -368,8 +347,6 @@ struct SharedBus<T> {
     bus: Rc<RefCell<T>>,
 }
 
-/// Share only successfully adopted controllers at the validated speed. A
-/// device-specific attachment failure must not hide other devices on the bus.
 fn shared_bus<T>(
     buses: &mut Vec<SharedBus<T>>,
     path: &AmlName,
@@ -397,9 +374,6 @@ fn shared_bus<T>(
     Some(bus)
 }
 
-/// Take over the controllers of resolved connections. Devices on one
-/// controller share it.
-///
 /// # Safety
 /// Controller MMIO is identity mapped and owned by no other CrabEFI driver.
 pub(super) unsafe fn adopt(connections: Vec<Connection>) -> Vec<Peripheral> {

@@ -1,9 +1,3 @@
-//! xHCI (USB 3.0) Host Controller Interface driver.
-//!
-//! Minimal xHCI driver for USB mass storage devices. Controller logic is
-//! split by concern: init, commands, slots, transfers, enumerate,
-//! configure, bulk, context builders, and the TrbRing in ring.rs.
-
 pub mod bulk;
 pub mod commands;
 pub mod configure;
@@ -157,82 +151,48 @@ impl ControlDma {
     }
 }
 
-/// xHCI Controller
 pub struct XhciController {
-    /// PCI address (bus:device.function)
     pub(super) pci_address: PciAddress,
-    /// MMIO region (kept alive so the mapping is not dropped)
     #[expect(
         dead_code,
         reason = "retained for protocol/hardware completeness or other features"
     )]
-    // Retained for the mapping lifetime; register I/O goes through `registers`.
     mmio: MmioRegion,
-    /// xHCI register accessors.
     registers: Registers<IdentityMapper>,
-    /// Controller interface version (HCIVERSION, e.g. 0x0100 for xHCI 1.0)
     hci_version: u16,
-    /// Number of ports
     num_ports: u8,
-    /// USB3 root-port ranges and their controller-local speed IDs.
     usb3_protocols: alloc::vec::Vec<speed::Usb3Protocol>,
-    /// Page size used by controller
     page_size: u32,
     /// Context stride (32 or 64 bytes based on HCCPARAMS1.CSZ)
     context_size: u8,
-    /// Device Context Base Address Array
     dcbaa: Option<ControlDma>,
-    /// Scratchpad buffer pointer array (when `num_scratchpad_bufs > 0`)
     scratchpad_array: Option<ControlDma>,
-    /// Scratchpad buffers retained for controller lifetime
     scratchpad_bufs: alloc::vec::Vec<ControlDma>,
-    /// Number of scratchpad buffers
     num_scratchpad_bufs: u16,
-    /// Command ring
     cmd_ring: TrbRing,
-    /// Event ring segment table
     erst: Option<ControlDma>,
-    /// Event ring
     event_ring: TrbRing,
     /// Controller-owned EP0 staging, reused after completion or recovery.
     control_buffer: Option<crate::dma::DmaBuffer>,
-    /// Active device slots, indexed by slot ID.
-    ///
-    /// Slot IDs are assigned by the controller (1-based). The table has one
-    /// entry per slot the controller reports in HCSPARAMS1.MaxSlots (at most
-    /// 255), plus the reserved index zero; each device's state is boxed so an
-    /// empty slot costs one pointer. All accesses use `.get()` / `.get_mut()`
-    /// to safely handle out-of-range slot IDs without panicking.
+    /// Slot IDs are 1-based (index 0 is reserved).
     slots: alloc::vec::Vec<Option<Box<UsbSlot>>>,
     /// Enabled slots without a published device context. A value of zero
     /// denotes a root device; other values identify its upstream hub slot.
     pending_parents: alloc::vec::Vec<Option<u8>>,
-    /// Persistent interrupt TDs; their DMA buffers remain alive between polls.
     interrupt_polls: alloc::vec::Vec<bulk::InterruptPoll>,
 }
 
-/// xHCI error type
 #[derive(Debug)]
 pub enum XhciError {
-    /// Controller not ready
     NotReady,
-    /// Timeout
     Timeout,
-    /// No free slots
     NoFreeSlots,
-    /// Command failed
     CommandFailed(Result<event::CompletionCode, u8>),
-    /// Allocation failed
     AllocationFailed,
-    /// Device not found
     DeviceNotFound,
-    /// Transfer failed
     TransferFailed(Result<event::CompletionCode, u8>),
-    /// Invalid parameter
     InvalidParameter,
-    /// USB transaction error
     UsbError,
-    /// Stall error
     StallError,
 }
 
@@ -283,12 +243,10 @@ impl XhciController {
         find_device_slot(&self.slots, matches)
     }
 
-    /// Get slot info
     pub fn get_slot(&self, slot_id: u8) -> Option<&UsbSlot> {
         self.slots.get(slot_id as usize).and_then(|s| s.as_deref())
     }
 
-    /// Get mutable slot info
     pub fn get_slot_mut(&mut self, slot_id: u8) -> Option<&mut UsbSlot> {
         self.slots
             .get_mut(slot_id as usize)
@@ -370,10 +328,6 @@ impl XhciController {
         })
     }
 
-    /// Clean up the controller before handing off to the OS
-    ///
-    /// This must be called before ExitBootServices to ensure Linux's xHCI
-    /// driver can properly initialize the controller.
     pub fn cleanup(&mut self) {
         log::debug!("xHCI cleanup: stopping controller");
         if !self.halt() {
@@ -406,12 +360,6 @@ impl XhciController {
     }
 }
 
-// ============================================================================
-
-/// Perform a control transfer on an xHCI controller
-///
-/// This is a helper function to allow calling from the UsbController trait implementation
-/// without method name collision.
 pub fn do_control_transfer(
     controller: &mut XhciController,
     slot_id: u8,
@@ -424,10 +372,6 @@ pub fn do_control_transfer(
     controller.control_transfer(slot_id, request_type, request, value, index, data)
 }
 
-/// Perform a bulk transfer on an xHCI controller
-///
-/// This is a helper function to allow calling from the UsbController trait implementation
-/// without method name collision.
 pub fn do_bulk_transfer(
     controller: &mut XhciController,
     slot_id: u8,
@@ -438,7 +382,6 @@ pub fn do_bulk_transfer(
     controller.bulk_transfer(slot_id, endpoint, is_in, data)
 }
 
-/// Perform an interrupt IN transfer on an xHCI controller
 pub fn do_interrupt_transfer(
     controller: &mut XhciController,
     slot_id: u8,

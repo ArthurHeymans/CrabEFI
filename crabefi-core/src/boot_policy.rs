@@ -1,53 +1,28 @@
-//! Boot device policy: when USB comes up and which media may boot.
-//!
-//! The platform selects both settings through [`crate::PlatformConfig`].
-//! The NV+BS-only `CrabEFIExternalBoot` variable can tighten, never loosen,
-//! the platform's external-media setting; the OS cannot write it after
-//! ExitBootServices.
-
 use crate::cell::LocalCell;
 use crate::drivers::storage::{self, StorageDevice, StorageId};
 
-/// When CrabEFI brings up USB host controllers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UsbInit {
-    /// Before boot dispatch, like every other controller.
     #[default]
     Always,
-    /// Only when no internal boot option starts, or for the boot menu.
     OnDemand,
 }
 
-/// Whether external media (USB and removable devices) may boot.
-///
-/// Ordered from least to most restrictive.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ExternalBoot {
-    /// Boot external media like internal storage.
     #[default]
     Allow,
-    /// Automatic boot (BootNext, BootOrder, menu timeout) uses internal
-    /// storage only; a user may still select external media in the menu.
     MenuOnly,
-    /// Never boot external media.
     Deny,
 }
 
-/// Whether a menu timeout may start a Linux kernel that CrabEFI loads itself.
-///
-/// Such a kernel (a BLS Type #1 or `grub.cfg` entry) gets no EFI runtime
-/// services, and the loader installed on the disk never runs. Native-only boot
-/// has no other way to start Linux and ignores this.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DirectLinux {
-    /// Only when the user selects the entry.
     #[default]
     MenuOnly,
-    /// Also when the entry is the menu default.
     Automatic,
 }
 
-/// Boot device policy selected by the platform.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BootPolicy {
     pub usb_init: UsbInit,
@@ -68,10 +43,8 @@ static POLICY: LocalCell<BootPolicy> = LocalCell::new(BootPolicy {
     internal_hot_plug_sata: false,
 });
 
-/// The platform's external-boot setting, before `CrabEFIExternalBoot`.
 static PLATFORM_EXTERNAL_BOOT: LocalCell<ExternalBoot> = LocalCell::new(ExternalBoot::Allow);
 
-/// Name of the variable that can tighten [`BootPolicy::external_boot`].
 pub const EXTERNAL_BOOT_VARIABLE_NAME: &str = "CrabEFIExternalBoot";
 
 /// NV+BS: settable before ExitBootServices only.
@@ -87,7 +60,6 @@ pub(crate) fn get() -> BootPolicy {
     POLICY.get()
 }
 
-/// Decode the tightening variable; anything but NV+BS and one known byte is ignored.
 fn parse_external_boot(attributes: u32, data: &[u8]) -> Option<ExternalBoot> {
     if attributes != EXTERNAL_BOOT_VARIABLE_ATTRS {
         return None;
@@ -100,9 +72,6 @@ fn parse_external_boot(attributes: u32, data: &[u8]) -> Option<ExternalBoot> {
     }
 }
 
-/// The platform setting tightened by the variable, never loosened. The
-/// variable exists only to tighten, so a malformed one fails closed to
-/// [`ExternalBoot::Deny`]; the setup menu rewrites it.
 fn tightened(platform: ExternalBoot, attributes: u32, data: &[u8]) -> ExternalBoot {
     platform.max(parse_external_boot(attributes, data).unwrap_or(ExternalBoot::Deny))
 }
@@ -114,7 +83,6 @@ fn variable_name() -> alloc::vec::Vec<u16> {
         .collect()
 }
 
-/// Apply `CrabEFIExternalBoot` once the variable store is authoritative.
 pub(crate) fn apply_variable() {
     use crate::efi::runtime_image::client::variables;
 
@@ -130,8 +98,6 @@ pub(crate) fn apply_variable() {
             policy.external_boot = tightened(policy.external_boot, attributes, &data);
         }
         Ok(None) => {}
-        // A saved Deny must not fall back to the build setting because the
-        // read failed (payload MM missing an SMI, for one).
         Err(status) => {
             log::error!(
                 "Cannot read {} ({:?}): denying external boot",
@@ -150,8 +116,6 @@ pub(crate) fn apply_variable() {
     );
 }
 
-/// The setup menu's floor and current value, as variable bytes: the
-/// platform setting and the effective policy.
 #[cfg(feature = "cfr")]
 pub(crate) fn external_boot_setting() -> (u8, u8) {
     (
@@ -160,8 +124,6 @@ pub(crate) fn external_boot_setting() -> (u8, u8) {
     )
 }
 
-/// Persist a setup-menu choice and apply it to this boot. Only a byte
-/// [`parse_external_boot`] accepts is written, with its attributes.
 #[cfg(feature = "cfr")]
 pub(crate) fn set_external_boot(byte: u8) -> Result<(), r_efi::efi::Status> {
     use crate::efi::runtime_image::client::variables;
@@ -169,9 +131,6 @@ pub(crate) fn set_external_boot(byte: u8) -> Result<(), r_efi::efi::Status> {
     let data = [byte];
     let value = parse_external_boot(EXTERNAL_BOOT_VARIABLE_ATTRS, &data)
         .ok_or(r_efi::efi::Status::INVALID_PARAMETER)?;
-    // A variable with other attributes (say one the OS created at runtime)
-    // denies external boot as malformed, and SetVariable refuses to change
-    // its attributes: replace it.
     if let Some((attributes, _)) =
         variables::get(&crate::logger::CRABEFI_SETTINGS_GUID, &variable_name())
         && attributes != EXTERNAL_BOOT_VARIABLE_ATTRS
@@ -196,13 +155,10 @@ pub(crate) fn set_external_boot(byte: u8) -> Result<(), r_efi::efi::Status> {
     Ok(())
 }
 
-/// USB, removable media and SATA devices on external or hot-plug capable
-/// ports count as external ([`StorageDevice::external`]).
 pub(crate) fn device_is_external(device: &StorageDevice) -> bool {
     device.external
 }
 
-/// Like [`device_is_external`]; a device that is gone counts as external.
 pub(crate) fn storage_is_external(id: StorageId) -> bool {
     storage::is_external(id).unwrap_or(true)
 }
@@ -215,7 +171,6 @@ const fn menu_allowed(policy: ExternalBoot, external: bool) -> bool {
     !external || !matches!(policy, ExternalBoot::Deny)
 }
 
-/// May BootNext, BootOrder or a menu timeout start an image from `device`?
 pub(crate) fn automatic_boot_allowed(device: &StorageDevice) -> bool {
     let allowed = automatic_allowed(get().external_boot, device_is_external(device));
     if !allowed {
@@ -227,12 +182,10 @@ pub(crate) fn automatic_boot_allowed(device: &StorageDevice) -> bool {
     allowed
 }
 
-/// May an image see `device` when it started from another disk?
 pub(crate) fn secondary_disk_allowed(device: &StorageDevice) -> bool {
     automatic_allowed(get().external_boot, device_is_external(device))
 }
 
-/// May the boot menu offer `device`?
 pub(crate) fn menu_boot_allowed(device: &StorageDevice) -> bool {
     let allowed = menu_allowed(get().external_boot, device_is_external(device));
     if !allowed {
@@ -241,8 +194,6 @@ pub(crate) fn menu_boot_allowed(device: &StorageDevice) -> bool {
     allowed
 }
 
-/// May the menu start the entry on `id` now? `automatic` when its countdown
-/// chose the entry rather than the user.
 pub(crate) fn dispatch_allowed(id: StorageId, automatic: bool) -> bool {
     let policy = get().external_boot;
     let external = storage_is_external(id);
@@ -253,12 +204,10 @@ pub(crate) fn dispatch_allowed(id: StorageId, automatic: bool) -> bool {
     }
 }
 
-/// May a menu timeout start a kernel without its EFI loader?
 pub(crate) fn direct_linux_autoboot() -> bool {
     get().direct_linux == DirectLinux::Automatic
 }
 
-/// May automatic boot use external media at all?
 pub(crate) fn automatic_external_allowed() -> bool {
     automatic_allowed(get().external_boot, true)
 }
@@ -277,7 +226,6 @@ mod tests {
             Some(ExternalBoot::MenuOnly)
         );
         assert_eq!(parse_external_boot(NV_BS, &[2]), Some(ExternalBoot::Deny));
-        // Runtime-accessible copies could come from the OS.
         assert_eq!(parse_external_boot(NV_BS | 4, &[2]), None);
         assert_eq!(parse_external_boot(NV_BS, &[3]), None);
         assert_eq!(parse_external_boot(NV_BS, &[2, 0]), None);

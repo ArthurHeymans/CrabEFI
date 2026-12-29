@@ -25,7 +25,6 @@ extern "C" fn successful_bridge(request: *const BridgeRequest) -> usize {
     }
 }
 
-/// Variable store with a successful boot bridge and a retained buffer.
 struct Fixture {
     store: VariableStore,
     transaction: VariableTransaction,
@@ -43,7 +42,6 @@ impl Fixture {
         })
     }
 
-    /// A fixture whose retained buffer holds an initialized journal.
     fn retained() -> Box<Self> {
         let mut fixture = Self::new();
         DeferredRegion::new(&mut fixture.buffer)
@@ -109,8 +107,6 @@ impl Fixture {
         self.write(phase, *variable.guid(), variable.name(), attributes, data)
     }
 
-    /// Enroll the test certificate as KEK, db, dbx and PK, as firmware
-    /// provisioning imports them.
     fn enroll(&mut self) {
         let certificate = include_bytes!("../../../tests/fixtures/pk.esl");
         for variable in [
@@ -209,8 +205,6 @@ fn raw_writes_cannot_modify_previously_authenticated_variables() {
     let guid = [0x42; 16];
     let name = [b'A' as u16, b'u' as u16, b't' as u16, b'h' as u16];
 
-    // Boot import is firmware-authoritative and may enroll an
-    // authenticated variable directly.
     fixture.import(guid, &name, AUTH_ATTRIBUTES, b"payload", None);
 
     let raw = AUTH_ATTRIBUTES.difference(VariableAttributes::TIME_BASED_AUTHENTICATED_WRITE_ACCESS);
@@ -225,20 +219,16 @@ fn raw_writes_cannot_modify_previously_authenticated_variables() {
         );
     }
 
-    // Authenticated requests pass the gate and reach signature
-    // verification, which rejects the truncated envelope.
     assert_eq!(
         fixture.write(Phase::BootActive, guid, &name, AUTH_ATTRIBUTES, b"garbage"),
         efi::Status::SECURITY_VIOLATION
     );
 
-    // The authenticated content is untouched by every rejected attempt.
     let slot = fixture.store.find(&guid, &name, false).unwrap();
     assert_eq!(fixture.store.data(slot), Some(b"payload".as_slice()));
     assert_eq!(slot.attributes, AUTH_ATTRIBUTES);
 }
 
-/// GUID of the private authenticated variables in tests/fixtures.
 const PRIVATE_GUID: [u8; 16] = [
     0x5e, 0x7c, 0x7c, 0x2b, 0x0a, 0x0d, 0x8e, 0x4b, 0x9a, 0x59, 0x5c, 0xe0, 0xc3, 0xa0, 0xe7, 0xd1,
 ];
@@ -281,12 +271,10 @@ fn private_variables_bind_the_signer_name_and_the_top_level_issuer() {
             include_bytes!("../../../tests/fixtures/chain-create.bin").as_slice(),
             efi::Status::SUCCESS,
         ),
-        // Same issuer, other subject.
         (
             include_bytes!("../../../tests/fixtures/chain-update-sibling.bin"),
             efi::Status::SECURITY_VIOLATION,
         ),
-        // Same signer without its issuer: the top level differs.
         (
             include_bytes!("../../../tests/fixtures/chain-update-leaf.bin"),
             efi::Status::SECURITY_VIOLATION,
@@ -295,7 +283,6 @@ fn private_variables_bind_the_signer_name_and_the_top_level_issuer() {
             include_bytes!("../../../tests/fixtures/chain-update.bin"),
             efi::Status::SUCCESS,
         ),
-        // An ECDSA certificate with the issuer's subject comes first.
         (
             include_bytes!("../../../tests/fixtures/chain-update-ecdsa.bin"),
             efi::Status::SUCCESS,
@@ -310,7 +297,6 @@ fn private_variables_bind_the_signer_name_and_the_top_level_issuer() {
     );
 }
 
-/// Requests, names and data a bridge persisted.
 type Persisted = Vec<(BridgeRequest, Vec<u16>, Vec<u8>)>;
 
 std::thread_local! {
@@ -318,7 +304,6 @@ std::thread_local! {
         const { core::cell::RefCell::new(Vec::new()) };
 }
 
-/// A successful bridge that records what it persists.
 extern "C" fn recording_bridge(request: *const BridgeRequest) -> usize {
     // SAFETY: same immediate-call contract as successful_bridge.
     let Some(request) = (unsafe { request.as_ref() }) else {
@@ -374,11 +359,9 @@ fn private_variable_bindings_persist_and_survive_a_reboot() {
             efi::Status::SUCCESS
         );
     }
-    // Volatile variables bind in the volatile database only.
     assert!(binding(&fixture.store, false, &volatile).is_some());
     assert_eq!(binding(&fixture.store, true, &volatile), None);
 
-    // The binding reached storage before the variable, and only that one.
     let persisted = PERSISTED.take();
     let names: Vec<_> = persisted.iter().map(|(_, name, _)| name.clone()).collect();
     assert_eq!(names, [auth::cert_db::name(true).to_vec(), name.clone()]);
@@ -428,7 +411,6 @@ fn runtime_private_variable_writes_rebuild_their_binding_on_replay() {
         ),
         efi::Status::SUCCESS
     );
-    // The live store enforces the binding at once.
     assert!(binding(&fixture.store, true, &name).is_some());
     assert_eq!(
         fixture.write(
@@ -441,7 +423,6 @@ fn runtime_private_variable_writes_rebuild_their_binding_on_replay() {
         efi::Status::SECURITY_VIOLATION
     );
 
-    // Only the envelope is journalled; replay rebuilds the binding.
     let mut reboot = Fixture::new();
     let processed = replay_into(&mut fixture, &mut reboot, |record, authenticated, _| {
         assert!(authenticated);
@@ -455,7 +436,6 @@ fn runtime_private_variable_writes_rebuild_their_binding_on_replay() {
     );
 }
 
-/// Persists the signer database but fails every other write.
 extern "C" fn binding_only_bridge(request: *const BridgeRequest) -> usize {
     // SAFETY: same immediate-call contract as successful_bridge.
     let Some(request) = (unsafe { request.as_ref() }) else {
@@ -475,8 +455,6 @@ extern "C" fn binding_only_bridge(request: *const BridgeRequest) -> usize {
     }
 }
 
-/// The signer is bound before the variable is written; a creation that
-/// then fails leaves no binding behind.
 #[test]
 fn a_failed_creation_drops_its_signer_binding() {
     let mut fixture = Fixture::retained();
@@ -494,7 +472,6 @@ fn a_failed_creation_drops_its_signer_binding() {
     );
     assert_eq!(value(&fixture.store, &name), None);
     assert_eq!(binding(&fixture.store, true, &name), None);
-    // Any signer may still create it.
     assert_eq!(
         fixture.write(
             Phase::BootActive,
@@ -507,9 +484,6 @@ fn a_failed_creation_drops_its_signer_binding() {
     );
 }
 
-/// A reset after replay persisted an append but before it acknowledged
-/// the record replays it again on the next boot. The append must not
-/// apply twice, even with a timestamp that leaves the floor unchanged.
 #[test]
 fn an_unacknowledged_authenticated_append_applies_once() {
     let mut fixture = Fixture::retained();
@@ -535,7 +509,6 @@ fn an_unacknowledged_authenticated_append_applies_once() {
         efi::Status::SUCCESS
     );
     let appended = value(&fixture.store, &name).unwrap();
-    // The retained buffer as it was before replay acknowledged anything.
     let mut unacknowledged = Fixture::new();
     unacknowledged.buffer = fixture.buffer.clone();
 
@@ -585,7 +558,6 @@ fn journalled_secure_boot_enable_is_consumed_unapplied() {
             },
         )
         .unwrap();
-    // Setup Mode would accept the same write at boot.
     let mut reboot = Fixture::new();
     reboot.import(guid, name, RAW_ATTRIBUTES, &[1], None);
     assert_eq!(replay_into(&mut fixture, &mut reboot, |_, _, _| ()), 1);
@@ -649,8 +621,6 @@ fn replay_consumes_already_persisted_raw_delete_and_continues() {
     );
 }
 
-/// Replay every retained record of `fixture` into `target` at boot,
-/// passing each record to `inspect` first.
 fn replay_into(
     fixture: &mut Fixture,
     target: &mut Fixture,
@@ -743,7 +713,6 @@ fn the_external_boot_policy_cannot_be_created_at_runtime() {
             .find(&SETTINGS_GUID, EXTERNAL_BOOT_NAME, false)
             .is_none()
     );
-    // Nor through a journal record.
     DeferredRegion::new(&mut fixture.buffer)
         .queue_write(
             &mut fixture.deferred_transaction,
@@ -767,7 +736,6 @@ fn the_external_boot_policy_cannot_be_created_at_runtime() {
             .find(&SETTINGS_GUID, EXTERNAL_BOOT_NAME, false)
             .is_none()
     );
-    // Boot-time code still writes it.
     assert_eq!(
         reboot.write(
             Phase::BootActive,
@@ -780,8 +748,6 @@ fn the_external_boot_policy_cannot_be_created_at_runtime() {
     );
 }
 
-/// The runtime guard on its own, for every stored and requested
-/// attribute combination that matters.
 #[test]
 fn runtime_access_checks_the_stored_variable_and_the_request() {
     const NAME: &[u16] = &[b'G' as u16];
@@ -813,8 +779,6 @@ fn runtime_access_checks_the_stored_variable_and_the_request() {
         check(&empty, VariableAttributes::empty(), true),
         Err(efi::Status::NOT_FOUND)
     );
-    // With nothing stored, an empty request is a missing deletion or an
-    // empty append, whatever its attributes.
     assert_eq!(
         check(&empty, VOLATILE_RT, true),
         Err(efi::Status::NOT_FOUND)
@@ -840,7 +804,6 @@ fn runtime_access_checks_the_stored_variable_and_the_request() {
             Err(efi::Status::WRITE_PROTECTED)
         };
         assert_eq!(check(&store, append, false), expected, "{stored:?}");
-        // The stored variable decides before the request's attributes.
         assert_eq!(check(&store, stored, false), expected, "{stored:?}");
         assert_eq!(check(&store, RAW_ATTRIBUTES, true), expected, "{stored:?}");
         assert_eq!(
@@ -851,8 +814,6 @@ fn runtime_access_checks_the_stored_variable_and_the_request() {
     }
 }
 
-/// Without a runtime NV backend, writes to a stored boot-only or
-/// volatile variable still answer WRITE_PROTECTED, not UNSUPPORTED.
 #[test]
 fn write_protection_wins_over_a_missing_backend() {
     const NAME: &[u16] = &[b'N' as u16, b'B' as u16];
@@ -963,9 +924,6 @@ fn appending_nothing_does_not_create_a_variable() {
     }
 }
 
-/// A journal record the runtime would have refused, such as an append
-/// to a boot-only variable queued by an older runtime, is consumed on
-/// replay without changing anything, and later records still apply.
 #[test]
 fn replay_drops_records_the_runtime_would_refuse() {
     const BOOT_NAME: &[u16] = &[b'B' as u16, b'o' as u16, b'o' as u16, b't' as u16];
@@ -974,11 +932,8 @@ fn replay_drops_records_the_runtime_would_refuse() {
     let mut journal = Fixture::retained();
     const EMPTY_NAME: &[u16] = &[b'E' as u16];
     let records: [(&[u16], VariableAttributes, &[u8], bool); 5] = [
-        // What an older runtime queued for an NV|BS|RT|APPEND request.
         (BOOT_NAME, BOOT_ONLY, &[1, 9], false),
         (BOOT_NAME, VariableAttributes::empty(), &[], true),
-        // An older runtime's empty append to a missing variable, once for
-        // a name that is still missing and once for one created since.
         (EMPTY_NAME, RAW_ATTRIBUTES, &[], false),
         (RT_NAME, RAW_ATTRIBUTES, &[], false),
         (
@@ -1061,7 +1016,6 @@ fn appends_must_keep_the_attributes_of_the_variable() {
     assert_eq!(slot.attributes, BOOT_ONLY);
     assert_eq!(fixture.store.data(slot), Some(&[1, 3][..]));
 
-    // Runtime-accessible variables still take runtime appends.
     const RT_NAME: &[u16] = &[b'R' as u16, b'T' as u16];
     assert_eq!(
         fixture.write(Phase::BootActive, GUID, RT_NAME, RAW_ATTRIBUTES, &[1]),
@@ -1140,7 +1094,6 @@ fn private_variables_bind_to_the_signer_of_their_first_write() {
     let mut write = |attributes, data: &[u8]| {
         fixture.write(Phase::BootActive, PRIVATE_GUID, &name, attributes, data)
     };
-    // db-direct is in no key database; any signer creates the variable.
     for (attributes, data, expected) in [
         (
             AUTH_ATTRIBUTES,
@@ -1166,7 +1119,6 @@ fn private_variables_bind_to_the_signer_of_their_first_write() {
         binding(store, true, &name).as_deref(),
         Some(include_bytes!("../../../tests/fixtures/private-binding.bin").as_slice())
     );
-    // The older append does not lower the floor.
     assert_eq!(
         store.auth_history_timestamp(&PRIVATE_GUID, &name),
         Some(fixture_timestamp(2025))
@@ -1189,7 +1141,6 @@ fn private_variables_bind_to_the_signer_of_their_first_write() {
     assert_eq!(value(&fixture.store, &name), None);
     assert_eq!(binding(&fixture.store, true, &name), None);
 
-    // Once deleted, another signer may create it again.
     assert_eq!(
         fixture.write(
             Phase::BootActive,
@@ -1229,7 +1180,6 @@ fn setup_pk_delete_is_transactional_and_preserves_the_authentication_floor() {
     );
     assert!(fixture.store.secure_boot_enabled());
 
-    // A normal unsigned User Mode deletion remains forbidden.
     assert_eq!(
         fixture.apply(
             Phase::BootActive,
@@ -1467,7 +1417,6 @@ fn timestamp(year: u16) -> VariableTimestamp {
     }
 }
 
-/// Timestamp of the tests/fixtures envelopes of `year`.
 fn fixture_timestamp(year: u16) -> VariableTimestamp {
     VariableTimestamp {
         year,

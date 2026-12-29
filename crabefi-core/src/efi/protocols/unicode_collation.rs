@@ -1,14 +1,8 @@
-//! EFI Unicode Collation Protocol
-//!
-//! This module implements the Unicode Collation Protocol which provides
-//! string comparison and FAT filename handling services.
-
 use core::ffi::c_void;
 use r_efi::efi::{Boolean, Char8, Char16, Guid};
 
 use crate::cell::StaticMut;
 
-/// Unicode Collation Protocol GUID (version 2)
 pub const UNICODE_COLLATION_PROTOCOL2_GUID: Guid = Guid::from_fields(
     0xa4c751fc,
     0x23ae,
@@ -18,7 +12,6 @@ pub const UNICODE_COLLATION_PROTOCOL2_GUID: Guid = Guid::from_fields(
     &[0x49, 0x64, 0xcf, 0x63, 0xf3, 0x49],
 );
 
-/// Unicode Collation Protocol (legacy version 1)
 pub const UNICODE_COLLATION_PROTOCOL_GUID: Guid = Guid::from_fields(
     0x1d85cd7f,
     0xf43d,
@@ -28,7 +21,6 @@ pub const UNICODE_COLLATION_PROTOCOL_GUID: Guid = Guid::from_fields(
     &[0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
 );
 
-/// Unicode Collation Protocol structure
 #[repr(C)]
 pub struct UnicodeCollationProtocol {
     pub stri_coll: extern "efiapi" fn(
@@ -58,23 +50,9 @@ pub struct UnicodeCollationProtocol {
     pub supported_languages: *const Char8,
 }
 
-// Static storage for supported language strings.
-//
-// The legacy Unicode Collation Protocol uses packed ISO 639-2 three-letter
-// language codes, while Unicode Collation 2 uses semicolon-delimited RFC 4646
-// language codes. EDK2 Shell opens Unicode Collation 2 during startup and
-// parses this field before it produces console output, so installing a legacy
-// `eng` string under the v2 GUID can make shell startup fail very early.
-//
-// The v2 list also carries the bare `en`. The UEFI SCT support library walks
-// this list three bytes at a time and compares each window against "en", so
-// with `en-US` alone it never finds a collation protocol and later calls
-// through a NULL pointer. "en-" and "US;" are harmless windows, and the
-// last one is "en" plus its terminator.
 static SUPPORTED_LANGUAGES_V1: [u8; 4] = *b"eng\0";
 static SUPPORTED_LANGUAGES_V2: [u8; 9] = *b"en-US;en\0";
 
-/// Static legacy Unicode Collation Protocol instance.
 static UNICODE_COLLATION_V1: StaticMut<UnicodeCollationProtocol> =
     StaticMut::new(UnicodeCollationProtocol {
         stri_coll,
@@ -86,7 +64,6 @@ static UNICODE_COLLATION_V1: StaticMut<UnicodeCollationProtocol> =
         supported_languages: SUPPORTED_LANGUAGES_V1.as_ptr() as *const Char8,
     });
 
-/// Static Unicode Collation 2 Protocol instance.
 static UNICODE_COLLATION_V2: StaticMut<UnicodeCollationProtocol> =
     StaticMut::new(UnicodeCollationProtocol {
         stri_coll,
@@ -98,27 +75,22 @@ static UNICODE_COLLATION_V2: StaticMut<UnicodeCollationProtocol> =
         supported_languages: SUPPORTED_LANGUAGES_V2.as_ptr() as *const Char8,
     });
 
-/// Get the legacy Unicode Collation Protocol.
 pub fn get_protocol() -> *mut UnicodeCollationProtocol {
     UNICODE_COLLATION_V1.get()
 }
 
-/// Get the Unicode Collation 2 Protocol.
 pub fn get_protocol2() -> *mut UnicodeCollationProtocol {
     UNICODE_COLLATION_V2.get()
 }
 
-/// Get the legacy Unicode Collation Protocol as a void pointer.
 pub fn get_protocol_void() -> *mut c_void {
     get_protocol() as *mut c_void
 }
 
-/// Get the Unicode Collation 2 Protocol as a void pointer.
 pub fn get_protocol2_void() -> *mut c_void {
     get_protocol2() as *mut c_void
 }
 
-// Convert a UTF-16 character to uppercase (ASCII only for now)
 fn char_to_upper(c: u16) -> u16 {
     if c >= b'a' as u16 && c <= b'z' as u16 {
         c - 32
@@ -127,7 +99,6 @@ fn char_to_upper(c: u16) -> u16 {
     }
 }
 
-// Convert a UTF-16 character to lowercase (ASCII only for now)
 fn char_to_lower(c: u16) -> u16 {
     if c >= b'A' as u16 && c <= b'Z' as u16 {
         c + 32
@@ -136,7 +107,6 @@ fn char_to_lower(c: u16) -> u16 {
     }
 }
 
-/// Case-insensitive string comparison
 extern "efiapi" fn stri_coll(
     _this: *mut UnicodeCollationProtocol,
     s1: *mut Char16,
@@ -169,7 +139,6 @@ extern "efiapi" fn stri_coll(
     }
 }
 
-/// Pattern matching with wildcards
 extern "efiapi" fn metai_match(
     _this: *mut UnicodeCollationProtocol,
     string: *mut Char16,
@@ -185,8 +154,6 @@ extern "efiapi" fn metai_match(
     matches(string, pattern).into()
 }
 
-/// The characters of a string before its NUL.
-///
 /// # Safety
 /// `string` must be an aligned, NUL-terminated string that stays unchanged for
 /// `'a`.
@@ -198,13 +165,7 @@ unsafe fn terminated<'a>(string: *const Char16) -> &'a [Char16] {
     }
 }
 
-/// Match `*` (any run), `?` (any character) and `[a-z_]` (one of a set),
-/// ignoring ASCII case. The proven `glob_match` of the BLS menu has neither
-/// sets nor UTF-16.
 fn matches(mut string: &[Char16], mut pattern: &[Char16]) -> bool {
-    // What follows the last `*`, and the string from where it was last tried.
-    // An earlier `*` need not be tried again: the last one can take over
-    // whatever it would have skipped.
     let mut retry: Option<(&[Char16], &[Char16])> = None;
     loop {
         if let Some(rest) = pattern.strip_prefix(&[STAR]) {
@@ -214,7 +175,6 @@ fn matches(mut string: &[Char16], mut pattern: &[Char16]) -> bool {
         }
         let step = match string.split_first() {
             None if pattern.is_empty() => return true,
-            // Trying later leaves even less of the string.
             None => return false,
             Some((&c, rest)) => match_one(c, pattern).map(|pattern| (rest, pattern)),
         };
@@ -231,7 +191,6 @@ fn matches(mut string: &[Char16], mut pattern: &[Char16]) -> bool {
 
 const STAR: Char16 = b'*' as Char16;
 
-/// Match one character with the start of `pattern`, and return the rest of it.
 fn match_one(c: Char16, pattern: &[Char16]) -> Option<&[Char16]> {
     const ANY: Char16 = b'?' as Char16;
     const SET: Char16 = b'[' as Char16;
@@ -262,7 +221,6 @@ fn match_one(c: Char16, pattern: &[Char16]) -> Option<&[Char16]> {
     found.then_some(&rest[end + 1..])
 }
 
-/// Convert string to lowercase
 extern "efiapi" fn str_lwr(_this: *mut UnicodeCollationProtocol, string: *mut Char16) {
     if string.is_null() {
         return;
@@ -277,7 +235,6 @@ extern "efiapi" fn str_lwr(_this: *mut UnicodeCollationProtocol, string: *mut Ch
     }
 }
 
-/// Convert string to uppercase
 extern "efiapi" fn str_upr(_this: *mut UnicodeCollationProtocol, string: *mut Char16) {
     if string.is_null() {
         return;
@@ -292,7 +249,6 @@ extern "efiapi" fn str_upr(_this: *mut UnicodeCollationProtocol, string: *mut Ch
     }
 }
 
-/// Convert FAT 8.3 filename to Unicode
 extern "efiapi" fn fat_to_str(
     _this: *mut UnicodeCollationProtocol,
     fat_size: usize,
@@ -311,15 +267,12 @@ extern "efiapi" fn fat_to_str(
                 *string.add(i) = 0;
                 return;
             }
-            // Simple ASCII conversion
             *string.add(i) = c as u16;
         }
-        // Without a NUL in `fat` the caller has room for one more.
         *string.add(fat_size) = 0;
     }
 }
 
-/// Convert Unicode string to FAT 8.3 filename
 extern "efiapi" fn str_to_fat(
     _this: *mut UnicodeCollationProtocol,
     string: *mut Char16,
@@ -342,19 +295,16 @@ extern "efiapi" fn str_to_fat(
             let c = *ps as u32;
             ps = ps.add(1);
 
-            // Skip spaces and periods
             if c == b' ' as u32 || c == b'.' as u32 {
                 continue;
             }
 
-            // Convert to uppercase
             let c = if c >= b'a' as u32 && c <= b'z' as u32 {
                 c - 32
             } else {
                 c
             };
 
-            // Check for illegal characters or non-ASCII
             if !(0x20..128).contains(&c) || illegal.contains(&(c as u8)) {
                 *fat.add(i) = b'_' as Char8;
                 has_illegal = Boolean::TRUE;
@@ -365,7 +315,6 @@ extern "efiapi" fn str_to_fat(
             i += 1;
         }
 
-        // Null terminate
         if i < fat_size {
             *fat.add(i) = 0;
         }
@@ -423,7 +372,6 @@ mod tests {
         }
     }
 
-    /// Trying every combination would take longer than any test run.
     #[test]
     fn many_stars_do_not_multiply_the_work() {
         assert!(!check(&"a".repeat(200), &("a*".repeat(50) + "b")));

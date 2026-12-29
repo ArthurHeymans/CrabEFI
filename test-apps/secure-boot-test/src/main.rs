@@ -1,32 +1,9 @@
-//! Secure Boot Test Application
-//!
-//! This EFI application tests the SecureBoot implementation in CrabEFI.
-//! It runs a comprehensive test suite covering:
-//!
-//! ## Passing Tests (should succeed):
-//! - Reading SecureBoot status variables
-//! - Reading SetupMode variable
-//! - Verifying key enrollment status (PK, KEK, db, dbx counts)
-//! - Reading SecureBoot-related GUIDs
-//! - Verifying mode transitions after key enrollment
-//!
-//! ## Failing Tests (expected to fail/be blocked):
-//! - Writing to SecureBoot variables without authentication (in User Mode)
-//! - Modifying PK without proper signature (in User Mode)
-//! - Accessing forbidden hashes in dbx
-//! - Invalid timestamp in authenticated variable writes
-
 #![no_std]
 #![no_main]
 
 use core::panic::PanicInfo;
 use r_efi::efi::{self, Char16, Guid, Handle, Status, SystemTable};
 
-// ============================================================================
-// Constants
-// ============================================================================
-
-/// EFI Global Variable GUID
 const EFI_GLOBAL_VARIABLE_GUID: Guid = Guid::from_fields(
     0x8BE4DF61,
     0x93CA,
@@ -36,7 +13,6 @@ const EFI_GLOBAL_VARIABLE_GUID: Guid = Guid::from_fields(
     &[0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C],
 );
 
-/// EFI Image Security Database GUID
 const EFI_IMAGE_SECURITY_DATABASE_GUID: Guid = Guid::from_fields(
     0xD719B2CB,
     0x3D3A,
@@ -46,11 +22,6 @@ const EFI_IMAGE_SECURITY_DATABASE_GUID: Guid = Guid::from_fields(
     &[0xDA, 0xD0, 0x0E, 0x67, 0x65, 0x6F],
 );
 
-// ============================================================================
-// Test Framework
-// ============================================================================
-
-/// Test result tracking
 struct TestResults {
     passed: usize,
     failed: usize,
@@ -77,7 +48,6 @@ impl TestResults {
     }
 }
 
-/// Console output helper
 struct Console {
     con_out: *mut efi::protocols::simple_text_output::Protocol,
 }
@@ -163,7 +133,6 @@ impl Console {
     }
 }
 
-/// Get a variable using EFI Runtime Services
 fn get_variable(
     system_table: *mut SystemTable,
     name: *const Char16,
@@ -191,7 +160,6 @@ fn get_variable(
     }
 }
 
-/// Set a variable using EFI Runtime Services
 fn set_variable(
     system_table: *mut SystemTable,
     name: *const Char16,
@@ -212,7 +180,6 @@ fn set_variable(
     }
 }
 
-// Variable names as static arrays
 static SECURE_BOOT_NAME: [Char16; 11] = [
     'S' as u16, 'e' as u16, 'c' as u16, 'u' as u16, 'r' as u16, 'e' as u16, 'B' as u16, 'o' as u16,
     'o' as u16, 't' as u16, 0,
@@ -228,11 +195,6 @@ static KEK_NAME: [Char16; 4] = ['K' as u16, 'E' as u16, 'K' as u16, 0];
 static DB_NAME: [Char16; 3] = ['d' as u16, 'b' as u16, 0];
 static DBX_NAME: [Char16; 4] = ['d' as u16, 'b' as u16, 'x' as u16, 0];
 
-// ============================================================================
-// Passing Tests (Should Succeed)
-// ============================================================================
-
-/// Test 1: Read SecureBoot variable
 fn test_read_secure_boot(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] read_secure_boot: ");
 
@@ -274,7 +236,6 @@ fn test_read_secure_boot(console: &Console, st: *mut SystemTable, results: &mut 
     }
 }
 
-/// Test 2: Read SetupMode variable
 fn test_read_setup_mode(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] read_setup_mode: ");
 
@@ -316,7 +277,6 @@ fn test_read_setup_mode(console: &Console, st: *mut SystemTable, results: &mut T
     }
 }
 
-/// Test 3: Read PK variable (check if enrolled)
 fn test_read_pk(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] read_pk: ");
 
@@ -350,7 +310,6 @@ fn test_read_pk(console: &Console, st: *mut SystemTable, results: &mut TestResul
     }
 }
 
-/// Test 4: Read KEK variable
 fn test_read_kek(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] read_kek: ");
 
@@ -389,7 +348,6 @@ fn test_read_kek(console: &Console, st: *mut SystemTable, results: &mut TestResu
     }
 }
 
-/// Test 5: Read db variable
 fn test_read_db(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] read_db: ");
 
@@ -428,7 +386,6 @@ fn test_read_db(console: &Console, st: *mut SystemTable, results: &mut TestResul
     }
 }
 
-/// Test 6: Read dbx variable
 fn test_read_dbx(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] read_dbx: ");
 
@@ -467,7 +424,6 @@ fn test_read_dbx(console: &Console, st: *mut SystemTable, results: &mut TestResu
     }
 }
 
-/// Test 7: Verify SecureBoot and SetupMode consistency
 fn test_mode_consistency(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] mode_consistency: ");
 
@@ -492,8 +448,6 @@ fn test_mode_consistency(console: &Console, st: *mut SystemTable, results: &mut 
     .map(|(_, _)| sm_buffer[0])
     .unwrap_or(1);
 
-    // If in Setup Mode (1), SecureBoot should be disabled (0)
-    // If SecureBoot enabled (1), must be in User Mode (0)
     let consistent = if setup_mode == 1 {
         secure_boot == 0
     } else {
@@ -513,11 +467,6 @@ fn test_mode_consistency(console: &Console, st: *mut SystemTable, results: &mut 
     }
 }
 
-// ============================================================================
-// Failing Tests (Should be Blocked/Fail)
-// ============================================================================
-
-/// Helper to get current setup mode
 fn get_setup_mode(st: *mut SystemTable) -> u8 {
     let mut buffer = [0u8; 16];
     get_variable(
@@ -530,7 +479,6 @@ fn get_setup_mode(st: *mut SystemTable) -> u8 {
     .unwrap_or(1)
 }
 
-/// Test 8: Attempt unauthenticated write to PK (should fail in User Mode)
 fn test_unauth_pk_write(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] unauth_pk_write: ");
 
@@ -569,7 +517,6 @@ fn test_unauth_pk_write(console: &Console, st: *mut SystemTable, results: &mut T
     }
 }
 
-/// Test 9: Attempt unauthenticated write to KEK (should fail in User Mode)
 fn test_unauth_kek_write(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] unauth_kek_write: ");
 
@@ -608,7 +555,6 @@ fn test_unauth_kek_write(console: &Console, st: *mut SystemTable, results: &mut 
     }
 }
 
-/// Test 10: Attempt unauthenticated write to db (should fail in User Mode)
 fn test_unauth_db_write(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] unauth_db_write: ");
 
@@ -647,7 +593,6 @@ fn test_unauth_db_write(console: &Console, st: *mut SystemTable, results: &mut T
     }
 }
 
-/// Test 11: Attempt unauthenticated write to dbx (should fail in User Mode)
 fn test_unauth_dbx_write(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] unauth_dbx_write: ");
 
@@ -686,7 +631,6 @@ fn test_unauth_dbx_write(console: &Console, st: *mut SystemTable, results: &mut 
     }
 }
 
-/// Test 12: Attempt to write read-only SecureBoot variable
 fn test_write_readonly_secureboot(
     console: &Console,
     st: *mut SystemTable,
@@ -715,7 +659,6 @@ fn test_write_readonly_secureboot(
     }
 }
 
-/// Test 13: Attempt to write read-only SetupMode variable
 fn test_write_readonly_setupmode(
     console: &Console,
     st: *mut SystemTable,
@@ -744,12 +687,9 @@ fn test_write_readonly_setupmode(
     }
 }
 
-/// Test 14: GUID isolation and immutable attributes of an existing variable.
 fn test_attribute_enforcement(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] attribute_enforcement: ");
 
-    // A private, volatile fixture makes this check meaningful in Setup Mode
-    // too, without enrolling or changing any real Secure Boot database.
     let guid = Guid::from_fields(
         0x68d449d1,
         0x72d0,
@@ -771,8 +711,6 @@ fn test_attribute_enforcement(console: &Console, st: *mut SystemTable, results: 
         initial == Ok((expected.len(), attributes)) && buffer[..expected.len()] == expected;
     let wrong_guid = get_variable(st, name.as_ptr(), &EFI_GLOBAL_VARIABLE_GUID, &mut buffer);
 
-    // UEFI SetVariable must reject changing the attributes of an existing
-    // variable, and rejection must leave its original value untouched.
     let changed_attributes = set_variable(
         st,
         name.as_ptr(),
@@ -803,7 +741,6 @@ fn test_attribute_enforcement(console: &Console, st: *mut SystemTable, results: 
     }
 }
 
-/// Test 15: Test malformed authentication header rejection
 fn test_malformed_auth_header(console: &Console, st: *mut SystemTable, results: &mut TestResults) {
     console.print("[TEST] malformed_auth_header: ");
 
@@ -840,10 +777,6 @@ fn test_malformed_auth_header(console: &Console, st: *mut SystemTable, results: 
     }
 }
 
-// ============================================================================
-// Entry Point
-// ============================================================================
-
 #[no_mangle]
 pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut SystemTable) -> Status {
     let console = Console::new(system_table);
@@ -855,9 +788,6 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
     console.println("==========================================");
     console.println("");
 
-    // ========================================
-    // PASSING TESTS (should succeed)
-    // ========================================
     console.println("--- Passing Tests (should succeed) ---");
     console.println("");
 
@@ -871,9 +801,6 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
 
     console.println("");
 
-    // ========================================
-    // FAILING TESTS (should be blocked)
-    // ========================================
     console.println("--- Failing Tests (should be blocked) ---");
     console.println("");
 
@@ -886,9 +813,6 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
     test_attribute_enforcement(&console, system_table, &mut results);
     test_malformed_auth_header(&console, system_table, &mut results);
 
-    // ========================================
-    // Summary
-    // ========================================
     console.println("");
     console.println("==========================================");
     console.print("   Results: ");

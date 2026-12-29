@@ -1,5 +1,3 @@
-//! Boot-only typed client for validated runtime image exports.
-
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -12,7 +10,6 @@ use r_efi::efi::{self, Guid, Status};
 
 macro_rules! define_runtime_exports {
     ($($field:ident: $symbol:ident => $signature:ty;)*) => {
-        /// Typed entry points of a loaded runtime image.
         #[derive(Clone, Copy)]
         struct RuntimeExports {
             $($field: $signature,)*
@@ -33,8 +30,6 @@ macro_rules! define_runtime_exports {
 }
 crabefi_runtime_abi::runtime_exports!(define_runtime_exports);
 
-/// Convert an image-relative export offset into its typed entry point.
-///
 /// # Safety
 ///
 /// `F` must be the function pointer type of the export at `base + offset`.
@@ -45,7 +40,6 @@ unsafe fn entry_point<F: Copy>(base: u64, offset: u32) -> F {
     unsafe { core::mem::transmute_copy(&address) }
 }
 
-/// Freshly relocated runtime image before `initialize()` accepts a handoff.
 pub(crate) struct UninitRuntimeImage {
     exports: RuntimeExports,
 }
@@ -61,8 +55,6 @@ impl UninitRuntimeImage {
         }
     }
 
-    /// Pass the normalized handoff into the runtime image, advancing it to
-    /// [`LoadedRuntimeImage`].
     pub(crate) fn initialize(self, handoff: &RuntimeHandoff) -> Result<LoadedRuntimeImage, Status> {
         // SAFETY: the handoff is a live reference for this immediate call.
         status_result(unsafe { (self.exports.init)(handoff) })?;
@@ -72,8 +64,6 @@ impl UninitRuntimeImage {
     }
 }
 
-/// Runtime image that accepted its handoff and is ready for relocation import
-/// and activation.
 pub(crate) struct LoadedRuntimeImage {
     exports: RuntimeExports,
 }
@@ -84,8 +74,6 @@ impl LoadedRuntimeImage {
         status_result(unsafe { (self.exports.import_relocation)(relocation) })
     }
 
-    /// Activate the runtime image against `boot_services`, yielding an
-    /// activated [`RuntimeImageClient`] with non-null EFI table pointers.
     pub(crate) fn activate(
         self,
         boot_services: *mut efi::BootServices,
@@ -104,11 +92,6 @@ impl LoadedRuntimeImage {
     }
 }
 
-/// Activated boot-side client for the separately loaded runtime image.
-///
-/// Only constructible via [`UninitRuntimeImage::initialize`] followed by
-/// [`LoadedRuntimeImage::activate`], guaranteeing non-null `RuntimeServices`
-/// and `SystemTable` pointers.
 #[derive(Clone, Copy)]
 pub struct RuntimeImageClient {
     exports: RuntimeExports,
@@ -190,16 +173,13 @@ fn status_result(status: usize) -> Result<(), Status> {
     }
 }
 
-/// Validated boot-side client for the separately allocated runtime image.
 static CLIENT: crate::cell::LocalCell<Option<RuntimeImageClient>> =
     crate::cell::LocalCell::new(None);
 
-/// The runtime image client, once the runtime image has been loaded.
 pub fn installed() -> Option<RuntimeImageClient> {
     CLIENT.get()
 }
 
-/// Publish the runtime image client.
 pub fn install(client: RuntimeImageClient) {
     CLIENT.set(Some(client));
 }
@@ -223,9 +203,6 @@ pub mod variables {
         try_get(guid, name).ok().flatten()
     }
 
-    /// Like [`get`], but tells an absent variable (`Ok(None)`) from a read
-    /// that failed, for example because payload MM did not answer. Security
-    /// decisions must not take a failed read for an absent variable.
     pub fn try_get(guid: &Guid, name: &[u16]) -> Result<Option<(u32, Vec<u8>)>, Status> {
         let client = client().ok_or(Status::NOT_READY)?;
         let runtime = client.runtime_services();

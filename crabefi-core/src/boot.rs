@@ -1,9 +1,3 @@
-//! UEFI Boot Path
-//!
-//! Storage-agnostic boot logic shared by every [`StorageId`]:
-//!
-//! - `publish_disks()`: give disks, partitions and FAT volumes their EFI handles
-
 #[cfg(feature = "tpm")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -24,10 +18,6 @@ use crate::menu;
 #[cfg(feature = "tpm")]
 static GPT_MEASURED: AtomicBool = AtomicBool::new(false);
 
-/// Measure the GPT header and non-empty partition entries into PCR 5, once per
-/// boot, per the TCG PC Client PFP EFI_GPT_DATA event format. Without the `tpm`
-/// capability this is a no-op; the caller still reuses the detected layout for
-/// the partition scan.
 #[cfg(feature = "tpm")]
 fn measure_gpt_once(gpt: &fs::gpt::Gpt) {
     if GPT_MEASURED.load(Ordering::Relaxed) {
@@ -41,7 +31,6 @@ fn measure_gpt_once(gpt: &fs::gpt::Gpt) {
         }
     };
     if !GPT_MEASURED.swap(true, Ordering::Relaxed) {
-        // EDK2 measures EV_EFI_GPT_EVENT once per boot, not once per boot attempt.
         efi::tcg::measured_boot::measure_event_all(
             5,
             efi::tcg::types::EV_EFI_GPT_EVENT,
@@ -52,22 +41,15 @@ fn measure_gpt_once(gpt: &fs::gpt::Gpt) {
     }
 }
 
-/// Without `tpm` there is nothing to measure.
 #[cfg(not(feature = "tpm"))]
 fn measure_gpt_once(_gpt: &fs::gpt::Gpt) {}
 
-/// What a block device handle carries besides its device path.
 pub(crate) const BLOCK_DEVICE_GUIDS: [r_efi::efi::Guid; 3] = [
     SIMPLE_FILE_SYSTEM_GUID,
     DISK_IO_PROTOCOL_GUID,
     BLOCK_IO_PROTOCOL_GUID,
 ];
 
-/// Withdraw the block devices of the previous boot attempt, whose image exited.
-///
-/// Otherwise the next attempt repeats their device paths, and the old handles
-/// keep the geometry of swapped media and open whichever volume is mounted last.
-/// A handle that a resident driver still holds stays as it is.
 pub(crate) fn retire_block_devices() {
     let mut handles = alloc::vec::Vec::new();
     for entry in &efi::tables::tables().handles {
@@ -85,7 +67,6 @@ pub(crate) fn retire_block_devices() {
     }
     for (handle, has_security) in handles {
         let mut guids = BLOCK_DEVICE_GUIDS.to_vec();
-        // Storage Security keeps its handle and needs the path there.
         if !has_security {
             guids.push(DEVICE_PATH_PROTOCOL_GUID);
         }
@@ -99,14 +80,6 @@ pub(crate) fn retire_block_devices() {
     }
 }
 
-/// Publish the disk about to be booted, then every other disk that is up.
-///
-/// Loaders look for their files on other disks too. Only the boot disk's GPT is
-/// measured. Another external disk is published only if the policy lets it boot
-/// automatically, so that a loader cannot start from media the policy withholds.
-///
-/// # Returns
-/// The handle of `boot_partition`, or `None` if it could not be published.
 pub(crate) fn publish_disks(
     boot_disk: StorageId,
     info: BlockDeviceInfo,
@@ -115,11 +88,8 @@ pub(crate) fn publish_disks(
 ) -> Option<r_efi::efi::Handle> {
     let boot_handle = publish_disk(boot_disk, info, path_info, scan_partitions)
         .into_iter()
-        // By start: a load option may name the MBR entry of a hybrid disk whose
-        // GPT was published, and one volume must not be mounted twice.
         .find(|(partition, _)| partition.first_lba == boot_partition.first_lba)
         .map(|(_, handle)| handle)
-        // An El Torito image is in no partition table.
         .or_else(|| publish_partition(boot_disk, info.block_size, path_info, boot_partition));
     for device in storage::devices() {
         if device.id == boot_disk || !crate::boot_policy::secondary_disk_allowed(&device) {
@@ -137,7 +107,6 @@ pub(crate) fn publish_disks(
     boot_handle
 }
 
-/// Publish a disk and its partitions; returns the partitions' handles.
 fn publish_disk(
     storage: StorageId,
     info: BlockDeviceInfo,
@@ -146,7 +115,6 @@ fn publish_disk(
         &mut dyn BlockDevice,
     ) -> Result<alloc::vec::Vec<fs::gpt::Partition>, fs::gpt::GptError>,
 ) -> alloc::vec::Vec<(fs::gpt::Partition, r_efi::efi::Handle)> {
-    // Share the Storage Security handle, which has the same device path.
     publish_block_device(
         "whole disk",
         held_handle(storage, 0, info.num_blocks)
@@ -178,8 +146,6 @@ fn publish_disk(
         .collect()
 }
 
-/// The handle that already shows these blocks, because a resident driver kept
-/// it from being withdrawn. A second one would repeat its device path.
 fn held_handle(storage: StorageId, start: u64, blocks: u64) -> Option<r_efi::efi::Handle> {
     efi::tables::tables()
         .handles
@@ -193,7 +159,6 @@ fn held_handle(storage: StorageId, start: u64, blocks: u64) -> Option<r_efi::efi
         .map(|entry| entry.handle)
 }
 
-/// Publish one partition, with its file system if it holds a FAT volume.
 fn publish_partition(
     storage: StorageId,
     block_size: u32,
@@ -240,12 +205,6 @@ fn publish_partition(
     Some(handle)
 }
 
-/// Give a disk or partition a handle with BlockIO, DiskIO and its device path.
-/// An `existing` handle gets those it lacks.
-///
-/// Returns `None` without a BlockIO instance or handle. Protocols that cannot
-/// be installed are logged and left out. DiskIO forwards to BlockIO on the same
-/// handle, so it goes second.
 fn publish_block_device(
     what: &str,
     existing: Option<r_efi::efi::Handle>,
@@ -278,13 +237,9 @@ fn publish_block_device(
     Some(handle)
 }
 
-/// Read the partition table, measuring a GPT into PCR 5 once per boot.
-///
-/// Falls back to an MBR partition table when no GPT is present.
 fn scan_partitions(
     disk: &mut dyn BlockDevice,
 ) -> Result<alloc::vec::Vec<fs::gpt::Partition>, fs::gpt::GptError> {
-    // The partitions and the measurement come from the same copy.
     match fs::gpt::Gpt::read(disk) {
         Ok(gpt) => {
             measure_gpt_once(&gpt);
@@ -298,11 +253,6 @@ fn scan_partitions(
     }
 }
 
-/// Honor the selected entry's path rather than silently loading the fallback.
-///
-/// `device_handle` is the partition's handle from [`publish_disks`].
-/// `load_options` become the image's `LoadedImage.LoadOptions`, for example a
-/// Boot#### option's OptionalData; empty means none.
 pub(crate) fn try_boot_path_from_esp(
     device_handle: r_efi::efi::Handle,
     esp: &fs::gpt::Partition,
@@ -315,8 +265,6 @@ pub(crate) fn try_boot_path_from_esp(
         return false;
     }
 
-    // Read the bootloader, then release the disk before executing it: the
-    // loaded image reads through the same disk via the installed protocols.
     let image = match storage::with_disk(storage, |disk| {
         read_bootloader(disk, esp.first_lba, boot_path)
     }) {
@@ -337,8 +285,6 @@ pub(crate) fn try_boot_path_from_esp(
     }
 }
 
-/// Load, verify (Secure Boot), measure (TPM), and execute an in-memory UEFI
-/// image downloaded into a `LoaderData` pool buffer (zero-copy handoff).
 #[cfg(feature = "net-boot")]
 pub(crate) fn boot_efi_image_buffer(
     buf: crate::net_boot::DownloadBuffer,
@@ -362,13 +308,11 @@ pub(crate) fn boot_efi_image_buffer(
     }
 }
 
-/// A bootloader image read into a `LoaderData` pool buffer.
 struct BootloaderImage {
     buffer: *mut u8,
     len: usize,
 }
 
-/// Read an EFI bootloader from the FAT filesystem at `partition_start`.
 fn read_bootloader(
     disk: &mut dyn BlockDevice,
     partition_start: u64,
@@ -399,7 +343,6 @@ fn read_bootloader(
     }
 }
 
-/// Load and start a bootloader image, freeing its buffer.
 fn execute_bootloader(
     image: BootloaderImage,
     path: &str,
@@ -428,22 +371,11 @@ fn execute_bootloader(
     status
 }
 
-/// A boot image that LoadImage accepted and that has not been started.
-///
-/// Boot Services are called through the table pointer for each call: StartImage
-/// rewrites the table's CRC, so no reference to the table may span it.
 pub(crate) struct LoadedBootImage {
     handle: r_efi::efi::Handle,
 }
 
 impl LoadedBootImage {
-    /// LoadImage `source` as a boot selection, with the same authentication,
-    /// measurement and lifecycle as any other image. LoadImage copies both
-    /// `source` and `file_path`.
-    ///
-    /// LoadImage derives LoadedImage.DeviceHandle from `file_path`. A
-    /// platform block device without a device path leaves it NULL; then it is
-    /// set to `device`, which shim and GRUB use to find their configuration.
     pub(crate) fn load(
         source: &[u8],
         file_path: *mut r_efi::protocols::device_path::Protocol,
@@ -467,7 +399,6 @@ impl LoadedBootImage {
             )
         };
         if status != Status::SUCCESS {
-            // SECURITY_VIOLATION still returns a loaded, never-startable image.
             if !handle.is_null() {
                 // SAFETY: LoadImage wrote this handle for the rejected image.
                 let _ = unsafe { ((*bs).unload_image)(handle) };
@@ -492,8 +423,6 @@ impl LoadedBootImage {
         Ok(Self { handle })
     }
 
-    /// Set LoadedImage.LoadOptions to a copy of `load_options`; empty leaves
-    /// them unset. On failure the image is unloaded.
     pub(crate) fn with_load_options(self, load_options: &[u8]) -> Result<Self, Status> {
         if load_options.is_empty() {
             return Ok(self);
@@ -510,11 +439,9 @@ impl LoadedBootImage {
         }
     }
 
-    /// StartImage, recording `TS_CRABEFI_OS_LOADER_START`.
     pub(crate) fn start(self) -> Result<(), Status> {
         let bs = boot_services::get_boot_services();
         crate::timestamp::record(crate::timestamp::TS_CRABEFI_OS_LOADER_START);
-        // No exit-data consumer at this level; StartImage frees any returned data.
         // SAFETY: the handle came from a successful LoadImage; no exit data is
         // requested.
         let status = unsafe {
@@ -523,8 +450,6 @@ impl LoadedBootImage {
         if status == Status::SUCCESS {
             Ok(())
         } else {
-            // StartImage can also fail before invoking the application. If it
-            // did run, its automatic teardown already removed the handle.
             // SAFETY: the handle is the loaded image from this invocation.
             let _ = unsafe { ((*bs).unload_image)(self.handle) };
             Err(status)
@@ -532,11 +457,6 @@ impl LoadedBootImage {
     }
 }
 
-/// Where the disk of a boot entry is, or `None` when it is gone.
-///
-/// An entry without a partition number came from an El Torito catalog. On AHCI
-/// it gets a CD-ROM path, because Windows Boot Manager expects a CD-ROM media
-/// node (type 0x04, subtype 0x02) rather than a hard drive node.
 pub fn device_path_info_from_entry(entry: &menu::BootEntry) -> Option<DevicePathInfo> {
     let info = DevicePathInfo::for_disk(entry.storage, entry.pci)?;
     Some(match info {
@@ -544,7 +464,7 @@ pub fn device_path_info_from_entry(entry: &menu::BootEntry) -> Option<DevicePath
             DevicePathInfo::AhciCdrom {
                 pci,
                 port,
-                boot_entry: 0, // Default boot catalog entry
+                boot_entry: 0,
                 partition_start: entry.partition.first_lba,
                 partition_size: entry
                     .partition

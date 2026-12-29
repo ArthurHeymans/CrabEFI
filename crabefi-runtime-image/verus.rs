@@ -1,4 +1,3 @@
-//! What the commit loops can rely on after relocation planning succeeds.
 #![no_std]
 #![feature(proc_macro_hygiene)]
 #![verus::untrusted]
@@ -45,8 +44,6 @@ fn planned_writes(sections: &[SectionRecord], bases: &[u64], records: &[Absolute
                 assert(slot.value - base == record.target_offset - target.image_offset);
                 assert(slot.address < tr.table_end && tr.table_start < slot.address + 8 ==> index >= split);
                 assert(target.kind is Code ==> index >= split);
-                // A table byte inside this slot must be projected from this
-                // slot's value, not from a different relocation or old data.
                 if tr.table_start <= address < tr.table_end && slot.address <= address < slot.address + 8 {
                     assert(index >= split);
                     assert(tail@[index - split] == slot);

@@ -1,14 +1,3 @@
-//! CFR Firmware Settings Menu
-//!
-//! This module provides a user interface for viewing and modifying
-//! coreboot firmware options exposed via CFR (Coreboot Form Representation).
-//!
-//! The menu displays all CFR forms and their options, allowing the user
-//! to navigate and modify settings. Changes are persisted to UEFI variables.
-//!
-//! Dependency evaluation is supported: options whose dependencies are not
-//! met are hidden or shown as inactive according to their flags.
-
 use crate::cfr::{self, CfrInfo, CfrOption, CfrOptionType, CfrValue};
 use crate::drivers::serial as serial_driver;
 use crate::framebuffer_console::{
@@ -29,20 +18,13 @@ use crabefi_ui::settings::{
 };
 use heapless::String as StackString;
 
-/// The settings model one menu session reads.
 type Model<'a> = dyn SettingsModel + 'a;
 
-/// Menu title
 const MENU_TITLE: &str = "Firmware Settings";
 
-/// Help text
 const HELP_TEXT: &str =
     "Up/Down: Navigate | Enter/Space: Edit | +/-: Inc/Dec | ?: Help | Esc: Exit";
 
-/// Show the CFR firmware settings menu
-///
-/// Displays the menu and handles user interaction.
-/// Returns when the user exits the menu.
 pub fn show_cfr_menu() {
     let empty_cfr;
     let cfr_info = match cfr::get_cfr() {
@@ -55,8 +37,6 @@ pub fn show_cfr_menu() {
 
     #[cfg(feature = "ui")]
     if let Some(fb) = crate::handoff::framebuffer().filter(ui::supports_framebuffer) {
-        // Legacy providers cannot return a destination through their bool hook.
-        // Honor navigation locally instead of silently dropping it.
         let mut nav = show_cfr_menu_graphical(cfr_info, &fb);
         loop {
             nav = match nav {
@@ -87,7 +67,6 @@ pub fn show_cfr_menu() {
     loop {
         menu_common::clear_screen(&mut fb_console);
         let modified = has_changes(&items);
-        // Ensure scroll keeps selected item visible without allocating.
         let sel_vis_pos = visible_position_of(cfr_info, &items, selected).unwrap_or(0);
         let screen_rows = get_visible_rows(&fb_console);
         if sel_vis_pos < scroll_offset {
@@ -142,7 +121,7 @@ pub fn show_cfr_menu() {
                             let (saved, failed) = save_all_changes(cfr_info, &mut items);
                             show_save_result(saved, failed, &mut fb_console);
                             if failed > 0 {
-                                break; // Keep failed drafts available for retry or discard.
+                                break;
                             }
                         }
                         return;
@@ -206,7 +185,6 @@ fn get_visible_rows(fb_console: &Option<FramebufferConsole>) -> usize {
         .max(1)
 }
 
-/// Show confirmation dialog for saving on exit
 fn confirm_save(fb_console: &mut Option<FramebufferConsole>) -> bool {
     menu_common::confirm_dialog(
         fb_console,
@@ -215,7 +193,6 @@ fn confirm_save(fb_console: &mut Option<FramebufferConsole>) -> bool {
     )
 }
 
-/// Show a brief save result message (displayed on the confirm screen)
 fn show_save_result(saved: usize, failed: usize, fb_console: &mut Option<FramebufferConsole>) {
     if failed == 0 {
         let _ = write!(
@@ -246,11 +223,9 @@ fn show_save_result(saved: usize, failed: usize, fb_console: &mut Option<Framebu
             console.reset_colors();
         }
     }
-    // Brief pause so the user can read the message
     delay_ms(1500);
 }
 
-/// Format save result into a stack buffer (no alloc needed for a short message)
 fn fmt_save_msg(buf: &mut [u8; 64], saved: usize, failed: usize) -> &str {
     use core::fmt::Write;
     struct BufWriter<'a> {
@@ -280,7 +255,6 @@ fn fmt_save_msg(buf: &mut [u8; 64], saved: usize, failed: usize) -> &str {
     core::str::from_utf8(&buf[..len]).unwrap_or("Save complete.")
 }
 
-/// Show help for an option
 fn show_help(option: &CfrOption, fb_console: &mut Option<FramebufferConsole>) {
     serial_driver::write_str("\x1b[2J\x1b[H");
     serial_driver::write_str("\r\n");
@@ -324,7 +298,6 @@ fn show_help(option: &CfrOption, fb_console: &mut Option<FramebufferConsole>) {
     }
 }
 
-/// Show message that no options are available
 fn show_no_options_message(fb_console: &mut Option<FramebufferConsole>) {
     serial_driver::write_str("\r\n");
     serial_driver::write_str("\x1b[1;33m");
@@ -349,10 +322,6 @@ fn show_no_options_message(fb_console: &mut Option<FramebufferConsole>) {
     }
 }
 
-// ============================================================================
-// Graphical UI (feature = "ui")
-// ============================================================================
-
 #[cfg(feature = "ui")]
 #[path = "cfr_menu_graphical.rs"]
 mod graphical;
@@ -361,11 +330,6 @@ use graphical::show_cfr_menu_graphical;
 #[cfg(feature = "ui")]
 pub use graphical::show_graphical_firmware_settings;
 
-// ============================================================================
-// Drawing
-// ============================================================================
-
-/// Count menu items that are currently visible (dependency-aware).
 fn visible_count(cfr: &Model<'_>, items: &[MenuItem]) -> usize {
     items
         .iter()
@@ -373,7 +337,6 @@ fn visible_count(cfr: &Model<'_>, items: &[MenuItem]) -> usize {
         .count()
 }
 
-/// Return the visible-list position of an item index without allocating.
 fn visible_position_of(cfr: &Model<'_>, items: &[MenuItem], target: usize) -> Option<usize> {
     let mut pos = 0usize;
     for (idx, item) in items.iter().enumerate() {
@@ -388,7 +351,6 @@ fn visible_position_of(cfr: &Model<'_>, items: &[MenuItem], target: usize) -> Op
     None
 }
 
-/// Return the item index at a visible-list position without allocating.
 fn visible_index_at(cfr: &Model<'_>, items: &[MenuItem], target_pos: usize) -> Option<usize> {
     let mut pos = 0usize;
     for (idx, item) in items.iter().enumerate() {
@@ -403,7 +365,6 @@ fn visible_index_at(cfr: &Model<'_>, items: &[MenuItem], target_pos: usize) -> O
     None
 }
 
-/// Draw the complete menu
 fn draw_menu(
     cfr: &Model<'_>,
     items: &[MenuItem],
@@ -416,7 +377,6 @@ fn draw_menu(
     let cols = fb_console.as_ref().map(|c| c.cols()).unwrap_or(80) as usize;
     let rows = fb_console.as_ref().map(|c| c.rows()).unwrap_or(25) as usize;
 
-    // Draw header
     let title = if modified {
         "Firmware Settings (modified)"
     } else {
@@ -424,12 +384,10 @@ fn draw_menu(
     };
     menu_common::draw_header(title, fb_console, cols);
 
-    // Calculate visible area
     let start_row = 4;
     let visible_rows = get_visible_rows(fb_console);
     let vis_len = visible_count(cfr, items);
 
-    // Draw items — only the visible ones, respecting scroll_offset.
     for screen_idx in 0..visible_rows {
         let Some(item_idx) = visible_index_at(cfr, items, scroll_offset + screen_idx) else {
             break;
@@ -439,7 +397,6 @@ fn draw_menu(
         draw_item(cfr, &items[item_idx], is_selected, row, fb_console, cols);
     }
 
-    // Draw scroll indicators
     if scroll_offset > 0 {
         draw_scroll_indicator(start_row - 1, "^", fb_console);
     }
@@ -447,17 +404,14 @@ fn draw_menu(
         draw_scroll_indicator(start_row + visible_rows, "v", fb_console);
     }
 
-    // Draw help text
     let help_row = rows.saturating_sub(3);
     draw_help(help_row, fb_console, cols);
 
-    // Draw status message if any
     if let Some((msg, is_success)) = status_message {
         draw_status_message(rows.saturating_sub(2), msg, is_success, fb_console);
     }
 }
 
-/// Draw a single menu item
 fn draw_item(
     cfr: &Model<'_>,
     item: &MenuItem,
@@ -504,7 +458,6 @@ fn draw_item(
     }
 }
 
-/// Draw a form header (category separator)
 fn draw_form_header(name: &str, row: usize, fb_console: &mut Option<FramebufferConsole>) {
     let ansi_row = row + 1;
     let _ = write!(SerialWriter, "\x1b[{};1H", ansi_row);
@@ -525,18 +478,17 @@ fn draw_form_header(name: &str, row: usize, fb_console: &mut Option<FramebufferC
     }
 }
 
-/// Draw a subform header (indented section within a form)
 fn draw_subform_header(name: &str, row: usize, fb_console: &mut Option<FramebufferConsole>) {
     let ansi_row = row + 1;
     let _ = write!(SerialWriter, "\x1b[{};1H", ansi_row);
-    serial_driver::write_str("\x1b[1;35m"); // Magenta bold
+    serial_driver::write_str("\x1b[1;35m");
     serial_driver::write_str("     ");
     serial_driver::write_str(name);
     serial_driver::write_str("\x1b[0m\x1b[K\r\n");
 
     if let Some(console) = fb_console {
         console.set_position(0, row as u32);
-        console.set_fg_color(Color::new(192, 0, 192)); // Magenta
+        console.set_fg_color(Color::new(192, 0, 192));
         let _ = console.write_str("     ");
         let _ = console.write_str(name);
         clear_line_remainder(console);
@@ -544,7 +496,6 @@ fn draw_subform_header(name: &str, row: usize, fb_console: &mut Option<Framebuff
     }
 }
 
-/// Draw a CrabEFI-owned item.
 fn draw_crab_item(
     name: &str,
     value: &str,
@@ -600,7 +551,6 @@ fn draw_crab_item(
     }
 }
 
-/// Draw an option item
 fn draw_option_item(
     option: &CfrOption,
     value: &CfrValue,
@@ -611,7 +561,6 @@ fn draw_option_item(
 ) {
     let is_editable = option.is_editable();
 
-    // Format the value for display
     let mut value_str: StackString<128> = StackString::new();
     match (&option.option_type, value) {
         (CfrOptionType::Bool { .. }, CfrValue::Bool(b)) => {
@@ -643,7 +592,6 @@ fn draw_option_item(
         }
     }
 
-    // Serial output
     let ansi_row = row + 1;
     let _ = write!(SerialWriter, "\x1b[{};1H", ansi_row);
 
@@ -666,7 +614,6 @@ fn draw_option_item(
 
     serial_driver::write_str("\x1b[0m\x1b[K\r\n");
 
-    // Framebuffer output
     if let Some(console) = fb_console {
         console.set_position(0, row as u32);
 
@@ -694,7 +641,6 @@ fn draw_option_item(
     }
 }
 
-/// Draw a comment item
 fn draw_comment(text: &str, row: usize, fb_console: &mut Option<FramebufferConsole>) {
     let ansi_row = row + 1;
     let _ = write!(SerialWriter, "\x1b[{};1H", ansi_row);
@@ -713,7 +659,6 @@ fn draw_comment(text: &str, row: usize, fb_console: &mut Option<FramebufferConso
     }
 }
 
-/// Draw scroll indicator
 fn draw_scroll_indicator(row: usize, indicator: &str, fb_console: &mut Option<FramebufferConsole>) {
     let ansi_row = row + 1;
     let _ = write!(SerialWriter, "\x1b[{};40H{}", ansi_row, indicator);
@@ -727,12 +672,10 @@ fn draw_scroll_indicator(row: usize, indicator: &str, fb_console: &mut Option<Fr
     }
 }
 
-/// Draw help text
 fn draw_help(row: usize, fb_console: &mut Option<FramebufferConsole>, cols: usize) {
     menu_common::draw_help(row, HELP_TEXT, fb_console, cols);
 }
 
-/// Draw a status message
 fn draw_status_message(
     row: usize,
     message: &str,
@@ -742,7 +685,6 @@ fn draw_status_message(
     menu_common::draw_status_message(row, message, is_success, fb_console);
 }
 
-/// Clear remaining characters on the current line of a framebuffer console
 fn clear_line_remainder(console: &mut FramebufferConsole) {
     menu_common::clear_line_remainder(console);
 }

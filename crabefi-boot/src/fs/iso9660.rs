@@ -1,110 +1,79 @@
-//! ISO9660 / El Torito Boot Support
-//!
-//! This module provides parsing of ISO9660 images to find the EFI boot image
-//! via the El Torito boot specification. This enables booting from Windows/Linux
-//! installation ISOs that use El Torito for UEFI boot support.
-//!
-//! # El Torito Structure
-//!
-//! - Boot Record Volume Descriptor at sector 17 (byte offset 34816)
-//! - Boot Catalog at a sector specified in the BRVD
-//! - EFI boot image referenced in the boot catalog (platform ID 0xEF)
-
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
 use super::fat::BiosParameterBlock;
 use crabefi_drivers::drivers::block::{BlockDevice, BlockError};
 
-/// ISO9660 sector size (always 2048 bytes)
 pub const ISO_SECTOR_SIZE: usize = 2048;
 
 /// The boot catalog gives image sizes in 512-byte sectors, on any medium.
 const CATALOG_SECTOR_SIZE: u64 = 512;
 
-/// El Torito boot record volume descriptor sector
 const BOOT_RECORD_SECTOR: u64 = 17;
 
-/// El Torito signature
 const EL_TORITO_SIGNATURE: &[u8] = b"EL TORITO SPECIFICATION";
 
-/// CD001 signature for volume descriptors
 const CD001_SIGNATURE: &[u8; 5] = b"CD001";
 
-/// EFI platform ID in El Torito
 const PLATFORM_EFI: u8 = 0xEF;
 
-/// ISO9660 boot record volume descriptor, as El Torito fills it in
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
 struct BootRecord {
-    descriptor_type: u8, // Must be 0
-    identifier: [u8; 5], // Must be "CD001"
+    descriptor_type: u8,
+    identifier: [u8; 5],
     version: u8,
-    system_id: [u8; 32], // Starts with the El Torito signature
+    system_id: [u8; 32],
     unused: [u8; 32],
-    catalog_sector: u32, // Boot catalog (in 2048-byte sectors)
+    catalog_sector: u32,
 }
 
-/// El Torito boot catalog entry - Validation Entry
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
 struct ValidationEntry {
-    header_id: u8,   // Must be 0x01
-    platform_id: u8, // 0 = x86, 1 = PowerPC, 2 = Mac, 0xEF = EFI
+    header_id: u8,
+    platform_id: u8,
     reserved: u16,
     manufacturer: [u8; 24],
     checksum: u16,
-    key55: u8, // Must be 0x55
-    keyaa: u8, // Must be 0xAA
+    key55: u8,
+    keyaa: u8,
 }
 
-/// El Torito boot catalog entry - Initial/Default or Section Entry
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
 struct BootEntry {
-    boot_indicator: u8,  // 0x88 = bootable, 0x00 = not bootable
-    boot_media_type: u8, // 0 = no emulation, 1 = 1.2M floppy, etc.
+    boot_indicator: u8,
+    boot_media_type: u8,
     load_segment: u16,
     system_type: u8,
     reserved: u8,
     sector_count: u16,
-    load_rba: u32, // LBA of boot image (in 2048-byte sectors)
+    load_rba: u32,
     reserved2: [u8; 20],
 }
 
-/// El Torito section header
 #[repr(C, packed)]
 #[derive(Clone, Copy, Debug, FromBytes, Immutable, KnownLayout, Unaligned)]
 struct SectionHeader {
-    header_indicator: u8, // 0x90 = more sections, 0x91 = final section
+    header_indicator: u8,
     platform_id: u8,
     section_entries: u16,
     section_id: [u8; 28],
 }
 
-/// Information about an El Torito EFI boot image
 #[derive(Debug, Clone, Copy)]
 pub struct EfiBootImage {
-    /// Starting sector of the EFI boot image (in device blocks)
     pub start_sector: u64,
-    /// Size in sectors (in device blocks) - may be 0 if not specified
     pub sector_count: u32,
-    /// Size in bytes of the boot image
     pub size_bytes: u64,
 }
 
-/// Error type for ISO9660/El Torito operations
 #[derive(Debug)]
 pub enum IsoError {
-    /// Read error from storage device
     ReadError,
-    /// Not an ISO9660 image
     NotIso9660,
-    /// No El Torito boot record found
     NoElTorito,
-    /// No EFI boot entry found
     NoEfiEntry,
-    /// Invalid boot catalog
     InvalidCatalog,
 }
 
@@ -114,7 +83,6 @@ impl From<BlockError> for IsoError {
     }
 }
 
-/// Read one 2048-byte ISO sector from a block device.
 fn read_iso_sector(
     device: &mut dyn BlockDevice,
     iso_sector: u64,
@@ -156,17 +124,6 @@ fn read_iso_sector(
     Ok(())
 }
 
-/// Read the FAT BPB from the start of a boot image to determine its actual size.
-///
-/// El Torito `sector_count` is often 0 or 1 for EFI images (meaning "entire image").
-/// The real size must be determined from the embedded FAT filesystem's BPB.
-///
-/// # Arguments
-/// * `device` - Block device to read from
-/// * `image_start_device_block` - Start of the boot image in device blocks
-///
-/// # Returns
-/// The image size in bytes, or `None` if the BPB couldn't be read/parsed.
 fn probe_fat_image_size(
     device: &mut dyn BlockDevice,
     image_start_device_block: u64,
@@ -177,7 +134,6 @@ fn probe_fat_image_size(
     }
     let mut buf = [0u8; ISO_SECTOR_SIZE];
 
-    // Read enough to cover the BPB (first 512 bytes minimum)
     if block_size <= ISO_SECTOR_SIZE {
         if !ISO_SECTOR_SIZE.is_multiple_of(block_size) {
             return None;
@@ -209,7 +165,6 @@ fn probe_fat_image_size(
     let (bpb, _) = BiosParameterBlock::read_from_prefix(&buf).ok()?;
     let bytes_per_sector = u64::from(bpb.bytes_per_sector);
 
-    // Sanity check
     if bytes_per_sector == 0 || (bytes_per_sector & (bytes_per_sector - 1)) != 0 {
         return None;
     }
@@ -234,16 +189,12 @@ fn probe_fat_image_size(
     Some(size)
 }
 
-/// Check if a device contains an ISO9660 image with El Torito EFI boot support
-///
-/// Returns the EFI boot image location if found.
 pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage, IsoError> {
     let info = device.info();
     let block_size = info.block_size as usize;
 
     let mut buffer = [0u8; ISO_SECTOR_SIZE];
 
-    // Read the Boot Record Volume Descriptor (sector 17 in ISO terms)
     read_iso_sector(device, BOOT_RECORD_SECTOR, block_size, &mut buffer)?;
 
     let (record, _) = BootRecord::read_from_prefix(&buffer).map_err(|_| IsoError::NotIso9660)?;
@@ -252,7 +203,6 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
         return Err(IsoError::NotIso9660);
     }
 
-    // Check boot record type (0) and El Torito signature
     if record.descriptor_type != 0 {
         log::debug!("ISO9660: Not a boot record volume descriptor");
         return Err(IsoError::NoElTorito);
@@ -266,10 +216,8 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
     let catalog_sector = record.catalog_sector;
     log::debug!("El Torito: Boot catalog at ISO sector {}", catalog_sector);
 
-    // Read the boot catalog
     read_iso_sector(device, catalog_sector as u64, block_size, &mut buffer)?;
 
-    // Parse validation entry (first 32 bytes)
     let (validation, _) =
         ValidationEntry::read_from_prefix(&buffer[..]).map_err(|_| IsoError::InvalidCatalog)?;
 
@@ -283,7 +231,6 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
         validation.platform_id
     );
 
-    // Check if the initial/default entry is EFI
     let (default_entry, _) =
         BootEntry::read_from_prefix(&buffer[32..]).map_err(|_| IsoError::InvalidCatalog)?;
 
@@ -305,8 +252,7 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
         ));
     }
 
-    // Scan section entries for EFI platform
-    let mut offset = 64usize; // Start after validation + default entry
+    let mut offset = 64usize;
 
     while offset + 32 <= ISO_SECTOR_SIZE {
         let (header, _) = match SectionHeader::read_from_prefix(&buffer[offset..]) {
@@ -314,10 +260,8 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
             Err(_) => break,
         };
 
-        // Check if this is a section header
         let indicator = header.header_indicator;
         if indicator != 0x90 && indicator != 0x91 {
-            // Not a section header, might be end of catalog
             break;
         }
 
@@ -333,7 +277,6 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
 
         offset += 32;
 
-        // Check entries in this section
         for _ in 0..num_entries {
             if offset + 32 > ISO_SECTOR_SIZE {
                 break;
@@ -365,7 +308,6 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
             offset += 32;
         }
 
-        // If this was the last section, stop
         if indicator == 0x91 {
             break;
         }
@@ -375,8 +317,6 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
     Err(IsoError::NoEfiEntry)
 }
 
-/// Build an [`EfiBootImage`] from El Torito catalog fields.
-///
 /// `sector_count` is in units of [`CATALOG_SECTOR_SIZE`]. When it is 0 or 1,
 /// the El Torito spec says the entry covers "the entire image" — the actual
 /// size must be determined by probing the FAT BPB at the start of the image.
@@ -404,7 +344,6 @@ fn build_efi_boot_image(
 
     if sector_count > 1 {
         let size_bytes = u64::from(sector_count) * CATALOG_SECTOR_SIZE;
-        // Catalog gives a trustworthy size
         return EfiBootImage {
             start_sector: start_device_block,
             sector_count: size_bytes.div_ceil(block_size as u64) as u32,
@@ -412,9 +351,7 @@ fn build_efi_boot_image(
         };
     }
 
-    // sector_count is 0 or 1 — probe the embedded FAT image for its real size
     if let Some(size_bytes) = probe_fat_image_size(device, start_device_block) {
-        // Round up to whole device blocks
         let device_blocks = size_bytes.div_ceil(block_size as u64);
         log::info!(
             "El Torito: probed FAT image size = {} bytes ({} device blocks)",
@@ -428,7 +365,6 @@ fn build_efi_boot_image(
         };
     }
 
-    // Couldn't probe — fall back to the catalog value (best effort)
     log::warn!(
         "El Torito: could not probe FAT image size, using catalog sector_count={}",
         sector_count
@@ -445,18 +381,15 @@ fn build_efi_boot_image(
     }
 }
 
-/// Check if a device looks like an ISO9660 image
 pub fn is_iso9660(device: &mut dyn BlockDevice) -> bool {
     let info = device.info();
     let block_size = info.block_size as usize;
 
-    // Check for Primary Volume Descriptor at sector 16
     let mut buffer = [0u8; ISO_SECTOR_SIZE];
     if read_iso_sector(device, 16, block_size, &mut buffer).is_err() {
         return false;
     }
 
-    // Check for CD001 signature at offset 1
     &buffer[1..6] == CD001_SIGNATURE
 }
 

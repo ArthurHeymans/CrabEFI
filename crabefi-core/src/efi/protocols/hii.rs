@@ -1,9 +1,3 @@
-//! Minimal UEFI HII database and string protocols.
-//!
-//! The UEFI shell registers its compiled string packages at startup and reads
-//! them back through these protocols.  CrabEFI keeps the original package-list
-//! bytes and decodes strings on demand; it does not implement forms or fonts.
-
 use alloc::vec::Vec;
 use core::{ffi::c_void, ptr};
 use r_efi::{
@@ -91,7 +85,6 @@ fn handle_value(handle: hii::Handle) -> usize {
     handle as usize
 }
 
-/// `EFI_HII_PACKAGE_LIST_HEADER`
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, Immutable, KnownLayout, Unaligned)]
 struct PackageListPrefix {
@@ -99,7 +92,7 @@ struct PackageListPrefix {
     package_length: U32,
 }
 
-/// `EFI_HII_PACKAGE_HEADER`: a 24-bit length followed by the package type.
+/// 24-bit length followed by package type.
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, Immutable, KnownLayout, Unaligned)]
 struct PackageHeader {
@@ -113,7 +106,6 @@ impl PackageHeader {
     }
 }
 
-/// `EFI_HII_STRING_PACKAGE_HDR` up to the NUL-terminated language name.
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, Immutable, KnownLayout, Unaligned)]
 struct StringPackagePrefix {
@@ -241,29 +233,22 @@ fn language_matches(package: &[u8], language: &[u8]) -> bool {
 
 #[derive(Clone, Copy)]
 enum Encoding {
-    /// ASCII subset of SCSU, which is all EDK2's English shell packages use.
     Scsu,
     Ucs2,
 }
 
-/// One `EFI_HII_SIBT_*` string information block.
 enum Block {
     End,
-    /// `count` consecutive strings starting at `offset`.
     Strings {
         encoding: Encoding,
         offset: usize,
         count: u16,
     },
-    /// The next string ID repeats another string.
     Duplicate(hii::StringId),
-    /// Reserve this many string IDs without defining strings.
     SkipIds(u16),
-    /// Font and extension blocks, which carry no string IDs.
     Other,
 }
 
-/// Offset just past the NUL-terminated string starting at `start`.
 fn string_end(package: &[u8], start: usize, encoding: Encoding) -> Option<usize> {
     match encoding {
         Encoding::Scsu => package
@@ -281,8 +266,6 @@ fn string_end(package: &[u8], start: usize, encoding: Encoding) -> Option<usize>
     }
 }
 
-/// Borrow text while the database is locked. Getters, including size queries,
-/// must work without allocating from the firmware's small boot heap.
 enum StringValue<'a> {
     Dynamic(&'a [Char16]),
     Scsu(&'a [u8]),
@@ -324,7 +307,6 @@ fn decode_string(package: &[u8], start: usize, encoding: Encoding) -> Option<Str
     }
 }
 
-/// Parse the block header at `*offset` and advance past the whole block.
 fn next_block(package: &[u8], offset: &mut usize) -> Option<Block> {
     let start = *offset;
     let kind = *package.get(start)?;
@@ -386,10 +368,7 @@ fn next_block(package: &[u8], offset: &mut usize) -> Option<Block> {
             at += 1;
             Block::SkipIds(count.into())
         }
-        // Extension blocks store their total length after the block type
-        // (EXT1: u8, EXT2: u16, EXT4: u32); EFI_HII_SIBT_FONT (0x40) shares
-        // the EXT2 layout. They are skipped by length rather than failing the
-        // whole package.
+        // EXT1: u8, EXT2: u16, EXT4: u32; EFI_HII_SIBT_FONT (0x40) shares EXT2 layout.
         0x30 | 0x31 | 0x32 | 0x40 => {
             let (length, minimum) = match kind {
                 0x30 => (package.get(start + 2).map(|&length| length as usize)?, 3),
@@ -413,8 +392,6 @@ fn find_string_value(package: &[u8], wanted: hii::StringId) -> Option<StringValu
     decode_string(package, offset, encoding)
 }
 
-// Identity is structural: an unsupported encoding must not prevent a caller
-// from replacing an existing string with a dynamic Unicode value.
 fn find_string_location(
     package: &[u8],
     wanted: hii::StringId,
@@ -644,8 +621,6 @@ extern "efiapi" fn get_package_list_handle(
     Status::SUCCESS
 }
 
-// Protocol callers provide terminated, readable input strings. Borrow them
-// only for this call; enforce limits before making any owned allocation.
 unsafe fn language_bytes<'a>(language: *const Char8) -> Option<&'a [u8]> {
     if language.is_null() {
         return None;
@@ -738,7 +713,6 @@ extern "efiapi" fn new_string(
     string: *mut Char16,
     string_font_info: *const hii_string::Info,
 ) -> Status {
-    // Fonts are not implemented, so no supplied font exists in this database.
     if package_list.is_null() || string_id.is_null() || !string_font_info.is_null() {
         return Status::INVALID_PARAMETER;
     }
@@ -756,9 +730,6 @@ extern "efiapi" fn new_string(
     else {
         return Status::NOT_FOUND;
     };
-    // StringId is an OUT parameter: the incoming value is undefined and must
-    // never be reused as a hint, otherwise an uninitialized caller value can
-    // collide with a compiled-in string.
     let Some(id) = max_string_id(package).checked_add(1) else {
         return Status::OUT_OF_RESOURCES;
     };
@@ -825,8 +796,6 @@ extern "efiapi" fn get_string(
             .filter(|strings| language_matches(strings, language_value))
             .any(|strings| find_string_location(strings, string_id, 0).is_some())
         {
-            // The requested translation exists, but its encoding is not
-            // implemented. Do not misreport an absent language or string ID.
             Status::UNSUPPORTED
         } else if string_id_exists(package, string_id) {
             Status::INVALID_LANGUAGE
@@ -885,8 +854,6 @@ extern "efiapi" fn set_string(
     else {
         return Status::NOT_FOUND;
     };
-    // SetString replaces an existing global ID, including a missing translation
-    // reserved in a supported language. Only NewString allocates new IDs.
     if !string_id_exists(package, string_id) || !has_language(package, language) {
         return Status::NOT_FOUND;
     }
@@ -954,7 +921,6 @@ fn supported_languages(package: &PackageList) -> impl Iterator<Item = &[u8]> + C
         })
 }
 
-// Size and write the borrowed language list in two passes, without allocating.
 unsafe fn write_languages<'a>(
     value: impl Iterator<Item = &'a [u8]> + Clone,
     output: *mut Char8,

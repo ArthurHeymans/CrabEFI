@@ -1,9 +1,3 @@
-//! Filesystem operations needed by boot discovery and the native Linux loader.
-//!
-//! This is deliberately not the EFI File Protocol: writable FAT state and EFI
-//! handle semantics stay in Simple File System. Paths use `/` and are relative
-//! to the volume root (a leading slash is optional).
-
 use crate::fs::fat::{FatError, FatFilesystem};
 use crate::fs::gpt::Partition;
 use alloc::string::String as OwnedString;
@@ -33,24 +27,20 @@ pub type Names = Vec<String<256>>;
 pub trait BootFilesystem {
     fn file_size(&mut self, path: &str) -> Result<u64, ReadError>;
 
-    /// Read up to `out.len()` bytes, stopping at EOF.
     fn read_file_at(&mut self, path: &str, offset: u64, out: &mut [u8])
     -> Result<usize, ReadError>;
 
     fn list_files(&mut self, directory: &str, suffix: &str) -> Result<Names, ReadError>;
     fn list_subdirectories(&mut self, directory: &str) -> Result<Names, ReadError>;
 
-    /// Filesystem UUID string (e.g. ext4 `xxxxxxxx-xxxx-...` or FAT `XXXX-XXXX`), if available.
     fn fs_uuid(&self) -> Option<OwnedString> {
         None
     }
 
-    /// Filesystem volume label, if available.
     fn fs_label(&self) -> Option<OwnedString> {
         None
     }
 
-    /// Read the whole file into caller-owned storage; never silently truncate.
     fn read_file_all(&mut self, path: &str, out: &mut [u8]) -> Result<usize, ReadError> {
         let size = usize::try_from(self.file_size(path)?).map_err(|_| ReadError::InvalidSize)?;
         let out = out.get_mut(..size).ok_or(ReadError::InvalidSize)?;
@@ -140,8 +130,6 @@ impl Kind {
     }
 }
 
-/// Temporarily mount one boot volume. FAT borrows the device for the closure;
-/// ext4-view owns its reader and takes a device borrow for each read instead.
 pub fn with_filesystem<R>(
     storage: StorageId,
     partition: &Partition,

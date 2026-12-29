@@ -1,6 +1,3 @@
-//! Thin, immediate-mode control contracts shared by all graphical screens.
-//! Descriptions borrow live state; they are not a second retained UI tree or an AT API.
-
 use super::{dialog::Rect, layout::Metrics, render, theme};
 use crate::{KeyPress, Surface};
 use alloc::string::String;
@@ -8,7 +5,6 @@ use alloc::string::String;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Navigation,
-    /// Settings section list (Firmware page only).
     Sections,
     Content,
     Actions,
@@ -44,8 +40,6 @@ impl Focus {
             order: DEFAULT_ORDER,
         }
     }
-    /// Traversal never activates. Space activates buttons, not arbitrary lists.
-    /// Content and Sections are owned by the screen and return `None`.
     pub fn handle(
         &mut self,
         key: KeyPress,
@@ -60,7 +54,6 @@ impl Focus {
                 .position(|g| *g == self.group)
                 .unwrap_or(1);
             let mut next = current;
-            // Skip an empty action group rather than parking focus nowhere.
             for _ in 0..n {
                 next = (next + if key == KeyPress::BackTab { n - 1 } else { 1 }) % n;
                 if self.order[next] != Group::Actions || actions > 0 {
@@ -104,7 +97,6 @@ pub enum Role {
     TextField,
 }
 
-/// The very descriptor used to paint the control is available to state tests.
 #[derive(Clone, Copy, Debug)]
 pub struct Control<'a> {
     pub id: u64,
@@ -137,18 +129,12 @@ impl<'a> Control<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
-    /// Bordered, ink text.
     Neutral,
-    /// The one filled action on a surface.
     Primary,
-    /// Destructive: red outline, never filled.
     Danger,
-    /// Consequential but constructive (enroll, import): green outline.
     Accent,
 }
 
-/// List row: tint for selection, a left bar and bold label (drawn by the
-/// caller), and an inset ink outline for keyboard focus. Returns the fill.
 pub fn row(fb: &Surface, rect: Rect, control: &Control<'_>, hovered: bool) -> render::Rgb {
     let (x, y, w, h) = rect;
     let bg = if control.selected {
@@ -172,12 +158,10 @@ pub fn row(fb: &Surface, rect: Rect, control: &Control<'_>, hovered: bool) -> re
     bg
 }
 
-/// Compatibility name: a bordered surface used by platform integrations.
 pub fn frame(fb: &Surface, rect: Rect, control: &Control<'_>, hovered: bool) -> render::Rgb {
     row(fb, rect, control, hovered)
 }
 
-/// Bordered key cap such as `[F10]`. Returns its width.
 pub fn keycap(fb: &Surface, x: i32, y: i32, label: &str, on_accent: bool) -> u32 {
     keycap_on(
         fb,
@@ -221,12 +205,6 @@ pub fn button(fb: &Surface, rect: Rect, control: &Control<'_>, kind: ButtonKind)
     button_with_key(fb, rect, control, kind, None);
 }
 
-// ─── Pointer hover for buttons ──────────────────────────────────────────
-//
-// Every button painted on the live (undimmed) surface is recorded, so one
-// shared tracker can highlight whatever button is under the pointer on any
-// page, dialog or popover. A full repaint starts a new record.
-
 pub(crate) struct PaintedButton {
     rect: Rect,
     label: String,
@@ -235,19 +213,16 @@ pub(crate) struct PaintedButton {
     focused: bool,
     enabled: bool,
 }
-/// Forget recorded buttons: the surface is about to be repainted or covered.
 pub fn clear_buttons(fb: &Surface) {
     fb.buttons().clear();
 }
 
-/// Index of the enabled, recorded button under `(x, y)`; later paints win.
 pub fn button_at(fb: &Surface, x: i32, y: i32) -> Option<usize> {
     fb.buttons()
         .iter()
         .rposition(|b| b.enabled && super::dialog::contains(b.rect, x, y))
 }
 
-/// Repaint one recorded button with or without its hover state.
 pub fn repaint_button(fb: &Surface, index: usize, hovered: bool) {
     let painted = fb
         .buttons()
@@ -261,8 +236,6 @@ pub fn repaint_button(fb: &Surface, index: usize, hovered: bool) {
     paint_button(fb, rect, &c, kind, key.as_deref(), hovered);
 }
 
-/// Left-aligned label, optional key cap at the right. Focus is a 2px ink
-/// ring outside the button, independent of the Primary fill.
 pub fn button_with_key(
     fb: &Surface,
     rect: Rect,
@@ -350,13 +323,11 @@ fn paint_button(
     }
 }
 
-/// Natural width of a button for its label and key cap.
 pub fn button_width(fb: &Surface, label: &str, key: Option<&str>) -> u32 {
     let m = Metrics::for_fb(fb);
     render::text_width(label, m.body) + 28 + key.map_or(0, |k| keycap_width(fb, k) + 14)
 }
 
-/// Viewport movement is deliberately independent of the selected target.
 pub fn scroll(offset: &mut usize, delta: i32, total: usize, slots: usize) {
     if delta > 0 {
         *offset = offset.saturating_add(delta as usize);
@@ -366,8 +337,6 @@ pub fn scroll(offset: &mut usize, delta: i32, total: usize, slots: usize) {
     *offset = (*offset).min(total.saturating_sub(slots.max(1)));
 }
 
-/// Restore the region outline after partial row repaints too: a hovered row
-/// must not erase keyboard focus when its selected target is off screen.
 pub fn viewport_focus(
     fb: &Surface,
     list: Rect,
@@ -389,7 +358,6 @@ pub fn viewport_focus(
     }
 }
 
-/// A usable pointer target even when a boot-protocol mouse has no wheel.
 pub const SCROLL_GUTTER: u32 = 24;
 
 pub fn scrollbar_thumb(
@@ -409,7 +377,6 @@ pub fn scrollbar_thumb(
     Some((top, thumb))
 }
 
-/// Thin track at the right edge of `list`, inside the scroll gutter.
 pub fn scrollbar(fb: &Surface, list: Rect, total: usize, offset: usize, slots: usize) {
     let Some((top, thumb)) = scrollbar_thumb(list.3, total, offset, slots) else {
         return;
@@ -419,8 +386,6 @@ pub fn scrollbar(fb: &Surface, list: Rect, total: usize, offset: usize, slots: u
     render::fill_rect(fb, x, list.1 + top as i32, 6, thumb, theme::INK3);
 }
 
-/// Track clicks page the viewport without changing focus or selecting a row.
-/// Thumb clicks are consumed too: they must never fall through to activation.
 pub fn scroll_track(
     offset: &mut usize,
     list: Rect,

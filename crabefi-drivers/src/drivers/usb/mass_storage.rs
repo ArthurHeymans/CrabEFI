@@ -1,11 +1,3 @@
-//! USB Mass Storage Class driver (Bulk-Only Transport)
-//!
-//! This module implements the USB Mass Storage Class Bulk-Only Transport (BBB)
-//! protocol with SCSI command set for reading and writing USB drives.
-//!
-//! This driver works with any USB host controller that implements the
-//! `UsbController` trait (xHCI, EHCI, OHCI, UHCI).
-
 use super::controller::{UsbController, UsbError};
 use super::port::{self, Pipe};
 use crate::cell::Local;
@@ -13,7 +5,6 @@ use crate::time;
 use core::num::NonZeroU64;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-/// SCSI Commands
 mod scsi_cmd {
     pub const TEST_UNIT_READY: u8 = 0x00;
     pub const INQUIRY: u8 = 0x12;
@@ -63,12 +54,9 @@ pub struct CommandStatusWrapper {
     pub status: u8,
 }
 
-/// CBW Signature
 const CBW_SIGNATURE: u32 = 0x43425355;
-/// CSW Signature
 const CSW_SIGNATURE: u32 = 0x53425355;
 
-/// CSW Status values
 mod csw_status {
     pub const PASSED: u8 = 0;
     pub const FAILED: u8 = 1;
@@ -123,29 +111,19 @@ struct ReadCapacity16Response {
     block_length: u32,
 }
 
-/// USB Mass Storage Device
 pub struct UsbMassStorage {
-    /// Device address (slot ID for xHCI, device address for EHCI/OHCI/UHCI)
     device_addr: u8,
-    /// Bulk IN endpoint number
     bulk_in: u8,
-    /// Bulk OUT endpoint number
     bulk_out: u8,
-    /// Maximum packet size (USB endpoint hardware property)
     #[expect(
         dead_code,
         reason = "endpoint descriptor shadow kept for re-enumeration"
     )]
     max_packet: u16,
-    /// USB interface number for BOT reset recovery
     interface_number: u8,
-    /// LUN
     lun: u8,
-    /// Command tag counter
     tag: u32,
-    /// Number of blocks
     pub num_blocks: u64,
-    /// Block size
     pub block_size: u32,
     /// Write protection reported by MODE SENSE (unknown means read-only).
     pub read_only: bool,
@@ -154,9 +132,7 @@ pub struct UsbMassStorage {
     writes_pending: bool,
     /// Reused bounded OUT buffer: controller APIs require mutable DMA memory.
     write_buffer: alloc::vec::Vec<u8>,
-    /// Vendor string
     pub vendor: [u8; 8],
-    /// Product string
     pub product: [u8; 16],
 }
 
@@ -185,22 +161,14 @@ impl SecurityLength {
     }
 }
 
-/// Mass Storage Error
 #[derive(Debug)]
 pub enum MassStorageError {
-    /// USB transfer error
     Usb(UsbError),
-    /// Invalid CSW
     InvalidCsw,
-    /// A fixed-length command transferred fewer bytes than requested.
     ShortTransfer,
-    /// Command failed
     CommandFailed,
-    /// Phase error
     PhaseError,
-    /// Device not ready
     NotReady,
-    /// Invalid parameter
     InvalidParameter,
     WriteProtected,
     OutOfResources,
@@ -218,14 +186,12 @@ struct ScsiTransfer {
     residue: u32,
 }
 
-/// Build a READ(10)/WRITE(10) CDB.
 fn rw_10_cdb(opcode: u8, lba: u32, count: u16) -> [u8; 10] {
     let [l0, l1, l2, l3] = lba.to_be_bytes();
     let [c0, c1] = count.to_be_bytes();
     [opcode, 0, l0, l1, l2, l3, 0, c0, c1, 0]
 }
 
-/// Build a READ(16)/WRITE(16) CDB.
 fn rw_16_cdb(opcode: u8, lba: u64, count: u32) -> [u8; 16] {
     let [l0, l1, l2, l3, l4, l5, l6, l7] = lba.to_be_bytes();
     let [c0, c1, c2, c3] = count.to_be_bytes();
@@ -286,11 +252,6 @@ fn synchronous<T>(future: impl core::future::Future<Output = T>) -> T {
 }
 
 impl UsbMassStorage {
-    /// Create a new USB mass storage device from any USB controller
-    ///
-    /// # Arguments
-    /// * `controller` - Any USB controller implementing the UsbController trait
-    /// * `device_addr` - Device address (slot ID for xHCI, device address for others)
     pub fn new(
         controller: &mut dyn UsbController,
         device_addr: u8,
@@ -304,7 +265,6 @@ impl UsbMassStorage {
         controller: &mut dyn UsbController,
         device_addr: u8,
     ) -> Result<Self, MassStorageError> {
-        // Get device info to verify it's a mass storage device
         let device_info = controller
             .get_device_info(device_addr)
             .ok_or(UsbError::DeviceNotFound)?;
@@ -313,7 +273,6 @@ impl UsbMassStorage {
             return Err(MassStorageError::InvalidParameter);
         }
 
-        // Get bulk endpoint info
         let (bulk_in_ep, bulk_out_ep) = controller
             .get_bulk_endpoints(device_addr)
             .ok_or(UsbError::InvalidParameter)?;
@@ -399,7 +358,6 @@ impl UsbMassStorage {
             attempt += 1;
         }
 
-        // Inquiry (retry transient BOT transport errors after reset recovery)
         log::debug!("USB Mass Storage: sending INQUIRY");
         for attempt in 0..3 {
             match self.inquiry(transport).await {
@@ -462,7 +420,6 @@ impl UsbMassStorage {
         Ok(())
     }
 
-    /// Get next tag
     fn next_tag(&mut self) -> u32 {
         let tag = self.tag;
         self.tag = self.tag.wrapping_add(1);
@@ -567,7 +524,6 @@ impl UsbMassStorage {
     ) -> Result<ScsiTransfer, MassStorageError> {
         let data_len = data.as_ref().map(|h| h.len()).unwrap_or(0);
 
-        // Build CBW
         let mut cbw = CommandBlockWrapper::default();
         cbw.signature = CBW_SIGNATURE;
         cbw.tag = self.next_tag();
@@ -577,7 +533,6 @@ impl UsbMassStorage {
         cbw.cb_length = cdb.len().min(16) as u8;
         cbw.cb[..cdb.len().min(16)].copy_from_slice(&cdb[..cdb.len().min(16)]);
 
-        // Save tag before logging (packed struct)
         let cbw_tag = cbw.tag;
 
         log::trace!(
@@ -588,7 +543,6 @@ impl UsbMassStorage {
             if is_read { "IN" } else { "OUT" }
         );
 
-        // Phase 1: Send CBW (OUT)
         let mut cbw_buf = [0u8; 31];
         cbw_buf.copy_from_slice(IntoBytes::as_bytes(&cbw));
 
@@ -700,12 +654,10 @@ impl UsbMassStorage {
             return Err(MassStorageError::InvalidCsw);
         }
 
-        // Parse CSW using zerocopy
         let csw = CommandStatusWrapper::read_from_prefix(&csw_buf)
             .map_err(|_| MassStorageError::InvalidCsw)?
             .0;
 
-        // Copy fields from packed struct to avoid alignment issues
         let csw_sig = csw.signature;
         let csw_tag = csw.tag;
         let csw_residue = csw.data_residue;
@@ -719,7 +671,6 @@ impl UsbMassStorage {
             csw_stat
         );
 
-        // Verify CSW signature
         if csw_sig != CSW_SIGNATURE {
             log::debug!(
                 "USB SCSI: Invalid CSW signature {:#x} (expected {:#x})",
@@ -804,7 +755,6 @@ impl UsbMassStorage {
         }
     }
 
-    /// Test Unit Ready command
     async fn test_unit_ready(
         &mut self,
         transport: &mut Transport<'_>,
@@ -814,15 +764,13 @@ impl UsbMassStorage {
         Ok(())
     }
 
-    /// Inquiry command
     async fn inquiry(&mut self, transport: &mut Transport<'_>) -> Result<(), MassStorageError> {
-        let cdb = [scsi_cmd::INQUIRY, 0, 0, 0, 36, 0]; // Request 36 bytes
+        let cdb = [scsi_cmd::INQUIRY, 0, 0, 0, 36, 0];
         let mut response = [0u8; 36];
 
         self.scsi_command_with(transport, &cdb, Some(&mut response), true)
             .await?;
 
-        // Parse inquiry response using zerocopy
         if let Ok((inquiry, _)) = InquiryResponse::read_from_prefix(&response) {
             self.vendor = inquiry.vendor;
             self.product = inquiry.product;
@@ -921,7 +869,6 @@ impl UsbMassStorage {
         }
     }
 
-    /// Read Capacity command
     async fn read_capacity(
         &mut self,
         transport: &mut Transport<'_>,
@@ -932,19 +879,16 @@ impl UsbMassStorage {
         self.scsi_command_with(transport, &cdb, Some(&mut response), true)
             .await?;
 
-        // Parse capacity response using zerocopy
         let cap = ReadCapacity10Response::read_from_prefix(&response)
             .map_err(|_| MassStorageError::InvalidParameter)?
             .0;
 
-        // Values are big-endian
         let last_lba = u32::from_be(cap.last_lba);
         let block_len = u32::from_be(cap.block_length);
 
         self.num_blocks = last_lba as u64 + 1;
         self.block_size = block_len;
 
-        // If last_lba is 0xFFFFFFFF, we need READ CAPACITY 16
         if last_lba == 0xFFFFFFFF {
             self.read_capacity_16(transport).await?;
         }
@@ -952,7 +896,6 @@ impl UsbMassStorage {
         Ok(())
     }
 
-    /// Read Capacity 16 command (for large drives)
     async fn read_capacity_16(
         &mut self,
         transport: &mut Transport<'_>,
@@ -1072,7 +1015,6 @@ impl UsbMassStorage {
         Ok(())
     }
 
-    /// Read a chunk of sectors with retry logic
     fn read_sectors_with_retry(
         &mut self,
         controller: &mut dyn UsbController,
@@ -1083,7 +1025,6 @@ impl UsbMassStorage {
         let mut last_error = MassStorageError::NotReady;
 
         for attempt in 0..=Self::MAX_READ_RETRIES {
-            // Use READ(10) for small LBAs, READ(16) for large
             let result = if lba + count as u64 <= 0xFFFFFFFF {
                 self.read_10(controller, lba as u32, count as u16, buffer)
             } else {
@@ -1102,7 +1043,6 @@ impl UsbMassStorage {
                             Self::MAX_READ_RETRIES + 1,
                             e
                         );
-                        // Brief delay before retry to let the device recover
                         time::delay_ms(10);
                     } else {
                         log::error!(
@@ -1121,7 +1061,6 @@ impl UsbMassStorage {
         Err(last_error)
     }
 
-    /// READ(10) command
     fn read_10(
         &mut self,
         controller: &mut dyn UsbController,
@@ -1133,7 +1072,6 @@ impl UsbMassStorage {
         self.transfer_blocks(controller, &cdb, count.into(), buffer, true)
     }
 
-    /// READ(16) command (for large LBAs)
     fn read_16(
         &mut self,
         controller: &mut dyn UsbController,
@@ -1232,7 +1170,6 @@ impl UsbMassStorage {
             })
     }
 
-    /// Write one chunk of whole sectors, retrying on failure.
     fn write_chunk_with_retry(
         &mut self,
         controller: &mut dyn UsbController,
@@ -1335,33 +1272,15 @@ impl UsbMassStorage {
         }
     }
 
-    /// Get the device address (slot ID for xHCI, device address for others)
     pub fn device_addr(&self) -> u8 {
         self.device_addr
     }
 
-    /// Get the slot ID (alias for device_addr, for backwards compatibility)
     pub fn slot_id(&self) -> u8 {
         self.device_addr
     }
 
-    // ============================================================================
-    // TCG Security Protocol Commands (for Opal SED support)
-    // ============================================================================
-
-    /// SCSI SECURITY PROTOCOL IN command (opcode 0xA2)
-    ///
-    /// Receives security protocol data from the device. Used for TCG Opal discovery
-    /// and receiving data from the security subsystem.
-    ///
-    /// # Arguments
-    /// * `controller` - USB controller for transfers
-    /// * `protocol_id` - Security protocol ID (0x00 = enumerate, 0x01 = TCG)
-    /// * `sp_specific` - Protocol-specific parameter (ComID for TCG)
-    /// * `buffer` - Buffer to receive data
-    ///
-    /// # Returns
-    /// Number of bytes received, or error
+    /// SCSI SECURITY PROTOCOL IN (0xA2).
     pub fn security_protocol_in(
         &mut self,
         controller: &mut dyn UsbController,
@@ -1373,7 +1292,6 @@ impl UsbMassStorage {
         let alloc_bytes = length.field.to_be_bytes();
         let sp_bytes = sp_specific.to_be_bytes();
 
-        // Build SECURITY PROTOCOL IN CDB (12 bytes)
         let cdb = [
             0xA2,        // Opcode: SECURITY PROTOCOL IN
             protocol_id, // Security Protocol
@@ -1415,19 +1333,7 @@ impl UsbMassStorage {
         Ok(received)
     }
 
-    /// SCSI SECURITY PROTOCOL OUT command (opcode 0xB5)
-    ///
-    /// Sends security protocol data to the device. Used for TCG Opal commands
-    /// and configuring the security subsystem.
-    ///
-    /// # Arguments
-    /// * `controller` - USB controller for transfers
-    /// * `protocol_id` - Security protocol ID (0x01 = TCG)
-    /// * `sp_specific` - Protocol-specific parameter (ComID for TCG)
-    /// * `data` - Data to send
-    ///
-    /// # Returns
-    /// Ok on success, or error
+    /// SCSI SECURITY PROTOCOL OUT (0xB5).
     pub fn security_protocol_out(
         &mut self,
         controller: &mut dyn UsbController,
@@ -1447,7 +1353,6 @@ impl UsbMassStorage {
         let len_bytes = length.field.to_be_bytes();
         let sp_bytes = sp_specific.to_be_bytes();
 
-        // Build SECURITY PROTOCOL OUT CDB (12 bytes)
         let cdb = [
             0xB5,        // Opcode: SECURITY PROTOCOL OUT
             protocol_id, // Security Protocol
@@ -1474,19 +1379,6 @@ impl UsbMassStorage {
         Ok(())
     }
 
-    /// Execute a raw SCSI command
-    ///
-    /// This is a public wrapper around the internal scsi_command method
-    /// for use by the SCSI Pass Through protocol.
-    ///
-    /// # Arguments
-    /// * `controller` - USB controller for transfers
-    /// * `cdb` - Command Descriptor Block
-    /// * `data` - Optional data buffer (for read or write)
-    /// * `is_read` - True if reading data from device, false if writing
-    ///
-    /// # Returns
-    /// Number of bytes the device sent or used, or error
     pub fn execute_scsi_command(
         &mut self,
         controller: &mut dyn UsbController,
@@ -1504,11 +1396,6 @@ impl UsbMassStorage {
     }
 }
 
-// ============================================================================
-// Registered Mass Storage Devices
-// ============================================================================
-
-/// An initialized mass storage device and the controller it is attached to.
 struct RegisteredDevice {
     controller_id: usize,
     attachment_id: NonZeroU64,
@@ -1525,7 +1412,6 @@ pub struct UsbLocation {
     pub interface: u8,
 }
 
-/// Initialized mass storage devices.
 static DEVICES: Local<alloc::vec::Vec<RegisteredDevice>> = Local::new(alloc::vec::Vec::new());
 
 /// A fresh ID for every published disk, even if a controller reuses an address.

@@ -1,19 +1,8 @@
-//! CrabEFI Coreboot Payload
-//!
-//! This binary builds CrabEFI as a coreboot payload for x86_64, aarch64 and riscv64.
-//! It handles architecture-specific entry (32→64 mode switch on x86, MMU setup
-//! on aarch64), parses coreboot tables to discover hardware, runs ACPI
-//! discovery, builds a [`crabefi::PlatformConfig`], and hands off to the
-//! CrabEFI library.
-
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
-// Host-side workspace linting checks this no_std/no_main final binary without
-// linking a bare-metal target. Keep that check allocator local to the payload
-// so std test harnesses never inherit CrabEFI's uninitialized firmware heap.
 #[cfg(not(target_os = "none"))]
 #[global_allocator]
 static HOST_CHECK_ALLOCATOR: linked_list_allocator::LockedHeap =
@@ -67,9 +56,6 @@ mod varstore;
 
 use core::panic::PanicInfo;
 
-/// Rust entry point called from architecture-specific assembly after
-/// 64-bit mode transition (x86) or MMU setup (aarch64).
-///
 /// # Arguments
 ///
 /// * `coreboot_table_ptr` - Physical pointer to the coreboot tables
@@ -81,7 +67,6 @@ pub extern "C" fn rust_main(coreboot_table_ptr: u64) -> ! {
 
     let mut cbmem_output = cbmem_console::CbmemConsole::new();
 
-    // On RISC-V, extract timer frequency from FDT now that state is initialized.
     #[cfg(target_arch = "riscv64")]
     riscv_boot::restore_timer_frequency();
 
@@ -100,7 +85,6 @@ pub extern "C" fn rust_main(coreboot_table_ptr: u64) -> ! {
     #[cfg(not(target_arch = "x86_64"))]
     let timestamp_recorder = None;
 
-    // Validate once: logging, GOP and the MMIO overlay must agree.
     let framebuffer = cb_info
         .framebuffer
         .map(crabefi::FramebufferConfig::from)
@@ -124,9 +108,6 @@ pub extern "C" fn rust_main(coreboot_table_ptr: u64) -> ! {
     #[cfg(feature = "payload-mm")]
     payload_mm::load_or_halt(&cb_info);
 
-    // Map all memory and the framebuffer aperture. EFI applications may
-    // AllocateAddress anywhere in published RAM, so EFI profiles publish only
-    // RAM the identity map covers; a natively booted kernel maps its own.
     #[cfg(target_arch = "x86_64")]
     let mapped = arch_entry::extend_identity_map(
         &cb_info.memory_map,
@@ -154,7 +135,6 @@ pub extern "C" fn rust_main(coreboot_table_ptr: u64) -> ! {
     handoff::boot(&cb_info, memory_map, framebuffer, timestamp_recorder)
 }
 
-/// Global panic handler for the coreboot payload.
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     if let Some(location) = info.location() {

@@ -1,18 +1,11 @@
-//! AArch64 data-cache maintenance for non-coherent DMA.
-//!
-//! DMA buffers are page-backed and exclusively owned, so rounding a requested
-//! subrange out to complete cache lines cannot touch unrelated allocations.
-
 use crate::arch::{DmaCacheOperation, DmaSyncError};
 use crabefi_bounds::dma::cache_line_range;
 
-/// Discover the minimum data-cache line size from `CTR_EL0.DminLine`.
 #[inline]
 pub fn data_cache_line_size() -> usize {
     cache_line_sizes(read_ctr_el0()).0 as usize
 }
 
-/// Read `CTR_EL0`, the cache type register.
 #[inline]
 fn read_ctr_el0() -> u64 {
     let ctr: u64;
@@ -62,8 +55,6 @@ pub fn sync_instruction_cache(addr: u64, size: usize) {
         cache_line_range(addr, size, data_stride as usize),
         cache_line_range(addr, size, instruction_stride as usize),
     ) else {
-        // Only a range wrapping the address space overflows, which no
-        // loaded image does. There is no by-VA fallback for the data side.
         debug_assert!(false, "code range {addr:#x}+{size:#x} wraps");
         return;
     };
@@ -145,19 +136,16 @@ pub fn sync_for_cpu(
     Ok(())
 }
 
-/// Clean a memory range to the point of coherency.
 #[inline]
 pub fn flush_cache_range(addr: u64, size: usize) {
     let _ = maintain_range(addr, size, DmaCacheOperation::Clean);
 }
 
-/// Invalidate a memory range without writing dirty CPU data back over device output.
 #[inline]
 pub fn invalidate_cache_range(addr: u64, size: usize) {
     let _ = maintain_range(addr, size, DmaCacheOperation::Invalidate);
 }
 
-/// Clean and invalidate a bidirectional DMA range.
 #[inline]
 pub fn clean_invalidate_cache_range(addr: u64, size: usize) {
     let _ = maintain_range(addr, size, DmaCacheOperation::CleanInvalidate);

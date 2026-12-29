@@ -1,39 +1,21 @@
-//! Memory-Mapped I/O (MMIO) Register Abstraction
-//!
-//! This module provides type-safe access to hardware MMIO registers using
-//! tock-registers. It encapsulates volatile pointer operations and provides
-//! bounds checking for register accesses.
-//!
-//! # Example
-//!
-//! ```rust,ignore
-//! use crate::drivers::mmio::MmioRegion;
-//!
-//! let mmio = MmioRegion::try_new(0xFED0_0000, 0x1000).expect("valid MMIO region");
-//! let value = mmio.read32(0x00);  // Read 32-bit register at offset 0
-//! mmio.write32(0x04, 0x1234);     // Write 32-bit register at offset 4
-//! ```
-
 use core::ptr::NonNull;
 use tock_registers::interfaces::{Readable, Writeable};
 use tock_registers::registers::{ReadOnly, WriteOnly};
 
 use crabefi_bounds::mmio::{checked_access, checked_region};
 
-/// Failure to construct or narrow an [`MmioRegion`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MmioError {
-    /// Base address was null.
     NullBase,
-    /// Range was empty or wrapped the address space.
-    EmptyOrWrapping { base: u64, size: usize },
-    /// Subregion leaves the parent region.
+    EmptyOrWrapping {
+        base: u64,
+        size: usize,
+    },
     OutOfBounds {
         offset: u64,
         size: usize,
         region_size: usize,
     },
-    /// `base + offset` overflowed.
     Overflow,
 }
 
@@ -58,16 +40,9 @@ impl core::fmt::Display for MmioError {
     }
 }
 
-/// A memory-mapped I/O region providing safe register access.
-///
-/// This struct wraps a base address and size, providing methods to read and
-/// write registers at specific offsets. Bounds and alignment checks remain
-/// effective in release builds because safe accessors construct references.
 #[derive(Clone, Copy)]
 pub struct MmioRegion {
-    /// Base address of the MMIO region
     base: NonNull<u8>,
-    /// Size of the MMIO region in bytes.
     size: usize,
 }
 
@@ -79,25 +54,12 @@ unsafe impl Send for MmioRegion {}
 unsafe impl Sync for MmioRegion {}
 
 impl MmioRegion {
-    /// Create a new MMIO region from a base address and size, checked.
-    ///
-    /// # Arguments
-    ///
-    /// * `base` - Physical base address of the MMIO region
-    /// * `size` - Size of the MMIO region in bytes
-    ///
     /// # Safety
     ///
     /// The caller must ensure:
     /// - `base` is a valid physical address mapped for MMIO access
     /// - The region `[base, base + size)` is valid for the device
     /// - The region remains valid for the lifetime of this struct
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MmioError`] when `base` is null or the range is empty or
-    /// wraps the address space. Use this from fallible init paths instead of
-    /// the panicking [`MmioRegion::new`].
     pub unsafe fn try_new(base: u64, size: usize) -> Result<Self, MmioError> {
         #[cfg(target_pointer_width = "32")]
         if base
@@ -115,49 +77,23 @@ impl MmioRegion {
         Ok(Self { base: ptr, size })
     }
 
-    /// Create a new MMIO region from a base address and size.
-    ///
-    /// # Arguments
-    ///
-    /// * `base` - Physical base address of the MMIO region
-    /// * `size` - Size of the MMIO region in bytes
-    ///
     /// # Safety
     ///
     /// The caller must ensure:
     /// - `base` is a valid physical address mapped for MMIO access
     /// - The region `[base, base + size)` is valid for the device
     /// - The region remains valid for the lifetime of this struct
-    ///
-    /// # Panics
-    ///
-    /// Panics if `base` is null or the range is empty/wrapping. This is a
-    /// programmer bug (device tree/PCI BAR decoding went wrong), not a
-    /// runtime EFI error, so aborting with a serial message is intentional.
-    /// Fallible callers should use [`MmioRegion::try_new`] instead.
     pub unsafe fn new(base: u64, size: usize) -> Self {
         // SAFETY: validated by try_new; panic message preserves the old text
         // so existing serial-log triage keeps working.
         unsafe { Self::try_new(base, size).expect("MMIO region must be nonempty and non-wrapping") }
     }
 
-    /// Get the base address of this MMIO region.
     #[inline]
     pub fn base(&self) -> u64 {
         self.base.as_ptr() as u64
     }
 
-    /// Create a fallible sub-region at a specific offset.
-    ///
-    /// # Arguments
-    ///
-    /// * `offset` - Offset from the base address
-    /// * `size` - Size of the sub-region in bytes
-    ///
-    /// # Errors
-    ///
-    /// Returns [`MmioError::OutOfBounds`] when the subrange leaves this
-    /// region, or [`MmioError::Overflow`] when `base + offset` overflows.
     pub fn try_subregion(&self, offset: u64, size: usize) -> Result<Self, MmioError> {
         let Some(offset) = checked_access(self.base(), self.size, offset, size, 1) else {
             return Err(MmioError::OutOfBounds {
@@ -173,21 +109,6 @@ impl MmioRegion {
         unsafe { Self::try_new(base, size) }
     }
 
-    /// Create a sub-region at a specific offset.
-    ///
-    /// # Arguments
-    ///
-    /// * `offset` - Offset from the base address
-    /// * `size` - Size of the sub-region in bytes
-    ///
-    /// # Returns
-    ///
-    /// A new `MmioRegion` starting at `base + offset` with the given size.
-    ///
-    /// # Panics
-    ///
-    /// Panics on out-of-bounds ranges (driver bug). Fallible callers should
-    /// use [`MmioRegion::try_subregion`].
     #[inline]
     pub fn subregion(&self, offset: u64, size: usize) -> Self {
         self.try_subregion(offset, size).unwrap_or_else(|_| {
@@ -208,7 +129,6 @@ impl MmioRegion {
         })
     }
 
-    /// Read an 8-bit register at the given offset.
     #[inline]
     pub fn read8(&self, offset: u64) -> u8 {
         let offset = self.check_access(offset, 1, 1);
@@ -216,7 +136,6 @@ impl MmioRegion {
         reg.get()
     }
 
-    /// Write an 8-bit register at the given offset.
     #[inline]
     pub fn write8(&self, offset: u64, value: u8) {
         let offset = self.check_access(offset, 1, 1);
@@ -224,7 +143,6 @@ impl MmioRegion {
         reg.set(value);
     }
 
-    /// Read a 16-bit register at the given offset.
     #[inline]
     pub fn read16(&self, offset: u64) -> u16 {
         let offset = self.check_access(offset, 2, 2);
@@ -232,7 +150,6 @@ impl MmioRegion {
         reg.get()
     }
 
-    /// Write a 16-bit register at the given offset.
     #[inline]
     pub fn write16(&self, offset: u64, value: u16) {
         let offset = self.check_access(offset, 2, 2);
@@ -240,7 +157,6 @@ impl MmioRegion {
         reg.set(value);
     }
 
-    /// Read a 32-bit register at the given offset.
     #[inline]
     pub fn read32(&self, offset: u64) -> u32 {
         let offset = self.check_access(offset, 4, 4);
@@ -248,7 +164,6 @@ impl MmioRegion {
         reg.get()
     }
 
-    /// Write a 32-bit register at the given offset.
     #[inline]
     pub fn write32(&self, offset: u64, value: u32) {
         let offset = self.check_access(offset, 4, 4);
@@ -256,7 +171,6 @@ impl MmioRegion {
         reg.set(value);
     }
 
-    /// Write a 64-bit register at the given offset.
     #[inline]
     pub fn write64(&self, offset: u64, value: u64) {
         let offset = self.check_access(offset, 8, 8);
@@ -264,8 +178,6 @@ impl MmioRegion {
         reg.set(value);
     }
 
-    /// Read `out.len()` bytes starting at `offset`.
-    ///
     /// Issues one 8-bit read per byte in ascending address order, so devices
     /// that expose a buffer as byte registers see the same sequence as a
     /// hand-written byte loop. This is not a FIFO read: every byte comes from
@@ -282,9 +194,6 @@ impl MmioRegion {
         }
     }
 
-    /// Write `data` starting at `offset`.
-    ///
-    /// Issues one 8-bit write per byte in ascending address order.
     pub fn write_bytes(&self, offset: u64, data: &[u8]) {
         if data.is_empty() {
             return;

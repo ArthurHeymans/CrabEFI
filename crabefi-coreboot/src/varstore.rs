@@ -1,5 +1,3 @@
-//! SPI flash windows and persistent variable store discovery.
-
 use crate::{fmap, tables};
 
 pub(crate) fn configure_spi(cb_info: &tables::CorebootInfo) {
@@ -22,12 +20,6 @@ pub(crate) fn configure_spi(cb_info: &tables::CorebootInfo) {
     }
 }
 
-/// Coreboot-backed locator for CrabEFI's persistent variable store.
-///
-/// Coreboot can describe the store either directly via SMMSTORE v2 tables, or
-/// indirectly via an FMAP region on the boot medium. Both mechanisms are
-/// coreboot-specific, so they live in the coreboot payload instead of the
-/// platform-agnostic CrabEFI persistence path.
 pub(crate) struct CorebootVariableStoreLocator {
     smmstorev2: Option<tables::Smmstorev2Info>,
     boot_media: Option<tables::BootMediaInfo>,

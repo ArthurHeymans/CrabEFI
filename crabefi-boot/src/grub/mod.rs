@@ -1,20 +1,3 @@
-//! GRUB Configuration Parser
-//!
-//! Parses GRUB configuration files (`grub.cfg`) using a quote- and comment-aware
-//! lexer, scoped per-`menuentry` variable expansion, `search` filesystem target
-//! tracking, and `configfile`/`source` stub extraction.
-//!
-//! # Supported Directives
-//!
-//! - `menuentry "title" [--class ...] [--id ...] { ... }` (including nested in `submenu`)
-//! - `submenu "title" { ... }`
-//! - `linux` / `linuxefi` / `linux16` — kernel path and command-line options
-//! - `initrd` / `initrdefi` / `initrd16` — one or more initrd paths
-//! - `devicetree` — device tree blob path
-//! - `set var=val` / `var=val` — variable assignment (`timeout`, `default`, custom vars)
-//! - `search --fs-uuid / --label [--set[=var]] <value>` and `search.fs_uuid` / `search.fs_label`
-//! - `configfile` / `source` / `.` — chained config file references (e.g. ESP stubs)
-//! - `blscfg` — triggers BLS discovery
 #![cfg_attr(
     not(test),
     deny(
@@ -40,20 +23,13 @@ use lexer::{
     has_explicit_device_prefix, leading_var_name, next_raw_token, normalize_grub_path,
 };
 
-/// Maximum size of `grub.cfg` we'll read (256 KiB, heap-allocated).
 pub const MAX_CONFIG_SIZE: usize = 256 * 1024;
-/// Maximum number of menu entries accepted from a single `grub.cfg`.
 const MAX_ENTRIES: usize = 256;
-/// Maximum number of variables tracked in the GRUB variable table.
 const MAX_VARS: usize = 64;
-/// Maximum number of `configfile`/`source` references recorded per file.
 const MAX_CONFIGFILES: usize = 8;
-/// Maximum brace nesting depth.
 const MAX_BRACE_DEPTH: usize = 32;
-/// Maximum raw words per statement (overflow inside a menuentry rejects the entry).
 const MAX_STMT_WORDS: usize = 128;
 
-/// Common non-EFI paths to check for `grub.cfg`.
 const GRUB_TOPLEVEL_PATHS: &[&str] = &[
     "boot/grub/grub.cfg",
     "grub/grub.cfg",
@@ -61,65 +37,42 @@ const GRUB_TOPLEVEL_PATHS: &[&str] = &[
     "boot/grub2/grub.cfg",
 ];
 
-/// A filesystem target discovered via `search --fs-uuid` or `search --label`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchTarget {
     FsUuid(String),
     Label(String),
 }
 
-/// Which volume a GRUB path refers to.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Volume {
-    /// No explicit device or `search` target was bound: use the current volume.
     #[default]
     Current,
-    /// Explicitly bound to a filesystem UUID or label via `search`.
     Search(SearchTarget),
-    /// Named an explicit GRUB device (e.g. `(hd0,gpt1)` or an unbound `($var)`)
-    /// that cannot be safely resolved to a partition. Never loaded.
     Unresolved,
 }
 
-/// A `configfile` / `source` reference found in `grub.cfg` (e.g. an ESP stub
-/// redirecting to `/boot/grub/grub.cfg` on an ext4 partition).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrubConfigRef {
-    /// Normalized path on the target filesystem (e.g. `boot/grub/grub.cfg`).
     pub path: String,
-    /// Volume target for this configfile reference.
     pub volume: Volume,
 }
 
-/// How `set default=...` selects the default GRUB entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrubDefault {
-    /// Zero-based entry index.
     Index(usize),
-    /// Entry ID (`--id`) or title string.
     Name(String),
 }
 
-/// A parsed GRUB menu entry.
 #[derive(Debug, Clone)]
 pub struct GrubEntry {
-    /// Menu title.
     pub title: String,
-    /// Optional entry ID (`--id` or `$menuentry_id_option`).
     pub id: String,
-    /// Path to Linux kernel.
     pub linux: String,
-    /// The initrds, in order.
     pub initrds: crate::bls::Initrds,
-    /// Optional device tree path.
     pub devicetree: String,
-    /// Kernel command line options.
     pub options: String,
-    /// Entry class (for styling, ignored).
     pub class: String,
-    /// Volume target resolved for this entry's kernel and initrds.
     pub volume: Volume,
-    /// Whether `linux` or `initrd` has already bound `volume`.
     volume_bound: bool,
 }
 
@@ -130,7 +83,6 @@ impl Default for GrubEntry {
 }
 
 impl GrubEntry {
-    /// Create a new empty GRUB entry.
     pub const fn new() -> Self {
         Self {
             title: String::new(),
@@ -145,24 +97,17 @@ impl GrubEntry {
         }
     }
 
-    /// Check if this entry is valid (has required fields and a resolvable volume).
     pub fn is_valid(&self) -> bool {
         !self.title.is_empty() && !self.linux.is_empty() && self.volume != Volume::Unresolved
     }
 }
 
-/// Result of GRUB config parsing.
 #[derive(Debug)]
 pub struct GrubConfig {
-    /// Parsed menu entries.
     pub entries: Vec<GrubEntry>,
-    /// Default entry selector (if specified).
     pub default: Option<GrubDefault>,
-    /// Timeout in seconds.
     pub timeout: Option<u32>,
-    /// Whether `blscfg` directive was found.
     pub has_blscfg: bool,
-    /// Chained `configfile` / `source` targets (e.g. ESP stub -> ext4 `/boot/grub/grub.cfg`).
     pub configfiles: Vec<GrubConfigRef>,
 }
 
@@ -173,7 +118,6 @@ impl Default for GrubConfig {
 }
 
 impl GrubConfig {
-    /// Create a new empty GRUB config.
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -184,18 +128,14 @@ impl GrubConfig {
         }
     }
 
-    /// Get the number of entries.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Check if empty.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Resolve `self.default` to an index into `self.entries`, matching `--id`
-    /// before `title` for string defaults.
     pub fn default_index(&self) -> Option<usize> {
         match self.default.as_ref()? {
             GrubDefault::Index(idx) => (*idx < self.entries.len()).then_some(*idx),
@@ -208,24 +148,14 @@ impl GrubConfig {
     }
 }
 
-/// Error during GRUB config parsing.
 #[derive(Debug, PartialEq, Eq)]
 pub enum GrubError {
-    /// Config file not found.
     ConfigNotFound,
-    /// Failed to read file.
     ReadError,
-    /// Parse error.
     ParseError,
-    /// No valid entries found.
     NoEntries,
 }
 
-/// Parse GRUB configuration from a boot filesystem.
-///
-/// Searches common paths for `grub.cfg` and parses the first one found.
-/// For EFI subdirectories, dynamically lists `EFI/*` and checks each
-/// for `grub.cfg` rather than probing hardcoded distro names.
 pub fn parse_config(fs: &mut dyn BootFilesystem) -> Result<GrubConfig, GrubError> {
     for path in GRUB_TOPLEVEL_PATHS {
         if let Ok(size) = fs.file_size(path)
@@ -256,7 +186,6 @@ pub fn parse_config(fs: &mut dyn BootFilesystem) -> Result<GrubConfig, GrubError
     Err(GrubError::ConfigNotFound)
 }
 
-/// Parse a specific `grub.cfg` file on `fs`.
 pub fn parse_config_file(fs: &mut dyn BootFilesystem, path: &str) -> Result<GrubConfig, GrubError> {
     let size = fs.file_size(path).map_err(|_| GrubError::ConfigNotFound)?;
     if size == 0 || size > MAX_CONFIG_SIZE as u64 {
@@ -275,7 +204,6 @@ pub fn parse_config_file(fs: &mut dyn BootFilesystem, path: &str) -> Result<Grub
     parse_grub_content(content)
 }
 
-/// Bounded key-value store for GRUB variables and `search` filesystem bindings.
 #[derive(Clone, Default)]
 struct ParseEnv {
     vars: Vec<(String, String)>,
@@ -331,7 +259,6 @@ impl ParseEnv {
         self.fs_targets.retain(|(k, _)| k != var);
     }
 
-    /// Expand the variables in one word, cut off at [`MAX_METADATA_LEN`].
     fn expand_word(&self, raw: &str) -> String {
         let mut word = String::new();
         let _ = expand_word_into(
@@ -353,16 +280,10 @@ impl ParseEnv {
 }
 
 struct MenuEntryFrame {
-    /// `None` once the entry has been dropped due to invalid/oversized fields.
     entry: Option<GrubEntry>,
-    /// Scoped copy of the enclosing environment so `search` inside one
-    /// `menuentry` never bleeds into subsequent entries.
     env: ParseEnv,
 }
 
-/// Typed brace-stack frame. Putting `MenuEntry`'s active entry and scoped
-/// `ParseEnv` directly inside the stack frame makes block-state desync and
-/// cross-entry `search` target leaks unrepresentable.
 enum Block {
     MenuEntry(Box<MenuEntryFrame>),
     Submenu,
@@ -370,7 +291,6 @@ enum Block {
     Other,
 }
 
-/// Pending block header waiting for its opening `{`.
 enum PendingBlock {
     MenuEntry(Box<GrubEntry>),
     Submenu,
@@ -392,21 +312,15 @@ impl SearchKind {
     }
 }
 
-/// What a `search` command does to the variable it names. A `search` that
-/// names none only prints the device, so it has no assignment.
 struct SearchAssignment {
     var: String,
-    /// `None` for an unsupported search mode (e.g. `--file`), which clears any
-    /// prior binding on `var`.
     target: Option<SearchTarget>,
 }
 
-/// Parse GRUB configuration content.
 pub fn parse_grub_content(content: &str) -> Result<GrubConfig, GrubError> {
     let mut config = GrubConfig::new();
     let mut global_env = ParseEnv::default();
     let mut block_stack: Vec<Block> = Vec::new();
-    // Counts `{` nested past `MAX_BRACE_DEPTH` so matching `}` never pops an outer frame.
     let mut overflow_depth = 0usize;
     let mut pending: Option<PendingBlock> = None;
     let mut stmt_words: Vec<&str> = Vec::new();
@@ -542,17 +456,12 @@ fn process_statement(
     block_stack: &mut [Block],
     pending: &mut Option<PendingBlock>,
 ) {
-    // Any new statement cancels an unconsumed pending header (e.g. a malformed
-    // `menuentry` line with no `{`).
     *pending = None;
 
-    // Ignore statements inside `function ... { ... }` bodies.
     if block_stack.iter().any(|b| matches!(b, Block::Function)) {
         return;
     }
 
-    // Inside a `menuentry` block (even nested inside `{ ... }`): use the innermost
-    // entry's scoped `ParseEnv` so statements never leak into `global_env`.
     if let Some(frame) = block_stack.iter_mut().rev().find_map(|b| match b {
         Block::MenuEntry(frame) => Some(frame),
         _ => None,
@@ -585,7 +494,6 @@ fn process_statement(
         return;
     }
 
-    // Outside a menuentry (top-level or inside a submenu).
     if stmt_overflow {
         return;
     }
@@ -657,7 +565,6 @@ fn process_statement(
     }
 }
 
-/// Handle `var=value` (from `set var=value` or bare `var=value`).
 fn handle_assignment(raw_assign: &str, env: &mut ParseEnv, config: &mut GrubConfig) {
     let Some((raw_name, raw_val)) = raw_assign.split_once('=') else {
         return;
@@ -677,7 +584,6 @@ fn handle_assignment(raw_assign: &str, env: &mut ParseEnv, config: &mut GrubConf
     )
     .is_err()
     {
-        // Do not store a truncated value that a later `linux $var` could expand as exact.
         env.clear_var(name);
         env.clear_target(name);
         return;
@@ -699,8 +605,6 @@ fn handle_assignment(raw_assign: &str, env: &mut ParseEnv, config: &mut GrubConf
         _ => {}
     }
 
-    // Propagate searched device target if `raw_val` references one (`($var)` or `$var`);
-    // otherwise clear any stale target previously bound to `name`.
     let target = extract_device_var(raw_val)
         .or_else(|| leading_var_name(raw_val))
         .and_then(|var| env.get_target(var).cloned());
@@ -713,7 +617,6 @@ fn handle_assignment(raw_assign: &str, env: &mut ParseEnv, config: &mut GrubConf
     env.set_var(name, value);
 }
 
-/// Handle `set var=val` or bare `var=val` inside a `menuentry` (scoped to `env`).
 fn handle_menuentry_assignment(raw_assign: &str, env: &mut ParseEnv) {
     let Some((raw_name, raw_val)) = raw_assign.split_once('=') else {
         return;
@@ -750,7 +653,6 @@ fn handle_menuentry_assignment(raw_assign: &str, env: &mut ParseEnv) {
     env.set_var(name, value);
 }
 
-/// Parse `menuentry <title> [--class <c>] [--id <id>] ...` header arguments.
 fn parse_menuentry_header(args: &[&str], env: &ParseEnv) -> Option<GrubEntry> {
     let &raw_title = args.first()?;
     let mut entry = GrubEntry::new();
@@ -783,15 +685,12 @@ fn parse_menuentry_header(args: &[&str], env: &ParseEnv) -> Option<GrubEntry> {
     Some(entry)
 }
 
-/// Parse `search`, `search.fs_uuid` or `search.fs_label`. `None` if the
-/// command assigns no variable.
 fn parse_search(cmd: &str, args: &[&str], env: &ParseEnv) -> Option<SearchAssignment> {
     let kind = match cmd {
         "search.fs_uuid" => SearchKind::FsUuid,
         "search.fs_label" => SearchKind::Label,
         _ => return parse_search_args(args, env),
     };
-    // `<value> <var> [hints]`
     let &[value, var, ..] = args else {
         return None;
     };
@@ -803,12 +702,8 @@ fn parse_search(cmd: &str, args: &[&str], env: &ParseEnv) -> Option<SearchAssign
     })
 }
 
-/// Parse `[--no-floppy] [--fs-uuid|--label|--file] [--set[=var]] <value>` with
-/// GRUB's option rules: short options can be grouped, and the argument of
-/// `--set` is optional.
 fn parse_search_args(args: &[&str], env: &ParseEnv) -> Option<SearchAssignment> {
     let mut kind: Option<SearchKind> = None;
-    // `Some(None)` is `--set` without an argument.
     let mut set: Option<Option<String>> = None;
     let mut value: Option<String> = None;
 
@@ -845,7 +740,6 @@ fn parse_search_args(args: &[&str], env: &ParseEnv) -> Option<SearchAssignment> 
     let root = || String::from("root");
     let (var, value) = match (set?, value) {
         (Some(var), Some(value)) => (var, Some(value)),
-        // `--set <value>`: the only word is what to search for.
         (Some(value), None) => (root(), Some(value)),
         (None, value) => (root(), value),
     };
@@ -857,8 +751,6 @@ fn parse_search_args(args: &[&str], env: &ParseEnv) -> Option<SearchAssignment> 
     })
 }
 
-/// Resolve which [`Volume`] applies to a raw path like `($drive1)//kernels/vmlinuz`,
-/// `(hd0,gpt1)/vmlinuz`, `${prefix}/grub.cfg`, or `/vmlinuz`.
 fn resolve_volume_for_raw_path(raw_path: &str, env: &ParseEnv) -> Volume {
     if let Some(dev_var) = extract_device_var(raw_path) {
         return match env.get_target(dev_var) {
@@ -880,8 +772,6 @@ fn resolve_volume_for_raw_path(raw_path: &str, env: &ParseEnv) -> Volume {
     }
 }
 
-/// Merge a resolved path [`Volume`] into an entry, rejecting `Unresolved` or
-/// cross-volume mismatches symmetrically between `linux` and `initrd`.
 fn bind_entry_volume(entry: &mut GrubEntry, vol: Volume) -> Result<(), LexError> {
     if vol == Volume::Unresolved {
         return Err(LexError);
@@ -897,7 +787,6 @@ fn bind_entry_volume(entry: &mut GrubEntry, vol: Volume) -> Result<(), LexError>
     }
 }
 
-/// Parse one statement inside a `menuentry { ... }` block.
 fn parse_menuentry_statement(
     cmd: &str,
     raw_cmd: &str,
@@ -990,12 +879,6 @@ fn parse_menuentry_statement(
     Ok(())
 }
 
-/// Append one kernel command-line argument.
-///
-/// Unquoted words (such as `$args` expanding to `quiet splash`) pass through
-/// unquoted so GRUB/kernel word splitting works as expected. Quoted words whose
-/// expanded text contains whitespace (e.g. `myarg="two words"`) are re-quoted
-/// fallibly to preserve argument boundaries.
 fn append_cmdline_arg(
     dst: &mut String,
     raw_arg: &str,
@@ -1039,8 +922,6 @@ fn append_cmdline_arg(
 mod tests {
     use super::*;
 
-    /// grub-mkconfig on Arch (BIOS, separate /boot): tabs after the
-    /// directives, a submenu, `${...}` variables and function blocks.
     pub(super) const ARCH: &str = "\
 function load_video {
   if [ x$feature_all_video_module = xy ]; then
@@ -1098,7 +979,6 @@ submenu 'Advanced options for Arch Linux' $menuentry_id_option 'gnulinux-advance
             config.entries[0].volume,
             Volume::Search(SearchTarget::FsUuid(String::from("1A2B-3C4D")))
         );
-        // Entry 0's `search --set=root` must NOT leak into entry 1.
         assert_eq!(config.entries[1].volume, Volume::Current);
         assert_eq!(config.entries[0].id, "gnulinux-simple-2f6c");
         assert_eq!(config.entries[2].initrds[1], "initramfs-linux-fallback.img");
@@ -1193,7 +1073,6 @@ menuentry 'SetWithArgument' {
 ";
         let config = parse_grub_content(cfg).unwrap();
         let titles: Vec<&str> = config.entries.iter().map(|e| e.title.as_str()).collect();
-        // LiteralDev is dropped because `(hd0,gpt1)` is an unresolved explicit device.
         assert_eq!(
             titles,
             [
@@ -1211,7 +1090,6 @@ menuentry 'SetWithArgument' {
         );
         assert_eq!(config.entries[1].linux, "vmlinuz-c");
         assert_eq!(config.entries[2].volume, Volume::Current);
-        // Only prints the device in GRUB: `root` stays what it was.
         assert_eq!(
             config.entries[3].volume,
             Volume::Search(SearchTarget::FsUuid(String::from("AAAA")))

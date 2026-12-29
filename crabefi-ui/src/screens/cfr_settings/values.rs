@@ -56,7 +56,6 @@ pub(super) fn full_value(option: &CfrOption, value: &CfrValue) -> String {
     }
 }
 
-/// (label, shown value, saved value, editable, tag)
 pub(super) fn row_parts(
     cfr: &CfrInfo<'_>,
     item: &MenuItem,

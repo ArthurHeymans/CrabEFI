@@ -1,5 +1,3 @@
-//! Event data digests for the active PCR banks.
-
 use sha1::Sha1;
 use sha2::{Digest as _, Sha384, Sha512};
 
@@ -26,9 +24,6 @@ fn hash_data_for_algorithm(algorithm: u16, data: &[u8]) -> Option<TaggedDigest> 
     Some(digest)
 }
 
-/// Hash `data` once for each algorithm in `algorithms`, the active PCR banks.
-///
-/// Expects the algorithms of an event log, which holds at most five.
 pub(crate) fn hash_data(algorithms: &[u16], data: &[u8]) -> (usize, [TaggedDigest; 5]) {
     let mut digests = [TaggedDigest::zeroed(0); 5];
     let mut count = 0;

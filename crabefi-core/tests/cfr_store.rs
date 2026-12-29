@@ -36,8 +36,6 @@ fn platform_store_is_authoritative_including_unset_and_delete() {
         dep_values: Vec::new(),
     };
     cfr::set_option_store(&STORE);
-    // No EFI initialization: a kept-but-unset value must use its CFR default,
-    // without falling through to the runtime variable store.
     assert_eq!(cfr::read_option_value(&option), CfrValue::Bool(true));
     for invalid in [CfrValue::Number(1), CfrValue::Varchar("wrong type".into())] {
         *STORE.0.lock().unwrap() = Some(invalid);
@@ -54,7 +52,6 @@ fn platform_store_is_authoritative_including_unset_and_delete() {
     );
     assert_eq!(cfr::read_option_value(&option), CfrValue::Bool(false));
 
-    // Catching a duplicate-registration panic must not replace the first store.
     assert!(std::panic::catch_unwind(|| cfr::set_option_store(&OTHER)).is_err());
     assert_eq!(cfr::read_option_value(&option), CfrValue::Bool(false));
 }

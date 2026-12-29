@@ -1,7 +1,3 @@
-//! Build script for the coreboot payload binary.
-//!
-//! Handles linker script selection, runtime-image embedding, and payload symbols.
-
 use crabefi_runtime_abi::{ValidatedImage, architecture};
 use sha2::{Digest, Sha256};
 
@@ -33,8 +29,6 @@ fn main() {
         ),
         (false, true, false, false) => embed_runtime_image(runtime_architecture),
         (false, false, false, true) => {
-            // Everything else configures hardware or a boot path this
-            // profile never runs.
             const ALLOWED: &[&str] = &[
                 "MEMORY_BOOT",
                 "ENTRY64",
@@ -82,8 +76,6 @@ fn main() {
             "select exactly one of bundled-runtime-image, external-runtime-image, native-only, or memory-boot (use --no-default-features to replace bundled-runtime-image)"
         ),
     }
-    // The capability features follow from the profile; enabling one
-    // directly must not give a profile another profile's modules.
     let firmware = bundled_runtime || external_runtime;
     for (feature, expected) in [
         ("EFI", firmware || memory_boot),
@@ -111,7 +103,6 @@ fn main() {
         let ld = manifest_path.join("x86_64-coreboot.ld");
         println!("cargo:rerun-if-changed={}", ld.display());
 
-        // Define the symbol before the linker script evaluates its PROVIDE fallback.
         println!("cargo:rerun-if-env-changed=PAYLOAD_BASE");
         let payload_base = std::env::var("PAYLOAD_BASE").unwrap_or_else(|_| "0x100000".to_string());
         println!("cargo:rustc-link-arg-bin=crabefi=--defsym=__payload_base={payload_base}");
@@ -123,7 +114,6 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=crabefi=-T{}", ld.display());
         println!("cargo:rustc-link-arg-bin=crabefi=-no-pie");
 
-        // Allow overriding the aarch64 payload base address at build time.
         // Default is for QEMU SBSA (DRAM starts at 0x100_0000_0000).
         // For QEMU virt (aarch64), set PAYLOAD_BASE=0x62000000.
         println!("cargo:rerun-if-env-changed=PAYLOAD_BASE");
@@ -136,7 +126,6 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=crabefi=-T{}", ld.display());
         println!("cargo:rustc-link-arg-bin=crabefi=-no-pie");
 
-        // Allow overriding the riscv64 payload base address at build time.
         // Default is for QEMU virt (DRAM at 0x80000000, payload at +16MB).
         println!("cargo:rerun-if-env-changed=PAYLOAD_BASE");
         let payload_base =
@@ -176,13 +165,6 @@ fn embed_runtime_image(expected_architecture: u16) {
         .expect("write runtime image digest source");
 }
 
-/// Embed the capsule signing roots listed in CRABEFI_CAPSULE_TRUST_CERTS
-/// (`:`-separated DER certificate files). Without it every capsule is refused.
-///
-/// The bytes read here are copied into OUT_DIR and embedded from there, and
-/// the build reruns when the listed path, the file it resolves to or the
-/// directory holding it changes. Retargeting a symlink to another certificate
-/// therefore rebuilds with the new root rather than keeping the retired one.
 fn embed_capsule_trust_store() {
     println!("cargo:rerun-if-env-changed=CRABEFI_CAPSULE_TRUST_CERTS");
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));

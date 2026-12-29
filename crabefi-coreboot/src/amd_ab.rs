@@ -1,5 +1,3 @@
-//! AMD PSP A/B slots (Family 19h model 40h and later, e.g. Strix Point).
-//!
 //! The PSP L1 directory (from the EFS) points to one Image Slot Header (ISH)
 //! per slot (entry types 0x48 = A, 0x4A = B). The PSP boots the slot whose ISH
 //! has a valid checksum and the highest priority; 0 means unbootable. An ISH
@@ -22,7 +20,6 @@ const ISH_TYPE_B: u8 = 0x4A;
 const ISH_SIZE: usize = size_of::<SlotHeader>();
 const MAX_L1_ENTRIES: u32 = 32;
 
-/// Embedded Firmware Structure up to the PSP L1 directory location.
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 struct EmbeddedFirmware {
@@ -31,7 +28,6 @@ struct EmbeddedFirmware {
     psp_directory: U32,
 }
 
-/// Header of a PSP directory; its entries follow.
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 struct DirectoryHeader {
@@ -50,13 +46,11 @@ struct DirectoryEntry {
     location: U64,
 }
 
-/// An Image Slot Header as it is in flash.
 #[repr(C)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
 )]
 struct SlotHeader {
-    /// Fletcher-32 of the rest.
     checksum: U32,
     priority: U32,
     retries: [U32; 2],
@@ -72,20 +66,15 @@ impl SlotHeader {
     }
 }
 
-/// One Image Slot Header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ish {
-    /// Flash offset of the header.
     pub offset: u32,
     pub priority: u32,
-    /// Flash offset of the slot's PSP L2 directory.
     pub pl2: u32,
-    /// Checksum matches and priority is not 0 (unbootable).
     pub bootable: bool,
     raw: SlotHeader,
 }
 
-/// Fletcher-32 over 16-bit words, as amdfwtool computes the ISH checksum.
 pub fn fletcher32(data: &[u8]) -> u32 {
     let (mut c0, mut c1) = (0xFFFFu32, 0xFFFFu32);
     for block in data.chunks(359 * 2) {
@@ -101,7 +90,6 @@ pub fn fletcher32(data: &[u8]) -> u32 {
     (c1 << 16) | c0
 }
 
-/// Flash offset of an L1 directory location (address modes 0 and 1).
 fn flash_offset(location: u64) -> Option<u32> {
     match location >> 62 {
         // Mode 1: relative to the start of the flash.
@@ -131,7 +119,6 @@ fn read_struct<T: FromBytes + IntoBytes>(
     read(offset, value.as_mut_bytes()).then_some(value)
 }
 
-/// ISH of slot A and B, read with `read(flash offset, buffer)`.
 pub fn read_ishes(read: &mut impl FnMut(u32, &mut [u8]) -> bool) -> Option<[Ish; 2]> {
     let efs: EmbeddedFirmware = read_struct(read, EFS_OFFSET)?;
     if efs.signature.get() != EFS_SIGNATURE {
@@ -158,7 +145,6 @@ pub fn read_ishes(read: &mut impl FnMut(u32, &mut [u8]) -> bool) -> Option<[Ish;
     Some([a?, b?])
 }
 
-/// The header with a new priority and checksum.
 pub fn with_priority(ish: &Ish, priority: u32) -> [u8; ISH_SIZE] {
     let mut raw = ish.raw;
     raw.priority.set(priority);
@@ -166,8 +152,6 @@ pub fn with_priority(ish: &Ish, priority: u32) -> [u8; ISH_SIZE] {
     zerocopy::transmute!(raw)
 }
 
-/// Header writes, in order, that make `target` boot instead of `other`. Each
-/// intermediate state boots one of the two slots.
 pub fn activation(target: &Ish, other: &Ish) -> Vec<(u32, [u8; ISH_SIZE])> {
     let mut writes = Vec::new();
     if !other.bootable {

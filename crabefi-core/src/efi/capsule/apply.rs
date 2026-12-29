@@ -1,21 +1,3 @@
-//! Capsule Application (Flash Write Orchestration)
-//!
-//! This module handles the actual application of validated capsule images
-//! to SPI flash, using the platform's `CapsuleBackend`.
-//!
-//! # Application Flow
-//!
-//! 1. Parse outer `EFI_CAPSULE_HEADER` and identify type
-//! 2. For FMP capsules: parse `FMP_CAPSULE_HEADER`, iterate payload items
-//! 3. For each payload item:
-//!    a. Parse `FMP_CAPSULE_IMAGE_HEADER`
-//!    b. Verify firmware GUID matches expected
-//!    c. Parse and verify PKCS#7 authentication header
-//!    d. Check firmware version >= LSV
-//!    e. Parse RMAP manifest, validate against FMAP
-//!    f. Write firmware image to approved flash regions
-//! 4. Record result
-
 use crate::platform::{CapsuleBackend, FirmwareSlots, FmapRegion, StorageError};
 
 use super::auth;
@@ -24,32 +6,18 @@ use super::header::{self, CapsuleHeader, CapsuleType};
 use super::result::{CapsuleResult, CapsuleResultStatus};
 use super::rmap;
 
-/// Maximum number of nested capsule-on-disk wrappers to unwrap.
-///
-/// Real delivery nests at most once (EDK2 wraps the on-disk file) or twice
-/// (the retained-reservation capsule). Anything deeper is malformed. The
-/// bound matters because unwrapping happens before any authentication: an
-/// unbounded walk over nested 28-byte headers from an ESP file would
-/// exhaust the boot stack.
 const MAX_CAPSULE_WRAPPERS: usize = 8;
 
-/// The release in a capsule that passed every check.
 pub(super) struct Release {
     pub(super) version: u32,
-    /// Of the signed payload, whatever envelope it came in.
     pub(super) digest: [u8; 32],
 }
 
-/// What to do with a capsule.
 enum Mode {
     Apply,
-    /// Stop before the first write and keep what the capsule holds.
     Check(Option<Release>),
 }
 
-/// Run every check of [`apply_capsule`] without a write to flash or variables.
-/// The capsule must hold one payload item and nothing else: the list of items
-/// is not signed.
 pub(super) fn check_capsule(
     data: &[u8],
     backend: &mut dyn CapsuleBackend,
@@ -62,12 +30,6 @@ pub(super) fn check_capsule(
     }
 }
 
-/// Apply a single capsule from a raw byte buffer.
-///
-/// `data` must contain the entire capsule image starting from the
-/// `EFI_CAPSULE_HEADER`.
-///
-/// Returns a `CapsuleResult` describing the outcome (success or failure).
 pub fn apply_capsule(data: &[u8], backend: &mut dyn CapsuleBackend) -> CapsuleResult {
     process_capsule(data, backend, &mut Mode::Apply)
 }
@@ -111,8 +73,6 @@ fn process_capsule(
                 return CapsuleResult::report_only(CapsuleResultStatus::Success);
             }
             CapsuleType::CapsuleOnDisk => {
-                // Capsule-on-disk wrapper: the inner payload starts after the
-                // outer capsule header.
                 wrappers += 1;
                 if wrappers > MAX_CAPSULE_WRAPPERS {
                     log::error!(
@@ -136,7 +96,6 @@ fn process_capsule(
     }
 }
 
-/// Apply an FMP capsule.
 fn apply_fmp_capsule(
     outer_hdr: &CapsuleHeader,
     data: &[u8],
@@ -165,8 +124,6 @@ fn apply_fmp_capsule(
         return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
     }
 
-    // An A/B update activates the new slot from its payload item, so a later
-    // item failing would leave a switched slot reported as a failure.
     if fmp_hdr.payload_item_count > 1 && backend.firmware_slots().is_some() {
         log::error!("A/B firmware update capsules must hold one payload item");
         return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
@@ -182,7 +139,6 @@ fn apply_fmp_capsule(
         return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
     }
 
-    // Process each payload item
     let driver_count = fmp_hdr.embedded_driver_count as usize;
     let mut last_result = CapsuleResult::success(0);
 
@@ -200,8 +156,6 @@ fn apply_fmp_capsule(
     last_result
 }
 
-/// Whether each payload item starts after the one before it, as EDK2 requires.
-/// The list of items is not signed and could repeat a signed one.
 fn items_ascend(header: &fmp::FmpCapsuleHeader<'_>, data: &[u8]) -> bool {
     let payloads = &header.item_offsets[usize::from(header.embedded_driver_count)..];
     let mut end = 0;
@@ -220,14 +174,12 @@ fn items_ascend(header: &fmp::FmpCapsuleHeader<'_>, data: &[u8]) -> bool {
     })
 }
 
-/// Apply a single FMP payload item (one firmware image).
 fn apply_fmp_payload_item(
     data: &[u8],
     item_index: usize,
     backend: &mut dyn CapsuleBackend,
     mode: &mut Mode,
 ) -> CapsuleResult {
-    // Parse the FMP image header
     let img_hdr = match fmp::parse_fmp_image_header(data) {
         Ok(h) => h,
         Err(e) => {
@@ -240,9 +192,6 @@ fn apply_fmp_payload_item(
         }
     };
 
-    // Verify firmware GUID matches
-    // Copy firmware info to avoid holding an immutable borrow on backend
-    // while we later need it mutably for write_firmware_region().
     let fw_info = match backend.firmware_info() {
         Some(info) => *info,
         None => {
@@ -256,7 +205,6 @@ fn apply_fmp_payload_item(
         return CapsuleResult::failure(CapsuleResultStatus::ErrorInvalidImage, 0);
     }
 
-    // Locate the update image payload (after FMP image header)
     let hdr_size = fmp::fmp_image_header_size(img_hdr.version);
     if hdr_size + img_hdr.update_image_size as usize > data.len() {
         log::error!("FMP image payload extends beyond buffer");
@@ -264,7 +212,6 @@ fn apply_fmp_payload_item(
     }
     let update_image = &data[hdr_size..hdr_size + img_hdr.update_image_size as usize];
 
-    // Parse authentication header and verify signature
     let (auth_hdr, image_payload_offset) = match fmp::parse_firmware_image_auth(update_image) {
         Ok(result) => result,
         Err(e) => {
@@ -284,11 +231,6 @@ fn apply_fmp_payload_item(
         };
     let attempted_version = payload_header.firmware_version;
 
-    // Authenticate the version metadata together with the firmware bytes before
-    // using it for rollback policy. It is still useful for failure reporting if
-    // signature verification fails.
-    // Standard PKCS#7 always uses CrabEFI's built-in verifier; vendor CertType
-    // GUIDs are authenticated exclusively by the backend.
     let auth_result = if auth_hdr.cert_type.as_bytes() == fmp::EFI_CERT_TYPE_PKCS7_GUID.as_bytes() {
         let trust_store = backend.capsule_trust_store();
         auth::verify_capsule_signature(&auth_hdr, signed_firmware_image, trust_store)
@@ -320,7 +262,6 @@ fn apply_fmp_payload_item(
         return failure;
     }
 
-    // Parse RMAP manifest and validate against FMAP
     let fmap_regions = backend.fmap_regions();
     let approved_regions = match rmap::parse_and_validate_rmap(firmware_image, fmap_regions) {
         Ok(regions) => regions,
@@ -333,7 +274,6 @@ fn apply_fmp_payload_item(
         }
     };
 
-    // Strip the RMAP manifest to get the pure firmware image data
     let clean_image = rmap::strip_rmap_manifest(firmware_image);
 
     let required_size = match approved_regions.iter().try_fold(0usize, |total, region| {
@@ -400,9 +340,6 @@ fn apply_fmp_payload_item(
         return CapsuleResult::success(attempted_version);
     }
 
-    // Write firmware image to approved flash regions.
-    // The signed image is laid out as the concatenation of the approved regions
-    // in manifest order; never truncate a region silently.
     let mut total_written = 0usize;
     let mut regions_written = 0usize;
     for (index, write_start) in write_order(&approved_regions, backend.running_firmware_offset()) {
@@ -424,8 +361,6 @@ fn apply_fmp_payload_item(
                 attempted_version,
             );
         }
-        // Before the next write: the running copy comes last and must survive
-        // a bad write to the others.
         if let Err(e) = verify_region(backend, region, region_data) {
             log::error!(
                 "Region '{}' does not read back as written: {:?}",
@@ -451,22 +386,11 @@ fn apply_fmp_payload_item(
     CapsuleResult::success(attempted_version)
 }
 
-/// Whether `region` lies entirely inside `slot`.
 fn inside(slot: &FmapRegion, region: &rmap::ApprovedRegion) -> bool {
     let end = |offset: u32, size: u32| u64::from(offset) + u64::from(size);
     region.offset >= slot.offset && end(region.offset, region.size) <= end(slot.offset, slot.size)
 }
 
-/// Install the image into the inactive slot of an A/B platform.
-///
-/// Every approved region must lie inside one slot: those inside the running
-/// slot are skipped, those inside the inactive slot are written, and anything
-/// else (a shared region, or one spanning both slots) rejects the capsule
-/// before flash is touched. The written regions are read back and compared
-/// with the authenticated image, then the trial record is stored, and only
-/// then is the slot activated. A trial record that cannot be stored leaves
-/// the old slot active; a failed activation keeps the record, so the next
-/// boot finds out which slot actually runs.
 fn apply_to_inactive_slot(
     backend: &mut dyn CapsuleBackend,
     slots: &FirmwareSlots,
@@ -558,7 +482,6 @@ fn apply_to_inactive_slot(
     CapsuleResult::success(version)
 }
 
-/// Compare a written region with `expected`, in chunks.
 fn verify_region(
     backend: &mut dyn CapsuleBackend,
     region: &rmap::ApprovedRegion,
@@ -575,8 +498,6 @@ fn verify_region(
     Ok(())
 }
 
-/// Image offset of each region: the image is their concatenation in
-/// manifest order.
 fn image_offsets(regions: &[rmap::ApprovedRegion]) -> impl Iterator<Item = usize> + '_ {
     regions.iter().scan(0usize, |start, region| {
         let offset = *start;
@@ -585,8 +506,6 @@ fn image_offsets(regions: &[rmap::ApprovedRegion]) -> impl Iterator<Item = usize
     })
 }
 
-/// Region indices with their image offsets (manifest order), the regions that
-/// hold `running` moved to the end.
 fn write_order(
     regions: &[rmap::ApprovedRegion],
     running: Option<u32>,
@@ -610,7 +529,6 @@ fn version_failure(attempted_version: u32, lowest_supported_version: u32) -> Opt
     })
 }
 
-/// Check if a GUID matches a 16-byte array.
 fn guid_matches(guid: &r_efi::efi::Guid, bytes: &[u8; 16]) -> bool {
     guid.as_bytes() == bytes
 }

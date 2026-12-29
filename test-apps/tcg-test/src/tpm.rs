@@ -1,6 +1,3 @@
-//! Independent TPM wire oracles used by the guest measurement test.
-
-/// TPM2_PCR_Read, one SHA-256 selection containing only PCR `index` (0..24).
 pub fn read_pcr_sha256(index: u8) -> [u8; 20] {
     let mut command = [
         0x80, 0x01, 0, 0, 0, 20, 0, 0, 0x01, 0x7e, 0, 0, 0, 1, 0, 0x0b, 3, 0, 0, 0,
@@ -43,15 +40,11 @@ pub fn pcr_sha256(response: &[u8], index: u8) -> Option<[u8; 32]> {
 
 pub const EV_NO_ACTION: u32 = 0x3;
 
-/// Walk a crypto-agile event log from its Specification ID header through
-/// the TCG_PCR_EVENT2 at `last`, handing each event's PCR, type and SHA-256
-/// digest to `event`. Reads only declared fields; false on a malformed log.
 pub fn walk_log(
     mut read: impl FnMut(usize, &mut [u8]) -> bool,
     last: usize,
     mut event: impl FnMut(u32, u32, Option<[u8; 32]>, usize),
 ) -> bool {
-    // TCG_PCClientPCREvent: PCR, EV_NO_ACTION, zero SHA-1, event size.
     let mut header = [0u8; 32];
     if !read(0, &mut header) || header[4..8] != EV_NO_ACTION.to_le_bytes() {
         return false;
@@ -105,9 +98,6 @@ pub fn walk_log(
     false
 }
 
-/// Verify the last crypto-agile TCG_PCR_EVENT2 using bounded individual reads.
-/// The guest reads firmware-owned memory; host tests supply a bounded slice.
-/// Never read padding past the declared digests/event data.
 pub fn measurement_event_matches(
     mut read: impl FnMut(usize, &mut [u8]) -> bool,
     expected_digest: &[u8; 32],

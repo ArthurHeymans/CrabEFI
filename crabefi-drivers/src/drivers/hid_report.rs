@@ -1,8 +1,3 @@
-//! Transport-independent HID keyboard and pointer report decoding.
-//!
-//! Shared by USB HID and HID-over-I2C. The descriptor, not the transport or
-//! vendor identity, defines field locations, report IDs and coordinate ranges.
-
 #[cfg(feature = "ui")]
 use super::pointer::PointerReport;
 use super::usb::hid_keyboard::KeyboardReport;
@@ -54,7 +49,6 @@ fn variable(report: &impl Report, collection: u32, usage: u32) -> Option<Variabl
         .cloned()
 }
 
-/// Mouse fields of one input report, in relative or absolute mode.
 #[cfg(feature = "ui")]
 pub struct Mouse {
     pub report_id: Option<u8>,
@@ -93,8 +87,6 @@ impl Mouse {
                         .then(|| (1 << (index - 1), field.clone()))
                 })
                 .collect();
-            // Do not select movement alone when button reports use another ID.
-            // Unsupported split layouts can still use USB boot protocol.
             if buttons.is_empty() {
                 return None;
             }
@@ -139,7 +131,6 @@ impl Mouse {
     }
 }
 
-/// Normalize a validated absolute field to the full u16 coordinate range.
 #[cfg(feature = "ui")]
 fn normalize(field: &VariableField, value: i32) -> u16 {
     let minimum = i64::from(i32::from(field.logical_minimum));
@@ -154,18 +145,13 @@ enum KeyFields {
     Bitmap(Vec<(u8, VariableField)>),
 }
 
-/// Output report format for keyboard LEDs declared by a HID report descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LedOutput {
-    /// Descriptor declares no LED output report.
     None,
-    /// Unnumbered output report (no Report ID prefix byte).
     Unnumbered,
-    /// Numbered output report prefixed with the given Report ID byte.
     Numbered(u8),
 }
 
-/// Boot-keyboard-like or NKRO-bitmap fields of one input report.
 pub struct Keyboard {
     pub report_id: Option<u8>,
     pub led_output: LedOutput,
@@ -289,7 +275,6 @@ impl Keyboard {
     }
 }
 
-/// Whether `report` has the expected ID and complete payload.
 pub fn matches(report: &[u8], id: Option<u8>, size: usize) -> bool {
     report.len() >= size.max(1) && id.is_none_or(|id| report[0] == id)
 }

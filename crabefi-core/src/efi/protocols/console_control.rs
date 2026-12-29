@@ -1,17 +1,9 @@
-//! EFI Console Control Protocol
-//!
-//! This protocol is used by bootloaders to switch between text and graphics
-//! console modes. It was part of the Intel EFI specification but deprecated
-//! in UEFI 2.0. Some bootloaders still use it for compatibility.
-
 use core::ffi::c_void;
 use r_efi::efi::{Boolean, Guid, Status};
 
 use crate::efi::protocols::console::{self, ScreenMode};
 use crate::efi::utils::allocate_protocol_value_with_log;
 
-/// Console Control Protocol GUID
-/// {F42F7782-012E-4C12-9956-49F94304F721}
 pub const CONSOLE_CONTROL_PROTOCOL_GUID: Guid = Guid::from_fields(
     0xf42f7782,
     0x012e,
@@ -21,7 +13,6 @@ pub const CONSOLE_CONTROL_PROTOCOL_GUID: Guid = Guid::from_fields(
     &[0x49, 0xf9, 0x43, 0x04, 0xf7, 0x21],
 );
 
-/// Console Control Protocol structure
 #[repr(C)]
 pub struct ConsoleControlProtocol {
     pub get_mode: extern "efiapi" fn(
@@ -35,7 +26,6 @@ pub struct ConsoleControlProtocol {
         extern "efiapi" fn(this: *mut ConsoleControlProtocol, password: *mut u16) -> Status,
 }
 
-/// Get the current console mode
 extern "efiapi" fn console_get_mode(
     _this: *mut ConsoleControlProtocol,
     mode: *mut ScreenMode,
@@ -51,14 +41,12 @@ extern "efiapi" fn console_get_mode(
 
     if !gop_uga_exists.is_null() {
         unsafe {
-            // We have GOP (Graphics Output Protocol)
             *gop_uga_exists = Boolean::TRUE;
         }
     }
 
     if !std_in_locked.is_null() {
         unsafe {
-            // StdIn is not locked
             *std_in_locked = Boolean::FALSE;
         }
     }
@@ -66,11 +54,6 @@ extern "efiapi" fn console_get_mode(
     Status::SUCCESS
 }
 
-/// Set the console mode
-///
-/// When switching to text mode, we set up the framebuffer console with
-/// centered text rendering (like EDK2's GraphicsConsole DeltaX/DeltaY).
-/// When switching to graphics mode, we clear the screen for GOP use.
 extern "efiapi" fn console_set_mode(
     _this: *mut ConsoleControlProtocol,
     mode: ScreenMode,
@@ -86,7 +69,6 @@ extern "efiapi" fn console_set_mode(
 
     match mode {
         ScreenMode::Text => {
-            // Switch to text mode: set up centered text area
             let cleared = console::with_state_mut(|console| {
                 let Some(ref fb) = console.efi_framebuffer else {
                     return false;
@@ -95,7 +77,6 @@ extern "efiapi" fn console_set_mode(
                 let (cols, rows, delta_x, delta_y) =
                     crate::efi::protocols::console::compute_centered_text_layout(fb);
 
-                // Clear entire framebuffer with the current background color
                 let (bg_r, bg_g, bg_b) = console.bg_color;
                 unsafe {
                     fb.fill_solid(bg_r, bg_g, bg_b);
@@ -120,18 +101,15 @@ extern "efiapi" fn console_set_mode(
             }
         }
         ScreenMode::Graphics => {
-            // Switch to graphics mode: clear screen for GOP consumers
             console::with_state_mut(|console| {
                 let Some(ref fb) = console.efi_framebuffer else {
                     return;
                 };
 
-                // Graphics mode always clears to black (GOP starts fresh)
                 unsafe {
                     fb.fill_solid(0, 0, 0);
                 }
 
-                // Reset centering offsets (GOP uses raw pixel addressing)
                 console.delta_x = 0;
                 console.delta_y = 0;
             });
@@ -142,17 +120,14 @@ extern "efiapi" fn console_set_mode(
     Status::SUCCESS
 }
 
-/// Lock standard input (not implemented - just return success)
 extern "efiapi" fn console_lock_std_in(
     _this: *mut ConsoleControlProtocol,
     _password: *mut u16,
 ) -> Status {
     log::debug!("ConsoleControl.LockStdIn() - not implemented");
-    // We don't support password protection, just return success
     Status::SUCCESS
 }
 
-/// Create a Console Control Protocol instance
 pub fn create_protocol() -> *mut c_void {
     let ptr = allocate_protocol_value_with_log(
         "ConsoleControlProtocol",
@@ -167,7 +142,6 @@ pub fn create_protocol() -> *mut c_void {
     }
 
     log::debug!("Created ConsoleControlProtocol at {:p}", ptr);
-    // Log function pointer addresses to verify struct layout is correct
     unsafe {
         log::debug!(
             "  get_mode={:p}, set_mode={:p}, lock_std_in={:p}",

@@ -1,10 +1,3 @@
-//! Flattened Device Tree (FDT) platform discovery
-//!
-//! Extracts platform information (PCIe, GIC, memory) from a device tree blob
-//! so CrabEFI can work on platforms that use FDT instead of ACPI (e.g. QEMU virt).
-//!
-//! Uses the `fdt` crate for parsing on aarch64; the module is a no-op on x86.
-
 use crate::efi::dma::DmaDomain;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use crate::platform::EcamReadWidth;
@@ -15,26 +8,15 @@ use zerocopy::{
     big_endian::{U32, U64},
 };
 
-/// Maximum number of devices discovered from DSDT.
 pub const MAX_DSDT_DEVICES: usize = 16;
 
-/// A device discovered from the ACPI DSDT namespace.
-///
-/// Contains the hardware ID (`_HID`), primary MMIO region and interrupt
-/// from the `_CRS` resource template (`Memory32Fixed` + `Extended Interrupt`).
 #[derive(Clone, Copy)]
 pub struct DsdtDevice {
-    /// Hardware ID string (e.g., `"ARMH0011"`, `"PNP0D10"`), null-padded.
     pub hid: [u8; 16],
-    /// Length of the HID string (excluding padding).
     pub hid_len: u8,
-    /// ACPI namespace name (4 chars, e.g., `COM0`).
     pub name: [u8; 4],
-    /// Primary MMIO base address from `Memory32Fixed` in `_CRS`.
     pub mmio_base: u64,
-    /// Primary MMIO size from `Memory32Fixed` in `_CRS`.
     pub mmio_size: u64,
-    /// Primary interrupt number from `Extended Interrupt` in `_CRS`.
     pub irq: Option<u32>,
 }
 
@@ -50,14 +32,12 @@ impl DsdtDevice {
         }
     }
 
-    /// Return the HID as a `&str`.
     pub fn hid_str(&self) -> &str {
         core::str::from_utf8(&self.hid[..self.hid_len as usize]).unwrap_or("")
     }
 
-    /// Return the 4-char ACPI name as a `&str`.
     pub fn name_str(&self) -> &str {
-        // Trim trailing underscores (ACPI pads short names with `_`).
+        // ACPI pads short names with `_`.
         let end = self
             .name
             .iter()
@@ -87,62 +67,39 @@ impl core::fmt::Debug for DsdtDevice {
     }
 }
 
-/// Maximum number of distinct PCI ECAM allocations retained from firmware.
 pub const MAX_ECAM_REGIONS: usize = 8;
-/// Maximum number of PCI host-bridge address windows retained from firmware.
 pub const MAX_PCI_WINDOWS: usize = 24;
-/// Maximum number of PCI DMA domains retained from firmware.
 pub const MAX_PCI_DMA_DOMAINS: usize = 8;
 
-/// PCI host-bridge address-space kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PciWindowKind {
-    /// PCI I/O-port space.
     Pio,
-    /// Non-prefetchable 32-bit memory space.
     Mmio32,
-    /// Prefetchable 64-bit memory space.
     Mmio64,
 }
 
-/// One firmware-described PCI host-bridge CPU address window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PciWindow {
-    /// PCI segment owning this window.
     pub segment: u16,
-    /// Address-space kind.
     pub kind: PciWindowKind,
-    /// CPU-visible base address.
     pub base: u64,
-    /// Window size in bytes.
     pub size: u64,
 }
 
-/// One firmware-described DMA domain for a PCI segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PciDmaDomain {
-    /// PCI segment using this domain.
     pub segment: u16,
-    /// CPU/device translation and coherency metadata.
     pub domain: DmaDomain,
 }
 
-/// Platform information extracted from an FDT or ACPI tables.
 #[derive(Debug, Default, Clone)]
 pub struct PlatformInfo {
-    /// Validated PCIe ECAM allocations.
     pub ecam_regions: heapless::Vec<PciEcamRegion, MAX_ECAM_REGIONS>,
-    /// Firmware-described PCI address windows, kept per host segment.
     pub pci_windows: heapless::Vec<PciWindow, MAX_PCI_WINDOWS>,
-    /// Explicit PCI DMA translation domains.
     pub pci_dma_domains: heapless::Vec<PciDmaDomain, MAX_PCI_DMA_DOMAINS>,
-    /// Primary interrupt controller registers (GIC distributor or PLIC)
     pub interrupt_controller: Option<(u64, u64)>,
-    /// GIC redistributor base address and size (GICv3+)
     pub gicr: Option<(u64, u64)>,
-    /// PL011 UART base address
     pub uart_base: Option<u64>,
-    /// Devices discovered from DSDT `Device` scopes.
     pub dsdt_devices: heapless::Vec<DsdtDevice, MAX_DSDT_DEVICES>,
 }
 
@@ -159,12 +116,10 @@ impl PlatformInfo {
         }
     }
 
-    /// Return all discovered ECAM allocations.
     pub fn ecam_regions(&self) -> &[PciEcamRegion] {
         self.ecam_regions.as_slice()
     }
 
-    /// Retain one validated ECAM allocation, rejecting overlap and excess.
     pub fn push_ecam_region(&mut self, region: PciEcamRegion) -> bool {
         if !region.is_valid()
             || self.ecam_regions().iter().any(|current| {
@@ -178,7 +133,6 @@ impl PlatformInfo {
         self.ecam_regions.push(region).is_ok()
     }
 
-    /// Return the explicit DMA domain for one PCI segment.
     pub fn pci_dma_domain(&self, segment: u16) -> Option<DmaDomain> {
         self.pci_dma_domains
             .iter()
@@ -186,14 +140,11 @@ impl PlatformInfo {
             .map(|entry| entry.domain)
     }
 
-    /// Find the first DSDT device whose `_HID` matches `hid`.
     pub fn find_device(&self, hid: &str) -> Option<&DsdtDevice> {
         self.dsdt_devices.iter().find(|h| h.hid_str() == hid)
     }
 }
 
-/// Parse an FDT blob and extract platform information. No-op on x86_64.
-///
 /// # Safety
 ///
 /// On AArch64 and RISC-V, a nonzero `fdt_addr` with `fdt_size >= 40` must
@@ -266,15 +217,6 @@ fn parse_blob(blob: &[u8]) -> Option<PlatformInfo> {
     Some(info)
 }
 
-// ---------------------------------------------------------------------------
-// Per-subsystem extractors (aarch64 only)
-// ---------------------------------------------------------------------------
-
-/// Extract PCIe host bridge info: ECAM base/size and MMIO/PIO ranges.
-///
-/// Looks for nodes whose `compatible` contains `"pci-host-ecam-generic"` or
-/// starts with `"pci"`.  The `reg` property gives the ECAM window and the
-/// `ranges` property maps PCI child addresses to CPU addresses.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn extract_pcie(dt: &fdt::Fdt, info: &mut PlatformInfo) {
     for node in dt.all_nodes().filter(|node| {
@@ -505,10 +447,6 @@ fn extract_pcie(dt: &fdt::Fdt, info: &mut PlatformInfo) {
     }
 }
 
-/// Extract interrupt controller addresses.
-///
-/// On aarch64: extracts GIC distributor/redistributor addresses.
-/// On riscv64: extracts PLIC registers.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn extract_interrupt_controller(dt: &fdt::Fdt, info: &mut PlatformInfo) {
     let controller = dt.all_nodes().find(|n| {
@@ -542,13 +480,6 @@ fn extract_interrupt_controller(dt: &fdt::Fdt, info: &mut PlatformInfo) {
     }
 }
 
-/// Extract the first UART base address.
-///
-/// Matches only known, specific compatible strings to avoid selecting
-/// unrelated nodes that happen to contain "uart" as a substring.
-///
-/// - aarch64: ARM PL011 (`arm,pl011`)
-/// - riscv64: 16550-compatible (`ns16550`, `ns16550a`) and `uart8250`
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn extract_uart(dt: &fdt::Fdt, info: &mut PlatformInfo) {
     let uart_node = dt.all_nodes().find(|n| {

@@ -1,14 +1,6 @@
-//! Pointing devices
-//!
-//! PS/2 mice, USB HID mice and platform peripherals each register a
-//! [`PointerDevice`]. One [`poll`] collects every device into a single pending
-//! report that the boot-manager cursor or EFI Simple Pointer consumes with
-//! [`take`].
-
 use crate::cell::Local;
 use alloc::{boxed::Box, vec::Vec};
 
-/// Relative motion or a normalized absolute position and current button level.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PointerReport {
     pub dx: i32,
@@ -21,25 +13,17 @@ pub struct PointerReport {
     pub absolute: Option<(u16, u16)>,
 }
 
-/// A relative or absolute pointing device.
 pub trait PointerDevice {
-    /// Whether initialization succeeded and this device can accept input.
-    /// Deferred drivers must override this; registration alone is not readiness.
     fn is_available(&self) -> bool {
         true
     }
 
-    /// Return motion since the previous call and the current button level,
-    /// or `None` when idle. Must not wait for user input.
     fn poll(&mut self) -> Option<PointerReport>;
 
-    /// USB identity `(controller_idx, device_address)` if this is a USB pointer.
     fn usb_identity(&self) -> Option<(usize, u8)> {
         None
     }
 
-    /// Quiesce the device before ExitBootServices. Must not allocate or
-    /// change the EFI memory map.
     fn stop(&mut self) {}
 }
 
@@ -54,7 +38,6 @@ struct Pending {
     dz: i32,
     buttons: u32,
     absolute: Option<(u16, u16)>,
-    /// Button level at the last [`take`].
     reported: u32,
 }
 
@@ -106,12 +89,10 @@ impl Pending {
 static DEVICES: Local<Vec<Entry>> = Local::new(Vec::new());
 static PENDING: Local<Pending> = Local::new(Pending::new());
 
-/// Register a pointing device for the rest of boot services.
 pub fn register(device: Box<dyn PointerDevice>) {
     DEVICES.borrow_mut().push(Entry { device, buttons: 0 });
 }
 
-/// Whether a USB pointer with `(controller_idx, device_address)` is already registered.
 pub fn is_usb_registered(controller_idx: usize, device_address: u8) -> bool {
     DEVICES
         .borrow()
@@ -119,7 +100,6 @@ pub fn is_usb_registered(controller_idx: usize, device_address: u8) -> bool {
         .any(|entry| entry.device.usb_identity() == Some((controller_idx, device_address)))
 }
 
-/// Remove a disconnected USB pointer and release any buttons it held.
 pub fn unregister_usb(controller_idx: usize, device_address: u8) {
     let mut devices = DEVICES.borrow_mut();
     let before = devices.len();
@@ -131,7 +111,6 @@ pub fn unregister_usb(controller_idx: usize, device_address: u8) {
     }
 }
 
-/// Whether any registered pointing device is ready, without consuming input.
 pub fn is_available() -> bool {
     DEVICES
         .borrow()
@@ -139,20 +118,15 @@ pub fn is_available() -> bool {
         .any(|entry| entry.device.is_available())
 }
 
-/// Register the PS/2 mouse. USB mice register when USB is enumerated.
 pub fn init() {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     register(Box::new(super::mouse::Ps2Mouse));
 }
 
-/// Poll every device into the pending report.
 pub fn poll() {
-    // Keep a button transition until a consumer reads it, so a press is not
-    // replaced by its release on a later poll.
     if PENDING.borrow().has_transition() {
         return;
     }
-    // Never hold a borrow across a device callback.
     let mut devices = core::mem::take(&mut *DEVICES.borrow_mut());
     let motion = devices
         .iter_mut()
@@ -176,21 +150,17 @@ pub fn poll() {
     PENDING.borrow_mut().add(motion, buttons);
 }
 
-/// Whether motion or a button transition is waiting, without consuming it.
 pub fn is_ready() -> bool {
     PENDING.borrow().is_ready()
 }
 
-/// Consume pending motion and acknowledge the current button level.
 pub fn take() -> PointerReport {
     PENDING.borrow_mut().take()
 }
 
-/// Stop every device before the OS takes ownership.
 pub fn stop() {
     let mut devices = core::mem::take(&mut *DEVICES.borrow_mut());
     devices.iter_mut().for_each(|entry| entry.device.stop());
-    // No deallocation during the handoff.
     core::mem::forget(devices);
 }
 

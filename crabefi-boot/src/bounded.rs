@@ -1,4 +1,3 @@
-//! Bounded, fallible UTF-8 string helpers shared by BLS, `.osrel`, and GRUB parsers.
 #![cfg_attr(
     not(test),
     deny(
@@ -12,14 +11,12 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Error returned when a bounded string or buffer operation exceeds its cap or OOMs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundError {
     TooLong,
     OutOfMemory,
 }
 
-/// Push a single character into `out` if the result stays within `max_len` bytes.
 pub(crate) fn push_char(out: &mut String, ch: char, max_len: usize) -> Result<(), BoundError> {
     let needed = ch.len_utf8();
     let new_len = out.len().checked_add(needed).ok_or(BoundError::TooLong)?;
@@ -32,8 +29,6 @@ pub(crate) fn push_char(out: &mut String, ch: char, max_len: usize) -> Result<()
     Ok(())
 }
 
-/// Replace `dst` with `value`, truncating at a UTF-8 boundary if `value.len() > max_len`
-/// or if allocation fails. Returns `true` if the full value fit.
 pub fn set_truncated(dst: &mut String, value: &str, max_len: usize) -> bool {
     dst.clear();
     let target = value.len().min(max_len);
@@ -48,8 +43,6 @@ pub fn set_truncated(dst: &mut String, value: &str, max_len: usize) -> bool {
     true
 }
 
-/// Replace `dst` with `value` without truncation, failing if `value.len() > max_len`
-/// or if allocation fails.
 pub(crate) fn set_exact(dst: &mut String, value: &str, max_len: usize) -> Result<(), BoundError> {
     if value.len() > max_len {
         return Err(BoundError::TooLong);
@@ -61,8 +54,6 @@ pub(crate) fn set_exact(dst: &mut String, value: &str, max_len: usize) -> Result
     Ok(())
 }
 
-/// Append `text` to `dst`, rejecting overflow (`truncate == false`) or truncating
-/// at a UTF-8 boundary (`truncate == true`).
 pub(crate) fn push_str(
     dst: &mut String,
     text: &str,
@@ -90,7 +81,6 @@ pub(crate) fn push_str(
     Ok(())
 }
 
-/// Append `word` to `dst`, inserting a single `' '` separator if `dst` is non-empty.
 pub(crate) fn append_space_separated(
     dst: &mut String,
     word: &str,
@@ -114,7 +104,6 @@ pub(crate) fn append_space_separated(
     Ok(())
 }
 
-/// Allocate a zeroed byte vector of `size` bytes fallibly (returns `None` on OOM).
 pub fn alloc_zeroed(size: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(size).ok()?;

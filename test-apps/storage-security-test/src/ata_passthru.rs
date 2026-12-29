@@ -1,15 +1,9 @@
-//! ATA Pass Through Protocol test module
-//!
-//! Tests the EFI_ATA_PASS_THRU_PROTOCOL implementation.
-
 use core::ffi::c_void;
 use r_efi::efi::{Event, Guid, Handle, Status};
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 
 use crate::{console, efi_helpers};
 
-/// ATA Pass Thru Protocol GUID
-/// {1D3DE7F0-0807-424F-AA69-11A54E19A46F}
 pub const ATA_PASS_THRU_GUID: Guid = Guid::from_fields(
     0x1d3de7f0,
     0x0807,
@@ -19,14 +13,12 @@ pub const ATA_PASS_THRU_GUID: Guid = Guid::from_fields(
     &[0x11, 0xa5, 0x4e, 0x19, 0xa4, 0x6f],
 );
 
-/// ATA Pass Thru Mode
 #[repr(C)]
 pub struct AtaPassThruMode {
     pub attributes: u32,
     pub io_align: u32,
 }
 
-/// ATA Command Block
 #[repr(C)]
 pub struct AtaCommandBlock {
     pub reserved1: [u8; 2],
@@ -45,7 +37,6 @@ pub struct AtaCommandBlock {
     pub reserved2: [u8; 6],
 }
 
-/// ATA Status Block
 #[repr(C)]
 pub struct AtaStatusBlock {
     pub reserved1: [u8; 2],
@@ -64,7 +55,6 @@ pub struct AtaStatusBlock {
     pub reserved3: [u8; 6],
 }
 
-/// ATA Pass Thru Command Packet
 #[repr(C)]
 pub struct AtaPassThruCommandPacket {
     pub asb: *mut AtaStatusBlock,
@@ -78,7 +68,6 @@ pub struct AtaPassThruCommandPacket {
     pub length: u8,
 }
 
-/// ATA Pass Thru Protocol
 #[repr(C)]
 pub struct AtaPassThruProtocol {
     pub mode: *mut AtaPassThruMode,
@@ -115,7 +104,6 @@ pub struct AtaPassThruProtocol {
     ) -> Status,
 }
 
-/// The device path node of a drive leads back to its port.
 fn check_device_path(protocol: *mut AtaPassThruProtocol, port: u16) -> Result<(), Status> {
     let mut node = core::ptr::null_mut();
     let (mut found, mut multiplier) = (0, 0);
@@ -133,9 +121,7 @@ fn check_device_path(protocol: *mut AtaPassThruProtocol, port: u16) -> Result<()
     Ok(())
 }
 
-/// Test ATA Pass Through Protocol
 pub fn test_ata_pass_thru() -> Result<bool, Status> {
-    // Find all handles with ATA Pass Through Protocol
     let mut handles: [Handle; 16] = [core::ptr::null_mut(); 16];
     let count = efi_helpers::locate_handle_buffer(&ATA_PASS_THRU_GUID, &mut handles)?;
 
@@ -160,7 +146,6 @@ pub fn test_ata_pass_thru() -> Result<bool, Status> {
         console().print_dec(i as u64);
         console().print(": ");
 
-        // Open the protocol
         let protocol: *mut AtaPassThruProtocol =
             efi_helpers::open_protocol(handle, &ATA_PASS_THRU_GUID);
 
@@ -169,8 +154,7 @@ pub fn test_ata_pass_thru() -> Result<bool, Status> {
             return Err(Status::DEVICE_ERROR);
         }
 
-        // Enumerate ports
-        let mut port: u16 = 0xFFFF; // Start enumeration
+        let mut port: u16 = 0xFFFF;
         let mut port_count = 0u32;
 
         loop {

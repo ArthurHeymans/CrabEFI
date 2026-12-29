@@ -1,5 +1,3 @@
-//! Bounded packed EFI variable store and transaction buffer.
-
 use crabefi_efi_types::authentication::{
     EfiSignatureList, SignatureListIterator, validate_signature_database,
 };
@@ -13,11 +11,6 @@ use crabefi_runtime_abi::{
 
 use crate::efi::{Status, VariableAttributes};
 
-/// Total image-local variable payload capacity.
-///
-/// Variable payloads are packed rather than reserving `MAX_VARIABLE_DATA_SIZE`
-/// for every slot. This keeps the runtime allocation bounded while retaining
-/// the UEFI per-variable maximum.
 pub const VARIABLE_ARENA_SIZE: usize = 128 * 1024;
 
 const ZERO_TIMESTAMP: VariableTimestamp = VariableTimestamp {
@@ -42,18 +35,12 @@ pub struct VariableSlot {
     pub data_len: u16,
     pub data_offset: u32,
     pub in_use: u8,
-    /// Bit flags; see [`VariableSlot::FLAG_TOMBSTONE`]. Zero while in use.
     pub reserved: [u8; 3],
     pub name: [u16; MAX_VARIABLE_NAME_LEN],
-    /// Timestamp of the last accepted authenticated write or deletion.
     pub timestamp: VariableTimestamp,
 }
 
 impl VariableSlot {
-    /// Set on slots left behind by an authenticated deletion. A tombstone is
-    /// invisible to variable lookups but keeps the variable's last
-    /// authentication timestamp alive so it can neither be re-created raw nor
-    /// rolled back past the deletion.
     pub const FLAG_TOMBSTONE: u8 = 1;
 
     pub const fn empty() -> Self {
@@ -94,12 +81,10 @@ pub struct VariableStore {
     slots: [VariableSlot; MAX_VARIABLES],
     arena: [u8; VARIABLE_ARENA_SIZE],
     auth_timestamps: [VariableTimestamp; 4],
-    // Store the zero-initialized polarity so the large store stays in BSS.
     user_mode: bool,
     secure_boot: bool,
 }
 
-/// Exclusive staging storage for one SetVariable request.
 #[repr(C)]
 pub struct VariableTransaction {
     bytes: [u8; MAX_VARIABLE_DATA_SIZE],
@@ -127,12 +112,6 @@ impl VariableTransaction {
         Ok(destination)
     }
 
-    /// Stage `old` followed by the signatures of `input` it does not hold yet.
-    ///
-    /// UEFI forbids appending an `EFI_SIGNATURE_DATA` a signature database
-    /// already contains. It also makes an append safe to repeat, which
-    /// deferred replay relies on. A list left without new signatures is
-    /// dropped.
     fn stage_new_signatures(&mut self, old: &[u8], input: &[u8]) -> Result<&[u8], Status> {
         if !input.is_empty() && !validate_signature_database(input) {
             return Err(Status::INVALID_PARAMETER);
@@ -153,7 +132,6 @@ impl VariableTransaction {
                 len = self.push(len, signature)?;
             }
             if len != start {
-                // signature_list_size follows the 16-byte signature type.
                 let list_size = u32::try_from(len - start).map_err(|_| Status::DEVICE_ERROR)?;
                 self.push(start + 16, &list_size.to_le_bytes())?;
             }
@@ -161,7 +139,6 @@ impl VariableTransaction {
         self.bytes.get(..len).ok_or(Status::DEVICE_ERROR)
     }
 
-    /// Copy `bytes` to offset `at`, returning the offset after them.
     pub fn push(&mut self, at: usize, bytes: &[u8]) -> Result<usize, Status> {
         let end = at
             .checked_add(bytes.len())
@@ -178,7 +155,6 @@ impl VariableTransaction {
     }
 }
 
-/// Whether `database` holds `signature` (owner and data) under `signature_type`.
 fn contains_signature(database: &[u8], signature_type: &[u8; 16], signature: &[u8]) -> bool {
     SignatureListIterator::new(database).any(|(list, bytes)| {
         list.signature_type == *signature_type
@@ -186,12 +162,10 @@ fn contains_signature(database: &[u8], signature_type: &[u8; 16], signature: &[u
     })
 }
 
-/// Offset of the first `EFI_SIGNATURE_DATA` in a signature list.
 fn signatures_offset(list: &EfiSignatureList) -> usize {
     EfiSignatureList::HEADER_SIZE.saturating_add(list.signature_header_size as usize)
 }
 
-/// The `EFI_SIGNATURE_DATA` entries of the list `bytes`, owner included.
 fn signatures<'a>(list: &EfiSignatureList, bytes: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
     let size = list.signature_size as usize;
     let mut rest = bytes.get(signatures_offset(list)..).unwrap_or_default();
@@ -209,8 +183,6 @@ pub struct PreparedWrite {
     pub attributes: VariableAttributes,
     pub guid: [u8; 16],
     pub delete: bool,
-    /// Authentication timestamp to record with the committed slot. Zero for
-    /// unauthenticated writes; callers stamp it before `commit`.
     pub timestamp: VariableTimestamp,
 }
 
@@ -242,9 +214,6 @@ impl VariableStore {
             && let Some(timestamp) = timestamp
             && attributes.contains(VariableAttributes::TIME_BASED_AUTHENTICATED_WRITE_ACCESS)
         {
-            // The boot side persists authenticated deletions as zero-length
-            // records carrying the verified deletion timestamp. Keep it as a
-            // tombstone so the floor survives the reboot.
             self.record_tombstone(guid, name, attributes, timestamp)?;
             if let Some(variable) = secure_variable {
                 self.auth_timestamps[variable.index()] = timestamp;
@@ -262,11 +231,6 @@ impl VariableStore {
         Ok(())
     }
 
-    /// Last authentication timestamp recorded for a variable, including the
-    /// tombstone left behind by an authenticated deletion.
-    ///
-    /// Returns `None` when the variable has no authenticated history. This is
-    /// the anti-rollback floor enforced on later authenticated updates.
     pub fn auth_history_timestamp(
         &self,
         guid: &[u8; 16],
@@ -282,7 +246,6 @@ impl VariableStore {
         })
     }
 
-    /// Record a deletion tombstone for an authenticated variable.
     fn record_tombstone(
         &mut self,
         guid: [u8; 16],
@@ -400,16 +363,12 @@ impl VariableStore {
         let attributes = attributes.difference(VariableAttributes::APPEND_WRITE);
         let slot = match (existing, delete) {
             (Some(index), _) => {
-                // An append keeps the stored attributes, so it must name them
-                // too (EDK2 rejects any attribute change but a deletion).
                 if !delete && self.slots[index].attributes != attributes {
                     return Err(Status::INVALID_PARAMETER);
                 }
                 index
             }
             (None, true) => return Err(Status::NOT_FOUND),
-            // Prefer reclaiming this variable's own tombstone so re-creation
-            // after an authenticated deletion does not leak slots.
             (None, false) => self
                 .slots
                 .iter()
@@ -468,8 +427,6 @@ impl VariableStore {
         Ok(staged)
     }
 
-    /// Take `len` bytes the caller wrote to the transaction as the value of
-    /// `prepared`.
     #[cfg(feature = "secure-boot")]
     pub fn accept_staged(&self, prepared: &mut PreparedWrite, len: usize) -> Result<(), Status> {
         if len > MAX_VARIABLE_DATA_SIZE || len > self.available_after_replacing(prepared.slot) {
@@ -494,8 +451,6 @@ impl VariableStore {
             slot.data_len = 0;
             slot.data_offset = 0;
             if prepared.timestamp != VariableTimestamp::default() {
-                // Authenticated deletions leave a timestamped tombstone so the
-                // variable cannot be re-created raw or rolled back.
                 slot.attributes = prepared.attributes;
                 slot.timestamp = prepared.timestamp;
                 slot.reserved[0] |= VariableSlot::FLAG_TOMBSTONE;
@@ -506,10 +461,6 @@ impl VariableStore {
             return Ok(());
         }
 
-        // Slot order differs from payload order after replacing a variable.
-        // Compact in increasing source-offset order so every move is leftward
-        // and cannot overwrite another live payload before it is read. The
-        // bounded scan needs only one flag per slot, not a second arena.
         let mut moved = [false; MAX_VARIABLES];
         let mut used = 0usize;
         loop {
@@ -623,8 +574,6 @@ mod tests {
                 .import(&mut transaction, guid, name, attributes, data, None)
                 .unwrap();
         }
-        // Updating A moves its data past B and C without changing its slot.
-        // Updating C must not move A over B's still-unread source bytes.
         for (round, (index, len)) in [(0, 1), (2, 48), (1, 3), (0, 62), (1, 5), (2, 11)]
             .into_iter()
             .enumerate()

@@ -1,6 +1,3 @@
-//! Secure Boot page: plain-language state, key-store table, grouped actions
-//! with a details pane, and identity-before-consent review of owned bytes.
-
 use super::{
     NavItem, ScreenNav, canvas,
     controls::{self, ButtonKind, Control, Focus, FocusEvent, Group, Role},
@@ -15,7 +12,6 @@ use crate::{
 use alloc::{string::String, vec::Vec};
 use core::fmt::Write;
 
-/// Operation ids (stable for the backends).
 const TOGGLE: usize = 0;
 const DEFAULT_KEYS: usize = 1;
 const CUSTOM_KEYS: usize = 2;
@@ -24,7 +20,6 @@ const CLEAR: usize = 4;
 const SHOW_KEYS: usize = 5;
 
 const ACTION_COUNT: usize = 6;
-/// Display order: inspect and enroll, then enforcement, then danger.
 const ACTION_ORDER: [usize; ACTION_COUNT] =
     [SHOW_KEYS, CUSTOM_KEYS, DEFAULT_KEYS, DBX, TOGGLE, CLEAR];
 const GROUPS: [(&str, usize); 3] = [("Keys", 0), ("Enforcement", 4), ("Danger", 5)];
@@ -121,11 +116,8 @@ fn action_color(fb: &FramebufferInfo, idx: usize) -> render::Rgb {
     }
 }
 
-// ─── Layout ─────────────────────────────────────────────────────────────
-
 struct SecLayout {
     card: Option<Rect>,
-    /// Card shows a one-line store summary instead of the table.
     card_compact: bool,
     strip: Option<Rect>,
     list: Rect,
@@ -144,7 +136,6 @@ fn sec_layout_with_metrics(fb: &FramebufferInfo, status: bool, m: Metrics) -> Se
     let (cx, cy, cw, ch) = m.canvas(fb);
     let bottom = cy + ch as i32;
     let side_w = m.side_width(cw);
-    // Narrow screens report status beside the action button instead.
     let status = status && side_w.is_some();
     let card_compact = cw < 860;
     let card_full_h = if card_compact {
@@ -224,8 +215,6 @@ fn sec_layout_with_metrics(fb: &FramebufferInfo, status: bool, m: Metrics) -> Se
         short_text: list_w < 760,
     }
 }
-
-// ─── Painting ───────────────────────────────────────────────────────────
 
 fn status_card(fb: &FramebufferInfo, rect: Rect, compact: bool) {
     let m = Metrics::for_fb(fb);
@@ -308,7 +297,6 @@ fn status_card(fb: &FramebufferInfo, rect: Rect, compact: bool) {
     render::draw_text(fb, px + 60, ty, mode, m.body, theme::INK, Some(theme::SIDE));
     ty += m.line as i32;
     let _ = ty;
-    // Key-store table.
     let tx = x + left_w as i32 + m.pad as i32;
     let tw = (x + w as i32 - m.pad as i32 - tx).max(0) as u32;
     let col1 = (render::font_width(m.body) * 5) as i32;
@@ -477,7 +465,6 @@ fn paint_details(
         }],
     );
     if reason.is_some() {
-        // Drawn as available-to-focus but quiet; Enter explains instead.
         let r = rects[0];
         let mut c = Control::new(1, Role::Button, text.button);
         c.focused = focused;
@@ -583,12 +570,9 @@ fn draw_progress(fb: &FramebufferInfo, selected: usize, message: &str) {
     draw_screen(fb, selected, &focus, Some((message, Tone::Neutral)));
 }
 
-// ─── Page loop ──────────────────────────────────────────────────────────
-
 pub async fn show(fb: &FramebufferInfo) -> ScreenNav {
     let mut cursor = CursorRenderer::new();
     let mut focus = Focus::new(super::nav_item_index(NavItem::Security));
-    // Start on the first harmless, available action.
     let mut selected = if fb.security_state().setup_mode { 1 } else { 0 };
     let mut status: Option<(&'static str, Tone)> = None;
     cursor.hide(fb);
@@ -669,8 +653,6 @@ pub async fn show(fb: &FramebufferInfo) -> ScreenNav {
                 };
                 status = handle_action(fb, selected, &backdrop).await;
                 if let Some((message, Tone::Bad)) = status {
-                    // Never truncate recovery instructions in the narrow
-                    // action bar. The modal wraps the complete result.
                     dialog::modal(
                         fb,
                         &backdrop,
@@ -694,8 +676,6 @@ pub async fn show(fb: &FramebufferInfo) -> ScreenNav {
     }
 }
 
-// Identities are supplied by the host. Firmware retains the verified bytes
-// and certificate parsing; the test harness labels its simulated records.
 async fn show_key_details(fb: &FramebufferInfo, backdrop: dialog::Backdrop<'_>) {
     let s = fb.security_state();
     let sections = fb.enrolled_keys();
@@ -721,8 +701,6 @@ async fn show_key_details(fb: &FramebufferInfo, backdrop: dialog::Backdrop<'_>) 
     )
     .await;
 }
-
-// ─── Operations ─────────────────────────────────────────────────────────
 
 async fn handle_action(
     fb: &FramebufferInfo,

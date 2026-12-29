@@ -1,5 +1,3 @@
-//! ICH/PCH/SPT integrated Intel GbE generation parameters, ULP exit, and workarounds.
-
 use crate::barrier;
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::net::NetError;
@@ -29,7 +27,6 @@ const I218_ULP_CONFIG1_START: u16 = 1 << 0;
 const I218_ULP_CONFIG1_CLEAR_MASK: u16 =
     (1 << 2) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 11) | (1 << 12);
 
-/// ICH/PCH integrated GbE silicon generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PchGen {
     /// ICH8-M (82566MM — ThinkPad X61/T61): BAR1 flash, IGP3 PHY @ addr 1.
@@ -61,7 +58,6 @@ impl PchGen {
     }
 }
 
-/// Apply pre-reset silicon workarounds for ICH8.
 pub fn pre_reset_workarounds(mmio: &MmioRegion, pch: PchGen) {
     if pch == PchGen::Ich8 {
         // ICH8 FIFO corruption workaround: set 8K/8K PBA and 16K PBS before reset.
@@ -70,7 +66,6 @@ pub fn pre_reset_workarounds(mmio: &MmioRegion, pch: PchGen) {
     }
 }
 
-/// Apply post-reset silicon workarounds for ICH/PCH/SPT.
 pub fn post_reset_workarounds(mmio: &MmioRegion, pch: PchGen) {
     if pch == PchGen::Spt {
         // SPT/KBL: prevent TX data corruption and limit outstanding reads to two.
@@ -154,12 +149,10 @@ pub(super) fn flush_spt(
     Ok(())
 }
 
-/// Returns `true` if management firmware allows `CTRL.PHY_RST` (`FWSM.RSPCIPHY == 1`).
 pub fn phy_reset_allowed(mmio: &MmioRegion) -> bool {
     read_reg::<FWSM::Register>(mmio, REG_FWSM).is_set(FWSM::RSPCIPHY)
 }
 
-/// Exit Ultra Low Power (ULP) mode on Sunrise Point+ (I219-LM/V) controllers.
 pub fn disable_ulp_spt(mmio: &MmioRegion, name: &str) -> Result<(), NetError> {
     let fwsm = read_reg::<FWSM::Register>(mmio, REG_FWSM);
     if fwsm.is_set(FWSM::FW_VALID) {

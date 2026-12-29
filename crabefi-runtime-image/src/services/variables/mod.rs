@@ -1,5 +1,3 @@
-//! Variable write policy and transaction handling.
-
 mod bridge;
 mod io;
 mod journal;
@@ -66,7 +64,6 @@ fn validate_set_arguments(
     Ok(())
 }
 
-/// One SetVariable request as supplied by the caller.
 #[derive(Clone, Copy)]
 struct VariableRequest<'a> {
     guid: [u8; 16],
@@ -85,12 +82,10 @@ impl VariableRequest<'_> {
         self.attributes.contains(VariableAttributes::APPEND_WRITE)
     }
 
-    /// A deletion without an authentication envelope.
     fn raw_delete(&self) -> bool {
         self.attributes.is_empty() || (self.data.is_empty() && !self.append())
     }
 
-    /// The request creates, updates or deletes a non-volatile variable.
     fn nonvolatile(&self, store: &VariableStore) -> bool {
         self.attributes.contains(VariableAttributes::NON_VOLATILE)
             || (self.data.is_empty()
@@ -100,13 +95,11 @@ impl VariableRequest<'_> {
     }
 }
 
-/// Retained journal receiving non-volatile writes after ExitBootServices.
 struct DeferredSink<'a> {
     transaction: &'a mut deferred::DeferredTransaction,
     region: DeferredRegion<'a>,
 }
 
-/// Store and persistence targets of one variable write.
 struct VariableContext<'a> {
     store: &'a mut VariableStore,
     transaction: &'a mut VariableTransaction,
@@ -116,7 +109,6 @@ struct VariableContext<'a> {
 }
 
 impl<'a> VariableContext<'a> {
-    /// Boot-time context persisting through the boot bridge.
     fn boot(
         store: &'a mut VariableStore,
         transaction: &'a mut VariableTransaction,
@@ -132,17 +124,14 @@ impl<'a> VariableContext<'a> {
     }
 }
 
-/// Request payload after authentication.
 struct Verified<'a> {
     payload: &'a [u8],
     timestamp: Option<VariableTimestamp>,
     secure_variable: Option<SecureBootVariable>,
-    /// Signer binding of a private authenticated variable.
     #[cfg(feature = "secure-boot")]
     private_signer: Option<[u8; auth::cert_db::DIGEST_SIZE]>,
 }
 
-/// Validate, authenticate, persist and commit one variable write.
 fn apply_variable(
     context: VariableContext<'_>,
     request: VariableRequest<'_>,
@@ -155,7 +144,6 @@ fn apply_variable(
         mut deferred,
     } = context;
     validate_set_arguments(request.attributes, request.data.len())?;
-    // UEFI 2.10 8.2: setting a variable without attributes deletes it.
     let request = if request.attributes.is_empty() {
         VariableRequest {
             data: &[],
@@ -176,9 +164,6 @@ fn apply_variable(
     }
     let (secure_variable, verified) = if setup_pk_delete_authorized(store, &request, phase, bridge)
     {
-        // Physical-presence setup can remove PK without its private key. Keep
-        // the existing authentication floor on the deletion tombstone; only
-        // authentication is bypassed, not staging, persistence or live commit.
         (
             Some(SecureBootVariable::PK),
             Verified {
@@ -203,20 +188,14 @@ fn apply_variable(
     if phase.runtime() {
         check_runtime_access(store, &request, verified.payload.is_empty())?;
     }
-    // Before ExitBootServices (and always in MM) bindings persist at once;
-    // after it, replaying the journalled envelope rebuilds them.
     #[cfg(feature = "secure-boot")]
     let persist = phase.boot_services().then_some(bridge);
-    // A private authenticated variable is bound to the signer of its first
-    // write. Record the binding before the variable exists, so none ever
-    // lacks one; a binding left by a failed write is replaced on creation.
     #[cfg(feature = "secure-boot")]
     let unbind = match verified.private_signer {
         Some(signer) => match store
             .find(&request.guid, request.name, false)
             .map(|slot| slot.attributes.contains(VariableAttributes::NON_VOLATILE))
         {
-            // EDK2: an empty append to an absent variable creates nothing.
             None if verified.payload.is_empty() && request.append() => return Ok(()),
             None if !delete => {
                 let nonvolatile = request
@@ -238,11 +217,7 @@ fn apply_variable(
         None => None,
     };
 
-    // A creation that fails after its signer was bound drops the binding
-    // again, so failed writes leave nothing behind in the signer database.
     let result = (|| -> Result<(), efi::Status> {
-        // As in EDK2, appending nothing to a variable that does not exist
-        // succeeds without creating it.
         if request.append()
             && verified.payload.is_empty()
             && store.find(&request.guid, request.name, false).is_none()
@@ -255,8 +230,6 @@ fn apply_variable(
             request.attributes,
             verified.payload.len(),
         )?;
-        // Authenticated commits (including deletions) record their timestamp so
-        // later envelopes must be strictly newer.
         let recorded = verified.timestamp.map(|timestamp| {
             recorded_timestamp(store, &request, verified.secure_variable, timestamp)
         });
@@ -275,8 +248,6 @@ fn apply_variable(
         if secure_variable.is_some() && !prepared.delete && !validate_signature_database(staged) {
             return Err(efi::Status::INVALID_PARAMETER);
         }
-        // An append that adds nothing and does not advance the timestamp leaves
-        // the variable as it is. Do not rewrite flash for it.
         if request.append()
             && store
                 .find(&request.guid, request.name, false)
@@ -310,18 +281,11 @@ fn apply_variable(
     if let Some((nonvolatile, created)) = unbind
         && (created != result.is_ok())
     {
-        // Deleted, or a creation that failed: drop the binding. One that
-        // stays behind after a failure here is harmless, as creating the
-        // variable again replaces it.
         let _ = bind_signer(store, transaction, persist, nonvolatile, &request, None);
     }
     result
 }
 
-/// Bind the private authenticated variable of `owner` to `signer`, or drop
-/// its binding, in the signer database (EDK2 certdb layout). It is written
-/// like any variable, but never journalled: after ExitBootServices
-/// replaying the variable's envelope rebuilds it.
 #[cfg(feature = "secure-boot")]
 fn bind_signer(
     store: &mut VariableStore,
@@ -353,15 +317,11 @@ fn bind_signer(
     store.commit(transaction, prepared, name)
 }
 
-/// The newest authenticated timestamp recorded for `guid`/`name` (see
-/// `mm_protocol::command::AUTH_TIMESTAMP`), for boot firmware issuing its own
-/// authenticated writes while payload MM holds the store.
 #[cfg(feature = "mm")]
 pub fn auth_timestamp_floor(
     guid: &[u8; 16],
     name: &[u16],
 ) -> Result<Option<VariableTimestamp>, efi::Status> {
-    // Only firmware key enrollment needs it, for the key databases.
     let variable =
         secure_boot::identify_key_database(guid, name).ok_or(efi::Status::INVALID_PARAMETER)?;
     let lease = state::lease()?;
@@ -380,9 +340,6 @@ pub fn auth_timestamp_floor(
         }))
 }
 
-/// Timestamp to record for an authenticated write: the envelope's own, unless
-/// an append carried an older one than the variable already has. An append
-/// must not lower the floor later replacements and deletions are held to.
 fn recorded_timestamp(
     store: &VariableStore,
     request: &VariableRequest<'_>,
@@ -410,15 +367,11 @@ fn timestamp_is_after(timestamp: VariableTimestamp, other: VariableTimestamp) ->
     auth::efi_time_from_timestamp(timestamp).is_after(&auth::efi_time_from_timestamp(other))
 }
 
-/// Without authenticated variables no write carries a timestamp.
 #[cfg(not(feature = "secure-boot"))]
 fn timestamp_is_after(_timestamp: VariableTimestamp, _other: VariableTimestamp) -> bool {
     false
 }
 
-/// SecureBootEnable switches enforcement off, so outside Setup Mode only
-/// CrabEFI's physical-presence setup action may change it, and nothing may
-/// after ExitBootServices.
 fn check_secure_boot_enable(
     store: &VariableStore,
     request: &VariableRequest<'_>,
@@ -434,7 +387,6 @@ fn check_secure_boot_enable(
     }
 }
 
-/// Signer bindings are firmware-owned, as EDK2 makes certdb read-only.
 fn is_signer_database(guid: &[u8; 16], name: &[u16]) -> bool {
     #[cfg(feature = "secure-boot")]
     return auth::cert_db::is_cert_db(guid, name);
@@ -445,7 +397,6 @@ fn is_signer_database(guid: &[u8; 16], name: &[u16]) -> bool {
     }
 }
 
-/// Reject writes to protected variables and raw writes to authenticated ones.
 fn check_write_policy(
     store: &VariableStore,
     request: &VariableRequest<'_>,
@@ -471,19 +422,9 @@ fn check_write_policy(
     if secure_variable.is_some() && !request.authenticated() && !store.setup_mode() {
         return Err(efi::Status::SECURITY_VIOLATION);
     }
-    // EDK2 parity (AuthService.c `ProcessVariable`): a variable with
-    // time-based authentication history keeps requiring an authenticated
-    // envelope for every later update, append, and deletion, whatever its
-    // GUID. This includes tombstones left by authenticated deletions, so a
-    // deleted variable cannot be silently re-created with raw content.
     if !request.authenticated() && store.auth_history_timestamp(guid, name).is_some() {
         return Err(efi::Status::WRITE_PROTECTED);
     }
-    // UEFI 2.10 3.3 (Table 3-1) and 8.2: PK, KEK, db and dbx are
-    // NV|BS|RT|TIME_BASED_AUTHENTICATED_WRITE_ACCESS; APPEND_WRITE may be
-    // added. Raw deletions are left to the checks above, as in EDK2's
-    // VarCheck. EDK2 checks attributes first; checking them last keeps
-    // CrabEFI's statuses for raw writes in User Mode and over history.
     if secure_variable.is_some()
         && !request.raw_delete()
         && request
@@ -539,18 +480,10 @@ fn verify<'a>(
 const RUNTIME_WRITABLE: VariableAttributes =
     VariableAttributes::NON_VOLATILE.union(VariableAttributes::RUNTIME_ACCESS);
 
-/// After ExitBootServices only non-volatile, runtime-accessible variables
-/// may be written, appended to or deleted (UEFI 2.10, 8.2). As in EDK2's
-/// `VariableServiceSetVariable`, the stored variable decides first, before any
-/// other check: boot-only variables are invisible at runtime and volatile ones
-/// read-only, so both answer `WRITE_PROTECTED` whatever the request says.
-/// Checking only the request let an append change a boot-only variable,
-/// because an append keeps the stored attributes.
 fn check_runtime_target(
     store: &VariableStore,
     request: &VariableRequest<'_>,
 ) -> Result<(), efi::Status> {
-    // Boot-only settings are never runtime-writable, even while absent.
     if crabefi_runtime_abi::settings::is_boot_only_setting(&request.guid, request.name) {
         return Err(efi::Status::WRITE_PROTECTED);
     }
@@ -563,11 +496,6 @@ fn check_runtime_target(
     Ok(())
 }
 
-/// [`check_runtime_target`], then the request, as in EDK2: with nothing
-/// stored, a deletion fails with `NOT_FOUND` and an empty append succeeds
-/// without effect; otherwise a request that could only create a variable the
-/// runtime may not write fails with `INVALID_PARAMETER` (attributes 0 is a
-/// deletion). `payload_empty` refers to the authenticated payload.
 fn check_runtime_access(
     store: &VariableStore,
     request: &VariableRequest<'_>,

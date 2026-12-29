@@ -1,5 +1,3 @@
-//! QMP-driven USB hotplug integration test.
-
 use super::{CaptureScenario, QemuConfig, add_x86_boot_args, cleanup_child};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -57,7 +55,6 @@ impl Topology {
 
 fn test_qemu(config: &QemuConfig) -> Command {
     let mut qemu = Command::new("qemu-system-x86_64");
-    // No PS/2 input: the app can receive keys only from USB.
     qemu.args(["-machine", "q35,usb=off,i8042=off", "-m", "2G"]);
     if !config.disable_kvm && super::is_kvm_available() {
         qemu.args(["-enable-kvm", "-cpu", "host"]);
@@ -126,9 +123,6 @@ fn boot_order(
     ]);
     topology.add_args(&mut qemu);
     let port = if behind_hub || matches!(topology, Topology::Companions { .. }) {
-        // QEMU mass storage supports high and full speed. Put it behind
-        // a full-speed hub so EHCI hands that root port to UHCI, or to test
-        // cold boot behind a hub on xHCI.
         qemu.args(["-device", "usb-hub,bus=hotusb.0,port=2"]);
         "2.1"
     } else {
@@ -290,7 +284,6 @@ impl<'a> Scenario<'a> {
         self.marker_groups(&[&[marker]])
     }
 
-    // Each group describes causal order, but separate groups may interleave.
     fn marker_groups(&mut self, groups: &[&[&str]]) -> Result<()> {
         loop {
             if let Ok(log) = fs::read(self.serial)
@@ -317,8 +310,6 @@ impl<'a> Scenario<'a> {
         self.marker("Found 1 boot entries")?;
         self.qmp.delete("disk")?;
         self.marker("Found 0 boot entries")?;
-        // QEMU's usb-hub is full-speed; standalone usb-ehci cannot
-        // attach it without a companion. Exercise this topology elsewhere.
         if model != "usb-ehci" {
             self.add("usb-hub", "hub", "2", None)?;
             if model == "qemu-xhci" {
@@ -330,14 +321,11 @@ impl<'a> Scenario<'a> {
             self.marker("USB: attached keyboard")?;
             self.add("usb-storage", "hub-disk", "2.1", Some("hotdisk"))?;
             self.marker("Found 1 boot entries")?;
-            // QEMU recursively removes the child qdev with the hub. Leave
-            // the storage attached here to exercise firmware tree teardown.
             self.qmp.delete("hub")?;
             self.marker("Found 0 boot entries")?;
         }
         self.add("usb-storage", "boot-disk", "2", Some("hotdisk"))?;
         self.marker("Found 1 boot entries")?;
-        // Storage-induced refreshes must still allow unattended autoboot.
         self.marker("Showing boot menu")?;
         self.marker("USB HOTPLUG: waiting for keyboard")?;
         self.qmp.delete("keyboard")?;

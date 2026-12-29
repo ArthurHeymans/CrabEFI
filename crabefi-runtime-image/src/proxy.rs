@@ -1,15 +1,9 @@
-//! Ring-0 side of payload MM variables: when the boot loader configured an MM
-//! proxy, the variable services forward to the image's MM build in SMM, which
-//! is the only variable authority (verification and flash writes).
-
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::efi;
 use crate::mm_protocol::{self as mm, DATA_OFFSET, NAME_CAPACITY, NAME_OFFSET, Request, command};
 
-/// Current (physical, then virtual after SetVirtualAddressMap) buffer address;
-/// 0 when variables are served locally.
 static COMM: AtomicU64 = AtomicU64::new(0);
 static COMM_PHYSICAL: AtomicU64 = AtomicU64::new(0);
 static COMM_SIZE: AtomicU64 = AtomicU64::new(0);
@@ -27,7 +21,6 @@ pub fn physical() -> Option<(u64, u64)> {
     (base != 0).then(|| (base, COMM_SIZE.load(Ordering::Relaxed)))
 }
 
-/// Publish the buffer's virtual address once SetVirtualAddressMap committed.
 pub fn set_virtual(address: u64) {
     COMM.store(address, Ordering::Release);
 }
@@ -42,9 +35,6 @@ fn data_capacity() -> usize {
         .saturating_sub(DATA_OFFSET) as usize
 }
 
-/// One request/reply round trip through [`mm::exchange`], with the same
-/// SMI retry policy as the boot firmware. `name` (with terminator) and `data`
-/// are copied into the buffer first; `request` receives the reply.
 fn call(request: &mut Request, name: &[u16], data: &[u8]) -> efi::Status {
     let base = COMM.load(Ordering::Acquire);
     if base == 0 || name.len() * 2 > NAME_CAPACITY || data.len() > data_capacity() {
@@ -87,11 +77,9 @@ fn read_reply(offset: u64, out: &mut [u8]) {
             COMM_SIZE.load(Ordering::Relaxed),
         )
     };
-    // The callers bound `out` by the reply sizes.
     comm.read(offset, out);
 }
 
-/// Caller name up to and including its terminator, bounded by the buffer.
 fn caller_name(
     name: *const u16,
     limit_units: usize,
@@ -180,7 +168,6 @@ pub fn get_next_variable_name(
         // SAFETY: checked non-null above.
         guid: *unsafe { guid.read() }.as_bytes(),
         name_size: (length * 2) as u32,
-        // The caller's name buffer capacity travels in data_size.
         data_size: capacity.min(NAME_CAPACITY) as u64,
         ..empty()
     };
@@ -265,7 +252,6 @@ pub fn query_variable_info(
     status
 }
 
-/// Tell MM that boot services end: callers only get the runtime view now.
 pub fn exit_boot_services() -> efi::Status {
     let mut request = Request {
         command: command::EXIT_BOOT_SERVICES,

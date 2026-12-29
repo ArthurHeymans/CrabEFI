@@ -1,5 +1,3 @@
-//! GRUB fwsetup/systemd-boot equivalent: persistent OsIndications + ResetSystem.
-//! Driven by `./crabefi test --app fwui-test --disable-kvm` on x86-64 QEMU.
 #![no_std]
 #![no_main]
 #![expect(
@@ -32,7 +30,6 @@ const SETTINGS: Guid = Guid::from_fields(
 const TEST: Guid = Guid::from_fields(0x54dbdb16, 0x1970, 0x40e2, 0x93, 0xf0, &[1, 2, 3, 4, 5, 6]);
 const OTHER_BIT: u64 = 1 << 63;
 
-/// Encode the short test variable names as NUL-terminated UTF-16.
 fn name(text: &str) -> [u16; 32] {
     let mut out = [0; 32];
     for (dest, ch) in out.iter_mut().zip(text.encode_utf16()) {
@@ -41,7 +38,6 @@ fn name(text: &str) -> [u16; 32] {
     out
 }
 
-/// Read a test variable of at most eight bytes, retaining attributes and size.
 fn get(rt: *mut RuntimeServices, guid: &Guid, key: &str) -> Option<(u32, [u8; 8], usize)> {
     let mut data = [0; 8];
     let mut len = data.len();
@@ -58,7 +54,6 @@ fn get(rt: *mut RuntimeServices, guid: &Guid, key: &str) -> Option<(u32, [u8; 8]
     (status == Status::SUCCESS).then_some((attrs, data, len))
 }
 
-/// Write an NV/BS/RT variable and fail the test on any service error.
 fn set(rt: *mut RuntimeServices, guid: &Guid, key: &str, data: &[u8]) {
     let status = unsafe {
         ((*rt).set_variable)(
@@ -72,14 +67,12 @@ fn set(rt: *mut RuntimeServices, guid: &Guid, key: &str, data: &[u8]) {
     check(status == Status::SUCCESS, "SetVariable");
 }
 
-/// Compare a global variable's attributes, size, and payload exactly.
 fn value(rt: *mut RuntimeServices, key: &str, expected: &[u8]) -> bool {
     get(rt, &GLOBAL, key).is_some_and(|(attrs, bytes, len)| {
         attrs == 7 && len == expected.len() && bytes[..len] == *expected
     })
 }
 
-/// Report an assertion failure to the host and terminate the guest.
 fn check(ok: bool, message: &str) {
     if !ok {
         serial("FWUI TEST FAILED: ");
@@ -89,7 +82,6 @@ fn check(ok: bool, message: &str) {
     }
 }
 
-/// Seal boot services so the next request exercises runtime-only persistence.
 fn exit_boot_services(image: Handle, system: *mut SystemTable) {
     #[repr(align(16))]
     struct Map([u8; 32 * 1024]);
@@ -113,14 +105,12 @@ fn exit_boot_services(image: Handle, system: *mut SystemTable) {
     check(status == Status::SUCCESS, "ExitBootServices");
 }
 
-/// Reset through firmware and fail if ResetSystem unexpectedly returns.
 fn reset(rt: *mut RuntimeServices) -> ! {
     unsafe { ((*rt).reset_system)(efi::RESET_COLD, Status::SUCCESS, 0, core::ptr::null_mut()) };
     check(false, "ResetSystem returned");
     exit()
 }
 
-/// Advance the persisted test phase across manual and automatic boots.
 #[unsafe(no_mangle)]
 pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Status {
     let rt = unsafe { (*system).runtime_services };
@@ -136,8 +126,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
     let phase = get(rt, &TEST, "FwUiTestPhase").map_or(0, |(_, data, _)| data[0]);
     match phase {
         0 => {
-            // Distinct BootNext/BootOrder numbers target the same test app.
-            // BootCurrent must prove which automatic dispatch path was used.
             let mut option = [0u8; 256];
             option[..4].copy_from_slice(&1u32.to_le_bytes()); // LOAD_OPTION_ACTIVE
             let mut pos = 6;
@@ -162,7 +150,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
             set(rt, &GLOBAL, "BootNext", &0xffffu16.to_le_bytes());
             set(rt, &GLOBAL, "BootOrder", &0xfffeu16.to_le_bytes());
             set(rt, &GLOBAL, "Timeout", &2u16.to_le_bytes());
-            // The host matches the firmware's Info-level boot menu messages.
             set(rt, &SETTINGS, "CrabEFILogLevel", &[3]);
             set(rt, &TEST, "FwUiTestPhase", &[1]);
             let previous = get(rt, &GLOBAL, "OsIndications")
@@ -215,8 +202,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                 exit_boot_services(image, system);
                 verify_coreboot_table();
                 serial("FWUI COREBOOT TABLE CHECKSUM PASSED\r\n");
-                // OS-equivalent request: only runtime services remain. This
-                // goes through the retained journal, then replays on reboot.
                 set(rt, &GLOBAL, "OsIndications", &(OTHER_BIT | 1).to_le_bytes());
                 serial("FWUI RUNTIME REQUEST WRITTEN; RESETTING\r\n");
                 unsafe {
@@ -261,7 +246,6 @@ fn ip_checksum(bytes: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// Read and validate a coreboot `lb_header` at `addr`, returning `(body_ptr, table_bytes)`.
 unsafe fn validate_cb_header(addr: u64, available: usize) -> Option<(*const u8, usize)> {
     const HEADER_BYTES: usize = 24;
     const MAX_TABLE_BYTES: usize = 256 * 1024;
@@ -288,10 +272,6 @@ unsafe fn validate_cb_header(addr: u64, available: usize) -> Option<(*const u8, 
     (u32::from(ip_checksum(body)) == table_checksum).then_some((body_ptr, table_bytes))
 }
 
-/// Scan standard x86 low-memory locations for the coreboot table, follow any
-/// `CB_TAG_FORWARD` entry, and verify that both header and body checksums
-/// remain valid after `ExitBootServices` (matching `cbmem`'s `lbtable_scan`)
-/// and that `CB_TAG_FRAMEBUFFER` has been invalidated.
 fn verify_coreboot_table() {
     const CB_TAG_MEMORY: u32 = 0x0001;
     const CB_TAG_FORWARD: u32 = 0x0011;
@@ -317,7 +297,6 @@ fn verify_coreboot_table() {
         exit();
     };
 
-    // Follow CB_TAG_FORWARD (if present) and validate the forwarded table's checksums.
     for _ in 0..4 {
         let body = unsafe { core::slice::from_raw_parts(body_ptr, table_bytes) };
         let mut offset = 0usize;

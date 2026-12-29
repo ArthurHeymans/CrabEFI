@@ -16,7 +16,6 @@ pub enum Block {
         color: Rgb,
         bold: bool,
     },
-    /// "name   from -> to", the new value emphasised as an unsaved draft.
     Change {
         name: String,
         from: String,
@@ -79,7 +78,6 @@ fn block_key_width(fb: &Surface, blocks: &[Block]) -> u32 {
         .map_or(0, |w| w + 16)
 }
 
-/// Lays out blocks, optionally painting. Returns the height used.
 pub(super) fn blocks(fb: &Surface, x: i32, y: i32, w: u32, blocks: &[Block], paint: bool) -> u32 {
     let m = Metrics::for_fb(fb);
     let cols = (w / render::font_width(m.body)).max(1) as usize;
@@ -187,7 +185,6 @@ pub(super) fn choice_height(fb: &Surface, width: u32, choices: &[Choice<'_>]) ->
     }
 }
 
-/// Right-aligned choices, stacked when a complete row will not fit.
 pub(super) fn choice_row(
     fb: &Surface,
     right: i32,

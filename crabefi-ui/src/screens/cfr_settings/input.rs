@@ -18,7 +18,6 @@ use crate::settings::{
     MenuItem, SettingEdit, StepDirection, build_menu_items, find_first_selectable, is_selectable,
 };
 
-/// Graphical platform-hook entry point, preserving the requested destination.
 pub async fn show_graphical_firmware_settings(
     model: &CfrInfo<'_>,
     fb: &FramebufferInfo,
@@ -26,8 +25,6 @@ pub async fn show_graphical_firmware_settings(
     show_cfr_menu_graphical(model, fb).await
 }
 
-/// Character accelerators and paging belong to the content group. Save (W,
-/// F10) is page-wide and never dispatched inside an editor.
 pub(super) fn graphical_key_allowed(group: Group, key: KeyPress) -> bool {
     group == Group::Content
         || (group == Group::Sections && matches!(key, KeyPress::Right | KeyPress::Char('j' | 'k')))
@@ -61,7 +58,6 @@ fn hovered_item(
         .filter(|i| is_selectable(&items[*i]))
 }
 
-/// Same geometry as painting: only rows inside the Sections viewport hit.
 pub(super) fn section_hit(
     cfr: &CfrInfo<'_>,
     items: &[MenuItem],
@@ -104,7 +100,6 @@ pub(super) fn open_section(
     }
 }
 
-/// Run a button's action, from the keyboard or the pointer.
 async fn run_action(
     action: FwAction,
     cfr_info: &CfrInfo<'_>,
@@ -398,7 +393,6 @@ pub async fn show_cfr_menu_graphical(
                 }
                 _ => {}
             }
-            // Dependencies may hide the section or the selected option.
             let sections = visible_sections(cfr_info, &items);
             if !sections.contains(&state.section)
                 && let Some(first) = sections.first()
@@ -410,8 +404,6 @@ pub async fn show_cfr_menu_graphical(
             }
             clear_row_notice(&mut state, selected_before);
             let acts = actions(cfr_info, &items, &state, fb);
-            // An action that replaced itself (Save -> Restart now) must not
-            // hand its focus to a different, consequential button.
             if state.focus.group == Group::Actions
                 && (acts.is_empty()
                     || activated.is_some_and(|a| acts.get(state.focus.action) != Some(&a)))

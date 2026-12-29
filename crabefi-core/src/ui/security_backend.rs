@@ -1,8 +1,6 @@
-//! Firmware-only verification and owned import data for the shared UI.
 use alloc::{boxed::Box, string::String, vec::Vec};
 use core::fmt::Write;
 use crabefi_ui::screens::dialog::{Block, LineKind, ReviewSection};
-/// Keep the verified bytes owned across review. Never reopen ESP files after consent.
 enum PendingImport {
     Keys(crate::efi::auth::key_files::KeyFileSearchResult),
     Dbx(Vec<u8>, crate::efi::auth::dbx_update::DbxSource),
@@ -18,7 +16,6 @@ fn fingerprint(hash: &[u8; 32]) -> String {
     text
 }
 
-/// Gregorian date of a Unix timestamp (UTC).
 fn date(ts: i64) -> String {
     let days = ts.div_euclid(86_400);
     let z = days + 719_468;
@@ -33,7 +30,6 @@ fn date(ts: i64) -> String {
     alloc::format!("{y:04}-{mo:02}-{d:02}")
 }
 
-/// Subject common name (or the whole subject's first printable value).
 fn common_name(subject: &[u8]) -> Option<String> {
     use crabefi_pkcs7::der::{Tlv, tag};
     let mut rdns = Tlv::parse(subject).ok()?.contents(tag::SEQUENCE).ok()?;
@@ -61,7 +57,6 @@ fn common_name(subject: &[u8]) -> Option<String> {
     fallback
 }
 
-/// Subject, fingerprint and validity lines for one certificate.
 fn certificate_lines(section: ReviewSection, der: &[u8], note: &str) -> ReviewSection {
     let parsed = crabefi_pkcs7::x509::Certificate::parse(der).ok();
     let subject = parsed
@@ -129,7 +124,6 @@ fn review(
     }
 }
 
-/// Load and verify the files for an import, keeping the verified bytes.
 pub(super) fn prepare(
     action: crabefi_ui::SecurityAction,
 ) -> Result<crabefi_ui::ImportReview, &'static str> {

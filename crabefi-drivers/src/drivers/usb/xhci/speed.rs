@@ -1,5 +1,3 @@
-//! Translate hub-local SuperSpeedPlus sublink IDs into controller speed IDs.
-
 use super::XhciError;
 use alloc::vec::Vec;
 use tock_registers::{LocalRegisterCopy, register_bitfields};

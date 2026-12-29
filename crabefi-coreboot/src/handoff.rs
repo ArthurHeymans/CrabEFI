@@ -1,12 +1,8 @@
-//! Assemble the native or EFI configuration and enter the core library.
-//! Configuration borrows boot-lifetime storage kept in this non-returning frame.
-
 use crate::platform::{CorebootReset, CorebootTimer};
 use crate::tables;
 #[cfg(any(feature = "native-only", feature = "firmware"))]
 use crate::{discovery, platform::boot_policy};
 
-/// Table-derived settings every profile hands to CrabEFI.
 fn apply_tables<'a>(
     config: &mut crabefi::PlatformConfig<'a>,
     cb_info: &tables::CorebootInfo,
@@ -26,7 +22,6 @@ pub(crate) fn boot(
     framebuffer: Option<crabefi::FramebufferConfig>,
     timestamp_recorder: Option<&dyn crabefi::TimestampRecorder>,
 ) -> ! {
-    // Create timer backed by the calibrated arch counter.
     let timer = CorebootTimer {
         freq_hz: crabefi::time::counter_frequency(),
     };
@@ -55,7 +50,6 @@ pub(crate) fn boot(
     use crate::runtime::{runtime_image_source, runtime_platform_config};
     use crate::varstore::CorebootVariableStoreLocator;
 
-    // Create timer backed by the calibrated arch counter.
     let timer = CorebootTimer {
         freq_hz: crabefi::time::counter_frequency(),
     };
@@ -86,8 +80,6 @@ pub(crate) fn boot(
 
     let mut capsule_backend = CorebootCapsuleBackend::new(firmware_info, cb_info.boot_media);
 
-    // Serial output is already set up; ACPI/FDT discovery below supplies
-    // the ECAM regions.
     let mut config = crabefi::PlatformConfig::new(
         memory_map,
         &timer,
@@ -125,7 +117,6 @@ pub(crate) fn boot(
             core::slice::from_raw_parts(address as *const u8, size as usize)
         });
 
-    // Bootstrap the heap for AML and CFR; init_platform reuses it.
     crabefi::efi::allocator::init_from_platform(config.memory_map);
     #[cfg(feature = "payload-mm")]
     crate::payload_mm::reserve_buffer();

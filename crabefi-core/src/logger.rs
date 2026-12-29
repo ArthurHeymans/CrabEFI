@@ -1,14 +1,3 @@
-//! Logging infrastructure for CrabEFI
-//!
-//! This module provides logging via the `log` crate, outputting to the
-//! serial port and optionally the framebuffer.
-//!
-//! Log lines are prefixed with microseconds since boot. Before timer
-//! calibration, the platform's initial frequency estimate is used.
-//!
-//! Framebuffer logging is disabled by default as it is very slow.
-//! Enable with the `fb-log` feature flag.
-
 use crate::time::read_counter;
 use log::{Level, Metadata, Record};
 use r_efi::efi::Guid;
@@ -17,12 +6,9 @@ pub use crabefi_ui::log_level::{
     DEFAULT_LEVEL, LEVEL_CHOICES, LevelFilter, level_index, level_name,
 };
 
-/// CrabEFI settings variable GUID.
-///
 pub const CRABEFI_SETTINGS_GUID: Guid =
     Guid::from_bytes(&crabefi_runtime_abi::event_log::SETTINGS_VARIABLE_GUID);
 
-/// UEFI variable name used to persist CrabEFI's maximum log level.
 pub const LOG_LEVEL_VARIABLE_NAME: &[u16] = &[
     b'C' as u16,
     b'r' as u16,
@@ -46,7 +32,6 @@ const LOG_LEVEL_VARIABLE_ATTRS: u32 = crate::efi::auth::attributes::NON_VOLATILE
     | crate::efi::auth::attributes::BOOTSERVICE_ACCESS
     | crate::efi::auth::attributes::RUNTIME_ACCESS;
 
-/// Get microseconds elapsed since boot.
 pub fn get_us_since_boot() -> u64 {
     let current = read_counter();
     let delta = current.saturating_sub(crate::time::boot_counter());
@@ -54,8 +39,6 @@ pub fn get_us_since_boot() -> u64 {
     ((delta as u128 * 1_000_000) / freq as u128) as u64
 }
 
-// DebugOutput may itself use drivers which log (e.g. an SPI flash console).
-// Never re-enter the serial/framebuffer callbacks while formatting a record.
 static LOG_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 struct LogEntry<'a>(&'a core::sync::atomic::AtomicBool);
@@ -80,7 +63,6 @@ impl Drop for LogEntry<'_> {
     }
 }
 
-/// Combined serial + framebuffer logger
 struct CombinedLogger;
 
 impl log::Log for CombinedLogger {
@@ -93,7 +75,6 @@ impl log::Log for CombinedLogger {
             let Some(_entry) = LogEntry::try_enter(&LOG_ACTIVE) else {
                 return;
             };
-            // Level strings for serial (with ANSI colors)
             let level_str_serial = match record.level() {
                 Level::Error => "\x1b[31mERROR\x1b[0m",
                 Level::Warn => "\x1b[33mWARN\x1b[0m ",
@@ -102,13 +83,10 @@ impl log::Log for CombinedLogger {
                 Level::Trace => "\x1b[35mTRACE\x1b[0m",
             };
 
-            // Get timestamp (microseconds since boot)
             let ts = get_us_since_boot();
 
-            // Output to serial with timestamp
             crate::serial_println!("[{:>10}] [{}] {}", ts, level_str_serial, record.args());
 
-            // Output to framebuffer (if feature enabled)
             #[cfg(feature = "fb-log")]
             crate::fb_log::log_to_framebuffer(record.level(), ts, record.args());
         }
@@ -119,54 +97,31 @@ impl log::Log for CombinedLogger {
 
 static LOGGER: CombinedLogger = CombinedLogger;
 
-/// Initialize the logging subsystem.
-///
-/// Safe to call multiple times — the second call is a no-op. This allows
-/// the coreboot payload to initialize logging early (for debug output
-/// during coreboot table parsing) and then call [`crate::init_platform()`]
-/// which calls `init()` again internally.
 pub fn init() {
-    // Only set the boot counter and register the logger on the first call.
-    // log::set_logger() returns Err if a logger is already registered.
     if log::set_logger(&LOGGER).is_ok() {
-        // Record the boot counter for relative timestamps.
         crate::time::set_boot_counter(read_counter());
-        // Through set_level, so max-log-level-error caps the start level too.
         set_level(DEFAULT_LEVEL);
     }
 }
 
-/// Set the framebuffer for logging output
-///
-/// Call this after parsing coreboot tables to enable framebuffer logging.
-/// Clears the screen to remove any stale content from bootloader.
-///
-/// This function is only effective with the `fb-log` feature.
 #[cfg(feature = "fb-log")]
 pub fn set_framebuffer(fb: crate::platform::FramebufferConfig) {
     crate::fb_log::set_framebuffer(fb);
 }
 
-/// Stub for when fb-log feature is disabled
 #[cfg(not(feature = "fb-log"))]
-pub fn set_framebuffer(_fb: crate::platform::FramebufferConfig) {
-    // Framebuffer logging disabled at compile time
-}
+pub fn set_framebuffer(_fb: crate::platform::FramebufferConfig) {}
 
-/// Highest level the build allows; `max-log-level-error` (production builds)
-/// keeps the persisted variable and the menu from raising it.
 const MAX_LEVEL: LevelFilter = if cfg!(feature = "max-log-level-error") {
     LevelFilter::Error
 } else {
     LevelFilter::Trace
 };
 
-/// Set the maximum log level
 pub fn set_level(level: LevelFilter) {
     log::set_max_level(level.min(MAX_LEVEL));
 }
 
-/// Parse a persisted log-level variable payload.
 pub fn level_from_data(data: &[u8]) -> Option<LevelFilter> {
     match data {
         [0] => Some(LevelFilter::Off),
@@ -190,30 +145,22 @@ fn level_to_data(level: LevelFilter) -> [u8; 1] {
     }]
 }
 
-/// Whether the platform set the log level ([`set_platform_level`]).
 static PLATFORM_LEVEL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Log at `level`, the platform's: a host firmware that has its own log
-/// level setting hands it on, so one setting covers both. CrabEFI then ignores
-/// its persisted level and its setup menu offers none.
 pub fn set_platform_level(level: LevelFilter) {
     init();
     PLATFORM_LEVEL.store(true, core::sync::atomic::Ordering::Relaxed);
     set_level(level);
 }
 
-/// Whether the platform owns the log level ([`set_platform_level`]).
 pub fn platform_owns_level() -> bool {
     PLATFORM_LEVEL.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Read the configured log level from the authoritative runtime image store.
 pub fn configured_level() -> LevelFilter {
     read_persisted_level().unwrap_or_else(log::max_level)
 }
 
-/// Apply the persisted log level from the authoritative runtime image store,
-/// unless the platform owns the level.
 pub fn apply_persisted_level() {
     if platform_owns_level() {
         return;
@@ -224,13 +171,6 @@ pub fn apply_persisted_level() {
     }
 }
 
-/// Apply the persisted log level from an EDK2-compatible variable-store region.
-///
-/// This is a read-only, allocation-free early-boot helper. Platforms that can
-/// already see an EDK2 variable store as a byte slice may use it before the
-/// full variable backend is initialized. Platform-specific discovery remains in
-/// the platform crate; this helper only understands the generic EDK2 variable
-/// store format.
 pub fn apply_from_edk2_varstore_region(region: &[u8]) -> bool {
     let mut data = [0u8; 1];
     let Some(data_len) = crate::efi::varstore::edk2::read_variable_data_from_region(
@@ -250,7 +190,6 @@ pub fn apply_from_edk2_varstore_region(region: &[u8]) -> bool {
     }
 }
 
-/// Persist and apply a new CrabEFI log level.
 pub fn set_configured_level(level: LevelFilter) -> Result<(), r_efi::efi::Status> {
     let data = level_to_data(level);
     let status = crate::efi::runtime_image::client::variables::set(
@@ -323,9 +262,6 @@ mod reentry_tests {
             );
         };
 
-        // Exercise CombinedLogger::log and its real output formatting callback.
-        // Counting formatting, not serial writes, catches recursion even when
-        // the serial subsystem's borrow guard would suppress nested writes.
         emit();
         let first_formats = outer_formats.get();
         assert!(first_formats > 0);

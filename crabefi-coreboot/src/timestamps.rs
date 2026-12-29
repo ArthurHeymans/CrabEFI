@@ -1,9 +1,3 @@
-//! Coreboot timestamp table support.
-//!
-//! Coreboot stores boot timestamps in a CBMEM table and exposes its address via
-//! `CB_TAG_TIMESTAMPS`. Payloads may append their own entries so `cbmem -t`
-//! shows a combined firmware-to-payload timeline.
-//!
 //! The table layout matches coreboot's serialized timestamp table:
 //!
 //! ```text
@@ -16,7 +10,6 @@
 //!
 //! Entry stamps are relative to `base_time`.
 
-/// Coreboot timestamp table header.
 #[repr(C, packed)]
 struct TimestampTable {
     base_time: u64,
@@ -25,20 +18,16 @@ struct TimestampTable {
     num_entries: u32,
 }
 
-/// Coreboot timestamp table entry.
 #[repr(C, packed)]
 struct TimestampEntry {
     entry_id: u32,
     entry_stamp: i64,
 }
 
-/// Recorder that appends CrabEFI milestones to coreboot's timestamp table.
 #[derive(Clone, Copy)]
 pub(crate) struct CorebootTimestampRecorder {
     table_addr: u64,
-    /// ACPI Firmware Basic Boot Performance Table to fill (coreboot ACPI_FPDT).
     fbpt: Option<u64>,
-    /// Counter frequency in Hz when the timestamp table gives none.
     counter_hz: fn() -> u64,
 }
 
@@ -56,7 +45,6 @@ fn fbpt_field(id: u32) -> Option<usize> {
 }
 
 impl CorebootTimestampRecorder {
-    /// Create a recorder from a coreboot timestamp table address.
     pub(crate) fn new(table_addr: u64) -> Option<Self> {
         if table_addr == 0 {
             return None;
@@ -89,9 +77,6 @@ impl CorebootTimestampRecorder {
         })
     }
 
-    /// Also fill the FBPT basic boot record at `fbpt` (checked by
-    /// `acpi::find_fbpt`), converting counter values with the timestamp
-    /// table's rate or, without one, `counter_hz`.
     pub(crate) fn with_fbpt(self, fbpt: Option<u64>, counter_hz: fn() -> u64) -> Self {
         Self {
             fbpt,
@@ -100,8 +85,6 @@ impl CorebootTimestampRecorder {
         }
     }
 
-    /// Store milestone `id` in the FBPT in ns since reset (the counter is the
-    /// TSC, which starts at reset like coreboot's timestamp base).
     fn record_fbpt(&self, id: u32, counter: u64) {
         let (Some(fbpt), Some(field)) = (self.fbpt, fbpt_field(id)) else {
             return;
@@ -126,14 +109,12 @@ impl CorebootTimestampRecorder {
         unsafe { ((fbpt + field as u64) as *mut u64).write_unaligned(ns as u64) };
     }
 
-    /// Append a milestone using the current architecture counter.
     pub(crate) fn record_now(&self, id: u32) {
         let counter = crabefi::time::read_counter();
         self.record_counter(id, counter);
         self.record_fbpt(id, counter);
     }
 
-    /// Append a milestone using an explicit architecture counter value.
     pub(crate) fn record_counter(&self, id: u32, counter: u64) {
         // SAFETY: `table_addr` was accepted by `new()`. CrabEFI is
         // single-threaded during boot, so the non-atomic num_entries update

@@ -1,8 +1,3 @@
-//! Modal focus scopes, structured trust review, anchored pickers and caret-aware
-//! field editing. Escape never commits; every visible action is reachable in
-//! both directions. Modals repaint the invoking screen with a dimmed solid
-//! palette as their backdrop; popovers keep it at full strength.
-
 mod content;
 mod editor;
 mod modal;
@@ -25,14 +20,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub type Rect = (i32, i32, u32, u32);
-/// Repaints the invoking screen (without cursor handling).
 pub type Backdrop<'a> = &'a dyn Fn();
 
 pub fn contains(rect: Rect, x: i32, y: i32) -> bool {
     x >= rect.0 && y >= rect.1 && x < rect.0 + rect.2 as i32 && y < rect.1 + rect.3 as i32
 }
 
-/// Paragraph boundaries are meaningful, including in machine-identity details.
 pub fn wrap_lines(text: &str, columns: usize) -> Vec<String> {
     let columns = columns.max(1);
     let mut lines = Vec::new();
@@ -56,7 +49,6 @@ pub fn wrap_lines(text: &str, columns: usize) -> Vec<String> {
     }
     lines
 }
-/// Compatibility: wrapped small text clipped to `rect`.
 pub fn wrapped(fb: &Surface, rect: Rect, text: &str, color: Rgb) {
     let m = Metrics::for_fb(fb);
     let lines = (rect.3 / m.small_line).max(1) as usize;
@@ -89,8 +81,6 @@ fn center_modal(fb: &Surface, w: u32, h: u32) -> Rect {
 
 fn modal_backdrop(fb: &Surface, backdrop: Backdrop<'_>) {
     fb.dimmed(backdrop);
-    // Platform backdrops need not use draw_shell, so they need not reset the
-    // registry. Only the new modal surface may participate in hover tracking.
     controls::clear_buttons(fb);
 }
 
@@ -102,7 +92,6 @@ fn modal_keys(fb: &Surface, esc: &str, extra: &[(&str, &str)]) {
     kit::draw_keys(fb, &keys, false);
 }
 
-/// Below the anchor's value side, flipped above when there is no room.
 fn popover_rect(fb: &Surface, anchor: Option<Rect>, w: u32, h: u32) -> Rect {
     let m = Metrics::for_fb(fb);
     let top_limit = m.header as i32 + 4;

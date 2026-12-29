@@ -20,8 +20,6 @@ fn shortcut_choice(choices: &[Choice<'_>], key: KeyPress) -> Option<usize> {
         .flatten()
 }
 
-/// Focus starts on, and Escape returns, choice 0: callers put the safe
-/// option first.
 pub async fn modal(
     fb: &crate::Surface,
     backdrop: Backdrop<'_>,
@@ -44,8 +42,6 @@ pub async fn modal(
         let buttons_h = choice_height(fb, inner, choices);
         let chrome = kit::modal_head_height(fb) + m.gap * 3 + buttons_h + 4;
         let room = fb.height.saturating_sub(m.header + m.footer + 16 + chrome);
-        // Stacking choices must not merely move clipping into the body. Page
-        // long confirmations/results on short displays, like trust reviews.
         let sections = block_sections(content);
         let label_w = section_label_width(fb, &sections);
         let lines: Vec<_> = sections
@@ -167,7 +163,6 @@ fn choice_kind(label: &str, index: usize) -> ButtonKind {
     }
 }
 
-/// Compatibility choice API: one paragraph, safe choice first.
 pub async fn choose(
     fb: &crate::Surface,
     backdrop: Backdrop<'_>,

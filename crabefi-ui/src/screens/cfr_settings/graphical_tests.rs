@@ -24,7 +24,6 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[test]
 fn later_status_messages_stay_visible_beside_save_results() {
     let message = Some(("This option cannot be changed.", false));
-    // A newer message leads a failed save, which remains the detail.
     let (tone, headline, detail) = strip_notice(Some((0, 1)), message, 1, String::new());
     assert_eq!(tone, Tone::Bad);
     assert_eq!(headline, "This option cannot be changed.");
@@ -32,7 +31,6 @@ fn later_status_messages_stay_visible_beside_save_results() {
     let (_, headline, detail) = strip_notice(Some((0, 1)), None, 1, String::new());
     assert_eq!(headline, "Could not save the change.");
     assert_eq!(detail, "Your edits are kept (starred).");
-    // A successful save yields to a message raised after it.
     let (tone, headline, _) = strip_notice(Some((1, 0)), message, 0, String::new());
     assert_eq!(tone, Tone::Bad);
     assert_eq!(headline, "This option cannot be changed.");
@@ -484,7 +482,6 @@ fn far_sections_scroll_into_view_and_hit_where_painted() {
     );
 }
 
-/// One store per test process: `set_option_store` may run only once.
 struct TestStore {
     fail: AtomicBool,
     first_writes: AtomicUsize,

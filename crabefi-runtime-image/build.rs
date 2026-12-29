@@ -1,5 +1,3 @@
-//! Select the architecture-specific runtime image linker script.
-
 fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     if target.contains("-linux-") {

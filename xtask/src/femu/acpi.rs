@@ -1,5 +1,3 @@
-//! ACPI tables for test boards, which have no firmware to provide them.
-
 use std::ops::Range;
 
 use femu_bus::Ram;
@@ -15,7 +13,6 @@ const PM1A_EVENT_LEN: u8 = 4;
 const PM1A_CONTROL: u32 = 0x0404;
 const PM1A_CONTROL_LEN: u8 = 2;
 
-/// Root System Description Pointer, ACPI 2.0 and later.
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct Rsdp {
@@ -30,7 +27,6 @@ struct Rsdp {
     _reserved: [u8; 3],
 }
 
-/// The header of every table that the XSDT lists.
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct Header {
@@ -45,7 +41,6 @@ struct Header {
     creator_revision: U32,
 }
 
-/// Generic Address Structure of a register in I/O space.
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct IoRegister {
@@ -68,7 +63,6 @@ impl IoRegister {
     }
 }
 
-/// Fixed ACPI Description Table, revision 6, after its header.
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct Fadt {
@@ -93,8 +87,6 @@ struct Fadt {
     _unused184: [u8; 92],
 }
 
-/// Interrupt controllers of a board with one CPU and one I/O APIC, after the
-/// table header.
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct Madt {
@@ -126,7 +118,6 @@ struct IoApic {
     gsi_base: U32,
 }
 
-/// One PCIe ECAM window, after the table header.
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct Mcfg {
@@ -138,7 +129,6 @@ struct Mcfg {
     _entry_reserved: U32,
 }
 
-/// TPM2 table, revision 4, after its header.
 #[derive(IntoBytes, Immutable)]
 #[repr(C)]
 struct Tpm2 {
@@ -151,27 +141,21 @@ struct Tpm2 {
     log_address: U64,
 }
 
-/// How firmware reaches the TPM, and its event log.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Tpm2Config {
     pub(crate) platform_class: u16,
     pub(crate) control_area: u64,
     pub(crate) start_method: u32,
-    /// Whether the table has the optional log fields at its end.
     pub(crate) include_log_area: bool,
-    /// Address and length of an event log that is already there.
     pub(crate) log_area: Option<(u64, u32)>,
 }
 
-/// Where the installed tables are.
 pub(crate) struct InstalledAcpi {
     pub(crate) rsdp_addr: u64,
     pub(crate) tpm2_addr: Option<u64>,
-    /// For [`femu_pc::coreboot::CorebootConfig::reserved`].
     pub(crate) reserved: Range<u64>,
 }
 
-/// A FADT, MADT and DSDT, with the optional tables a board needs.
 #[derive(Default)]
 pub(crate) struct AcpiTables {
     ecam: Option<(u64, u8)>,
@@ -190,13 +174,11 @@ impl AcpiTables {
         self
     }
 
-    /// PCIe configuration space at `base` for buses 0 to `end_bus`.
     pub(crate) fn with_ecam(mut self, base: u64, end_bus: u8) -> Self {
         self.ecam = Some((base, end_bus));
         self
     }
 
-    /// The PM timer at I/O port `port`. Boards have none otherwise.
     pub(crate) fn with_pm_timer(mut self, port: u16) -> Self {
         self.pm_timer = port.into();
         self
@@ -207,9 +189,7 @@ impl AcpiTables {
         self
     }
 
-    /// Write the tables to `ram`, from `base_addr` up.
     pub(crate) fn install(&self, ram: &mut Ram, base_addr: u64) -> InstalledAcpi {
-        // The RSDP comes first but points at the last table.
         let mut image = vec![0; size_of::<Rsdp>()];
         let mut place = |table: Vec<u8>| {
             image.resize(image.len().next_multiple_of(16), 0);
@@ -336,7 +316,6 @@ fn madt() -> Madt {
     }
 }
 
-/// A table with its header and checksum.
 fn table(signature: &[u8; 4], revision: u8, body: &[u8]) -> Vec<u8> {
     let mut header = Header {
         signature: *signature,
@@ -353,7 +332,6 @@ fn table(signature: &[u8; 4], revision: u8, body: &[u8]) -> Vec<u8> {
     [header.as_bytes(), body].concat()
 }
 
-/// The byte that makes the sum of all bytes zero.
 fn checksum(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0u8, |sum, byte| sum.wrapping_sub(*byte))
 }

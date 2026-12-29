@@ -1,17 +1,3 @@
-//! EFI Capsule Update Support
-//!
-//! This module implements boot-time capsule processing as a platform-agnostic
-//! library. It handles capsules supplied in platform-reserved memory and files
-//! discovered on the EFI System Partition. The separate runtime image stages
-//! standard post-EBS `UpdateCapsule()` requests in its retained deferred
-//! variable journal; this module remains boot-only and consumes the resulting
-//! platform capsule handoff on a later boot.
-//!
-//! # Usage
-//!
-//! Call [`process_pending_capsules()`] during boot initialization, after
-//! the variable store is initialized but before launching the OS.
-
 #[cfg(feature = "capsule-update")]
 pub mod apply;
 #[cfg(feature = "capsule-update")]
@@ -38,15 +24,8 @@ use crate::platform::{CapsuleBackend, CapsuleDelivery, CapsuleFileTrigger};
 pub use header::{CapsuleError, CapsuleType};
 pub use result::{CapsuleResult, CapsuleResultStatus};
 
-/// Whether this boot may update the firmware: it started with a capsule-on-disk
-/// request, before capsule processing cleared it, or it needs none
-/// ([`FilePresent`](crate::platform::CapsuleFileTrigger::FilePresent)). Backends
-/// whose slots may only change in a capsule-update boot can ask this. Set by
-/// [`latch_update_boot`].
 static UPDATE_BOOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Record whether this is a capsule-update boot; call once before
-/// [`trial::check`] and [`process_pending_capsules`].
 #[cfg(feature = "capsule-update")]
 pub fn latch_update_boot(trigger: CapsuleFileTrigger) {
     UPDATE_BOOT.store(
@@ -55,13 +34,10 @@ pub fn latch_update_boot(trigger: CapsuleFileTrigger) {
     );
 }
 
-/// See [`latch_update_boot`].
 pub fn update_boot() -> bool {
     UPDATE_BOOT.load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// Apply platform-coalesced capsules and the ESP files `trigger` allows. The
-/// caller must reset before booting an OS if any update succeeded.
 #[cfg(feature = "capsule-update")]
 pub fn process_pending_capsules(
     backend: &mut dyn CapsuleBackend,
@@ -105,10 +81,7 @@ pub fn process_pending_capsules(
         }
     }
 
-    // Source 2: ESP capsule files (capsule-on-disk)
-    // Without slots a power cut would destroy the running firmware.
     if trigger == CapsuleFileTrigger::FilePresent && backend.firmware_slots().is_some() {
-        // One update per boot: the files wait for the next one.
         let installed =
             applied_count == 0 && file_present::process(backend, platform_capsule_count);
         return applied_count + usize::from(installed);
@@ -126,12 +99,6 @@ pub fn process_pending_capsules(
             trigger == CapsuleFileTrigger::OsIndications || file_present::may_start_update(disk)
         });
 
-        // Clear the OsIndications bits *before* applying anything: if
-        // processing crashes or power is lost part-way, the next boot must
-        // not re-enter capsule processing for the same request. The OS
-        // re-requests delivery if no capsule result reports success. If the
-        // request cannot be cleared, applying would repeat on every boot,
-        // since a successful update resets: apply nothing.
         if !disk::clear_os_indications_capsule_bits() {
             log::error!("Not applying ESP capsules: the request could not be cleared");
             return applied_count;
@@ -175,7 +142,6 @@ pub fn process_pending_capsules(
     applied_count
 }
 
-/// `EFI_CAPSULE_VENDOR_GUID`, the GUID of the `CapsuleUpdateData*` variables.
 const CAPSULE_VENDOR_GUID: r_efi::efi::Guid = r_efi::efi::Guid::from_fields(
     0x711c703f,
     0xc285,
@@ -185,8 +151,6 @@ const CAPSULE_VENDOR_GUID: r_efi::efi::Guid = r_efi::efi::Guid::from_fields(
     &[0x36, 0xec, 0xbd, 0x3c, 0x8b, 0xe2],
 );
 
-/// Delete `CapsuleUpdateData`, `CapsuleUpdateData1`, ... up to the first
-/// missing one, where coreboot stops collecting capsules to coalesce.
 pub fn delete_capsule_update_data() {
     use crate::efi::runtime_image::client::variables;
 

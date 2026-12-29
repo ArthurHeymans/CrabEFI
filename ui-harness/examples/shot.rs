@@ -1,11 +1,3 @@
-//! Drive the setup UI and save a PNG, without firmware or a browser.
-//!
-//! cargo run --manifest-path ui-harness/Cargo.toml --example shot -- \
-//!     [--scenario NAME] [--size WxH] [--steps "STEP ..."] OUT.png
-//!
-//! Steps run in order: key names (Enter, Tab, BackTab, ArrowDown, F8, a, ...),
-//! `click:X,Y`, `pointer:X,Y`, `scroll:N` and `wait:MS` (virtual time).
-//! The final UI state is printed as JSON.
 use crabefi_ui_harness::Playground;
 use std::{fs::File, io::BufWriter, process::ExitCode};
 

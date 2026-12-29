@@ -1,14 +1,3 @@
-//! EFI Storage Security Command Protocol
-//!
-//! This module implements the EFI_STORAGE_SECURITY_COMMAND_PROTOCOL which provides
-//! a unified interface for TCG Opal and other security operations across all storage
-//! types (NVMe, SATA/AHCI, USB SCSI).
-//!
-//! The protocol abstracts the underlying storage-specific security commands:
-//! - NVMe: Security Send (0x81) / Security Receive (0x82)
-//! - ATA/SATA: TRUSTED SEND (0x5E) / TRUSTED RECEIVE (0x5C)
-//! - SCSI: SECURITY PROTOCOL OUT (0xB5) / SECURITY PROTOCOL IN (0xA2)
-
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
@@ -20,8 +9,6 @@ use crate::drivers::{ahci, nvme, usb};
 use crate::efi::protocols::block_io::DISK_MEDIA_ID;
 use crate::efi::tables::tables;
 
-/// Storage Security Command Protocol GUID
-/// {C88B0B6D-0DFC-49A7-9CB4-49074B4C3A78}
 pub const STORAGE_SECURITY_COMMAND_GUID: Guid = Guid::from_fields(
     0xC88B0B6D,
     0x0DFC,
@@ -31,13 +18,8 @@ pub const STORAGE_SECURITY_COMMAND_GUID: Guid = Guid::from_fields(
     &[0x49, 0x07, 0x4B, 0x4C, 0x3A, 0x78],
 );
 
-/// Storage Security Command Protocol
-///
-/// This protocol provides security protocol commands for storage devices.
-/// It is used by TCG Opal and other security subsystems.
 #[repr(C)]
 pub struct StorageSecurityCommandProtocol {
-    /// Receive data from security subsystem
     pub receive_data: extern "efiapi" fn(
         this: *mut StorageSecurityCommandProtocol,
         media_id: u32,
@@ -49,7 +31,6 @@ pub struct StorageSecurityCommandProtocol {
         payload_transfer_size: *mut usize,
     ) -> Status,
 
-    /// Send data to security subsystem
     pub send_data: extern "efiapi" fn(
         this: *mut StorageSecurityCommandProtocol,
         media_id: u32,
@@ -61,10 +42,8 @@ pub struct StorageSecurityCommandProtocol {
     ) -> Status,
 }
 
-/// Internal context for Storage Security protocol instance
 #[derive(Clone, Copy)]
 struct StorageSecurityContext {
-    /// Storage type and device identifier
     storage_type: StorageId,
 }
 
@@ -73,33 +52,14 @@ use super::instance::Registry;
 static INSTANCES: Registry<StorageSecurityCommandProtocol, StorageSecurityContext> =
     Registry::new();
 
-/// Get context for a protocol instance
 fn get_context(protocol: *mut StorageSecurityCommandProtocol) -> Option<StorageSecurityContext> {
     INSTANCES.get(protocol)
 }
 
-/// Decode the `SecurityProtocolSpecificData` argument.
-///
-/// EDK2's Opal library and memory-overwrite driver pass this field
-/// byte-swapped (ComID 0x0001 as 0x0100), and its NVMe and ATA drivers swap it
-/// back. Its SCSI driver does not, so there the drive gets the wrong ComID.
-/// Every kind of drive gets the real ComID here.
 fn decode_sp_specific(raw: u16) -> u16 {
     raw.swap_bytes()
 }
 
-/// Receive data from security subsystem
-///
-/// # Arguments
-/// * `this` - Protocol instance
-/// * `media_id` - Media ID (must match the device)
-/// * `timeout` - Timeout in 100ns units (0 = wait forever)
-/// * `security_protocol_id` - Security Protocol ID (0x00=enumerate, 0x01=TCG, 0xEE=IEEE 1667)
-/// * `security_protocol_specific` - Protocol-specific value (e.g., ComID for TCG),
-///   byte-swapped; see [`decode_sp_specific`]
-/// * `payload_buffer_size` - Size of the payload buffer
-/// * `payload_buffer` - Buffer to receive data
-/// * `payload_transfer_size` - Actual bytes transferred (output)
 extern "efiapi" fn storage_security_receive_data(
     this: *mut StorageSecurityCommandProtocol,
     media_id: u32,
@@ -141,7 +101,6 @@ extern "efiapi" fn storage_security_receive_data(
         return Status::MEDIA_CHANGED;
     }
 
-    // Without data, both outputs may be null.
     let buffer = if payload_buffer_size == 0 {
         &mut []
     } else {
@@ -149,7 +108,6 @@ extern "efiapi" fn storage_security_receive_data(
         unsafe { core::slice::from_raw_parts_mut(payload_buffer as *mut u8, payload_buffer_size) }
     };
 
-    // Dispatch based on storage type
     let result = match ctx.storage_type {
         StorageId::Nvme {
             controller_id,
@@ -216,17 +174,6 @@ extern "efiapi" fn storage_security_receive_data(
     }
 }
 
-/// Send data to security subsystem
-///
-/// # Arguments
-/// * `this` - Protocol instance
-/// * `media_id` - Media ID (must match the device)
-/// * `timeout` - Timeout in 100ns units (0 = wait forever)
-/// * `security_protocol_id` - Security Protocol ID (0x00=enumerate, 0x01=TCG, 0xEE=IEEE 1667)
-/// * `security_protocol_specific` - Protocol-specific value (e.g., ComID for TCG),
-///   byte-swapped; see [`decode_sp_specific`]
-/// * `payload_buffer_size` - Size of the payload buffer
-/// * `payload_buffer` - Buffer containing data to send
 extern "efiapi" fn storage_security_send_data(
     this: *mut StorageSecurityCommandProtocol,
     media_id: u32,
@@ -273,7 +220,6 @@ extern "efiapi" fn storage_security_send_data(
         unsafe { core::slice::from_raw_parts(payload_buffer as *const u8, payload_buffer_size) }
     };
 
-    // Dispatch based on storage type
     let result = match ctx.storage_type {
         StorageId::Nvme {
             controller_id,
@@ -333,10 +279,6 @@ extern "efiapi" fn storage_security_send_data(
     }
 }
 
-// ============================================================================
-// NVMe Security Commands
-// ============================================================================
-
 /// NVMe Security Receive (admin opcode 0x82)
 fn nvme_security_receive(
     controller_index: usize,
@@ -368,10 +310,6 @@ fn nvme_security_send(
     })
     .ok_or("NVMe controller not found")?
 }
-
-// ============================================================================
-// AHCI/SATA Security Commands (ATA TRUSTED SEND/RECEIVE)
-// ============================================================================
 
 /// AHCI TRUSTED RECEIVE (ATA command 0x5C), or TRUSTED NON-DATA (0x5B) without data
 fn ahci_security_receive(
@@ -428,10 +366,6 @@ fn ahci_security_send(
     .ok_or("AHCI controller not found")?
 }
 
-// ============================================================================
-// USB SCSI Security Commands
-// ============================================================================
-
 /// USB SCSI SECURITY PROTOCOL IN (opcode 0xA2)
 fn usb_security_receive(
     controller_index: usize,
@@ -476,15 +410,10 @@ fn usb_security_send(
     .ok_or("USB controller or mass storage device not available")?
 }
 
-// ============================================================================
-// Protocol Creation
-// ============================================================================
-
 pub(super) fn discard_unpublished(protocol: *mut StorageSecurityCommandProtocol) {
     INSTANCES.remove(protocol);
 }
 
-/// Every handle that carries this protocol, and its disk.
 pub fn disk_handles() -> Vec<(Handle, StorageId)> {
     tables()
         .handles
@@ -500,15 +429,12 @@ pub fn disk_handles() -> Vec<(Handle, StorageId)> {
         .collect()
 }
 
-/// The handle that carries this protocol for the disk `storage`.
 pub fn disk_handle(storage: StorageId) -> Option<Handle> {
     disk_handles()
         .into_iter()
         .find_map(|(handle, disk)| (disk == storage).then_some(handle))
 }
 
-/// Create a Storage Security Command Protocol instance.
-/// Returns null on failure.
 pub fn create_storage_security_protocol(
     storage_type: StorageId,
 ) -> *mut StorageSecurityCommandProtocol {

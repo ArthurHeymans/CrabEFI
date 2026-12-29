@@ -1,13 +1,3 @@
-//! A/B firmware update test: reports the trial and ESRT state on every boot
-//! and plays the OS part of an update from marker files on its ESP.
-//!
-//! - `\AB\DELIVER`: request capsule-on-disk delivery (OsIndications bit 2).
-//! - `\AB\CONFIRM`: confirm the firmware on trial (`CrabEFIFirmwareConfirm`).
-//! - `\AB\ODDATTR`: recreate OsIndications without runtime access.
-//!
-//! Each boot ends with `ABTEST DONE` and a cold reset; the host runs QEMU with
-//! -no-reboot and places capsules and markers between boots.
-//! Driven by `./crabefi test --app ab-update-test` on x86-64 payload MM QEMU.
 #![no_std]
 #![no_main]
 #![expect(
@@ -48,7 +38,6 @@ const ESRT: Guid = Guid::from_fields(
     0x29,
     &[0x78, 0xf8, 0xb0, 0xd6, 0x21, 0x80],
 );
-/// FwClass of the system firmware ESRT entry (and capsule UpdateImageTypeId).
 const FW_CLASS: Guid = Guid::from_fields(
     0x00112233,
     0x4455,
@@ -60,7 +49,6 @@ const FW_CLASS: Guid = Guid::from_fields(
 const NV_BS: u32 = 3;
 const NV_BS_RT: u32 = 7;
 const FILE_CAPSULE_DELIVERY: u64 = 0x4;
-/// Info: shows the firmware's slot, trial and capsule decisions.
 const LOG_LEVEL_INFO: u8 = 3;
 
 #[repr(C)]
@@ -81,7 +69,6 @@ struct EsrtEntry {
     last_attempt_status: u32,
 }
 
-/// Encode the short variable names as NUL-terminated UTF-16.
 fn name(text: &str) -> [u16; 32] {
     let mut out = [0; 32];
     for (dest, ch) in out.iter_mut().zip(text.encode_utf16()) {
@@ -90,7 +77,6 @@ fn name(text: &str) -> [u16; 32] {
     out
 }
 
-/// Read a variable of at most 8 bytes; returns its status, size and data.
 fn get(rt: *mut RuntimeServices, guid: &Guid, key: &str) -> (Status, usize, [u8; 8]) {
     let mut data = [0; 8];
     let mut len = data.len();
@@ -127,7 +113,6 @@ fn set(rt: *mut RuntimeServices, guid: &Guid, key: &str, attrs: u32, data: &[u8]
     }
 }
 
-/// The ESRT entry of the system firmware, if the firmware installed one.
 fn esrt_entry(system: &SystemTable) -> Option<&'static EsrtEntry> {
     let tables = unsafe {
         core::slice::from_raw_parts(system.configuration_table, system.number_of_table_entries)
@@ -147,7 +132,6 @@ fn esrt_entry(system: &SystemTable) -> Option<&'static EsrtEntry> {
     entries.iter().find(|entry| entry.fw_class == FW_CLASS)
 }
 
-/// Whether `path` exists on the volume this app was loaded from.
 fn marker(bs: &BootServices, image: Handle, path: &str) -> bool {
     let mut interface = ptr::null_mut();
     let mut guid = loaded_image::PROTOCOL_GUID;
@@ -179,7 +163,6 @@ fn marker(bs: &BootServices, image: Handle, path: &str) -> bool {
     status == Status::SUCCESS
 }
 
-/// Reset through firmware; the host runs every boot with -no-reboot.
 fn reset(rt: *mut RuntimeServices) -> ! {
     unsafe { ((*rt).reset_system)(efi::RESET_COLD, Status::SUCCESS, 0, ptr::null_mut()) };
     serial("ABTEST FAILED: ResetSystem returned\r\n");
@@ -204,7 +187,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
         serial("ABTEST LOGLEVEL info\r\n");
     }
 
-    // Only its existence matters; the firmware stores one byte.
     let (status, _, _) = get(rt, &SETTINGS, "CrabEFIFirmwareTrialPending");
     let pending = status == Status::SUCCESS || status == Status::BUFFER_TOO_SMALL;
     let _ = writeln!(
@@ -256,7 +238,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
     reset(rt)
 }
 
-/// `core::fmt` sink for QEMU's UART.
 struct Serial;
 
 impl Write for Serial {

@@ -1,5 +1,3 @@
-//! Platform tables and peripherals passed to CrabEFI.
-
 use crate::tables;
 
 pub(crate) fn fdt(cb_info: &tables::CorebootInfo) -> Option<&[u8]> {
@@ -13,7 +11,6 @@ pub(crate) fn fdt(cb_info: &tables::CorebootInfo) -> Option<&[u8]> {
     })
 }
 
-/// The AML interpreter allocates, so discovery must follow heap initialization.
 #[cfg(not(target_arch = "riscv64"))]
 pub(crate) fn discover_acpi(config: &mut crabefi::PlatformConfig<'_>) {
     use crate::acpi::devices;

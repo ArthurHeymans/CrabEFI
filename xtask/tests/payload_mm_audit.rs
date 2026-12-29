@@ -1,5 +1,3 @@
-//! Exercise the mandatory MM audit through direct Cargo, without xtask building the payload.
-
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -68,8 +66,6 @@ fn cargo_audits_the_elf_before_embedding() {
         ("EXTRA_TEXT", "unexpected executable section .extra"),
         ("BAD_INSTRUCTION", "invalid x86 instruction"),
         ("MID_INSTRUCTION", "direct branch"),
-        // The bytes after .text share the executable segment but are not
-        // audited, so execution must not continue past the last instruction.
         (
             "CONDITIONAL_AT_END",
             "last .text instruction can fall through",
@@ -88,8 +84,6 @@ fn cargo_audits_the_elf_before_embedding() {
     );
     require_rejected(&mut cargo, &stripped, "missing .symtab");
 
-    // A rebuild of the MM image keeps CRABEFI_MM_ELF unchanged. Cargo must
-    // invalidate the previously successful audit when the file is replaced.
     let rebuilt = dir.path().join("rebuilt.elf");
     fs::copy(&good, &rebuilt).unwrap();
     require_success(cargo.env("CRABEFI_MM_ELF", &rebuilt));

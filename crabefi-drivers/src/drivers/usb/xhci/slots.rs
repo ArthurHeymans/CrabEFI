@@ -1,5 +1,3 @@
-//! xHCI device slots and addressing.
-
 use super::super::controller::DeviceDescriptor;
 use super::{ControlDma, TrbRing, XhciError};
 use alloc::alloc::{Layout, alloc};
@@ -110,19 +108,13 @@ impl Drop for UnpublishedDma {
     }
 }
 
-/// USB device slot
 pub struct UsbSlot {
-    /// Slot ID
     pub slot_id: u8,
-    /// Device context DMA allocation
     pub(super) device_context: ControlDma,
-    /// Input context DMA allocation
     pub(super) input_context: ControlDma,
     /// Transfer rings for each endpoint (0 = control, 1-30 = other)
     pub transfer_rings: [Option<TrbRing>; 31],
-    /// Device descriptor
     pub device_desc: DeviceDescriptor,
-    /// Port number
     pub port: u8,
     /// Controller-local Protocol Speed ID.
     pub speed: u8,
@@ -130,42 +122,24 @@ pub struct UsbSlot {
     pub is_superspeed: bool,
     /// Upstream high-speed hub's TT, inherited through full-speed hubs.
     pub(super) transaction_translator: Option<TransactionTranslator>,
-    /// Is this a mass storage device?
     pub is_mass_storage: bool,
-    /// Mass storage interface number (for BOT reset recovery)
     pub mass_storage_interface: u8,
-    /// Bulk IN endpoint
     pub bulk_in_ep: u8,
-    /// Bulk OUT endpoint
     pub bulk_out_ep: u8,
-    /// Descriptor max packet size for bulk IN.
     pub bulk_in_max_packet: u16,
-    /// Descriptor max packet size for bulk OUT.
     pub bulk_out_max_packet: u16,
-    /// Is this a HID keyboard device?
     pub is_hid_keyboard: bool,
-    /// Is this a HID mouse device?
     pub is_hid_mouse: bool,
-    /// Interrupt IN endpoint for HID keyboard
     pub interrupt_in_ep: u8,
-    /// Mouse interrupt IN endpoint
     pub mouse_interrupt_in_ep: u8,
-    /// Max packet size for mouse interrupt endpoint
     pub mouse_interrupt_max_packet: u16,
-    /// Polling interval for mouse interrupt endpoint (in ms)
     pub mouse_interrupt_interval: u8,
-    /// Max packet size for interrupt endpoint
     pub interrupt_max_packet: u16,
-    /// Polling interval for interrupt endpoint (in ms)
     pub interrupt_interval: u8,
-    /// Is this a hub?
     pub is_hub: bool,
     pub(super) sublinks: Option<super::speed::SublinkSpeeds>,
-    /// Route string for this device (xHCI hub topology)
     pub route_string: u32,
-    /// Root hub port this device chain starts from
     pub root_port: u8,
-    /// Parent hub `(hub_slot_id, hub_port)` if attached behind a hub.
     pub parent_hub: Option<(u8, u8)>,
 }
 
@@ -271,19 +245,7 @@ fn endpoint_recovery_command(slot_id: u8, dci: u8, timed_out: bool) -> super::Ra
 }
 
 impl super::XhciController {
-    /// Reset an endpoint after a stall or other error
-    ///
-    /// This sends a Reset Endpoint command followed by a Set TR Dequeue Pointer
-    /// command to recover the endpoint and allow new transfers.
-    ///
-    /// Based on U-Boot's reset_ep() in xhci-ring.c and xHCI spec section 4.6.8.
-    ///
-    /// # Arguments
-    /// * `slot_id` - The device slot ID
-    /// * `dci` - The Device Context Index (endpoint index in xHCI terms)
-    ///
-    /// # Returns
-    /// Ok(()) on success, Err on failure
+    /// Reset Endpoint + Set TR Dequeue Pointer (xHCI 4.6.8).
     pub(super) fn reset_endpoint(&mut self, slot_id: u8, dci: u8) -> Result<(), XhciError> {
         self.recover_endpoint(slot_id, dci, false)
     }
@@ -310,13 +272,7 @@ impl super::XhciController {
         self.discard_endpoint_transfers(slot_id, dci)
     }
 
-    /// Skip pending TDs while the endpoint is stopped or halted.
     fn discard_endpoint_transfers(&mut self, slot_id: u8, dci: u8) -> Result<(), XhciError> {
-        // Step 2: Send Set TR Dequeue Pointer command
-        // This updates the endpoint's transfer ring dequeue pointer to match our enqueue pointer,
-        // effectively discarding any pending TRBs and allowing new transfers.
-
-        // Get the transfer ring for this endpoint
         let slot = self
             .slots
             .get(slot_id as usize)
@@ -327,8 +283,6 @@ impl super::XhciController {
             .as_ref()
             .ok_or(XhciError::DeviceNotFound)?;
 
-        // The dequeue pointer should point to the current enqueue position
-        // using the device-visible DMA address.
         let dequeue_ptr = ring.dma_base + (ring.enqueue_idx * 16) as u64;
         let dequeue_ptr_with_dcs = dequeue_ptr | if ring.cycle { 1 } else { 0 };
 
@@ -345,7 +299,6 @@ impl super::XhciController {
         barrier::mmio_write();
         self.ring_doorbell(0, 0);
 
-        // Wait for Set TR Dequeue Pointer completion
         match self.wait_command_completion() {
             Ok(_) => {
                 log::debug!(
@@ -362,7 +315,6 @@ impl super::XhciController {
         Ok(())
     }
 
-    /// Enable a slot
     pub(super) fn enable_slot(&mut self) -> Result<u8, XhciError> {
         let cmd_addr = self.cmd_ring.enqueue(command::EnableSlot::new(), false);
         log::debug!(
@@ -373,9 +325,8 @@ impl super::XhciController {
         );
 
         barrier::mmio_write();
-        self.ring_doorbell(0, 0); // Ring host controller doorbell
+        self.ring_doorbell(0, 0);
 
-        // Check USBSTS after ringing doorbell
         let usbsts = self.registers.operational.usbsts.read_volatile();
         log::debug!("xHCI: USBSTS after doorbell: {:?}", usbsts);
 
@@ -383,7 +334,6 @@ impl super::XhciController {
         Ok(completion.slot_id())
     }
 
-    /// Address a device
     pub(super) fn address_slot(
         &mut self,
         slot_id: u8,
@@ -424,14 +374,12 @@ impl super::XhciController {
 
         let input_ptr = input_ctx_cpu as *mut u8;
 
-        // Set up input control context: add slot and EP0.
         // SAFETY: the aligned input context allocation is zeroed and unpublished.
         let input = unsafe { Self::input_context(input_ptr, self.context_size) };
         let control = input.control_mut();
         control.set_add_context_flag(0);
         control.set_add_context_flag(1);
 
-        // Set up slot context
         let slot_ctx = input.device_mut().slot_mut();
         slot_ctx.set_context_entries(1);
         slot_ctx.set_speed(speed);
@@ -474,12 +422,10 @@ impl super::XhciController {
         // their RAII guards so OOM frees all three allocations cleanly.
         let slot_box = SlotBox::allocate()?;
 
-        // Set up transfer ring
         let ring = TrbRing::new(ring_dma.take(), 256)?;
 
         // Track ownership before exposing any pages to the controller.
         // Failed Address Device commands are rolled back by the port task.
-        // Store slot info
         let mut transfer_rings: [Option<TrbRing>; 31] = core::array::from_fn(|_| None);
         transfer_rings[0] = Some(ring);
 

@@ -1,9 +1,6 @@
-//! Dependency-free bounded PCI conventional-capability walking.
-
 /// Maximum number of conventional capability nodes that can fit in config space.
 pub const MAX_CAPABILITY_HOPS: usize = 48;
 
-/// Select the header-specific conventional capability-pointer register.
 pub const fn capability_pointer_offset(status: u16, header_type: u8) -> Option<u16> {
     if status & (1 << 4) == 0 {
         return None;
@@ -15,7 +12,6 @@ pub const fn capability_pointer_offset(status: u16, header_type: u8) -> Option<u
     }
 }
 
-/// Walk a conventional capability chain beginning at `start`.
 pub fn find_capability_from<F, E>(
     start: u8,
     target_id: u8,

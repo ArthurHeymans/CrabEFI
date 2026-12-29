@@ -1,10 +1,3 @@
-//! Storage Device Enumeration and Access
-//!
-//! Every disk CrabEFI can boot from is identified by a [`StorageId`].
-//! [`devices()`] enumerates all of them (NVMe namespaces, AHCI ports, USB mass
-//! storage, SDHCI cards, virtio disks and platform-provided devices) and [`with_disk()`]
-//! lends one out as a `&mut dyn BlockDevice` for the duration of a closure.
-
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::num::NonZeroU64;
@@ -18,15 +11,8 @@ use crate::drivers::pci::PciAddress;
 use crate::drivers::virtio;
 use crate::drivers::{ahci, nvme, sdhci, usb};
 
-/// Platform-provided block devices registered by [`crate::init_platform()`].
-///
-/// Every entry points to a device that lives for the firmware's entire
-/// lifetime (`init_platform` is `-> !`). The list itself lives on the
-/// boot-services heap.
 static PLATFORM_BLOCK_DEVICES: Local<Vec<*mut dyn BlockDevice>> = Local::new(Vec::new());
 
-/// Register platform-provided block devices from [`crate::PlatformConfig`].
-///
 /// # Safety
 ///
 /// The block device references in `devices` must remain valid for the
@@ -52,30 +38,33 @@ pub unsafe fn register_platform_block_devices(devices: &mut [&mut dyn BlockDevic
     });
 }
 
-/// Identity of one storage device across menu, boot and EFI protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageId {
-    /// NVMe namespace
-    Nvme { controller_id: usize, nsid: u32 },
-    /// AHCI/SATA port (index into the controller's active ports)
-    Ahci { controller_id: usize, port: usize },
-    /// USB mass storage device
+    Nvme {
+        controller_id: usize,
+        nsid: u32,
+    },
+    Ahci {
+        controller_id: usize,
+        port: usize,
+    },
     Usb {
         controller_id: usize,
         device_addr: u8,
         attachment_id: NonZeroU64,
     },
-    /// SDHCI (SD card / eMMC)
-    Sdhci { controller_id: usize },
-    /// Virtio block device. Present without the `virtio` feature too, so
-    /// consumers that match on it keep compiling under feature unification.
-    Virtio { controller_id: usize },
-    /// Platform-provided block device (via [`crate::PlatformConfig::block_devices`]).
-    Platform { index: usize },
+    Sdhci {
+        controller_id: usize,
+    },
+    Virtio {
+        controller_id: usize,
+    },
+    Platform {
+        index: usize,
+    },
 }
 
 impl StorageId {
-    /// Get a short description of the device type
     pub fn description(&self) -> &'static str {
         match self {
             StorageId::Nvme { .. } => "NVMe",
@@ -88,27 +77,15 @@ impl StorageId {
     }
 }
 
-/// A storage device found by [`devices()`].
 #[derive(Debug, Clone)]
 pub struct StorageDevice {
-    /// Device identity used with [`with_disk()`].
     pub id: StorageId,
-    /// PCI address of the controller, when the device sits behind one.
     pub pci: Option<PciAddress>,
-    /// Geometry and media properties.
     pub info: BlockDeviceInfo,
-    /// Attached as external storage: USB, removable media, or a SATA
-    /// device on an external or hot-plug capable port.
     pub external: bool,
-    /// Short display name for boot menu entries (e.g. "NVMe ns1").
     pub label: String<32>,
 }
 
-/// Enumerate every available storage device.
-///
-/// Order: NVMe namespaces, AHCI ports, USB mass storage, SDHCI cards, virtio
-/// disks, then platform-provided devices. USB mass-storage devices are initialized on
-/// first sight and stay registered afterwards.
 pub fn devices() -> Vec<StorageDevice> {
     let mut devices = Vec::new();
     let mut push = |device: StorageDevice| devices.push(device);
@@ -223,14 +200,6 @@ pub fn devices() -> Vec<StorageDevice> {
     devices
 }
 
-/// Lend the device identified by `id` to `f` as a `&mut dyn BlockDevice`.
-///
-/// The owning controller stays locked while `f` runs, so `f` must not call
-/// into loaded images or access the same controller through another path.
-///
-/// # Returns
-/// The closure's result, or [`BlockError::NoMedia`] when `id` does not
-/// resolve to a present device.
 pub fn with_disk<R>(
     id: StorageId,
     f: impl FnOnce(&mut dyn BlockDevice) -> R,
@@ -308,9 +277,6 @@ fn with_disk_dyn(id: StorageId, f: &mut dyn FnMut(&mut dyn BlockDevice)) -> Resu
     .ok_or(BlockError::NoMedia)
 }
 
-/// Driver-specific block transfers behind a [`Disk`].
-///
-/// Parameters are already validated and buffers are trimmed to whole blocks.
 trait Driver {
     type Error: core::fmt::Debug + Into<BlockError>;
     fn transfer(&mut self, lba: u64, count: u32, buffer: Transfer<'_>) -> Result<(), Self::Error>;
@@ -373,7 +339,6 @@ impl Driver for &mut virtio::blk::VirtioBlk {
     }
 }
 
-/// A USB mass storage device with the controller it is attached to.
 struct UsbDisk<'a> {
     device: &'a mut usb::UsbMassStorage,
     controller: &'a mut dyn usb::UsbController,
@@ -399,7 +364,6 @@ impl Driver for UsbDisk<'_> {
     }
 }
 
-/// A driver device borrowed for one [`with_disk()`] call.
 struct Disk<D> {
     id: StorageId,
     info: BlockDeviceInfo,
@@ -454,16 +418,12 @@ impl<D: Driver> BlockDevice for Disk<D> {
     }
 
     fn flush(&mut self) -> Result<(), BlockError> {
-        // Protection may have changed after earlier writes were accepted.
-        // Permanently read-only drivers already provide a no-op flush.
         self.driver
             .flush()
             .map_err(|e| self.io_failed("cache flush", 0, e))
     }
 }
 
-/// Media description of a fixed disk. Drivers with write support clear
-/// `read_only` themselves.
 fn fixed_disk_info(num_blocks: u64, block_size: u32) -> BlockDeviceInfo {
     BlockDeviceInfo {
         num_blocks,
@@ -498,8 +458,6 @@ fn ahci_external(port: &ahci::AhciPort) -> bool {
         || (port.hot_plug && !crate::hooks::internal_hot_plug_sata())
 }
 
-/// Whether `id` is external storage, as [`StorageDevice::external`];
-/// `None` if it is not present.
 pub fn is_external(id: StorageId) -> Option<bool> {
     match id {
         StorageId::Nvme { .. } => Some(false),
@@ -539,7 +497,6 @@ fn virtio_disk_info(device: &virtio::blk::VirtioBlk) -> BlockDeviceInfo {
     }
 }
 
-/// Format a device label, truncated to the label capacity.
 fn label(args: core::fmt::Arguments<'_>) -> String<32> {
     struct Truncating(String<32>);
 

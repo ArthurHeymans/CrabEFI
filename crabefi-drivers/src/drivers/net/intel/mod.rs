@@ -1,14 +1,3 @@
-//! Unified polled Intel 1G PCIe Ethernet driver.
-//!
-//! Covers discrete and ICH/PCH-integrated copper Intel controllers:
-//! - Legacy / discrete 8254x and 8257x: 82540EM, 82574L, 82573L (ThinkPad X60/T60)
-//! - ICH/PCH-integrated GbE: 82566MM (ThinkPad X61/T61), 82567LM
-//!   (ThinkPad X200/T400), 82577LM (ThinkPad X201), 82579LM (ThinkPad X220),
-//!   I217-LM/V (LPT), I219-LM/V (Lenovo M900 Tiny, ThinkPad T480)
-//! - Modern 82576 / I210 / I211 / I350 copper controllers
-//!
-//! I225/I226 is omitted until its advanced-TX path is verified on hardware.
-
 pub mod ich;
 pub mod nvm;
 pub mod phy;
@@ -40,15 +29,11 @@ use regs::{
     TXQ_BASE_MODERN, modify_reg, poll_until, read_reg, write_reg,
 };
 
-/// Intel PCI Vendor ID.
 pub const INTEL_VENDOR_ID: u16 = 0x8086;
 
-/// Number of RX descriptors in the ring (32 * 2 KiB = 64 KiB RX buffer pool).
 const NUM_RX_DESC: usize = 32;
-/// Number of TX descriptors in the ring (16 * 2 KiB = 32 KiB TX buffer pool).
 /// One slot is always reserved so `TDT` never wraps onto `TDH`.
 const NUM_TX_DESC: usize = 16;
-/// Fixed per-descriptor packet buffer size in bytes (matches RCTL BSIZE=2048 / SRRCTL=2).
 const PACKET_BUF_SIZE: usize = 2048;
 
 const RX_DESC_SIZE: usize = core::mem::size_of::<LegacyRxDesc>();
@@ -58,12 +43,11 @@ const TX_RING_BYTES: usize = NUM_TX_DESC * TX_DESC_SIZE;
 const RX_BUFS_BYTES: usize = NUM_RX_DESC * PACKET_BUF_SIZE;
 const TX_BUFS_BYTES: usize = NUM_TX_DESC * PACKET_BUF_SIZE;
 
-/// Minimum MMIO BAR0 size required for legacy register blocks (`0x0000..0x8000`).
+/// Minimum MMIO BAR0 size for legacy registers (`0x0000..0x8000`).
 const MIN_MMIO_LEGACY: usize = 0x8000;
-/// Minimum MMIO BAR0 size required for modern queues and SPT in-BAR0 flash (`0xE000+`).
+/// Minimum MMIO BAR0 size for modern queues and SPT in-BAR0 flash (`0xE000+`).
 const MIN_MMIO_EXTENDED: usize = 0x10000;
 
-/// Hardware family governing reset, semaphore, NVM, PHY, and queue layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntelFamily {
     /// Legacy 8254x (`82540EM`): 8254x EERD, no PCIe GIO master disable.
@@ -106,7 +90,6 @@ impl IntelFamily {
     }
 }
 
-/// Static table entry describing a supported Intel PCI Ethernet controller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntelDeviceInfo {
     pub device_id: u16,
@@ -125,7 +108,6 @@ impl IntelDeviceInfo {
     }
 }
 
-/// Supported Intel 1G Ethernet PCI device IDs (discrete copper + ICH/PCH-integrated).
 pub const SUPPORTED_DEVICES: &[IntelDeviceInfo] = &[
     // Legacy & discrete PCIe GbE
     IntelDeviceInfo {
@@ -307,7 +289,6 @@ pub const SUPPORTED_DEVICES: &[IntelDeviceInfo] = &[
     },
 ];
 
-/// Look up device metadata for a PCI vendor/device ID pair.
 pub fn lookup_device(vendor_id: u16, device_id: u16) -> Option<IntelDeviceInfo> {
     if vendor_id != INTEL_VENDOR_ID {
         return None;
@@ -349,7 +330,6 @@ struct RxCompletion {
     len: usize,
 }
 
-/// Active DMA ring allocations owned by a started [`IntelNic`].
 struct ActiveRings {
     rx_ring: DmaBuffer,
     rx_bufs: DmaBuffer,
@@ -357,8 +337,6 @@ struct ActiveRings {
     tx_bufs: DmaBuffer,
     modern: bool,
     rx_next: usize,
-    /// Set while discarding a multi-descriptor (non-EOP) RX frame so its
-    /// trailing EOP descriptor is not delivered as a fresh packet.
     rx_dropping_fragment: bool,
     tx_head: usize,
     tx_tail: usize,
@@ -449,11 +427,8 @@ impl ActiveRings {
 }
 
 enum NicState {
-    /// Idle; a MAC reset is required before enabling DMA.
     Unreset,
-    /// Stopped after a clean reset; can restart without flapping the PHY link.
     Stopped,
-    /// Active DMA rings running.
     Running(ActiveRings),
     /// DMA rings retained because hardware quiescence could not be verified.
     Quarantined(ActiveRings),
@@ -468,7 +443,6 @@ impl NicState {
     }
 }
 
-/// Polled Intel 1G Ethernet controller instance.
 pub struct IntelNic {
     pci_address: PciAddress,
     info: IntelDeviceInfo,
@@ -755,7 +729,6 @@ impl IntelNic {
         None
     }
 
-    /// Probe and construct a stopped [`IntelNic`] from a discovered PCI device.
     pub fn probe_and_create(device: &PciDevice) -> Result<Self, NetError> {
         let info =
             lookup_device(device.vendor_id, device.device_id).ok_or(NetError::Unsupported)?;
@@ -1239,13 +1212,10 @@ impl NetDevice for IntelNic {
     }
 }
 
-/// PCI driver entry point: probe a PCI Ethernet device for Intel support.
 pub fn probe_pci(device: &PciDevice) -> bool {
     lookup_device(device.vendor_id, device.device_id).is_some()
 }
 
-/// PCI driver entry point: initialize a matched Intel Ethernet controller
-/// in its lazy stopped state.
 pub(crate) async fn init_controller(
     device: &PciDevice,
 ) -> Result<Box<dyn NetDevice + Send>, NetError> {

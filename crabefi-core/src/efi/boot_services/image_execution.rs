@@ -1,9 +1,3 @@
-//! Assembly-owned image invocation frames. Exit preparation returns normally;
-//! only foreign image frames are abandoned, never a suspended Rust setjmp frame.
-//! Callback-depth snapshots reject Exit through intervening firmware callbacks.
-//! Every firmware call into foreign callback code must use the shared guard;
-//! nested image calls get their own snapshot and remain independently exitable.
-
 use core::arch::naked_asm;
 
 use r_efi::efi::{Handle, Status, SystemTable};
@@ -39,12 +33,6 @@ impl Context {
     }
 }
 
-/// Invoke an EFI entry through an assembly-owned execution frame.
-///
-/// # Arguments
-/// `ctx` is the live context; `entry`, `handle`, and `st` describe the image call.
-/// # Returns
-/// The entry status on normal return; ignored after a successful Exit.
 /// # Safety
 /// The context must remain writable and stationary, and entry must implement
 /// the EFI ABI. Non-local Exit must not skip live firmware Rust callbacks.
@@ -88,9 +76,6 @@ pub(super) unsafe extern "C" fn invoke(
     );
 }
 
-// This wrapper has no Rust frame to abandon. The preparation routine returns
-// either a low-half physical context pointer, zero for unstarted-image success,
-// or an EFI error (high bit set). Firmware stacks reside in identity-mapped RAM.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 pub(in crate::efi::boot_services) extern "efiapi" fn exit(
@@ -107,9 +92,6 @@ pub(in crate::efi::boot_services) extern "efiapi" fn exit(
     );
 }
 
-/// AAPCS64 image-call boundary; same arguments, result, and safety contract as
-/// the x86_64 invocation above. Preserves the ABI-defined low halves of v8–v15.
-///
 /// # Safety
 /// Requires a live writable context and an EFI entry; Exit may skip only foreign frames.
 #[cfg(target_arch = "aarch64")]
@@ -166,11 +148,6 @@ pub(in crate::efi::boot_services) extern "efiapi" fn exit(
     );
 }
 
-// The selected riscv64gc target uses lp64d even though LTO can assemble module
-// asm with a narrower ISA. Scope +d locally rather than dropping ABI saves.
-// FS=Off means there is no live caller FP context: avoid FP instructions then.
-/// RISC-V image-call boundary; same arguments and result as the x86_64 version.
-///
 /// # Safety
 /// Requires a live writable context and an EFI entry; Exit may skip only foreign frames.
 #[cfg(target_arch = "riscv64")]
@@ -280,8 +257,6 @@ pub(in crate::efi::boot_services) extern "efiapi" fn exit(
 mod tests {
     use super::*;
 
-    // No Rust frame is skipped: the test image calls Exit from a second
-    // assembly function, with an instruction trap if Exit ever returns.
     #[unsafe(naked)]
     extern "efiapi" fn image(_handle: Handle, _st: *mut SystemTable) -> Status {
         naked_asm!("sub rsp, 40", "call {helper}", "ud2", helper = sym helper);
@@ -298,8 +273,6 @@ mod tests {
     extern "efiapi" fn outer(_handle: Handle, _st: *mut SystemTable) -> Status {
         let previous = CURRENT.get();
         crate::efi::boot_services::with_image_callback(|| {
-            // A callback cannot Exit the suspended outer image through this
-            // live Rust closure. It can start a new image that exits normally.
             let denied = exit(_handle, Status::ABORTED, 0, core::ptr::null_mut());
             assert_eq!(denied, Status::INVALID_PARAMETER);
             let mut inner = Context::new(2usize as Handle);

@@ -1,8 +1,3 @@
-//! Pass-Through Protocol Initialization
-//!
-//! This module initializes pass-through protocols for all detected storage devices.
-//! These protocols are used by TCG Opal and other security applications.
-
 use core::ffi::c_void;
 use r_efi::efi::{Guid, Handle, Status};
 
@@ -15,10 +10,6 @@ use crate::efi::protocols::nvme_pass_thru::{self, NVM_EXPRESS_PASS_THRU_GUID};
 use crate::efi::protocols::scsi_pass_thru::{self, EXT_SCSI_PASS_THRU_GUID};
 use crate::efi::protocols::storage_security::{self, STORAGE_SECURITY_COMMAND_GUID};
 
-/// Initialize all pass-through protocols for detected storage devices
-///
-/// This function should be called after storage drivers are initialized.
-/// It creates protocol instances and installs them on device handles.
 pub fn init() {
     log::info!("Initializing pass-through protocols...");
 
@@ -53,9 +44,7 @@ fn publish<P>(handle: Handle, guid: &Guid, protocol: *mut P, discard: impl FnOnc
     }
 }
 
-/// Initialize NVMe pass-through protocols
 fn init_nvme_pass_thru() {
-    // Iterate over all NVMe controllers
     for controller_index in 0..nvme::controller_count() {
         let Some((pci_addr, namespace_count)) =
             nvme::with_controller(controller_index, |controller| {
@@ -75,7 +64,6 @@ fn init_nvme_pass_thru() {
             pci_addr
         );
 
-        // Create a handle for the NVMe controller
         let controller_handle = match boot_services::create_handle() {
             Some(h) => h,
             None => {
@@ -87,10 +75,7 @@ fn init_nvme_pass_thru() {
             }
         };
 
-        // Install device path on controller handle
-        let controller_device_path = device_path::create_nvme_device_path(
-            pci_addr, 0, // Controller-level device path (no specific namespace)
-        );
+        let controller_device_path = device_path::create_nvme_device_path(pci_addr, 0);
         if !controller_device_path.is_null() {
             boot_services::install_protocol(
                 controller_handle,
@@ -99,7 +84,6 @@ fn init_nvme_pass_thru() {
             );
         }
 
-        // Install NVM Express Pass Through Protocol on controller handle
         let pass_thru = nvme_pass_thru::create_nvme_pass_thru_protocol(controller_index, pci_addr);
         publish(
             controller_handle,
@@ -108,17 +92,13 @@ fn init_nvme_pass_thru() {
             nvme_pass_thru::discard_unpublished,
         );
 
-        // Install Storage Security Command Protocol on each namespace
         for index in 0..namespace_count {
-            // Copy just the ID. Release the controller lock before installing
-            // protocols, which can call notification callbacks synchronously.
             let Some(nsid) = nvme::with_controller(controller_index, |controller| {
                 controller.namespaces().get(index).map(|ns| ns.nsid)
             })
             .flatten() else {
                 continue;
             };
-            // Create a handle for the namespace
             let ns_handle = match boot_services::create_handle() {
                 Some(h) => h,
                 None => {
@@ -127,7 +107,6 @@ fn init_nvme_pass_thru() {
                 }
             };
 
-            // Install device path on namespace handle
             let ns_device_path = device_path::create_nvme_device_path(pci_addr, nsid);
             if !ns_device_path.is_null() {
                 boot_services::install_protocol(
@@ -137,7 +116,6 @@ fn init_nvme_pass_thru() {
                 );
             }
 
-            // Install Storage Security Command Protocol
             let storage_security =
                 storage_security::create_storage_security_protocol(StorageId::Nvme {
                     controller_id: controller_index,
@@ -157,9 +135,7 @@ fn init_nvme_pass_thru() {
     }
 }
 
-/// Initialize AHCI/SATA pass-through protocols
 fn init_ahci_pass_thru() {
-    // Iterate over all AHCI controllers
     for controller_index in 0..ahci::controller_count() {
         let Some((pci_addr, num_ports)) = ahci::with_controller(controller_index, |controller| {
             (controller.pci_address(), controller.num_active_ports())
@@ -177,7 +153,6 @@ fn init_ahci_pass_thru() {
             pci_addr
         );
 
-        // Create a handle for the AHCI controller
         let controller_handle = match boot_services::create_handle() {
             Some(h) => h,
             None => {
@@ -189,10 +164,7 @@ fn init_ahci_pass_thru() {
             }
         };
 
-        // Install device path on controller handle
-        let controller_device_path = device_path::create_sata_device_path(
-            pci_addr, 0xFFFF, // Controller-level device path (no specific port)
-        );
+        let controller_device_path = device_path::create_sata_device_path(pci_addr, 0xFFFF);
         if !controller_device_path.is_null() {
             boot_services::install_protocol(
                 controller_handle,
@@ -201,7 +173,6 @@ fn init_ahci_pass_thru() {
             );
         }
 
-        // Install ATA Pass Through Protocol on controller handle
         let ata_pass_thru =
             ata_pass_thru::create_ata_pass_thru_protocol(controller_index, pci_addr);
         publish(
@@ -211,7 +182,6 @@ fn init_ahci_pass_thru() {
             ata_pass_thru::discard_unpublished,
         );
 
-        // For each active port, install Storage Security Command Protocol
         for port_index in 0..num_ports {
             let Some((port_num, device_type)) =
                 ahci::with_controller(controller_index, |controller| {
@@ -224,12 +194,10 @@ fn init_ahci_pass_thru() {
                 continue;
             };
 
-            // Skip non-SATA devices (no TCG Opal support)
             if device_type != ahci::DeviceType::Sata {
                 continue;
             }
 
-            // Create a handle for the SATA device
             let device_handle = match boot_services::create_handle() {
                 Some(h) => h,
                 None => {
@@ -238,7 +206,6 @@ fn init_ahci_pass_thru() {
                 }
             };
 
-            // Install device path on device handle
             let device_path_ptr = device_path::create_sata_device_path(pci_addr, port_num as u16);
             if !device_path_ptr.is_null() {
                 boot_services::install_protocol(
@@ -248,7 +215,6 @@ fn init_ahci_pass_thru() {
                 );
             }
 
-            // Install Storage Security Command Protocol
             let storage_security =
                 storage_security::create_storage_security_protocol(StorageId::Ahci {
                     controller_id: controller_index,
@@ -264,8 +230,6 @@ fn init_ahci_pass_thru() {
     }
 }
 
-/// Give each attached USB disk its pass-through protocols, and withdraw those of
-/// disks that are gone: another disk on the same port has the same device path.
 pub(crate) fn update_usb_pass_thru() {
     log::info!("Scanning for USB mass storage devices...");
     let devices = usb::mass_storage::attachments();
@@ -285,7 +249,6 @@ pub(crate) fn update_usb_pass_thru() {
         if devices.contains(&(controller_id, device_addr, attachment_id)) {
             return true;
         }
-        // All or nothing, so a block device still in use keeps its path.
         let mut guids = crate::boot::BLOCK_DEVICE_GUIDS.to_vec();
         guids.extend([
             EXT_SCSI_PASS_THRU_GUID,
@@ -308,7 +271,6 @@ pub(crate) fn update_usb_pass_thru() {
     }
 }
 
-/// Install USB SCSI pass-through protocols for one mass storage device
 fn init_usb_device_pass_thru(
     controller_index: usize,
     device_addr: u8,
@@ -333,7 +295,6 @@ fn init_usb_device_pass_thru(
         controller_index
     );
 
-    // Create a handle for the USB mass storage device
     let device_handle = match boot_services::create_handle() {
         Some(h) => h,
         None => {
@@ -342,7 +303,6 @@ fn init_usb_device_pass_thru(
         }
     };
 
-    // Install device path on device handle
     let device_path_ptr = DevicePathInfo::for_disk(storage, Some(pci_address))
         .map_or(core::ptr::null_mut(), |info| {
             device_path::create_disk_device_path(&info)
@@ -355,7 +315,6 @@ fn init_usb_device_pass_thru(
         );
     }
 
-    // Install Extended SCSI Pass Through Protocol
     let scsi_pass_thru = scsi_pass_thru::create_scsi_pass_thru_protocol(
         controller_index,
         device_addr,
@@ -369,7 +328,6 @@ fn init_usb_device_pass_thru(
         scsi_pass_thru::discard_unpublished,
     );
 
-    // Install Storage Security Command Protocol for USB device
     let storage_security = storage_security::create_storage_security_protocol(storage);
     publish(
         device_handle,

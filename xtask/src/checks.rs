@@ -66,8 +66,6 @@ fn inspect_x86_entry(mode: X86Entry, bytes: &[u8], report_stack: bool) -> Result
         "unexpected {opposite}"
     );
 
-    // Loaders look at PT_NOTE, not section headers. Check the owner, type and
-    // descriptor of the same note advertised in the allocated note section.
     let note_section = file.section_by_name(".note.crabefi");
     if let Some(section) = &note_section {
         ensure!(

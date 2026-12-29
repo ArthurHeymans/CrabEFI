@@ -1,5 +1,3 @@
-//! Decode only the connection descriptors not yet exposed by the AML crate.
-//! AML evaluation, namespace lookup and ordinary MMIO resources still use acpi.
 use zerocopy::{
     FromBytes, Immutable, KnownLayout,
     little_endian::{U16, U32},
@@ -16,7 +14,6 @@ pub(super) struct Interrupt<'a> {
     pub source: &'a str,
     pub pin: u16,
     pub active_low: bool,
-    /// Edge- rather than level-triggered.
     pub edge: bool,
 }
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -72,8 +69,6 @@ fn name(bytes: &[u8]) -> Result<&str, &'static str> {
     core::str::from_utf8(&bytes[..end]).map_err(|_| "resource source is not UTF-8")
 }
 
-/// Validate the framing before handing a resource template to the AML crate,
-/// whose descriptor parser currently assumes complete descriptor headers.
 pub(super) fn records(mut bytes: &[u8]) -> Result<alloc::vec::Vec<&[u8]>, &'static str> {
     if bytes.len() > 4096 {
         return Err("resource template exceeds input discovery limit");
@@ -105,7 +100,6 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Connections<'_>, &'static str> {
     for record in records(bytes)? {
         match record[0] {
             0x8e => {
-                // Other serial bus types are not touchpad I2C connections.
                 if record.get(5).copied() != Some(1) {
                     continue;
                 }
@@ -140,7 +134,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Connections<'_>, &'static str> {
                     Gpio::ref_from_prefix(record).map_err(|_| "short GPIO connection")?;
                 if gpio.kind != 0 {
                     continue;
-                } // GPIO I/O is not a report-ready interrupt.
+                }
                 let flags = gpio.interrupt_flags.get();
                 let polarity = (flags >> 1) & 3;
                 if gpio.revision != 1

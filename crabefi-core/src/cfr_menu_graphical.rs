@@ -1,4 +1,3 @@
-//! Firmware adapter for the CFR page in `crabefi-ui`.
 use crate::{
     FramebufferConfig,
     cfr::{self, CfrInfo},

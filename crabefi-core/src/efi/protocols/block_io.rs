@@ -1,5 +1,3 @@
-//! EFI Block I/O for whole disks and partition-relative views of those disks.
-
 use core::ffi::c_void;
 use r_efi::efi::{Boolean, Status};
 use r_efi::protocols::block_io;
@@ -9,13 +7,9 @@ use crate::drivers::block::BlockError;
 use crate::drivers::storage::{self, StorageId};
 use crate::efi::utils::allocate_protocol_value_with_log;
 
-/// Block I/O Protocol GUID.
 pub const BLOCK_IO_PROTOCOL_GUID: r_efi::efi::Guid = block_io::PROTOCOL_GUID;
-/// Block I/O Protocol revision.
 pub const BLOCK_IO_REVISION: u64 = block_io::REVISION;
-/// Block I/O media structure supplied by `r-efi`.
 pub type BlockIoMedia = block_io::Media;
-/// Block I/O protocol ABI supplied by `r-efi`.
 pub type BlockIoProtocol = block_io::Protocol;
 
 #[derive(Clone, Copy)]
@@ -25,7 +19,6 @@ struct BlockIoContext {
     start_lba: u64,
     num_blocks: u64,
     block_size: u32,
-    /// Provider generation is distinct from the per-handle EFI media ID.
     generation: u32,
 }
 
@@ -81,7 +74,6 @@ extern "efiapi" fn block_io_write_blocks(
     )
 }
 
-/// Don't turn a caller's write source into an exclusive reference.
 enum Buffer {
     Read(*mut u8),
     Write(*const u8),
@@ -162,7 +154,6 @@ fn transfer(
                 // SAFETY: EFI supplies a readable buffer for the duration of WriteBlocks.
                 let data = unsafe { core::slice::from_raw_parts(src, size) };
                 disk.write_blocks(absolute, count, data)?;
-                // Media.WriteCaching is false. GRUB need not call FlushBlocks.
                 disk.flush()
             }
         }
@@ -180,9 +171,6 @@ fn transfer(
     status(result)
 }
 
-/// USB can discover DATA PROTECT during WRITE. Reborrow the disk to see
-/// the updated provider state, not the snapshot taken before the command.
-/// A protected range alone does not make the entire medium read-only.
 fn refresh_write_protection(ctx: BlockIoContext) {
     let Ok(info) = storage::with_disk(ctx.storage, |disk| disk.info()) else {
         return;
@@ -216,7 +204,6 @@ extern "efiapi" fn block_io_flush_blocks(this: *mut BlockIoProtocol) -> Status {
     )
 }
 
-/// Create the whole-disk protocol, or return null if the device is unavailable.
 pub fn create_disk_block_io(
     storage: StorageId,
     num_blocks: u64,
@@ -225,11 +212,8 @@ pub fn create_disk_block_io(
     create_block_io_internal(storage, DISK_MEDIA_ID, 0, num_blocks, block_size, false)
 }
 
-/// Media ID of a whole disk, for Block I/O and Storage Security alike. Security
-/// software uses this value too when it finds no Block I/O to ask.
 pub const DISK_MEDIA_ID: u32 = 0;
 
-/// Create a partition view whose LBA zero maps to `start_lba` on `storage`.
 pub fn create_partition_block_io(
     storage: StorageId,
     partition_num: u32,
@@ -317,12 +301,10 @@ fn create_block_io_internal(
     protocol_ptr
 }
 
-/// Whether the firmware created this instance, rather than a loaded driver.
 pub fn is_instance(protocol: *mut BlockIoProtocol) -> bool {
     INSTANCES.get(protocol).is_some()
 }
 
-/// Whether `protocol` is the firmware's view of `storage` from `start_lba` on.
 pub fn is_view_of(
     protocol: *mut BlockIoProtocol,
     storage: StorageId,
@@ -334,7 +316,6 @@ pub fn is_view_of(
     })
 }
 
-/// Invalidate every handle for this attachment, including partition handles.
 pub fn mark_usb_removed(controller_id: usize, device_addr: u8, removed: core::num::NonZeroU64) {
     INSTANCES.for_each(|protocol, ctx| {
         if let StorageId::Usb {

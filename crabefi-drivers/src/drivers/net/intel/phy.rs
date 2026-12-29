@@ -1,5 +1,3 @@
-//! Intel GbE PHY access and `EXTCNF_CTRL.SWFLAG` ownership guard.
-
 use tock_registers::{LocalRegisterCopy, register_bitfields};
 
 use crate::barrier;
@@ -10,7 +8,6 @@ use super::regs::{
     EXTCNF_CTRL, MDIC, REG_EXTCNF_CTRL, REG_MDIC, modify_reg, poll_until, read_reg, write_reg,
 };
 
-/// IEEE 802.3 Clause 22 MII register addresses.
 const MII_BMCR: u32 = 0;
 const MII_BMSR: u32 = 1;
 /// IGP / HV PHY page select register (`page << 5`), addressed at MDIO address 1.
@@ -25,31 +22,18 @@ register_bitfields![u16,
         AUTONEG_ENABLE OFFSET(12) NUMBITS(1) []
     ]
 ];
-/// BMSR: Link Status (bit 2).
 const BMSR_LINK_STATUS: u16 = 1 << 2;
 
-/// Opaque RAII ownership token for `EXTCNF_CTRL.SWFLAG` on ICH/PCH controllers.
-///
-/// All PHY MDIC methods live on this guard and its inner state is private, so
-/// callers cannot forge a no-semaphore token for an ICH/PCH controller.
 pub struct SwFlagGuard<'a> {
     inner: GuardKind<'a>,
 }
 
 enum GuardKind<'a> {
-    /// Semaphore acquired on an ICH/PCH/SPT controller; released on drop unless
-    /// consumed by [`SwFlagGuard::consume_for_reset`].
     Held(&'a MmioRegion),
-    /// Discrete controller with no `EXTCNF_CTRL.SWFLAG` semaphore.
     NotNeeded(&'a MmioRegion),
 }
 
 impl<'a> SwFlagGuard<'a> {
-    /// Acquire `EXTCNF_CTRL.SWFLAG` when required by `family`, or return an
-    /// unforgeable no-semaphore token on discrete controllers.
-    ///
-    /// Returns `None` without touching `SWFLAG` if another owner holds the flag
-    /// for the entire wait window.
     pub fn acquire(mmio: &'a MmioRegion, family: IntelFamily, name: &str) -> Option<Self> {
         if !family.is_ich_pch() {
             return Some(Self {
@@ -98,7 +82,6 @@ impl<'a> SwFlagGuard<'a> {
         }
     }
 
-    /// Perform a Clause 22 MDIO read at `phy_addr`.
     pub fn mdic_read(&self, phy_addr: u32, reg: u32) -> Option<u16> {
         let mmio = self.mmio();
         write_reg(
@@ -119,7 +102,6 @@ impl<'a> SwFlagGuard<'a> {
         .flatten()
     }
 
-    /// Perform a Clause 22 MDIO write at `phy_addr`.
     pub fn mdic_write(&self, phy_addr: u32, reg: u32, data: u16) -> bool {
         let mmio = self.mmio();
         write_reg(

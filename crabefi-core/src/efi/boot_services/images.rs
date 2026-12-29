@@ -1,8 +1,3 @@
-//! EFI Boot Services image loading and boot handoff.
-//!
-//! `LoadImage`/`StartImage`/`UnloadImage`/`ExitBootServices` and the
-//! TCG deferred-measurement plumbing for boot applications.
-
 use super::super::allocator::{self, MemoryType};
 use super::super::image_loader;
 use super::super::protocols::device_path_view::DevicePath;
@@ -33,7 +28,6 @@ pub(super) use execution::exit;
 
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 
-/// EFI_EVENT_GROUP_BEFORE_EXIT_BOOT_SERVICES GUID (UEFI 2.8+)
 const EFI_EVENT_GROUP_BEFORE_EXIT_BOOT_SERVICES: Guid = Guid::from_fields(
     0x8be0e274,
     0x3970,
@@ -43,7 +37,6 @@ const EFI_EVENT_GROUP_BEFORE_EXIT_BOOT_SERVICES: Guid = Guid::from_fields(
     &[0x1a, 0xb9, 0x50, 0x2f, 0x3b, 0xfc],
 );
 
-/// EFI_EVENT_GROUP_EXIT_BOOT_SERVICES GUID
 const EFI_EVENT_GROUP_EXIT_BOOT_SERVICES: Guid = Guid::from_fields(
     0x27ABF055,
     0xB1B8,
@@ -53,7 +46,6 @@ const EFI_EVENT_GROUP_EXIT_BOOT_SERVICES: Guid = Guid::from_fields(
     &[0x74, 0x8F, 0x37, 0xBA, 0xA2, 0xDF],
 );
 
-/// Full device path to the loaded image (distinct from LoadedImage.FilePath).
 const LOADED_IMAGE_DEVICE_PATH_GUID: Guid = Guid::from_fields(
     0xbc62157e,
     0x3e33,
@@ -63,9 +55,6 @@ const LOADED_IMAGE_DEVICE_PATH_GUID: Guid = Guid::from_fields(
     &[0x2d, 0x3b, 0x36, 0xd7, 0x50, 0xdf],
 );
 
-/// Co-own a copied full path with the LoadedImage allocation, so caller buffers
-/// may be freed immediately after LoadImage. One FreePool releases both.
-/// A malformed path counts as no path.
 fn own_image_path(
     protocol: *mut r_efi::protocols::loaded_image::Protocol,
     path: *mut DevicePathProtocol,
@@ -103,8 +92,6 @@ fn own_image_path(
     result
 }
 
-/// Resources acquired during `LoadImage` before the image is committed to the
-/// loaded-image table. Rolled back via `DropGuard` on any intermediate failure.
 struct PendingImage {
     loaded_image: pe::LoadedImage,
     #[cfg(feature = "tpm")]
@@ -115,8 +102,6 @@ struct PendingImage {
 
 impl PendingImage {
     fn rollback(self) {
-        // Reclaim the handle before freeing the protocol allocation so the
-        // handle table never retains a dangling interface pointer.
         if let Some(handle) = self.handle {
             reclaim_image_handle(handle);
         }
@@ -130,11 +115,6 @@ impl PendingImage {
         }
     }
 }
-
-// ============================================================================
-// Image Functions
-// ============================================================================
-// Device path parsing and file loading helpers are in `super::super::image_loader`.
 
 pub(super) extern "efiapi" fn load_image(
     boot_policy: Boolean,
@@ -153,20 +133,16 @@ pub(super) extern "efiapi" fn load_image(
         source_size
     );
 
-    // Validate parameters
     if image_handle.is_null() {
         log::error!("BS.LoadImage: image_handle is NULL");
         return Status::INVALID_PARAMETER;
     }
 
-    // Determine the image source: either a caller-provided buffer or loaded from device path.
     enum ImageSource {
-        /// Caller-provided buffer — not owned by us, must not be freed
         Buffer {
             data_ptr: *mut c_void,
             data_size: usize,
         },
-        /// Loaded from device path — we allocated this buffer and must free it
         DevicePath {
             data_ptr: *mut c_void,
             data_size: usize,
@@ -211,17 +187,14 @@ pub(super) extern "efiapi" fn load_image(
         } => (*data_ptr, *data_size),
     };
 
-    // Create a slice from the source buffer
     let data = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, data_size) };
 
-    // Helper to free the buffer only if we own it (loaded from device path)
     let free_if_owned = |source: &ImageSource| {
         if let ImageSource::DevicePath { data_ptr, .. } = source {
             let _ = allocator::free_pool(*data_ptr as *mut u8);
         }
     };
 
-    // An image that cannot be hashed must not run without a trace in the TPM.
     #[cfg(feature = "tpm")]
     let digests = match super::super::tcg::measured_boot::precompute_pe_image_digests_all(data) {
         Ok(digests) => digests,
@@ -232,11 +205,6 @@ pub(super) extern "efiapi" fn load_image(
         }
     };
 
-    // Secure Boot verification (if enabled). As UEFI requires for
-    // SECURITY_VIOLATION, a rejected image is still loaded and gets a handle,
-    // but StartImage refuses it.
-    // An enforced build verifies every image, so StartImage never sees one
-    // that was loaded unverified while enforcement happened to be off.
     #[cfg(feature = "secure-boot")]
     let trust = if cfg!(feature = "secure-boot-enforced")
         || super::super::auth::is_secure_boot_enabled()
@@ -264,7 +232,6 @@ pub(super) extern "efiapi" fn load_image(
     #[cfg(not(feature = "secure-boot"))]
     let trust = ImageTrust::Allowed;
 
-    // Load the PE image using our PE loader
     let loaded_image = match pe::load_image(data) {
         Ok(img) => img,
         Err(status) => {
@@ -281,13 +248,10 @@ pub(super) extern "efiapi" fn load_image(
         loaded_image.image_size
     );
 
-    // Preserve metadata before releasing an owned source buffer.
     let image_subsystem = pe::parse_headers(data)
         .map(|headers| headers.subsystem())
         .unwrap_or(0);
 
-    // TCG measured boot: drivers are measured now; applications are deferred
-    // until StartImage after ReadyToBoot, with digests computed before freeing data.
     #[cfg(feature = "tpm")]
     let deferred_measurement = digests.and_then(|(count, digests)| {
         measure_pe_image_for_tcg(
@@ -299,11 +263,8 @@ pub(super) extern "efiapi" fn load_image(
         )
     });
 
-    // Free the buffer now that PE is loaded and measured (PE loading makes its own copy).
     free_if_owned(&source);
 
-    // Roll back every acquired image resource on any error before the image is
-    // committed to the loaded images table.
     let mut pending = core::mem::DropGuard::new(
         PendingImage {
             loaded_image,
@@ -315,16 +276,12 @@ pub(super) extern "efiapi" fn load_image(
         PendingImage::rollback,
     );
 
-    // Create a new handle for this image
     let Some(new_handle) = super::create_handle() else {
         log::error!("BS.LoadImage: Failed to create handle");
         return Status::OUT_OF_RESOURCES;
     };
     pending.handle = Some(new_handle);
 
-    // Create LoadedImageProtocol for this image
-    // Use the device handle from loading if we loaded from device path,
-    // otherwise try to get it from the parent
     let device_handle = match &source {
         ImageSource::DevicePath { device_handle, .. } => *device_handle,
         _ => image_loader::get_device_handle_from_parent(parent_image_handle),
@@ -354,12 +311,6 @@ pub(super) extern "efiapi" fn load_image(
         );
     }
 
-    // Resolve the supplied path to the device it names and the path relative
-    // to that device, as UEFI defines DeviceHandle and FilePath: first a file
-    // system, then, for buffer loads as edk2 does, any handle whose device
-    // path prefixes it (such as memory holding the image). An image read from
-    // a file system keeps the handle that supplied it. The firmware parent
-    // itself has no device to inherit.
     if !owned_path.is_null() {
         let locate = |mut guid: r_efi::efi::Guid| {
             let mut remaining = owned_path;
@@ -391,7 +342,6 @@ pub(super) extern "efiapi" fn load_image(
         log::warn!("BS.LoadImage: no DeviceHandle; the image cannot open its boot device");
     }
 
-    // Install the LoadedImageProtocol on the handle
     let status = super::install_protocol_internal(
         new_handle,
         &LOADED_IMAGE_PROTOCOL_GUID,
@@ -417,9 +367,7 @@ pub(super) extern "efiapi" fn load_image(
         return status;
     }
 
-    // Store the loaded image info so StartImage can find it
     let store_result = with_tables_mut(|efi_state| {
-        // Reuse a slot freed by UnloadImage, else grow the table.
         let images = &mut efi_state.loaded_images;
         let slot = match images.iter().position(|entry| entry.handle.is_null()) {
             Some(index) => Some(index),
@@ -470,7 +418,6 @@ pub(super) extern "efiapi" fn load_image(
         }
     }
 
-    // Return the new handle
     unsafe {
         *image_handle = new_handle;
     }
@@ -493,7 +440,6 @@ pub(super) extern "efiapi" fn load_image(
     Status::SUCCESS
 }
 
-/// The phase of a loaded image, or `None` when `image_handle` is not one.
 fn image_phase(image_handle: Handle) -> Option<ImagePhase> {
     tables().image(image_handle).map(|entry| entry.phase)
 }
@@ -525,7 +471,6 @@ pub(super) extern "efiapi" fn start_image(
         return Status::INVALID_PARAMETER;
     }
 
-    // Find the loaded image entry
     let (entry_point, image_base, image_subsystem, trust) = {
         let efi_state = tables();
         match efi_state.image(image_handle).map(|entry| {
@@ -551,16 +496,12 @@ pub(super) extern "efiapi" fn start_image(
         log::error!("BS.StartImage: image failed Secure Boot verification");
         return Status::SECURITY_VIOLATION;
     }
-    // An enforced build never runs an image without enforcement, whatever
-    // left it off (no persistent store, a failed key enrollment).
     #[cfg(feature = "secure-boot-enforced")]
     if !crate::efi::auth::is_secure_boot_enforcing_confirmed() {
         log::error!("BS.StartImage: Secure Boot is not enforcing in an enforced build");
         return Status::SECURITY_VIOLATION;
     }
 
-    // An image starts only once. Mark it running before ReadyToBoot can
-    // reenter UnloadImage.
     let started = with_tables_mut(|state| {
         state
             .image_mut(image_handle)
@@ -577,13 +518,9 @@ pub(super) extern "efiapi" fn start_image(
         image_base
     );
 
-    // Every started image is third-party code: payload MM's firmware phase
-    // must be over before it runs, whichever path loaded it.
     #[cfg(target_arch = "x86_64")]
     crate::efi::payload_mm::ready_to_boot();
 
-    // Signal EFI_EVENT_GROUP_READY_TO_BOOT before the first image is started
-    // and measure boot-attempt action events without duplicating separators.
     let is_application = image_subsystem == 10;
     measure_efi_application_start(is_application);
 
@@ -612,14 +549,10 @@ pub(super) extern "efiapi" fn start_image(
         let _ = allocator::free_pool(measurement.event_data);
     }
 
-    // Update table CRC32s one final time before handing off to the image
-    // (config tables may have changed since efi::init())
     super::super::system_table::update_crc32();
 
-    // Get the system table
     let system_table = super::super::get_system_table();
 
-    // The image may call any Boot Service, which may borrow any cell.
     crate::cell::assert_no_live_borrows();
     let mut context = execution::Context::new(image_handle);
     execution::CURRENT.set(core::ptr::addr_of_mut!(context));
@@ -656,15 +589,12 @@ pub(super) extern "efiapi" fn start_image(
         let _ = allocator::free_pool(context.data.cast());
     }
 
-    // Applications, and drivers that failed initialization, do not stay resident.
     if is_application || status.is_error() {
         let _ = release_image(image_handle);
     }
     status
 }
 
-/// Prepare Exit without abandoning a Rust frame. The assembly wrapper performs
-/// the transfer only after this function has returned and released all borrows.
 extern "efiapi" fn prepare_exit(
     image_handle: Handle,
     exit_status: Status,
@@ -673,11 +603,9 @@ extern "efiapi" fn prepare_exit(
 ) -> usize {
     let current = execution::CURRENT.get();
     if current.is_null() || unsafe { (*current).handle != image_handle } {
-        // UEFI also permits Exit on an image that has not been started.
         return if is_started(image_handle) {
             Status::INVALID_PARAMETER.as_usize()
         } else {
-            // Return success through the assembly wrapper, not as a context.
             let status = release_image(image_handle);
             if status == Status::SUCCESS {
                 0
@@ -686,7 +614,6 @@ extern "efiapi" fn prepare_exit(
             }
         };
     }
-    // Exit may only abandon image frames, not an intervening firmware callback.
     if unsafe { (*current).callback_depth } != super::image_callback_depth() {
         return Status::INVALID_PARAMETER.as_usize();
     }
@@ -718,8 +645,6 @@ extern "efiapi" fn prepare_exit(
     current as usize
 }
 
-/// Remove image-owned protocol records and reclaim the now-empty handle.
-/// Interface allocation ownership is handled by the caller, not the database.
 fn reclaim_image_handle(image_handle: Handle) {
     with_tables_mut(|state| remove_image_handle_records(state, image_handle));
 }
@@ -733,7 +658,6 @@ fn remove_image_handle_records(state: &mut Tables, image_handle: Handle) {
         .retain(|open| open.handle != image_handle);
 }
 
-/// Detach an image only when no other agent still has a blocking open on it.
 fn detach_loaded_image(
     state: &mut Tables,
     image_handle: Handle,
@@ -777,11 +701,7 @@ mod tests {
             });
         });
         let status = unload_image(image);
-        // A started image that is not current can be neither exited nor
-        // restarted.
         let exit = prepare_exit(image, Status::SUCCESS, 0, core::ptr::null_mut());
-        // An enforced build refuses every start here: this test has no runtime
-        // image to confirm enforcement with.
         #[cfg(not(feature = "secure-boot-enforced"))]
         let restart = start_image(image, core::ptr::null_mut(), core::ptr::null_mut());
         let phase = image_phase(image);
@@ -947,7 +867,6 @@ mod tests {
                 );
                 pending.handle = Some(handle);
                 pending.protocol = protocol;
-                // Drop `pending` without dismissing to simulate an error path.
             }
 
             assert!(tables().handles.iter().all(|entry| entry.handle != handle));
@@ -1011,7 +930,6 @@ mod tests {
                 Some(MemoryType::LoaderCode)
             );
 
-            // Clean up host test resources.
             committed.rollback();
             assert!(tables().handles.iter().all(|entry| entry.handle != handle));
             assert_eq!(
@@ -1023,12 +941,9 @@ mod tests {
 }
 
 pub(super) extern "efiapi" fn unload_image(image_handle: Handle) -> Status {
-    // This includes starts pending ReadyToBoot/measurement callbacks, before
-    // an initialized assembly context exists.
     if image_phase(image_handle) == Some(ImagePhase::Running) {
         return Status::ACCESS_DENIED;
     }
-    // Active images cannot be freed while their instruction pointer is live.
     let mut current = execution::CURRENT.get();
     while !current.is_null() {
         // SAFETY: contexts form the live, single-hart StartImage invocation stack.
@@ -1059,9 +974,6 @@ pub(super) extern "efiapi" fn unload_image(image_handle: Handle) -> Status {
     release_image(image_handle)
 }
 
-/// Give a loaded, not yet started image a pool copy of `options` as its
-/// LoadedImage.LoadOptions. The image record owns the copy and frees it when
-/// the image is unloaded, also if the image stays resident.
 pub(crate) fn set_image_load_options(image_handle: Handle, options: &[u8]) -> Result<(), Status> {
     let size = u32::try_from(options.len()).map_err(|_| Status::INVALID_PARAMETER)?;
     let protocol = super::get_protocol_on_handle(image_handle, &LOADED_IMAGE_PROTOCOL_GUID)
@@ -1103,8 +1015,6 @@ fn release_image(image_handle: Handle) -> Status {
         Err(status) => return status,
     };
     let protocol = super::get_protocol_on_handle(image_handle, &LOADED_IMAGE_PROTOCOL_GUID);
-    // Remove every interface before freeing code/data: image-installed interfaces
-    // can point inside those pages too. Only LoadedImage is allocated by us.
     reclaim_image_handle(image_handle);
     if !protocol.is_null() {
         let _ = allocator::free_pool(protocol.cast());
@@ -1149,8 +1059,6 @@ fn attempt_exit_boot_services<T>(
     quiesce_dma: impl FnOnce(),
     finish: impl FnOnce(T),
 ) -> Result<(), Status> {
-    // Both event groups call foreign code. A nested attempt must not signal
-    // the next group or commit while an outer callback is still running.
     if EXIT_ATTEMPT_ACTIVE.get() {
         return Err(Status::INVALID_PARAMETER);
     }
@@ -1168,8 +1076,6 @@ fn attempt_exit_boot_services<T>(
     let prepared = prepare().inspect_err(|&status| record_exit_failure(status))?;
     allocator::begin_exit_boot_services(key).inspect_err(|&status| record_exit_failure(status))?;
 
-    // The accepted map is frozen. Callbacks cannot change it, and firmware
-    // pages keep their Boot Services types until DMA has been quiesced.
     notify_exit_boot_services();
     quiesce_dma();
     allocator::finish_exit_boot_services();
@@ -1178,10 +1084,6 @@ fn attempt_exit_boot_services<T>(
 }
 
 fn signal_before_exit_boot_services_once() {
-    // UEFI 2.8+ orders the before-exit group ahead of key validation and the
-    // exit group, while handoff preparation can still allocate. Latch it once
-    // (matching EDK2 DxeMain) so a callback that allocates does not invalidate
-    // the map key on every retry and break loaders (like Linux) that retry once.
     if !BEFORE_EXIT_SIGNALED.get() {
         BEFORE_EXIT_SIGNALED.set(true);
         signal_event_group(&EFI_EVENT_GROUP_BEFORE_EXIT_BOOT_SERVICES);
@@ -1189,8 +1091,6 @@ fn signal_before_exit_boot_services_once() {
 }
 
 fn notify_exit_boot_services() {
-    // The key has been accepted and the map frozen, but firmware memory
-    // has not been reclaimed yet. Exit handlers may not allocate or free.
     crate::exec::stop_background();
     signal_exit_events(&EFI_EVENT_GROUP_EXIT_BOOT_SERVICES);
 }
@@ -1201,12 +1101,6 @@ fn prepare_boot_handoff() -> Result<RuntimeImageClient, Status> {
         return Err(Status::DEVICE_ERROR);
     };
 
-    // Rebuild the Memory Attributes Table in-place BEFORE locking the allocator.
-    // Runtime image and retained-buffer regions are registered after the
-    // initial table setup, so the final MAT must be rebuilt from the allocator.
-    // A stale MEMATTR table with missing entries causes Windows to crash.
-    // We use the in-place variant that overwrites the existing page without
-    // calling allocate_pages(), so the map_key stays valid for the caller.
     let prepare_status = system_table::rebuild_memory_attributes_table_in_place();
     if prepare_status != Status::SUCCESS {
         return Err(prepare_status);
@@ -1224,7 +1118,6 @@ fn record_exit_failure(status: Status) {
 }
 
 fn finish_exit(runtime_image: RuntimeImageClient) {
-    // TCG measured boot: measure ExitBootServices success into PCR 5.
     #[cfg(feature = "tpm")]
     super::super::tcg::measured_boot::measure_action_all(
         5,
@@ -1233,15 +1126,10 @@ fn finish_exit(runtime_image: RuntimeImageClient) {
 
     log::info!("ExitBootServices SUCCESS - transitioning to OS");
 
-    // Clean up hardware state for OS handoff.
-    // Re-enable keyboard interrupts so Linux's i8042 driver works.
     crate::drivers::keyboard_common::cleanup();
     #[cfg(feature = "ui")]
     crate::drivers::pointer::stop();
 
-    // Seal only after the allocator accepted the map key, while boot-time
-    // diagnostics are still reachable. A failed seal leaves no safe way to
-    // return to the OS after allocator EBS, so report it and halt explicitly.
     if let Err(seal_status) = runtime_image.seal() {
         log::error!(
             "FATAL: runtime image seal failed after allocator ExitBootServices: {:?}",
@@ -1255,27 +1143,13 @@ fn finish_exit(runtime_image: RuntimeImageClient) {
     crate::efi::varstore::persistence::detach_backend();
     log::info!("Runtime image sealed successfully");
 
-    // Let platform glue clean up integration-specific handoff state only
-    // after the final fallible step; hooks may disable non-runtime log
-    // buffers needed to diagnose a seal failure.
     if let Some(hooks) = crate::handoff::callbacks().hooks {
         hooks.on_exit_boot_services();
     }
 
-    // The OS gets control right after this: everything above is part of
-    // ExitBootServices.
     crate::timestamp::record(crate::timestamp::TS_CRABEFI_EXIT_BOOT_SERVICES);
 
-    // CRITICAL: Disable logging only after the final fallible runtime-image
-    // transition. The OS generally does not map firmware log devices as
-    // runtime memory.
     log::set_max_level(log::LevelFilter::Off);
-
-    // Security-state transitions are platform-owned. In particular,
-    // coreboot/TF-A already entered Non-Secure EL2. A PSCI version does
-    // not identify fstart or authorize its vendor-specific NS-switch SMC.
-    // Platforms needing that service must opt in through their own
-    // on_exit_boot_services hook, with the matching EL3 ABI.
 }
 
 #[cfg(feature = "tpm")]
@@ -1303,10 +1177,6 @@ pub(crate) fn serialize_tcg_image_load_event(
     event
 }
 
-/// Measure or defer a PE/COFF image for TCG measured boot.
-///
-/// Driver images are measured immediately. For applications the event data is
-/// made here, so `StartImage()` can log them after ReadyToBoot.
 #[cfg(feature = "tpm")]
 fn measure_pe_image_for_tcg(
     pe_data: &[u8],
@@ -1422,7 +1292,6 @@ mod exit_notification_tests {
     #[test]
     fn preparation_that_changes_the_key_cannot_freeze_the_map() {
         allocator::with_isolated_allocator(|| {
-            // Skip notification here; the other test covers it with real events.
             BEFORE_EXIT_SIGNALED.set(true);
             let key = allocator::get_map_key();
             let result = attempt_exit_boot_services(

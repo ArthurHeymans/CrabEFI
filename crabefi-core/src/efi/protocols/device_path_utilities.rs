@@ -1,11 +1,4 @@
-//! EFI Device Path Utilities Protocol
-//!
-//! Implements the `EFI_DEVICE_PATH_UTILITIES_PROTOCOL` which provides utility
-//! functions for creating and manipulating device paths. This protocol is
-//! required by GRUB2, systemd-boot, and shim for device path manipulation.
-//!
 //! Reference: UEFI Specification 2.10, Section 10.3
-//! Reference: EDK2 `MdePkg/Library/UefiDevicePathLib/UefiDevicePathLib.c`
 
 use core::ffi::c_void;
 use core::ptr;
@@ -25,12 +18,6 @@ use super::device_path_view::{DevicePath, Node, terminated};
 
 pub const DEVICE_PATH_UTILITIES_GUID: Guid = device_path_utilities::PROTOCOL_GUID;
 
-// ============================================================================
-// Path construction on checked views
-// ============================================================================
-
-/// `AppendDevicePath`: the first path's nodes followed by the whole second
-/// path. A missing path counts as empty.
 pub(crate) fn append(first: Option<DevicePath>, second: Option<DevicePath>) -> Option<Vec<u8>> {
     terminated(&[
         first.map_or(&[][..], DevicePath::body),
@@ -38,21 +25,16 @@ pub(crate) fn append(first: Option<DevicePath>, second: Option<DevicePath>) -> O
     ])
 }
 
-/// `AppendDevicePathInstance`: the path, an End-Instance separator, then the
-/// new instance.
 pub(crate) fn append_instance(path: DevicePath, instance: DevicePath) -> Option<Vec<u8>> {
     terminated(&[path.body(), EndNode::INSTANCE.as_bytes(), instance.body()])
 }
 
-/// The first instance as a complete path, and where the next one starts.
 pub(crate) fn next_instance(path: DevicePath) -> Option<(Vec<u8>, Option<usize>)> {
     let (instance, rest) = path.split_first_instance();
     let next = rest.map(|rest| path.as_bytes().len() - rest.as_bytes().len());
     Some((terminated(&[instance])?, next))
 }
 
-/// Allocate `len` zeroed bytes of pool memory the caller frees, and let
-/// `fill` write them.
 fn publish_with(len: usize, fill: impl FnOnce(&mut [u8])) -> *mut device_path::Protocol {
     let buf = alloc_pool(len);
     if !buf.is_null() {
@@ -67,19 +49,14 @@ fn publish_with(len: usize, fill: impl FnOnce(&mut [u8])) -> *mut device_path::P
     buf.cast()
 }
 
-/// Copy `bytes` into a new pool allocation the caller frees.
 pub(super) fn publish(bytes: &[u8]) -> *mut device_path::Protocol {
     publish_with(bytes.len(), |out| out.copy_from_slice(bytes))
 }
 
-/// Publish a path or node built in memory; `None` means it could not be built
-/// (invalid input, over size limit, or heap exhaustion).
 pub(super) fn publish_built(bytes: Option<Vec<u8>>) -> *mut device_path::Protocol {
     bytes.map_or(ptr::null_mut(), |bytes| publish(&bytes))
 }
 
-/// A caller's path: `Ok(None)` for null, `Err` when malformed.
-///
 /// # Safety
 /// As [`DevicePath::from_raw`]: `path` is null or points to a complete device
 /// path in one live allocation that outlives `'a`. EFI entry points satisfy
@@ -94,14 +71,9 @@ unsafe fn caller_path<'a>(
     unsafe { DevicePath::from_raw(path) }.map(Some).ok_or(())
 }
 
-// ============================================================================
-// Protocol function implementations
-//
 // SAFETY (all `caller_path` calls): EFI callers pass null or complete device
 // paths that stay valid for the duration of the call, and no view outlives it.
-// ============================================================================
 
-/// `GetDevicePathSize` — return total byte size of a device path including End node.
 extern "efiapi" fn get_device_path_size(device_path: *const device_path::Protocol) -> usize {
     unsafe { caller_path(device_path) }
         .ok()
@@ -109,7 +81,6 @@ extern "efiapi" fn get_device_path_size(device_path: *const device_path::Protoco
         .map_or(0, |path| path.as_bytes().len())
 }
 
-/// `DuplicateDevicePath` — allocate a copy of a device path.
 extern "efiapi" fn duplicate_device_path(
     device_path: *const device_path::Protocol,
 ) -> *mut device_path::Protocol {
@@ -119,11 +90,6 @@ extern "efiapi" fn duplicate_device_path(
     }
 }
 
-/// `AppendDevicePath` — concatenate two device paths.
-///
-/// - Both NULL: returns an end-only device path.
-/// - One NULL: returns a duplicate of the other.
-/// - Both non-NULL: Src1 nodes + Src2 (full, including its end node).
 extern "efiapi" fn append_device_path(
     src1: *const device_path::Protocol,
     src2: *const device_path::Protocol,
@@ -134,7 +100,6 @@ extern "efiapi" fn append_device_path(
     }
 }
 
-/// `AppendDeviceNode` — append a single node to a device path.
 extern "efiapi" fn append_device_node(
     device_path_ptr: *const device_path::Protocol,
     device_node: *const device_path::Protocol,
@@ -149,9 +114,6 @@ extern "efiapi" fn append_device_node(
     let Some(node) = (unsafe { Node::from_raw(device_node) }) else {
         return ptr::null_mut();
     };
-    // Like EDK2, wrap the node in a path of its own first. An End-Entire node
-    // then appends nothing; an End node with another subtype or length
-    // cannot form a path and is rejected.
     let Some(wrapped) = terminated(&[node.as_bytes()]) else {
         return ptr::null_mut();
     };
@@ -161,7 +123,6 @@ extern "efiapi" fn append_device_node(
     }
 }
 
-/// `AppendDevicePathInstance` — append a device path as a new instance.
 extern "efiapi" fn append_device_path_instance(
     device_path_ptr: *const device_path::Protocol,
     device_path_instance: *const device_path::Protocol,
@@ -175,10 +136,6 @@ extern "efiapi" fn append_device_path_instance(
     }
 }
 
-/// `GetNextDevicePathInstance` — extract the next instance from a multi-instance path.
-///
-/// Updates `*device_path_instance` to point past the current instance.
-/// Sets `*size` to the size of the returned instance (including an end-entire node).
 extern "efiapi" fn get_next_device_path_instance(
     device_path_instance: *mut *mut device_path::Protocol,
     size: *mut usize,
@@ -201,7 +158,6 @@ extern "efiapi" fn get_next_device_path_instance(
     };
     let copy = publish(&instance);
     if copy.is_null() {
-        // Leave the cursor on this instance so a retry does not skip it.
         return ptr::null_mut();
     }
     // SAFETY: caller-provided outputs; `next` lies inside the walked path.
@@ -215,7 +171,6 @@ extern "efiapi" fn get_next_device_path_instance(
     copy
 }
 
-/// `IsDevicePathMultiInstance` — check if a device path contains instance separators.
 extern "efiapi" fn is_device_path_multi_instance(
     device_path: *const device_path::Protocol,
 ) -> Boolean {
@@ -225,7 +180,6 @@ extern "efiapi" fn is_device_path_multi_instance(
     }
 }
 
-/// `CreateDeviceNode` — allocate a new device path node with specified type/subtype/length.
 extern "efiapi" fn create_device_node(
     node_type: u8,
     node_sub_type: u8,
@@ -241,13 +195,6 @@ extern "efiapi" fn create_device_node(
     })
 }
 
-// ============================================================================
-// Protocol creation
-// ============================================================================
-
-/// Create a Device Path Utilities protocol instance.
-///
-/// Returns a pointer suitable for `install_protocol`, or null on allocation failure.
 pub fn create_protocol() -> *mut c_void {
     let proto = allocate_protocol_value_with_log(
         "DevicePathUtilities",

@@ -1,9 +1,3 @@
-//! Kani formal verification proofs for BLS and GRUB parser primitives.
-//!
-//! Each harness verifies panic-freedom, termination/progress, and structural
-//! invariants over all symbolic inputs up to a tractable bound. Glob matching
-//! and path normalization are checked without length bounds in `../verus.rs`.
-
 use crate::bls::{self, vercmp::vercmp_bytes};
 use crate::grub::lexer::{extract_device_var, next_raw_token};
 
@@ -14,8 +8,6 @@ fn symbolic_bytes<const N: usize>() -> ([u8; N], usize) {
     (buf, len)
 }
 
-/// Convert a symbolic ASCII buffer of length `<= N` into `&str` without
-/// unwinding `core::str::from_utf8`'s SWAR/SIMD UTF-8 validation in CBMC.
 fn as_ascii_str<const N: usize>(buf: &[u8; N], len: usize) -> &str {
     let slice = &buf[..len];
     for &b in slice {
@@ -33,8 +25,6 @@ fn vercmp_is_reflexive_and_antisymmetric() {
     let a = &a_buf[..a_len];
     let b = &b_buf[..b_len];
 
-    // Antisymmetry over all (a, b) also proves reflexivity: when a == b,
-    // ord == ord.reverse() holds only for Ordering::Equal.
     assert_eq!(vercmp_bytes(a, b), vercmp_bytes(b, a).reverse());
 }
 

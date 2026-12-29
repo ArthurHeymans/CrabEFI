@@ -1,12 +1,3 @@
-//! Trial boots of a freshly activated A/B firmware slot.
-//!
-//! After a capsule activated the inactive slot, boots of that slot are trials
-//! until the OS confirms one by writing `CrabEFIFirmwareConfirm`; the volatile
-//! `CrabEFIFirmwareTrialPending` tells the OS that a trial is running. Without
-//! a confirmation after [`MAX_ATTEMPTS`] boots the previous slot is activated
-//! again. The flash is writable only in a capsule-update boot, so the rollback
-//! requests one and resets; that boot rolls back before any capsule is read.
-
 use alloc::vec::Vec;
 use r_efi::efi::Status;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U32};
@@ -17,7 +8,6 @@ use crate::efi::runtime_image::client::variables;
 use crate::logger::CRABEFI_SETTINGS_GUID;
 use crate::platform::{CapsuleBackend, FmapRegion, StorageError};
 
-/// Unconfirmed boots of the new slot before the previous one boots again.
 pub const MAX_ATTEMPTS: u8 = 3;
 
 const TRIAL: &str = "CrabEFIFirmwareTrial";
@@ -26,7 +16,6 @@ const PENDING: &str = "CrabEFIFirmwareTrialPending";
 const NON_VOLATILE: u32 = 0x1;
 const BOOT_SERVICE_ACCESS: u32 = 0x2;
 const RUNTIME_ACCESS: u32 = 0x4;
-/// No runtime access: the OS can neither read nor forge the trial state.
 const TRIAL_ATTRIBUTES: u32 = NON_VOLATILE | BOOT_SERVICE_ACCESS;
 const FORMAT: u8 = 1;
 
@@ -41,13 +30,11 @@ fn name(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(core::iter::once(0)).collect()
 }
 
-/// The stored form of a [`Trial`] up to its slot name.
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 struct TrialHeader {
     format: u8,
     attempts: u8,
-    /// Older firmware kept a flag here; it may be in the other slot.
     reserved: u8,
     slot_len: u8,
     version: U32,
@@ -104,16 +91,11 @@ fn failed(trial: &Trial) {
     finish();
 }
 
-/// An activated slot waits for its confirmation.
 pub fn pending() -> bool {
     load().is_some()
 }
 
-/// Record the trial of `slot`, about to be activated with firmware
-/// `version`. Stored before the activation, so a reset in between leaves a
-/// record the next boot checks against the slot that actually runs.
 pub fn start(slot: &FmapRegion, version: u32) -> bool {
-    // A confirmation left from an earlier update must not count.
     let _ = variables::delete(&CRABEFI_SETTINGS_GUID, &name(CONFIRM));
     let mut name = heapless::String::new();
     name.push_str(&slot.name).is_ok()
@@ -124,8 +106,6 @@ pub fn start(slot: &FmapRegion, version: u32) -> bool {
         })
 }
 
-/// Count this boot of a trial slot, finish a confirmed or failed trial, or
-/// roll back. Returns `true` if the system must reset now.
 pub fn check(backend: &mut dyn CapsuleBackend) -> bool {
     if backend.platform_owns_trial() {
         return false;
@@ -170,8 +150,6 @@ pub fn check(backend: &mut dyn CapsuleBackend) -> bool {
                 disk::clear_os_indications_capsule_bits();
                 true
             }
-            // Only a capsule-update boot may write the slot headers. Without
-            // the request the record stays, and the next boot asks again.
             Err(StorageError::WriteProtected) if !super::update_boot() => {
                 if disk::request_file_capsule_delivery() {
                     log::warn!(

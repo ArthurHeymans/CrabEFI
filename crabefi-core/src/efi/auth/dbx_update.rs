@@ -1,43 +1,3 @@
-//! Microsoft dbx (Forbidden Signature Database) Updates
-//!
-//! This module provides functionality to load and apply Microsoft's UEFI
-//! Forbidden Signature Database (dbx) updates. These updates contain revoked
-//! signatures that should be blocked from booting.
-//!
-//! # Security Model
-//!
-//! dbx updates MUST be signed by either:
-//! - A certificate in the KEK (Key Exchange Key) database
-//! - The Platform Key (PK)
-//!
-//! Updates are also subject to anti-downgrade protection:
-//! - Each update must have a timestamp newer than the current dbx timestamp
-//! - This prevents replay attacks using older dbx versions
-//!
-//! # Microsoft dbx Updates
-//!
-//! Microsoft publishes dbx updates that contain:
-//! - SHA-256 hashes of revoked bootloaders
-//! - X.509 certificates that have been compromised
-//!
-//! These are published at: https://www.microsoft.com/en-us/pkiops/revobjects
-//!
-//! # File Formats Supported
-//!
-//! - **Authenticated format** (.auth): EFI_VARIABLE_AUTHENTICATION_2 with PKCS#7 signature
-//! - **Raw format** (.bin/.esl): Only allowed in Setup Mode or for initial provisioning
-//!
-//! # Usage
-//!
-//! ```rust,ignore
-//! use crab_efi::efi::auth::dbx_update;
-//!
-//! // Search for and apply dbx updates from ESP
-//! if let Ok(count) = dbx_update::enroll_dbx_from_file() {
-//!     log::info!("Added {} entries to dbx", count);
-//! }
-//! ```
-
 use crabefi_efi_types::{
     authentication::{
         EfiTime, EfiVariableAuthentication2, SignatureIterator, SignatureListIterator,
@@ -57,10 +17,8 @@ use crate::fs::fat::FatFilesystem;
 use crate::fs::gpt;
 use alloc::vec::Vec;
 
-/// Maximum dbx update file size (1MB should be plenty)
 const MAX_DBX_SIZE: usize = 1024 * 1024;
 
-/// File paths to search for signed dbx updates (.auth format preferred)
 const DBX_AUTH_PATHS: &[&str] = &[
     "EFI\\keys\\dbxupdate.auth",
     "EFI\\keys\\DBXUPDATE.auth",
@@ -72,7 +30,6 @@ const DBX_AUTH_PATHS: &[&str] = &[
     "EFI\\MICROSOFT\\BOOT\\DBXUPDATE.auth",
 ];
 
-/// File paths to search for raw dbx files (only used in Setup Mode)
 const DBX_RAW_PATHS: &[&str] = &[
     "EFI\\keys\\dbx.bin",
     "EFI\\keys\\DBX.bin",
@@ -84,12 +41,9 @@ const DBX_RAW_PATHS: &[&str] = &[
     "EFI\\MICROSOFT\\BOOT\\DBX.bin",
 ];
 
-/// Source of dbx update
 #[derive(Debug, Clone, Copy)]
 pub enum DbxSource {
-    /// Authenticated update file (signed)
     Authenticated(&'static str),
-    /// Raw update file (only in Setup Mode)
     Raw(&'static str),
 }
 
@@ -102,19 +56,13 @@ impl DbxSource {
     }
 }
 
-/// Result of dbx enrollment
 #[derive(Debug, Clone)]
 pub struct DbxEnrollmentResult {
-    /// Number of SHA-256 hash entries added
     pub sha256_count: usize,
-    /// Number of X.509 certificates revoked, whole or by hash
     pub x509_count: usize,
-    /// Source where dbx was found
     pub source: &'static str,
 }
 
-/// Verified preview of the exact owned update the user may choose to import.
-/// Text-only builds consume `entries` but do not display the identity metadata.
 #[cfg_attr(
     not(feature = "ui"),
     expect(dead_code, reason = "only used when the ui feature is enabled")
@@ -122,11 +70,7 @@ pub struct DbxEnrollmentResult {
 pub(crate) struct DbxPreview {
     pub entries: DbxEnrollmentResult,
     pub timestamp: Option<EfiTime>,
-    /// SHA-256 of the cryptographically verified signer, not an arbitrary CMS cert.
     pub signer_sha256: Option<[u8; 32]>,
-    /// The signature binds APPEND_WRITE: applying the update merges its
-    /// entries into the existing dbx instead of replacing it. Microsoft's
-    /// published updates are signed this way.
     pub append: bool,
 }
 
@@ -144,17 +88,11 @@ pub(crate) fn preview_dbx_update(data: &[u8], source: DbxSource) -> Result<DbxPr
     }
 }
 
-/// Search all available ESPs for dbx update files
-///
-/// Prefers authenticated (.auth) files over raw files.
-/// Raw files are only accepted in Setup Mode.
 pub fn find_dbx_file() -> Option<(Vec<u8>, DbxSource)> {
-    // Try authenticated files first
     if let Some((data, source)) = search_all_disks_for_dbx(DBX_AUTH_PATHS) {
         return Some((data, DbxSource::Authenticated(source)));
     }
 
-    // Try raw files only in Setup Mode
     if is_setup_mode() {
         if let Some((data, source)) = search_all_disks_for_dbx(DBX_RAW_PATHS) {
             log::warn!("Using raw dbx file in Setup Mode - this is less secure");
@@ -167,18 +105,15 @@ pub fn find_dbx_file() -> Option<(Vec<u8>, DbxSource)> {
     None
 }
 
-/// Search all disks for dbx files with the given paths
 fn search_all_disks_for_dbx(paths: &[&str]) -> Option<(Vec<u8>, &'static str)> {
     super::search_all_disks(|disk, label| search_disk_for_dbx(disk, label, paths))
 }
 
-/// Search a disk for ESP partitions with dbx files
 fn search_disk_for_dbx(
     disk: &mut dyn BlockDevice,
     source: &'static str,
     paths: &[&str],
 ) -> Option<(Vec<u8>, &'static str)> {
-    // Read GPT
     let partitions = gpt::Gpt::read(disk).ok()?.into_partitions();
 
     for partition in &partitions {
@@ -186,13 +121,11 @@ fn search_disk_for_dbx(
             continue;
         }
 
-        // Try to mount as FAT
         let mut fat = match FatFilesystem::new(disk, partition.first_lba) {
             Ok(fs) => fs,
             Err(_) => continue,
         };
 
-        // Search for dbx file
         if let Some(data) = try_load_dbx_file(&mut fat, paths) {
             return Some((data, source));
         }
@@ -201,7 +134,6 @@ fn search_disk_for_dbx(
     None
 }
 
-/// Try to load a dbx file from any of the given paths
 fn try_load_dbx_file(fat: &mut FatFilesystem<'_>, paths: &[&str]) -> Option<Vec<u8>> {
     for path in paths {
         if let Ok(size) = fat.file_size(path)
@@ -220,20 +152,6 @@ fn try_load_dbx_file(fat: &mut FatFilesystem<'_>, paths: &[&str]) -> Option<Vec<
     None
 }
 
-/// Load and enroll dbx entries from a file on the ESP
-///
-/// This searches all ESPs for a dbx update file and applies it to the
-/// forbidden signature database.
-///
-/// # Security
-///
-/// - In User Mode: Only accepts authenticated (.auth) files signed by KEK or PK
-/// - In Setup Mode: Accepts raw files without signature verification
-/// - All updates are subject to anti-downgrade timestamp checking
-///
-/// # Returns
-///
-/// On success, returns the number of entries added to dbx.
 pub fn enroll_dbx_from_file() -> Result<DbxEnrollmentResult, AuthError> {
     log::info!("Searching for dbx update file on ESP...");
 
@@ -245,8 +163,6 @@ pub fn enroll_dbx_from_file() -> Result<DbxEnrollmentResult, AuthError> {
     enroll_dbx_data(data, source)
 }
 
-/// Import exactly the bytes the graphical UI verified and previewed. Revalidate
-/// at commit time too; never reopen a file after consent.
 pub(crate) fn enroll_dbx_data(
     data: Vec<u8>,
     source: DbxSource,
@@ -265,9 +181,6 @@ pub(crate) fn enroll_dbx_data(
                 return Err(AuthError::SignatureVerificationFailed);
             }
             let result = apply_raw_dbx_update(&data, src)?;
-            // Setup Mode may omit a signature, but not authentication history.
-            // Reuse firmware enrollment's strictly newer timestamped envelope,
-            // including when dbx was previously deleted authentically.
             super::boot::persist_key_variable(
                 crabefi_efi_types::secure_boot::SecureBootVariable::Dbx,
                 &data,
@@ -277,9 +190,6 @@ pub(crate) fn enroll_dbx_data(
         }
     };
 
-    // Submit with exactly the attributes the signature binds: the runtime
-    // hashes them into its own verification, and APPEND_WRITE selects
-    // merge-instead-of-replace semantics for the signature lists.
     submit_dbx_update(&data, append, |attributes, bytes| {
         crate::efi::runtime_image::client::variables::set(
             &r_efi::efi::Guid::from_bytes(&EFI_IMAGE_SECURITY_DATABASE_GUID),
@@ -300,8 +210,6 @@ pub(crate) fn enroll_dbx_data(
     Ok(result)
 }
 
-/// Single submission boundary, kept injectable so tests can assert the exact
-/// attributes and owned bytes passed to Runtime Services, not just verification.
 fn submit_dbx_update(
     data: &[u8],
     append: bool,
@@ -320,7 +228,6 @@ fn submit_dbx_update(
     }
 }
 
-/// Attributes a dbx write is submitted (and was signed) with.
 fn dbx_attributes(append: bool) -> u32 {
     super::attributes::SECURE_BOOT_ATTRS
         | if append {
@@ -334,17 +241,14 @@ fn inspect_authenticated_dbx_update(
     data: &[u8],
     source: &'static str,
 ) -> Result<DbxPreview, AuthError> {
-    // Runtime authentication has a tighter envelope bound than ESP loading.
     if data.len() > 48 * 1024 {
         return Err(AuthError::InputTooLarge);
     }
-    // Parse the EFI_VARIABLE_AUTHENTICATION_2 header
     let auth_header = EfiVariableAuthentication2::from_bytes(data).ok_or_else(|| {
         log::error!("Failed to parse EFI_VARIABLE_AUTHENTICATION_2 header");
         AuthError::InvalidHeader
     })?;
 
-    // Verify the certificate type is PKCS#7
     if auth_header.auth_info.cert_type != EFI_CERT_TYPE_PKCS7_GUID
         || auth_header.auth_info.hdr.w_revision != super::WIN_CERT_REVISION
         || auth_header.auth_info.hdr.w_certificate_type != super::WIN_CERT_TYPE_EFI_GUID
@@ -353,35 +257,23 @@ fn inspect_authenticated_dbx_update(
         return Err(AuthError::InvalidHeader);
     }
 
-    // Input bounds are independent of free space: even an empty runtime
-    // store cannot hold a larger variable. Reject before asking for consent.
     let sig_list_data = auth_header
         .variable_data(data)
         .ok_or(AuthError::InvalidHeader)?;
     validate_payload_size(sig_list_data)?;
 
-    // Get the timestamp from the header
     let update_timestamp = auth_header.time_stamp;
 
-    // Reject malformed timestamps before comparing: the nanosecond-precision
-    // comparator would otherwise let out-of-range fields (seconds, nanoseconds,
-    // timezone) sort after the current timestamp and defeat the anti-downgrade
-    // check. Mirrors the runtime image's verify_authenticated_variable.
     if !update_timestamp.is_valid() || !update_timestamp.has_zero_authentication_fields() {
         log::error!("dbx update timestamp is malformed");
         return Err(AuthError::InvalidTimestamp);
     }
 
-    // Get the PKCS#7 signature data
     let pkcs7_data = auth_header.cert_data(data).ok_or_else(|| {
         log::error!("Failed to extract PKCS#7 data from dbx update");
         AuthError::InvalidHeader
     })?;
 
-    // Verify signature against KEK or PK. The signed attributes are not
-    // recorded in the envelope, so verification determines whether the
-    // signer bound APPEND_WRITE (Microsoft's updates do) or a plain
-    // replace; the write is then submitted with the matching attributes.
     let (signer_sha256, append) = verify_dbx_signer(pkcs7_data, &update_timestamp, sig_list_data)?
         .ok_or_else(|| {
             log::error!("dbx update signature verification failed");
@@ -390,10 +282,6 @@ fn inspect_authenticated_dbx_update(
 
     log::info!("dbx update signature verified successfully");
 
-    // Anti-downgrade check: a replacement must be newer than the current
-    // dbx. An append is exempt, as in the runtime: it can only add
-    // revocations, and Microsoft stamps every update it publishes 2010.
-    // Unreadable history still refuses either kind.
     let replay_floor = super::boot::dbx_replay_floor()?;
     if !append && !update_timestamp.is_after(&replay_floor) {
         log::error!("dbx update timestamp is not newer than current (possible downgrade attack)");
@@ -408,10 +296,6 @@ fn inspect_authenticated_dbx_update(
     })
 }
 
-/// Apply a raw dbx update (Setup Mode only)
-///
-/// Raw updates don't have a signature, but we still check for a reasonable
-/// format and update the timestamp.
 fn apply_raw_dbx_update(
     data: &[u8],
     source: &'static str,
@@ -428,8 +312,6 @@ fn validate_payload_size(data: &[u8]) -> Result<(), AuthError> {
     }
 }
 
-/// Build the signed data blob for dbx variable authentication
-///
 /// Per UEFI spec, authenticated variables sign:
 /// - VariableName (UCS-2, null-terminated)
 /// - VendorGuid
@@ -468,20 +350,15 @@ fn build_dbx_signed_data(timestamp: &EfiTime, content: &[u8], attributes: u32) -
     data
 }
 
-/// Verify the dbx update signature against KEK or PK, returning the signer
-/// fingerprint and whether the signature binds APPEND_WRITE.
 fn verify_dbx_signer(
     pkcs7_data: &[u8],
     timestamp: &EfiTime,
     content: &[u8],
 ) -> Result<Option<([u8; 32], bool)>, AuthError> {
-    // Boot image verification supports larger RSA keys than authenticated
-    // runtime variables. Do not ask for consent to a signer runtime cannot use.
     let signed =
         crabefi_pkcs7::cms::SignedData::parse(pkcs7_data).map_err(|_| AuthError::InvalidHeader)?;
     validate_cms_certificates(&signed)?;
 
-    // Try to verify against KEK certificates, then PK.
     {
         let kek = kek_database();
         let trusted: Vec<&[u8]> = kek.x509_certificates().collect();
@@ -503,10 +380,6 @@ fn verify_dbx_signer(
     Ok(None)
 }
 
-/// Try both attribute variants the signer could have bound (append first:
-/// published revocation updates merge into dbx rather than replacing it).
-/// The variant that verifies is the one the write must be submitted with,
-/// because the runtime hashes the submitted attributes the same way.
 fn verify_signer_variants(
     pkcs7_data: &[u8],
     timestamp: &EfiTime,
@@ -524,13 +397,7 @@ fn verify_signer_variants(
     Ok(None)
 }
 
-/// The CMS blob must satisfy the runtime envelope limits (16 certificates of
-/// at most 16 KiB each, at most 8 signers). Certificates outside the runtime
-/// RSA policy are unusable there, not fatal; [`verify_with_trusted`] only
-/// accepts a chain without them.
 fn validate_cms_certificates(signed: &crabefi_pkcs7::cms::SignedData) -> Result<(), AuthError> {
-    // Match the runtime's detached CMS and digest policy before asking for
-    // consent; the boot-image verifier deliberately has a different policy.
     validate_digest_algorithm(signed.digest_algorithms.inner()?)?;
     if signed.encapsulated_content.content_type != crabefi_pkcs7::oid::DATA
         || signed.encapsulated_content.content.is_some()
@@ -568,8 +435,6 @@ fn validate_digest_algorithm(algorithm: crabefi_pkcs7::der::Tlv<'_>) -> Result<(
     Ok(())
 }
 
-/// Return the SHA-256 of the signing certificate if the CMS signature
-/// verifies (through its embedded chain) against any trusted certificate.
 fn verify_with_trusted<'a>(
     pkcs7_data: &[u8],
     signed_data: &[u8],
@@ -580,7 +445,6 @@ fn verify_with_trusted<'a>(
             continue;
         }
         match verify_pkcs7_signature_chain(pkcs7_data, signed_data, cert_data, true) {
-            // Do not ask for consent to a chain the runtime cannot verify.
             Ok(Some(chain))
                 if chain
                     .certificates
@@ -599,8 +463,6 @@ fn verify_with_trusted<'a>(
     Ok(None)
 }
 
-/// Match runtime authenticated-variable certificate limits, not the more
-/// permissive boot-image RSA verifier (which also supports 8192-bit keys).
 fn validate_dbx_certificate(der: &[u8]) -> Result<(), AuthError> {
     use crabefi_pkcs7::x509::{AlgorithmIdentifier, Certificate};
     if der.len() > 16 * 1024 {
@@ -625,7 +487,6 @@ fn runtime_rsa_supported(bytes: usize, exponent: Option<u64>) -> bool {
     bytes <= 512 && exponent.is_some_and(|exponent| exponent <= u32::MAX as u64)
 }
 
-/// Apply signature list entries to the dbx database
 fn apply_signature_list_entries(
     data: &[u8],
     source: &'static str,
@@ -636,9 +497,6 @@ fn apply_signature_list_entries(
     let mut sha256_count = 0usize;
     let mut x509_count = 0usize;
 
-    // Parse signature lists without mutating the boot cache. The original
-    // operation is committed through Runtime Services below; caches are then
-    // refreshed from that authoritative result.
     for (list, list_data) in SignatureListIterator::new(data) {
         let signature_type = list.signature_type;
         for (_, signature_data) in SignatureIterator::new(list, list_data) {
@@ -672,12 +530,6 @@ fn apply_signature_list_entries(
 mod tests {
     use super::*;
 
-    /// Genuine Microsoft revocation update (amd64), from
-    /// microsoft/secureboot_objects `PostSignedObjects/DBX/amd64/DBXUpdate.bin`
-    /// (git blob f6ccec74a078267d56222b44d31ad30757ee8717;
-    /// sha256 2089e3125e611376cb44326b5765674255443b2484f88de97251939d18055f68).
-    /// If a future Microsoft signer fails the preflight policy while the
-    /// runtime would accept it, this is the test that should turn red first.
     #[test]
     fn microsoft_dbxupdate_cms_policy_and_signature_verify() {
         let data = include_bytes!("testdata/microsoft_dbxupdate_x64.bin");
@@ -699,19 +551,14 @@ mod tests {
             .certificates()
             .map(|certificate| certificate.encoded)
             .collect();
-        // [0] Microsoft Windows UEFI Key Exchange Key (the signer),
-        // [1] Microsoft Corporation KEK CA 2011 (its issuer, the enrolled KEK).
         assert_eq!(certs.len(), 2);
 
-        // Microsoft binds APPEND_WRITE into the signature: the update merges
-        // into dbx instead of replacing it, and only verifies as such.
         let (signer, append) =
             verify_signer_variants(pkcs7, &header.time_stamp, sig_lists, &[certs[1]])
                 .expect("verification runs")
                 .expect("verifies through the KEK CA chain");
         assert_eq!(signer, sha256(certs[0]));
         assert!(append, "Microsoft's update is signed for append writes");
-        // Exercise the enrollment submission boundary with a recording setter.
         submit_dbx_update(data, append, |attributes, submitted| {
             assert_eq!(
                 attributes,
@@ -722,8 +569,6 @@ mod tests {
             r_efi::efi::Status::SUCCESS
         })
         .unwrap();
-        // The same signature must not verify as a plain replace write: the
-        // variant is bound by the signature, not chosen by the importer.
         let replace_signed_data =
             build_dbx_signed_data(&header.time_stamp, sig_lists, dbx_attributes(false));
         assert_eq!(
@@ -787,8 +632,6 @@ mod tests {
         let header = EfiVariableAuthentication2::from_bytes(data).unwrap();
         let cms = header.cert_data(data).unwrap();
         let signed = crabefi_pkcs7::cms::SignedData::parse(cms).unwrap();
-        // Algorithm declarations are not themselves covered by the RSA
-        // signature. Change each SHA-256 OID without changing the signature.
         for algorithm in [
             signed.digest_algorithms.inner().unwrap(),
             signed.signers().next().unwrap().unwrap().digest_algorithm,
@@ -808,7 +651,6 @@ mod tests {
 
     #[test]
     fn an_update_of_certificate_hashes_alone_is_accepted() {
-        // From test-apps/secure-boot-auth-test/gen_fixtures.py.
         let data = include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../test-apps/secure-boot-auth-test/fixtures/esp/sbtest/dbx-x509sha256.esl"
@@ -819,7 +661,6 @@ mod tests {
 
     #[test]
     fn preview_skips_certificates_the_runtime_cannot_use() {
-        // ECDSA then db-signer SignerInfos, from testdata/gen_ecdsa.sh.
         let cms = include_bytes!("testdata/cms-ecdsa-rsa.der");
         let content = include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

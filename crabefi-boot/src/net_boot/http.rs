@@ -1,9 +1,3 @@
-//! Minimal HTTP/1.1 GET client over `smoltcp` TCP.
-//!
-//! Supports `http://<ipv4>[:port]/<path>` URLs (as used in UEFI HTTP Boot and
-//! DHCP option 67). Enforces a hard [`MAX_DOWNLOAD_BYTES`] cap and rejects
-//! chunked transfer encoding cleanly.
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -22,7 +16,6 @@ const HTTP_LOCAL_PORT: u16 = 49400;
 const MAX_HEADER_BYTES: usize = 8192;
 const OVERALL_TIMEOUT_MS: u64 = 120_000;
 
-/// Parsed `http://<ipv4>[:port]/<path>` target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpUrl {
     pub host: Ipv4Addr,
@@ -30,7 +23,6 @@ pub struct HttpUrl {
     pub path: String,
 }
 
-/// Parse an `http://<ipv4>[:port]/<path>` URL.
 pub fn parse_http_url(url: &str) -> Result<HttpUrl, NetBootError> {
     let prefix = url.get(..7).ok_or(NetBootError::InvalidUrl)?;
     if !prefix.eq_ignore_ascii_case("http://") {
@@ -41,8 +33,6 @@ pub fn parse_http_url(url: &str) -> Result<HttpUrl, NetBootError> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    // Reject whitespace and control characters in the request-target to
-    // prevent HTTP request-line / header injection from untrusted DHCP data.
     if path
         .bytes()
         .any(|b| b <= 0x20 || b == 0x7f || !b.is_ascii())
@@ -69,7 +59,6 @@ pub fn parse_http_url(url: &str) -> Result<HttpUrl, NetBootError> {
     })
 }
 
-/// Parsed HTTP response header metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HttpResponseHead {
     pub status_code: u16,
@@ -77,10 +66,8 @@ pub(crate) struct HttpResponseHead {
     pub header_end: usize,
 }
 
-/// Parse HTTP/1.x status line and headers up to `\r\n\r\n`.
 pub(crate) fn parse_response_head(buf: &[u8]) -> Result<Option<HttpResponseHead>, NetBootError> {
     let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-        // Guard against an attacker sending an unbounded header without CRLFCRLF.
         if buf.len() > MAX_HEADER_BYTES {
             return Err(NetBootError::HttpFailed);
         }
@@ -131,7 +118,6 @@ pub(crate) fn parse_response_head(buf: &[u8]) -> Result<Option<HttpResponseHead>
     }))
 }
 
-/// Download a file via HTTP/1.1 GET into `body`.
 pub fn download(
     phy: &mut NetDevicePhy<'_>,
     iface: &mut Interface,
@@ -160,7 +146,6 @@ pub fn download(
         .connect(iface.context(), remote, local_port)
         .map_err(|_| NetBootError::HttpFailed)?;
 
-    // Wait for TCP handshake (up to 5 s).
     let connect_deadline = time::Timeout::from_ms(5000);
     while !connect_deadline.is_expired() {
         phy.reset_rx_budget();
@@ -294,7 +279,6 @@ pub fn download(
                         return Err(NetBootError::HttpFailed);
                     }
                 } else if !clean_fin {
-                    // Without Content-Length, a RST/Closed abort is a truncated transfer.
                     return Err(NetBootError::HttpFailed);
                 }
                 log::info!("net-boot: HTTP complete ({} bytes)", body.len());

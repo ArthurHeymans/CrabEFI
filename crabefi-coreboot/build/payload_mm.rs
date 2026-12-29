@@ -1,5 +1,3 @@
-//! Reject panic machinery and explicit traps before flattening the MM ELF for SMRAM.
-
 use std::{error::Error, fs, path::PathBuf};
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind};
@@ -22,8 +20,6 @@ pub(crate) fn embed() {
     fs::write(out.join("payload_mm.img"), blob).expect("write payload MM blob");
 }
 
-/// Audit and package the same bytes. The loader copies one segment linked at 0
-/// and applies the relative fixups, which must not change the audited code.
 fn audit_and_flatten(elf_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
     let file = ElfFile64::<LittleEndian>::parse(elf_bytes)?;
     if file.architecture() != object::Architecture::X86_64
@@ -51,8 +47,6 @@ fn audit_and_flatten(elf_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
         return Err("PT_LOAD file size exceeds its memory size".into());
     }
 
-    // The MM linker script puts all executable sections in .text at the start
-    // of the load segment. Check that we are decoding the bytes actually copied.
     let text = file.section_by_name(".text").ok_or("missing .text")?;
     let code = text.data()?;
     let executable = |flags| {
@@ -103,8 +97,6 @@ fn audit_and_flatten(elf_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
     }
     audit_code(code, [init, runtime])?;
 
-    // --emit-relocs preserves static link-time relocations too, but only
-    // .rela.dyn applies at load, per the MM linker script.
     let mut relocations = Vec::new();
     if let Some(section) = file.section_by_name(".rela.dyn") {
         let (relas, _) = section
@@ -140,7 +132,6 @@ fn audit_and_flatten(elf_bytes: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
         }
     }
 
-    // Header, relocation offsets (addends already stored in place), load bytes.
     let mut blob = b"CRABMMI\0".to_vec();
     for value in [
         filesz,
@@ -177,9 +168,6 @@ fn audit_code(code: &[u8], entries: [u64; 2]) -> Result<(), Box<dyn Error>> {
     let mut starts = vec![false; code.len()];
     let mut branches = Vec::new();
     let mut falls_through = false;
-    // The linked MM .text contains only code and decodable alignment padding.
-    // Do not exempt padding from trap rejection or scan for raw opcode bytes
-    // (which may legitimately appear in immediates and displacements).
     for instruction in Decoder::new(64, code, DecoderOptions::NONE) {
         let ip = instruction.ip();
         if instruction.is_invalid() {
@@ -205,8 +193,6 @@ fn audit_code(code: &[u8], entries: [u64; 2]) -> Result<(), Box<dyn Error>> {
         if instruction.op0_kind() == OpKind::NearBranch64 {
             branches.push((ip, instruction.near_branch_target()));
         }
-        // Conditional branches and returning calls continue at the next
-        // instruction, which must still be audited .text.
         falls_through = !matches!(
             instruction.flow_control(),
             FlowControl::UnconditionalBranch | FlowControl::IndirectBranch | FlowControl::Return
@@ -221,9 +207,6 @@ fn audit_code(code: &[u8], entries: [u64; 2]) -> Result<(), Box<dyn Error>> {
             return Err(format!("MM entry {entry:#x} is not a .text instruction boundary").into());
         }
     }
-    // A direct branch to an overlapping decode or outside the audited bytes
-    // would escape the linear scan. Indirect transfers (e.g. coreboot flash
-    // callbacks) are outside this check's scope.
     for (ip, target) in branches {
         if !is_start(target) {
             return Err(format!("direct branch at .text+{ip:#x} targets {target:#x}, not a .text instruction boundary").into());

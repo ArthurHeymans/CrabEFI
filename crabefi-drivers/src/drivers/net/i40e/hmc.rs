@@ -1,8 +1,3 @@
-//! Minimal paged-mode Host Memory Cache (HMC) for 1 TX + 1 RX LAN queue.
-//!
-//! Uses a single paged Segment Descriptor (SD 0) pointing to one 4 KiB Page
-//! Descriptor table and one 4 KiB backing page, which comfortably holds both
-//! the TX queue context (offset 0) and RX queue context (aligned to 512 B).
 //! Context bit offsets match Linux `i40e_lan_hmc.c`.
 
 use core::ptr;
@@ -34,17 +29,14 @@ pub fn pack_bits(dst: &mut [u8], lsb: usize, width: usize, val: u64) {
     }
 }
 
-/// Parameters for LAN TX Queue 0 HMC context (`i40e_hmc_txq_ce_info`).
 pub struct TxQueueContext {
-    /// Physical address of the TX descriptor ring (must be 128-byte aligned).
+    /// Must be 128-byte aligned.
     pub ring_phys: u64,
-    /// Number of TX descriptors in the ring.
     pub qlen: u16,
     /// Queue-set handle for TC0 from `GetVsiParams` / `UpdateVsiParams`.
     pub rdylist: u16,
 }
 
-/// Pack a LAN TX queue context into `dst` (must be zeroed and >= 128 bytes).
 pub fn pack_tx_context(dst: &mut [u8], ctx: &TxQueueContext) {
     debug_assert!(dst.len() >= 128);
     debug_assert_eq!(ctx.ring_phys % 128, 0);
@@ -58,19 +50,15 @@ pub fn pack_tx_context(dst: &mut [u8], ctx: &TxQueueContext) {
     pack_bits(dst, 84 + 7 * 128, 10, u64::from(ctx.rdylist));
 }
 
-/// Parameters for LAN RX Queue 0 HMC context (`i40e_hmc_rxq_ce_info`).
 pub struct RxQueueContext {
-    /// Physical address of the RX descriptor ring (must be 128-byte aligned).
+    /// Must be 128-byte aligned.
     pub ring_phys: u64,
-    /// Number of RX descriptors in the ring.
     pub qlen: u16,
-    /// Per-descriptor RX buffer size in bytes (multiple of 128, e.g. 2048).
+    /// Multiple of 128 bytes.
     pub buf_size: u16,
-    /// Maximum frame size in bytes (e.g. 1522).
     pub rxmax: u16,
 }
 
-/// Pack a LAN RX queue context into `dst` (must be zeroed and >= 32 bytes).
 pub fn pack_rx_context(dst: &mut [u8], ctx: &RxQueueContext) {
     debug_assert!(dst.len() >= 32);
     debug_assert_eq!(ctx.ring_phys % 128, 0);
@@ -93,7 +81,6 @@ pub fn pack_rx_context(dst: &mut [u8], ctx: &RxQueueContext) {
     pack_bits(dst, 201, 1, 1);
 }
 
-/// Paged-mode HMC backing store for 1 TX queue and 1 RX queue.
 pub struct LanHmc {
     pd_table: DmaBuffer,
     backing_page: DmaBuffer,
@@ -104,7 +91,6 @@ pub struct LanHmc {
 }
 
 impl LanHmc {
-    /// Allocate and program SD 0 / PD 0 and FPM base/count registers for 1 TX + 1 RX queue.
     pub fn init(mmio: MmioRegion, dma: DmaDomain, pf_id: u8) -> Result<Self, NetError> {
         let tx_exp = mmio.read32(regs::GLHMC_LANTXOBJSZ) & 0xF;
         let rx_exp = mmio.read32(regs::GLHMC_LANRXOBJSZ) & 0xF;
@@ -170,7 +156,6 @@ impl LanHmc {
         })
     }
 
-    /// Write TX queue 0 context into the HMC backing page and invalidate PD 0.
     pub fn write_tx_context(
         &mut self,
         mmio: MmioRegion,
@@ -194,7 +179,6 @@ impl LanHmc {
         Ok(())
     }
 
-    /// Write RX queue 0 context into the HMC backing page and invalidate PD 0.
     pub fn write_rx_context(
         &mut self,
         mmio: MmioRegion,
@@ -218,7 +202,6 @@ impl LanHmc {
         Ok(())
     }
 
-    /// Clear SD 0 and FPM counts in hardware before freeing HMC pages.
     pub fn clear_hardware(&mut self, mmio: MmioRegion) {
         self.pd_table.cells::<u64>()[0].set(0);
         barrier::mmio_write();

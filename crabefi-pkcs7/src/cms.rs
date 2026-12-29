@@ -1,17 +1,10 @@
-//! Borrowed PKCS#7/CMS `SignedData` views (RFC 5652).
-
 use sha2::{Digest, Sha256};
 
 use crate::der::{DecodeError, Reader, Result, Tlv, tag};
 use crate::oid;
 
-/// Structurally validated `SignedData`, from a `ContentInfo` or bare.
-///
-/// Algorithm identifiers are exposed undecoded; each caller applies its own
-/// algorithm policy.
 #[derive(Clone, Copy, Debug)]
 pub struct SignedData<'a> {
-    /// `digestAlgorithms` SET.
     pub digest_algorithms: Tlv<'a>,
     pub encapsulated_content: EncapsulatedContent<'a>,
     certificates: &'a [u8],
@@ -19,14 +12,6 @@ pub struct SignedData<'a> {
 }
 
 impl<'a> SignedData<'a> {
-    /// Parse the `SignedData` at the start of `input`, either wrapped in a
-    /// `ContentInfo` or bare: Microsoft's EFI authenticated-variable blobs
-    /// (including the shipping dbx updates) carry the raw `SignedData`
-    /// SEQUENCE as the certificate data. The two are told apart by the
-    /// first field inside the outer SEQUENCE — a version INTEGER for bare
-    /// `SignedData`, the content-type OID for `ContentInfo`. Bytes after
-    /// the outer SEQUENCE (such as WIN_CERTIFICATE alignment padding) are
-    /// ignored.
     pub fn parse(input: &'a [u8]) -> Result<Self> {
         let (outer, _padding) = Tlv::read(input)?;
         let mut probe = outer.contents(tag::SEQUENCE)?;
@@ -69,24 +54,18 @@ impl<'a> SignedData<'a> {
         })
     }
 
-    /// Elements of the `certificates` set, in encoding order. Elements are
-    /// not decoded; non-SEQUENCE entries are other `CertificateChoices`.
     pub fn certificates(&self) -> impl Iterator<Item = Tlv<'a>> + use<'a> {
         Reader::new(self.certificates).map_while(|certificate| certificate.ok())
     }
 
-    /// Each `SignerInfo`, decoded as it is reached.
     pub fn signers(&self) -> impl Iterator<Item = Result<SignerInfo<'a>>> + use<'a> {
         Reader::new(self.signer_infos).map(|signer| SignerInfo::parse(signer?))
     }
 }
 
-/// `EncapsulatedContentInfo`.
 #[derive(Clone, Copy, Debug)]
 pub struct EncapsulatedContent<'a> {
     pub content_type: &'a [u8],
-    /// The element inside `[0] EXPLICIT eContent`, absent for detached
-    /// signatures.
     pub content: Option<Tlv<'a>>,
 }
 
@@ -106,22 +85,15 @@ impl<'a> EncapsulatedContent<'a> {
     }
 }
 
-/// `SignerIdentifier`.
 #[derive(Clone, Copy, Debug)]
 pub enum SignerIdentifier<'a> {
-    /// Complete issuer `Name` encoding and serial number magnitude.
-    IssuerAndSerialNumber {
-        issuer: &'a [u8],
-        serial: &'a [u8],
-    },
+    IssuerAndSerialNumber { issuer: &'a [u8], serial: &'a [u8] },
     SubjectKeyIdentifier(&'a [u8]),
 }
 
-/// One `SignerInfo`.
 #[derive(Clone, Copy, Debug)]
 pub struct SignerInfo<'a> {
     pub identifier: SignerIdentifier<'a>,
-    /// `digestAlgorithm` SEQUENCE.
     pub digest_algorithm: Tlv<'a>,
     pub signed_attributes: Option<SignedAttributes<'a>>,
     pub signature: &'a [u8],
@@ -166,7 +138,6 @@ impl<'a> SignerInfo<'a> {
     }
 }
 
-/// Structurally validated `[0] IMPLICIT SignedAttributes`.
 #[derive(Clone, Copy, Debug)]
 pub struct SignedAttributes<'a> {
     encoded: &'a [u8],
@@ -183,18 +154,14 @@ impl<'a> SignedAttributes<'a> {
         })
     }
 
-    /// The `contentType` attribute value.
     pub fn content_type(&self) -> Result<&'a [u8]> {
         self.single_value(oid::CONTENT_TYPE)?.oid()
     }
 
-    /// The `messageDigest` attribute value.
     pub fn message_digest(&self) -> Result<&'a [u8]> {
         self.single_value(oid::MESSAGE_DIGEST)?.octet_string()
     }
 
-    /// SHA-256 over the attributes as signed: the encoding with the
-    /// `[0] IMPLICIT` tag replaced by the SET OF tag (RFC 5652, section 5.4).
     pub fn digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update([tag::SET]);
@@ -202,7 +169,6 @@ impl<'a> SignedAttributes<'a> {
         hash.finalize().into()
     }
 
-    /// The only value of the only attribute of type `oid`.
     fn single_value(&self, oid: &[u8]) -> Result<Tlv<'a>> {
         let mut matches = Reader::new(self.attributes)
             .map_while(|attribute| Attribute::parse(attribute.ok()?).ok())
@@ -214,7 +180,6 @@ impl<'a> SignedAttributes<'a> {
     }
 }
 
-/// `Attribute ::= SEQUENCE { attrType OID, attrValues SET OF ANY }`
 struct Attribute<'a> {
     oid: &'a [u8],
     values: &'a [u8],
@@ -280,8 +245,6 @@ mod tests {
         }
     }
 
-    /// Strip the ContentInfo wrapper the way Microsoft's EFI blobs omit
-    /// it: SEQUENCE { OID, [0] { SignedData } } -> SignedData alone.
     fn bare_signed_data(cms: &[u8]) -> &[u8] {
         let (outer, _) = Tlv::read(cms).unwrap();
         let mut content_info = outer.contents(tag::SEQUENCE).unwrap();

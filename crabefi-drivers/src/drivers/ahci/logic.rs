@@ -1,45 +1,28 @@
-//! Pure AHCI/ATA geometry, signature, DMA-range, and FIS calculations.
-
-/// Read DMA (28-bit LBA).
 pub const ATA_CMD_READ_DMA: u8 = 0xc8;
 
-/// Read DMA Extended (48-bit LBA).
 pub const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
 
-/// Device class represented by an exact SATA signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureKind {
-    /// ATA disk.
     Sata,
-    /// ATAPI packet device.
     Satapi,
-    /// Enclosure-management bridge.
     Semb,
-    /// Port multiplier.
     PortMultiplier,
 }
 
-/// ATA disk addressing mode selected from IDENTIFY data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AtaAddressing {
-    /// 28-bit LBA commands.
     Lba28,
-    /// 48-bit LBA commands.
     Lba48,
 }
 
-/// Validated ATA disk geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AtaGeometry {
-    /// Addressing command family.
     pub addressing: AtaAddressing,
-    /// Number of logical sectors.
     pub sector_count: u64,
-    /// Logical sector size in bytes.
     pub sector_size: u32,
 }
 
-/// Classify only signatures defined by the AHCI specification.
 pub const fn classify_signature(signature: u32) -> Option<SignatureKind> {
     match signature {
         0x0000_0101 => Some(SignatureKind::Sata),
@@ -50,7 +33,6 @@ pub const fn classify_signature(signature: u32) -> Option<SignatureKind> {
     }
 }
 
-/// Parse validated LBA capability, capacity, and logical sector size.
 pub fn identify_geometry(words: &[u16; 256]) -> Option<AtaGeometry> {
     // ATA word 49 bit 9: LBA supported.
     if words[49] & (1 << 9) == 0 {
@@ -91,7 +73,6 @@ pub fn identify_geometry(words: &[u16; 256]) -> Option<AtaGeometry> {
     })
 }
 
-/// Validate an ATA read range and command count encoding.
 pub const fn read_range_valid(
     addressing: AtaAddressing,
     sector_count: u64,
@@ -118,22 +99,15 @@ pub const fn read_range_valid(
         }
 }
 
-/// Register-FIS fields required for one ATA DMA read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadFis {
-    /// ATA command opcode.
     pub command: u8,
-    /// Six LBA bytes, low first.
     pub lba: [u8; 6],
-    /// Device/head register.
     pub device: u8,
-    /// Low count byte.
     pub count_low: u8,
-    /// High count byte.
     pub count_high: u8,
 }
 
-/// Encode an LBA28 or LBA48 DMA-read FIS.
 pub const fn encode_read_fis(addressing: AtaAddressing, lba: u64, count: u32) -> Option<ReadFis> {
     let limit = match addressing {
         AtaAddressing::Lba28 => 1 << 28,
@@ -168,14 +142,11 @@ pub const fn encode_read_fis(addressing: AtaAddressing, lba: u64, count: u32) ->
     }
 }
 
-/// Register-FIS fields required for one TRUSTED SEND or TRUSTED RECEIVE.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustedFis {
-    /// Security Protocol.
     pub feature: u8,
     /// Transfer length bits 15:8, then the SP Specific field, low byte first.
     pub lba: [u8; 3],
-    /// Transfer length bits 7:0.
     pub count: u8,
 }
 
@@ -200,33 +171,22 @@ pub const fn atapi_tfd_needs_request_sense(tfd: u32) -> bool {
     sts_err && matches!(sense_key, 0x02 | 0x06)
 }
 
-/// Decoded SCSI sense tuple (`Sense Key`, `ASC`, `ASCQ`) from `REQUEST SENSE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AtapiSense {
     /// SCSI Sense Key (low 4 bits).
     pub sense_key: u8,
-    /// Additional Sense Code.
     pub asc: u8,
-    /// Additional Sense Code Qualifier.
     pub ascq: u8,
 }
 
-/// Retry disposition for an ATAPI `CHECK CONDITION` after `REQUEST SENSE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AtapiSenseDisposition {
-    /// `UNIT ATTENTION` was cleared by `REQUEST SENSE`; retry immediately.
     RetryImmediate,
-    /// `NOT READY` (04h/01h: logical unit is in process of becoming ready);
-    /// wait before retrying.
     RetryAfterDelay,
-    /// Permanent or non-retryable sense (e.g. `NOT READY` 3Ah medium not
-    /// present, `ILLEGAL REQUEST`, etc.); fail immediately.
     Fail,
 }
 
 impl AtapiSense {
-    /// Parse a SCSI `REQUEST SENSE` response (fixed `0x70`/`0x71` or
-    /// descriptor `0x72`/`0x73` format).
     pub fn parse(data: &[u8]) -> Option<Self> {
         if data.len() < 3 {
             return None;
@@ -259,15 +219,12 @@ impl AtapiSense {
         }
     }
 
-    /// Classify whether a failed ATAPI `READ CAPACITY(10)` should be retried.
     pub const fn disposition(self) -> AtapiSenseDisposition {
         match (self.sense_key, self.asc, self.ascq) {
-            // UNIT ATTENTION: cleared by REQUEST SENSE, retry immediately.
+            // UNIT ATTENTION (cleared by REQUEST SENSE)
             (0x06, _, _) => AtapiSenseDisposition::RetryImmediate,
             // NOT READY - Logical unit is in process of becoming ready.
             (0x02, 0x04, 0x01) => AtapiSenseDisposition::RetryAfterDelay,
-            // All other NOT READY codes (e.g. 3Ah/xxh Medium not present) and
-            // all other sense keys are non-retryable.
             _ => AtapiSenseDisposition::Fail,
         }
     }

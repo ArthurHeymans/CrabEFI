@@ -1,6 +1,3 @@
-//! Strict SPI flash controller validation suite (Intel ICH9/PCH100/PCH300 + AMD FCH SPI100)
-//! running the real CrabEFI ELF on `TestBoard` + `femu-spi`.
-
 use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -29,7 +26,6 @@ pub(crate) const SUITE: Suite = Suite {
     profiles: PROFILES,
 };
 
-/// Bridges an [`IntelSpiController`] PCI function (`00:1f.0` LPC or `00:1f.5` SPI) onto [`TestBoard`].
 struct IntelSpiPciEndpoint {
     bdf: Bdf,
     header: Header,
@@ -81,7 +77,6 @@ impl PciEndpoint for IntelSpiPciEndpoint {
     }
 }
 
-/// Bridges an [`AmdSpi100Controller`] PCI function (`00:14.0` SMBus or `00:14.3` LPC) onto [`TestBoard`].
 struct AmdSpiPciEndpoint {
     bdf: Bdf,
     header: Header,
@@ -131,7 +126,6 @@ impl PciEndpoint for AmdSpiPciEndpoint {
     }
 }
 
-/// Mounts a [`SpiMmapWindow`] on [`TestBoard`] and forwards flash violations.
 struct MmapFlashPeripheral {
     window: SpiMmapWindow,
     flash: NorFlash,
@@ -163,9 +157,7 @@ impl MmioPeripheral for MmapFlashPeripheral {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FlashExpectation {
-    /// CrabEFI formats `SMMSTORE` with a valid EDK2 Firmware Volume header (`_FVH` at +0x28).
     FormattedEdk2Fv { smmstore_offset: usize },
-    /// Hardware write-protection blocks writes; `SMMSTORE` remains erased (`0xFF`).
     RemainsErased { smmstore_offset: usize },
 }
 
@@ -352,7 +344,6 @@ fn setup_standard_16m_layout(flash: &NorFlash, with_ifd: bool) -> Vec<LbRecord> 
     ]
 }
 
-/// 1. Intel PCH100 Sunrise Point-LP visible SPI (`8086:9d24` at `00:1f.5`), hwseq, writable BIOS_CNTL.
 fn build_intel_pch100_visible(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let flash = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());
@@ -379,7 +370,6 @@ fn build_intel_pch100_visible(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     )
 }
 
-/// 2. Intel PCH100 Sunrise Point-LP hidden SPI function (`00:1f.0` LPC `8086:9d48`, hidden `00:1f.5`).
 fn build_intel_pch100_hidden(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let flash = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());
@@ -406,7 +396,6 @@ fn build_intel_pch100_hidden(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     )
 }
 
-/// 3. Intel PCH300 Cannon Point-H hidden SPI with `BIOS_CNTL` = `BLE | SMM_BWP` (hardware write-protected).
 fn build_intel_pch300_bios_cntl_wp(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let flash = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());
@@ -436,7 +425,6 @@ fn build_intel_pch300_bios_cntl_wp(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     )
 }
 
-/// 4. Intel PCH100 visible SPI where `PR0` write-protects the `SMMSTORE` region (`0x00e0_0000..0x00e3_ffff`).
 fn build_intel_pch100_pr0_protected(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let flash = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());
@@ -466,7 +454,6 @@ fn build_intel_pch100_pr0_protected(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     )
 }
 
-/// 5. Intel ICH9R (`8086:2916` at `00:1f.0`, RCBA + `0x3800`) with 64 KiB `BERASE` granularity.
 fn build_intel_ich9_64k_erase(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let flash = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());
@@ -496,10 +483,6 @@ fn build_intel_ich9_64k_erase(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     )
 }
 
-/// 6. Intel PCH100 on a 32 MiB flash with a 16 MiB top-of-4GiB mmap window alias:
-///    `FMAP` and `SMMSTORE` sit in the lower 16 MiB (`0x0020_0000`, `0x00e0_0000`), unreachable
-///    from the 16 MiB mmap window (`flash[0x0100_0000..0x0200_0000]`), proving CrabEFI uses
-///    27-bit `FADDR` controller access rather than the aliased mmap window.
 fn build_intel_pch100_32m_mmap_alias(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let flash = NorFlash::new_erased(32 * 1024 * 1024, NorFlashConfig::w25q256jv());
@@ -545,7 +528,6 @@ fn build_intel_pch100_32m_mmap_alias(clock: Clock, _esp: &[u8]) -> BuiltProfile 
             sector_size: 4096,
             erase_cmd: 0x20,
             four_byte_mode: true,
-            // Only the top 16 MiB is mapped below 4 GiB.
             windows: vec![SpiFlashWindow {
                 flash_base: 0x0100_0000,
                 host_base: 0xff00_0000,
@@ -581,7 +563,6 @@ fn build_intel_pch100_32m_mmap_alias(clock: Clock, _esp: &[u8]) -> BuiltProfile 
     )
 }
 
-/// 7. AMD FCH SPI100 Phoenix (`1022:790b` rev `0x71` + `1022:790e` LPC), 16 MiB W25Q128JV.
 fn build_amd_spi100_phoenix(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let flash = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());
@@ -608,9 +589,6 @@ fn build_amd_spi100_phoenix(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     )
 }
 
-/// 8. AMD FCH SPI100 on 32 MiB W25Q256JV with PSP A/B slot layout + Slot A write-protected bounds.
-///    `SMMSTORE` sits at `0x00fc_0000` (lower 16 MiB ROM2 window, outside write-protected Slot A)
-///    while `COREBOOT_B` occupies `0x0100_0000..0x01fc_0000` in the upper 16 MiB.
 fn build_amd_spi100_psp_ab_32m(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let flash = NorFlash::new_erased(32 * 1024 * 1024, NorFlashConfig::w25q256jv());
@@ -700,7 +678,6 @@ fn build_amd_spi100_psp_ab_32m(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     )
 }
 
-/// 9. AMD FCH SPI100 with ROM Armor / `ILLEGAL_ACCESS` write protection enabled.
 fn build_amd_spi100_rom_armor_wp(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let flash = NorFlash::new_erased(16 * 1024 * 1024, NorFlashConfig::w25q128jv());
@@ -714,7 +691,6 @@ fn build_amd_spi100_rom_armor_wp(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     )));
     attach_amd_spi(&mut board, spi);
     attach_mmap_window(&mut board, &flash, 0xff00_0000, 0, 16 * 1024 * 1024);
-    // The firmware only learns of the protection by trying to format the store.
     let expected_violation = Some("while protected (SPI100 write_protected / ROM Armor)");
     BuiltProfile {
         expected_violation,

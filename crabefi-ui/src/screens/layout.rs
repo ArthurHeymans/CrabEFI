@@ -1,12 +1,6 @@
-//! Shared physical geometry and typography. No display-DPI assumptions.
-//!
-//! Two typographic modes exist: compact (designed for 1024x768, e.g. a
-//! ThinkPad X61) and large (1080p and up). F8 switches for the session.
-
 use super::render::FontSize;
 use crate::{FramebufferConfig, Surface};
 
-/// The F8 text-size choice. `Auto` follows the resolution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TextSize {
     #[default]
@@ -18,37 +12,23 @@ pub enum TextSize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Metrics {
     pub large: bool,
-    /// Labels, key legend, table headings.
     pub small: FontSize,
-    /// Rows, values and prose.
     pub body: FontSize,
-    /// Pane titles (drawn bold).
     pub title: FontSize,
-    /// Brand and status headline (drawn bold).
     pub big: FontSize,
-    /// Outer horizontal margin.
     pub pad: u32,
-    /// Vertical rhythm between blocks.
     pub gap: u32,
     pub header: u32,
     pub tab: u32,
     pub footer: u32,
     pub row: u32,
     pub button: u32,
-    /// Prose line advance for `body`.
     pub line: u32,
-    /// Prose line advance for `small`.
     pub small_line: u32,
-    /// Key column of label/value fact sheets.
     pub key_col: u32,
-    /// Brand mark pixel size.
     pub crab: u32,
 }
 
-/// Canvas height the tallest fixed page needs in large metrics (Security:
-/// title + six action rows + separators + action bar). Below it those rows
-/// would spill over the bar and into the footer legend while staying
-/// clickable, so a large request (F8) falls back to compact instead.
 const LARGE_MIN_CANVAS_H: u32 = 372;
 
 fn effective_large(requested: bool, fb: &FramebufferConfig) -> bool {
@@ -65,7 +45,6 @@ impl Metrics {
         Self::for_size(fb, fb.text_size())
     }
 
-    /// Metrics of a framebuffer with an explicit text-size choice.
     pub fn for_size(fb: &FramebufferConfig, size: TextSize) -> Self {
         let large = match size {
             TextSize::Large => true,
@@ -121,7 +100,6 @@ impl Metrics {
         }
     }
 
-    /// Working area between header and key legend.
     pub fn canvas(self, fb: &FramebufferConfig) -> (i32, i32, u32, u32) {
         let w = fb.width.saturating_sub(self.pad * 2).min(1840);
         (
@@ -133,7 +111,6 @@ impl Metrics {
         )
     }
 
-    /// Details pane width beside a list, or `None` when the list needs the room.
     pub fn side_width(self, canvas_w: u32) -> Option<u32> {
         if canvas_w < 860 {
             return None;
@@ -145,7 +122,6 @@ impl Metrics {
         })
     }
 
-    /// Settings sections column.
     pub fn sections_width(self, canvas_w: u32) -> u32 {
         if self.large {
             320
@@ -156,7 +132,6 @@ impl Metrics {
         }
     }
 
-    /// Settings help pane, or `None` on narrow screens.
     pub fn help_width(self, canvas_w: u32) -> Option<u32> {
         let help = if self.large {
             (canvas_w * 32 / 100).clamp(420, 640)

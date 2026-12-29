@@ -1,16 +1,12 @@
-//! Allocation-free normalization of expanded GRUB paths.
-
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-/// Error returned when a GRUB word or path exceeds its bound or is invalid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct LexError;
 
 #[cfg(verus_only)]
 verus! {
-    // Only the first closing parenthesis terminates a leading device name.
     pub open spec fn after_device(s: Seq<u8>, start: int) -> bool {
         if start == 0 {
             s.len() == 0 || s[0] != b'(' || forall|i: int| 1 <= i < s.len() ==> s[i] != b')'
@@ -41,7 +37,6 @@ verus! {
 
     pub open spec fn separator(b: u8) -> bool { b == b'/' || b == b'\\' }
 
-    // Keep every ordinary byte and one slash after each nonempty component.
     pub open spec fn collapse(s: Seq<u8>, start: int, end: int) -> Seq<u8>
         recommends 0 <= start <= end <= s.len(),
         decreases end - start,
@@ -67,8 +62,6 @@ verus! {
         if bytes.len() > 0 && bytes.last() == b'/' { bytes.drop_last() } else { bytes }
     }
 
-    // The scratch buffer must hold the collapsed path before the final slash
-    // is trimmed. This matters when callers pass a buffer shorter than `s`.
     pub open spec fn accepts(s: Seq<u8>, capacity: nat) -> bool {
         &&& collapse(s, offset(s), s.len() as int).len() <= capacity
         &&& forall|i: int| offset(s) <= i < s.len() ==> s[i] != 0
@@ -138,8 +131,6 @@ fn has_parent(path: &[u8]) -> bool {
     false
 }
 
-/// Normalize into `out`, returning the length of the usable prefix.
-/// All delimiters are ASCII, so normalization preserves valid UTF-8.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures
         after_device(path@, offset(path@)),

@@ -1,15 +1,6 @@
-//! EFI Boot Services memory allocation.
-//!
-//! Thin wrappers translating the EFI allocator API onto
-//! [`super::super::allocator`].
-
 use super::super::allocator::{self, AllocateType, MemoryDescriptor, MemoryType};
 use core::ffi::c_void;
 use r_efi::efi::{self, Status};
-
-// ============================================================================
-// Memory Allocation Functions
-// ============================================================================
 
 pub(super) extern "efiapi" fn allocate_pages(
     alloc_type: efi::AllocateType,
@@ -96,7 +87,6 @@ pub(super) extern "efiapi" fn get_memory_map(
     let mut desc_size = 0usize;
     let mut desc_version = 0u32;
 
-    // Convert memory_map pointer to a slice if not null
     let map_opt = if memory_map.is_null() {
         None
     } else {

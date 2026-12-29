@@ -1,24 +1,3 @@
-//! TCG Protocol test application
-//!
-//! Tests both EFI_TCG_PROTOCOL (TPM 1.2) and EFI_TCG2_PROTOCOL (TPM 2.0)
-//! by querying capabilities, reading the event log, and performing a
-//! HashLogExtendEvent operation.
-//!
-//! Expected output markers (checked by xtask test harness):
-//! - "TCG Protocol Test" -- test started
-//! - "[PASS] tcg2_locate" -- TCG2 protocol found
-//! - "[PASS] tcg2_get_capability" -- GetCapability succeeded, TPM present
-//! - "[PASS] tcg2_get_event_log" -- GetEventLog succeeded
-//! - "[PASS] tcg2_hash_log_extend" -- HashLogExtendEvent succeeded
-//! - "[PASS] tcg2_hardware_tpm" -- hardware TPM/swtpm path is active
-//! - "[PASS] tcg2_submit_command" -- SubmitCommand reaches the TPM
-//! - "[PASS] tcg2_log_replay" -- the event log replays TPM PCRs 0-7
-//! - "[PASS] tcg2_boot_measurements" -- firmware measured its boot events
-//! - "[PASS] tcg2_acpi_log" -- the ACPI TPM2 table points at the event log
-//! - "[PASS] unmeasurable_image" -- LoadImage refuses what it cannot measure
-//! - "[PASS] tcg1_locate" -- TCG (1.2) protocol found
-//! - "All TCG tests passed!" -- all tests passed
-
 #![no_std]
 #![no_main]
 
@@ -31,10 +10,6 @@ use zerocopy::{
     little_endian::{U32, U64},
     FromBytes, Immutable, KnownLayout, Unaligned,
 };
-
-// ============================================================================
-// Protocol GUIDs
-// ============================================================================
 
 const TCG2_PROTOCOL_GUID: Guid = Guid::from_fields(
     0x607f766c,
@@ -53,10 +28,6 @@ const TCG_PROTOCOL_GUID: Guid = Guid::from_fields(
     0x75,
     &[0x95, 0x84, 0xf6, 0x1b, 0x9c, 0xdd],
 );
-
-// ============================================================================
-// TCG2 Protocol types
-// ============================================================================
 
 #[repr(C)]
 struct Tcg2Version {
@@ -106,10 +77,6 @@ struct Tcg2Protocol {
     get_result_of_set_active_pcr_banks:
         unsafe extern "efiapi" fn(*mut Self, *mut u32, *mut u32) -> Status,
 }
-
-// ============================================================================
-// Helpers
-// ============================================================================
 
 unsafe fn print(con_out: *mut efi::protocols::simple_text_output::Protocol, s: &[u8]) {
     let mut buf = [0u16; 256];
@@ -184,14 +151,11 @@ struct SdtHeader {
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct Tpm2LogArea {
     header: SdtHeader,
-    // Platform class, reserved, control area, start method and its parameters.
     interface_fields: [u8; 28],
     minimum_length: U32,
     start_address: U64,
 }
 
-/// The log area (LASA) of the ACPI TPM2 table, where Linux reads the log.
-///
 /// # Safety
 /// `system_table` must point to the live UEFI system table. Its configuration
 /// table and the referenced ACPI tables must be readable and remain mapped,
@@ -250,18 +214,14 @@ const EV_SEPARATOR: u32 = 0x4;
 const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = 0x8000_0001;
 const EV_EFI_BOOT_SERVICES_APPLICATION: u32 = 0x8000_0003;
 
-/// The firmware's measurements found in the event log.
 #[derive(Default)]
 struct LogReplay {
-    /// SHA-256 PCRs 0-7 the log replays to.
     pcrs: [[u8; 32]; 8],
     separators: u8,
     secure_boot_variables: bool,
     boot_application: bool,
 }
 
-/// Replay the event log's SHA-256 digests of PCRs 0-7; `image_base` identifies
-/// this application's own measurement.
 fn replay_event_log(protocol: *mut Tcg2Protocol, image_base: u64) -> Option<LogReplay> {
     let (mut first, mut last, mut truncated) = (0, 0, 0);
     let status =
@@ -274,7 +234,6 @@ fn replay_event_log(protocol: *mut Tcg2Protocol, image_base: u64) -> Option<LogR
     let mut complete = true;
     let walked = tpm::walk_log(
         |offset, output| {
-            // The last event starts at `last` and holds at most 64 KiB of data.
             if offset.saturating_add(output.len()) > last.saturating_add(0x10000) {
                 return false;
             }
@@ -306,7 +265,6 @@ fn replay_event_log(protocol: *mut Tcg2Protocol, image_base: u64) -> Option<LogR
             match (pcr, event_type) {
                 (_, EV_SEPARATOR) => replay.separators |= 1 << pcr,
                 (7, EV_EFI_VARIABLE_DRIVER_CONFIG) => replay.secure_boot_variables = true,
-                // UEFI_IMAGE_LOAD_EVENT starts with ImageLocationInMemory.
                 (4, EV_EFI_BOOT_SERVICES_APPLICATION)
                     // SAFETY: the walker read this event's data within the log.
                     if unsafe { core::ptr::read_unaligned((first + data as u64) as *const u64) }
@@ -330,7 +288,6 @@ fn measurement_was_logged(protocol: *mut Tcg2Protocol, digest: &[u8; 32], event:
     }
     tpm::measurement_event_matches(
         |offset, output| {
-            // At most eight supported digests plus this test's 16-byte event.
             if offset.checked_add(output.len()).is_none_or(|end| end > 560) {
                 return false;
             }
@@ -356,12 +313,6 @@ fn measurement_was_logged(protocol: *mut Tcg2Protocol, digest: &[u8; 32], event:
     )
 }
 
-// ============================================================================
-// Entry point
-// ============================================================================
-
-/// LoadImage takes a small image, but not the same one with a section that
-/// overlaps the headers, which has no Authenticode hash.
 fn refuses_unmeasurable_image(boot_services: &efi::BootServices, parent: Handle) -> bool {
     let mut image =
         *include_bytes!("../../../crabefi-core/src/efi/auth/testdata/authenticode-dual.efi");
@@ -416,10 +367,6 @@ pub unsafe extern "efiapi" fn efi_main(
         fail_count += 1;
     }
 
-    // ================================================================
-    // TCG2 Protocol (TPM 2.0)
-    // ================================================================
-
     unsafe { print(con_out, b"--- EFI_TCG2_PROTOCOL (TPM 2.0) ---\r\n") };
 
     let mut tcg2_interface: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -440,7 +387,6 @@ pub unsafe extern "efiapi" fn efi_main(
 
         let tcg2 = tcg2_interface as *mut Tcg2Protocol;
 
-        // -- GetCapability --
         let mut cap = Tcg2BootServiceCapability {
             size: core::mem::size_of::<Tcg2BootServiceCapability>() as u8,
             structure_version: Tcg2Version { major: 0, minor: 0 },
@@ -491,7 +437,6 @@ pub unsafe extern "efiapi" fn efi_main(
             fail_count += 1;
         }
 
-        // -- GetEventLog --
         let mut log_loc: u64 = 0;
         let mut log_last: u64 = 0;
         let mut log_trunc: u8 = 0;
@@ -506,7 +451,6 @@ pub unsafe extern "efiapi" fn efi_main(
             fail_count += 1;
         }
 
-        // -- HashLogExtendEvent --
         let test_data = b"CrabEFI TCG test measurement";
         const EVENT_DATA: &[u8; 16] = b"CrabEFI TCG test";
 
@@ -524,7 +468,7 @@ pub unsafe extern "efiapi" fn efi_main(
                     header_size: hdr_size,
                     header_version: 1,
                     pcr_index: 4,
-                    event_type: 0x0000_000D, // EV_IPL
+                    event_type: 0x0000_000D,
                 },
             },
             data: *EVENT_DATA,
@@ -569,7 +513,6 @@ pub unsafe extern "efiapi" fn efi_main(
             fail_count += 1;
         }
 
-        // -- PCR bank management --
         let mut active_banks: u32 = 0;
         let status = unsafe { ((*tcg2).get_active_pcr_banks)(tcg2, &mut active_banks) };
         if status == Status::SUCCESS && active_banks == cap.active_pcr_banks {
@@ -631,7 +574,6 @@ pub unsafe extern "efiapi" fn efi_main(
             fail_count += 1;
         }
 
-        // -- SubmitCommand --
         // TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES, TPM_PT_MANUFACTURER, 1)
         let cmd: [u8; 22] = [
             0x80, 0x01, // TPM_ST_NO_SESSIONS
@@ -679,8 +621,6 @@ pub unsafe extern "efiapi" fn efi_main(
             fail_count += 1;
         }
 
-        // -- Event log against the TPM --
-        // This application's image base, as its PCR 4 measurement records it.
         let mut loaded_image: *mut core::ffi::c_void = core::ptr::null_mut();
         let image_base = if unsafe {
             ((*boot_services).handle_protocol)(
@@ -758,10 +698,6 @@ pub unsafe extern "efiapi" fn efi_main(
         }
     }
 
-    // ================================================================
-    // TCG Protocol (TPM 1.2)
-    // ================================================================
-
     unsafe { print(con_out, b"\r\n--- EFI_TCG_PROTOCOL (TPM 1.2) ---\r\n") };
 
     let mut tcg_interface: *mut core::ffi::c_void = core::ptr::null_mut();
@@ -780,10 +716,6 @@ pub unsafe extern "efiapi" fn efi_main(
         unsafe { print(con_out, b"[PASS] tcg1_locate: protocol found\r\n") };
         _pass_count += 1;
     }
-
-    // ================================================================
-    // Summary
-    // ================================================================
 
     unsafe { print(con_out, b"\r\n--- Results ---\r\n") };
 

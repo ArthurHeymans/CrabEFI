@@ -1,13 +1,3 @@
-//! Bounded, checked views of caller-supplied device paths.
-//!
-//! A device path reaches firmware as a raw pointer to a chain of
-//! variable-length nodes whose lengths the caller controls. [`DevicePath`]
-//! and [`Node`] are built from such a pointer in one place, after the chain
-//! has been walked under [`MAX_DEVICE_PATH_SIZE`]; after that, every walker
-//! and formatter reads the bytes through checked slice indexing. A malformed
-//! node can produce an error or a generic rendering, never a read outside the
-//! path.
-
 use alloc::vec::Vec;
 use r_efi::protocols::device_path::{End, Protocol, TYPE_END};
 use zerocopy::IntoBytes;
@@ -17,17 +7,12 @@ use super::device_path_nodes::{EndNode, NodeType};
 
 const HEADER: usize = MIN_NODE_LENGTH as usize;
 
-/// A well-formed device path: nodes of at least four bytes, ending in exactly
-/// one End-Entire node, with End-Instance separators allowed in between.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DevicePath<'a> {
     bytes: &'a [u8],
 }
 
 impl<'a> DevicePath<'a> {
-    /// The device path at the start of `bytes`, if one ends within them and
-    /// within [`MAX_DEVICE_PATH_SIZE`]. Bytes after its End-Entire node are
-    /// not part of it.
     pub(crate) fn parse(bytes: &'a [u8]) -> Option<Self> {
         let bytes = &bytes[..bytes.len().min(MAX_DEVICE_PATH_SIZE)];
         let mut offset = 0;
@@ -51,8 +36,6 @@ impl<'a> DevicePath<'a> {
         }
     }
 
-    /// View the device path a caller passed by pointer.
-    ///
     /// # Safety
     /// `path` must be null or point to one live, initialized allocation that
     /// holds a complete device path, ending in End-Entire, and stays
@@ -71,34 +54,27 @@ impl<'a> DevicePath<'a> {
         Self::parse(unsafe { core::slice::from_raw_parts(path.cast::<u8>(), size) })
     }
 
-    /// The whole path, including its End-Entire node.
     pub(crate) fn as_bytes(self) -> &'a [u8] {
         self.bytes
     }
 
-    /// The path without its End-Entire node.
     pub(crate) fn body(self) -> &'a [u8] {
         &self.bytes[..self.bytes.len() - HEADER]
     }
 
-    /// Every node before End-Entire, End-Instance separators included.
     pub(crate) fn nodes(self) -> impl Iterator<Item = Node<'a>> {
         let mut rest = self.body();
         core::iter::from_fn(move || {
-            // `parse` checked that the body is a whole number of nodes.
             let node = Node::parse(rest)?;
             rest = &rest[node.len()..];
             Some(node)
         })
     }
 
-    /// Whether the path has more than one instance.
     pub(crate) fn is_multi_instance(self) -> bool {
         self.nodes().any(|node| node.is_end_instance())
     }
 
-    /// The first instance, without its terminator, and the remaining path
-    /// after an End-Instance separator, if there is one.
     pub(crate) fn split_first_instance(self) -> (&'a [u8], Option<DevicePath<'a>>) {
         let mut offset = 0;
         for node in self.nodes() {
@@ -113,9 +89,6 @@ impl<'a> DevicePath<'a> {
         (self.body(), None)
     }
 
-    /// If `prefix`'s nodes start this path's first instance, the offset just
-    /// past them. This is the match LocateDevicePath performs: it never
-    /// consumes an instance separator.
     pub(crate) fn strip_prefix(self, prefix: DevicePath<'_>) -> Option<usize> {
         let (first, _) = self.split_first_instance();
         first
@@ -124,15 +97,12 @@ impl<'a> DevicePath<'a> {
     }
 }
 
-/// One device path node: a four-byte header and its payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Node<'a> {
     bytes: &'a [u8],
 }
 
 impl<'a> Node<'a> {
-    /// The node at the start of `bytes`, if its length field is at least the
-    /// header size and fits within `bytes`.
     pub(crate) fn parse(bytes: &'a [u8]) -> Option<Self> {
         let header = bytes.get(..HEADER)?;
         let len = usize::from(u16::from_le_bytes([header[2], header[3]]));
@@ -144,8 +114,6 @@ impl<'a> Node<'a> {
         })
     }
 
-    /// View a single node a caller passed by pointer.
-    ///
     /// # Safety
     /// `node` must be null or point to one live, initialized allocation that
     /// holds a node header followed by as many bytes as the header's length
@@ -172,7 +140,6 @@ impl<'a> Node<'a> {
         self.bytes[1]
     }
 
-    /// Length including the header.
     pub(crate) fn len(self) -> usize {
         self.bytes.len()
     }
@@ -181,7 +148,6 @@ impl<'a> Node<'a> {
         self.bytes
     }
 
-    /// Bytes after the header.
     pub(crate) fn payload(self) -> &'a [u8] {
         &self.bytes[HEADER..]
     }
@@ -190,7 +156,6 @@ impl<'a> Node<'a> {
         self.kind() == TYPE_END && self.subtype() == End::SUBTYPE_INSTANCE
     }
 
-    /// This node as a `T`, if it has that type and is long enough.
     pub(crate) fn get<T: NodeType>(self) -> Option<&'a T> {
         if (self.kind(), self.subtype()) != (T::TYPE, T::SUBTYPE) {
             return None;
@@ -198,19 +163,15 @@ impl<'a> Node<'a> {
         T::ref_from_prefix(self.bytes).ok().map(|(node, _)| node)
     }
 
-    /// This node as a `T`, if it has that type and exactly its length.
     pub(crate) fn get_exact<T: NodeType>(self) -> Option<&'a T> {
         self.get().filter(|_| self.len() == size_of::<T>())
     }
 }
 
-/// Build `body` followed by an End-Entire node, or `None` when the result
-/// would exceed [`MAX_DEVICE_PATH_SIZE`] or the heap cannot hold it.
 pub(crate) fn terminated(body: &[&[u8]]) -> Option<Vec<u8>> {
     let len = body
         .iter()
         .try_fold(HEADER, |len, part| len.checked_add(part.len()))
-        // Never build a path this firmware would then refuse to read.
         .filter(|&len| len <= MAX_DEVICE_PATH_SIZE)?;
     let mut path = Vec::new();
     path.try_reserve_exact(len).ok()?;

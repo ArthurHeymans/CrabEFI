@@ -1,7 +1,3 @@
-//! Portable framebuffer and Ledger setup UI. No hardware access.
-//!
-//! Firmware and the test harness supply input, a clock, frame scheduling and
-//! privileged actions through [`Backend`]. The screens and pixels are shared.
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 

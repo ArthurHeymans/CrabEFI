@@ -1,7 +1,3 @@
-//! x86_64 architecture support
-//!
-//! This module contains code specific to the x86_64 architecture.
-
 pub use crabefi_drivers::arch::x86_64::{cache, halt, io, port_regs, rdtsc};
 pub mod idt;
 pub mod reset;
@@ -24,12 +20,10 @@ fn split_cr3(value: u64) -> (u64, u16, bool) {
     )
 }
 
-/// Read the CR3 register (page table base)
 #[inline]
 pub fn read_cr3() -> u64 {
     let value: u64;
-    // `Cr3::read_raw` intentionally drops CR3 bit 63; this API historically
-    // returns the complete register value, including the no-flush bit.
+    // `Cr3::read_raw` drops CR3 bit 63 (no-flush).
     unsafe {
         core::arch::asm!(
             "mov {}, cr3",
@@ -40,8 +34,6 @@ pub fn read_cr3() -> u64 {
     value
 }
 
-/// Write to the CR3 register (page table base)
-///
 /// # Safety
 ///
 /// The caller must ensure that `value` is a valid page table base address.

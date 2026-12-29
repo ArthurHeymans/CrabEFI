@@ -1,23 +1,10 @@
-//! Test-only A/B slots for QEMU (feature `ab-test-slots`, ab-update-test).
-//!
-//! QEMU has no firmware slot selector, so this backend plays one: two slots
-//! and a selector block in the blank lower half of the payload MM fixture's
-//! 8 MiB flash, outside its FMAP. The selector byte stands for the decision an
-//! early boot stage would make; the payload does not actually run from the
-//! slot. Like a platform without an FMAP (fstart, for one), it describes its
-//! layout through `fmap_regions` and `firmware_slots` only, and like AMD's PSP
-//! it lets the slot change only in a capsule-update boot.
-
 use super::CorebootCapsuleBackend;
 
 const SLOT_A: (&str, u32) = ("AB_TEST_A", 0x10_0000);
 const SLOT_B: (&str, u32) = ("AB_TEST_B", 0x20_0000);
 const SLOT_SIZE: u32 = 0x10_0000;
-/// One erase block; byte 0 is 0x01 when slot B boots.
 const SELECTOR: u32 = 0x30_0000;
 const SELECTOR_SIZE: u64 = 0x1000;
-/// 0x01 when a capsule file alone starts an update; the test sets it between
-/// boots.
 const FILE_TRIGGER: u32 = 0x30_1000;
 
 fn region((name, offset): (&str, u32)) -> crabefi::FmapRegion {
@@ -43,7 +30,6 @@ pub fn file_trigger(
     }
 }
 
-/// The two slots, added to the FMAP regions a capsule may name.
 pub fn regions() -> [crabefi::FmapRegion; 2] {
     [region(SLOT_A), region(SLOT_B)]
 }

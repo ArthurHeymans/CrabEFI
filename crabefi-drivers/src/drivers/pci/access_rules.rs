@@ -1,6 +1,3 @@
-//! Dependency-free PCI configuration and ECAM bounds arithmetic.
-
-/// Validate an aligned config-space access against an inclusive maximum offset.
 pub const fn valid_config_access(max_offset: u16, offset: u16, width: u16) -> bool {
     if width == 0 || !width.is_power_of_two() || !offset.is_multiple_of(width) {
         return false;
@@ -15,13 +12,10 @@ pub const fn valid_config_access(max_offset: u16, offset: u16, width: u16) -> bo
 /// while a PCIe function is still completing initialization (e.g. after reset).
 pub const PCI_VENDOR_ID_CRS: u16 = 0x0001;
 
-/// Check whether a Vendor/Device ID pair is a PCIe CRS Software Visibility
-/// response (`vendor_id == 0x0001`, regardless of device ID).
 pub const fn is_crs_id(vendor_id: u16, _device_id: u16) -> bool {
     vendor_id == PCI_VENDOR_ID_CRS
 }
 
-/// Reject standard absent/error/CRS PCI vendor/device ID responses.
 pub const fn valid_device_id(id: u32) -> bool {
     let vendor = (id & 0xffff) as u16;
     let device = (id >> 16) as u16;
@@ -36,10 +30,6 @@ pub const fn valid_bar64_index(bar_index: usize) -> bool {
     bar_index < 5
 }
 
-/// Decode a 64-bit memory BAR address from its low and high dwords.
-///
-/// Rejects BAR5 (where `0x28` is CardBus CIS, not a BAR upper half) and
-/// all-ones address fields (`0xffff_ffff_ffff_fff0`).
 pub const fn decode_bar64_address(bar_index: usize, lo: u32, hi: u32) -> Option<u64> {
     if !valid_bar64_index(bar_index) {
         return None;
@@ -51,9 +41,6 @@ pub const fn decode_bar64_address(bar_index: usize, lo: u32, hi: u32) -> Option<
     Some(((hi as u64) << 32) | (lo_addr as u64))
 }
 
-/// Calculate an ECAM byte offset relative to a region's physical base.
-// Parameters mirror the ECAM address components; grouping them would hide the
-// 1:1 mapping with the PCI address layout validated here.
 #[expect(
     clippy::too_many_arguments,
     reason = "existing signature; bundle into a struct if touched further"

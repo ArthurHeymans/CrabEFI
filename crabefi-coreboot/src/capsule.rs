@@ -1,5 +1,3 @@
-//! Capsule backend for coreboot SPI/FMAP and payload MM.
-
 #[cfg(all(feature = "payload-mm", not(feature = "ab-test-slots")))]
 use crate::amd_ab;
 #[cfg(feature = "payload-mm")]
@@ -8,7 +6,6 @@ use crate::{fmap, tables};
 #[cfg(feature = "ab-test-slots")]
 pub(crate) mod ab_test;
 
-/// Coreboot SPI/FMAP implementation of the platform capsule backend.
 pub(crate) struct CorebootCapsuleBackend {
     firmware_info: Option<crabefi::FirmwareInfo>,
     fmap_offset: Option<u64>,
@@ -38,7 +35,6 @@ impl CorebootCapsuleBackend {
         self.fmap_loaded = true;
         #[cfg(feature = "ab-test-slots")]
         self.fmap_regions.extend(ab_test::regions());
-        // Payload MM owns the flash; the FMAP is read from the mapped flash.
         #[cfg(feature = "payload-mm")]
         if crabefi::efi::payload_mm::active()
             && let Some(boot_media) = self.boot_media
@@ -80,8 +76,6 @@ impl CorebootCapsuleBackend {
 
 #[cfg(all(feature = "payload-mm", not(feature = "ab-test-slots")))]
 impl CorebootCapsuleBackend {
-    /// AMD PSP A/B slot headers and the FMAP region of each slot: the largest
-    /// area holding that slot's PSP L2 directory but not the other's.
     fn slot_regions(&mut self) -> Option<([amd_ab::Ish; 2], [crabefi::FmapRegion; 2])> {
         if !crabefi::efi::payload_mm::active() {
             return None;
@@ -106,7 +100,6 @@ impl CorebootCapsuleBackend {
         Some((ishes, [a, b]))
     }
 
-    /// AMD PSP A/B: the running slot holds the CBFS coreboot booted from.
     fn psp_firmware_slots(&mut self) -> Option<crabefi::FirmwareSlots> {
         let (ishes, regions) = self.slot_regions()?;
         let running = crabefi::CapsuleBackend::running_firmware_offset(self)?;
@@ -126,9 +119,6 @@ impl CorebootCapsuleBackend {
         })
     }
 
-    /// AMD PSP A/B: raise the slot's directory priority over the other's.
-    /// Only a capsule-update boot may write the slot headers
-    /// (`WriteProtected` otherwise).
     fn psp_activate_slot(
         &mut self,
         slot: &crabefi::FmapRegion,
@@ -182,7 +172,6 @@ impl CorebootCapsuleBackend {
                 status => status,
             };
             if status == r_efi::efi::Status::WRITE_PROTECTED {
-                // Not a capsule-update boot.
                 return Err(crabefi::StorageError::WriteProtected);
             }
             if status != r_efi::efi::Status::SUCCESS {
@@ -198,15 +187,10 @@ impl CorebootCapsuleBackend {
     }
 }
 
-// Capsule signing roots from CRABEFI_CAPSULE_TRUST_CERTS (build.rs).
 include!(concat!(env!("OUT_DIR"), "/capsule_trust.rs"));
 
 impl crabefi::CapsuleBackend for CorebootCapsuleBackend {
     fn lock_firmware(&mut self) -> Result<(), crabefi::StorageError> {
-        // This backend never opens an additional write window. The SPI
-        // variable store retains its own access through boot services;
-        // ending capsule writes does not lock that shared controller.
-        // Payload MM, when present, seals separately at ReadyToBoot.
         Ok(())
     }
 
@@ -282,7 +266,6 @@ impl crabefi::CapsuleBackend for CorebootCapsuleBackend {
     }
 
     fn running_firmware_offset(&self) -> Option<u32> {
-        // coreboot reports the CBFS it booted from (COREBOOT or COREBOOT_B with PSP A/B).
         u32::try_from(self.boot_media?.cbfs_offset).ok()
     }
 
@@ -305,7 +288,6 @@ impl crabefi::CapsuleBackend for CorebootCapsuleBackend {
         if offset as u64 + data.len() as u64 > u64::from(region.size) {
             return Err(crabefi::StorageError::InvalidArgument);
         }
-        // With payload MM only SMM may write the flash (firmware phase only).
         #[cfg(feature = "payload-mm")]
         if crabefi::efi::payload_mm::active() {
             let erased = crabefi::efi::payload_mm::firmware_erase(
@@ -324,8 +306,6 @@ impl crabefi::CapsuleBackend for CorebootCapsuleBackend {
             };
         }
         crabefi::efi::varstore::with_spi_storage_mut(|storage| {
-            // Do not change chipset protection for a capsule. The locator's
-            // SPI store already requested write access during probe.
             if crabefi::StorageBackend::is_write_protected(storage) {
                 return Err(crabefi::StorageError::WriteProtected);
             }

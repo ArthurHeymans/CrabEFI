@@ -71,14 +71,11 @@ pub(super) fn paint_section_row(
     );
 }
 
-/// Where a settings row stands relative to selection and the pointer.
-/// A selected row ignores hover.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RowState {
     Plain,
     Hovered,
     Selected,
-    /// Selected while keyboard focus is in the content pane.
     Focused,
 }
 
@@ -172,7 +169,6 @@ pub(super) fn draw_setting_row(
             .bold(selected)
             .bg(Some(bg)),
     );
-    // Dot leaders guide the eye from label to value; at least three or none.
     let fw = render::font_width(m.body) as i32;
     let dots = ((value_x - 10 - (lx + lw as i32 + 10)) / fw).max(0) as usize;
     if dots >= 3 {
@@ -216,7 +212,6 @@ pub(super) fn draw_setting_row(
     if arrows {
         x += render::draw_text(fb, x, ty, " >", m.body, theme::INK3, Some(bg)) as i32;
     }
-    // Read-only and unavailable tags follow the value and yield to it.
     if let Some(tag) = tag {
         let tw = render::text_width(tag, m.small) + 10;
         if x + 10 + tw as i32 <= right {
@@ -270,12 +265,6 @@ pub(super) fn paint_option_row(
     }
 }
 
-/// Pick the strip headline and detail.
-///
-/// A failed save stays visible until the draft changes so its Try again
-/// action remains discoverable; a later status message leads and the failure
-/// becomes the detail. After a successful save, a later status message
-/// replaces the summary.
 pub(super) fn strip_notice(
     save_result: Option<(usize, usize)>,
     status_message: Option<(&'static str, bool)>,
@@ -291,8 +280,6 @@ pub(super) fn strip_notice(
             } else {
                 alloc::format!("Could not save {failed} of {} changes.", saved + failed)
             };
-            // The strip is one line and drops the detail when space is short;
-            // lead with the newer message. Try again still marks the failure.
             match message {
                 Some((text, _)) => (Tone::Bad, String::from(text), failure),
                 None => (
@@ -390,7 +377,6 @@ fn paint_strip(
     acts.into_iter().zip(rects).collect()
 }
 
-/// Title, description, facts, read-only status and when changes apply.
 type HelpContent<'a> = (
     String,
     String,
@@ -587,7 +573,6 @@ fn paint_help(
     alloc::vec![(FwAction::Edit, rects[0]), (FwAction::Default, rects[1])]
 }
 
-/// Report the page state to the host (automation only; firmware ignores it).
 pub(super) fn observe_settings(
     cfr: &CfrInfo<'_>,
     items: &[MenuItem],
@@ -611,7 +596,6 @@ pub(super) fn observe_settings(
     });
 }
 
-/// Paints the page. Returns clickable actions with their rectangles.
 pub(super) fn draw_graphical_menu(
     cfr: &CfrInfo<'_>,
     items: &[MenuItem],
@@ -629,7 +613,6 @@ pub(super) fn draw_graphical_menu(
         .flatten();
     let mut clickable = paint_strip(fb, &l, cfr, items, state, focused);
 
-    // Sections column.
     let (sx, sy, sw, _) = l.sections;
     kit::pane_title(fb, sx, sy, sw, "Sections", "", false);
     let sections = visible_sections(cfr, items);
@@ -649,7 +632,6 @@ pub(super) fn draw_graphical_menu(
         l.sec_slots,
     );
 
-    // Options ledger.
     let rows = section_rows(cfr, items, state.section);
     let count = rows.iter().filter(|i| is_selectable(&items[**i])).count();
     let (ox, oy, ow, _) = l.options;

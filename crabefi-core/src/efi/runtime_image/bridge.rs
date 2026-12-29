@@ -1,5 +1,3 @@
-//! BootActive persistence bridge called by the runtime image.
-
 use crabefi_runtime_abi::BridgeRequest;
 #[cfg(feature = "variable-store")]
 use crabefi_runtime_abi::bridge_operation;
@@ -13,9 +11,6 @@ use crate::efi::varstore::VarStoreError;
 #[cfg(feature = "variable-store")]
 static SETUP_PK_DELETE_ACTIVE: crate::cell::LocalCell<bool> = crate::cell::LocalCell::new(false);
 
-/// Delete PK through the normal persist-before-commit variable transaction.
-/// Only the synchronous physical-presence setup action opens this scope; no
-/// public UEFI service can grant this authorization, and it is never retained.
 #[cfg(feature = "secure-boot")]
 pub(crate) fn delete_pk_from_setup() -> Status {
     #[cfg(not(feature = "variable-store"))]
@@ -35,7 +30,6 @@ pub(crate) fn delete_pk_from_setup() -> Status {
                 &[],
             )
         };
-        // With payload MM the MM bridge decides, from this firmware-phase grant.
         #[cfg(target_arch = "x86_64")]
         return crate::efi::payload_mm::with_setup_authorization(
             crabefi_runtime_abi::bridge_operation::AUTHORIZE_SETUP_PK_DELETE,
@@ -46,7 +40,6 @@ pub(crate) fn delete_pk_from_setup() -> Status {
     }
 }
 
-/// SecureBootEnable value the physical-presence setup action is writing.
 #[cfg(feature = "variable-store")]
 static SETUP_SECURE_BOOT_ENABLE: crate::cell::LocalCell<Option<u8>> =
     crate::cell::LocalCell::new(None);
@@ -56,9 +49,6 @@ const SECURE_BOOT_ENABLE_ATTRIBUTES: u32 = r_efi::efi::VARIABLE_NON_VOLATILE
     | r_efi::efi::VARIABLE_BOOTSERVICE_ACCESS
     | r_efi::efi::VARIABLE_RUNTIME_ACCESS;
 
-/// Write the SecureBootEnable preference chosen by the physical-presence
-/// setup action. Outside Setup Mode the runtime image accepts it only while
-/// this synchronous scope names the same value; it is never retained.
 #[cfg(feature = "secure-boot")]
 #[cfg_attr(
     not(feature = "variable-store"),
@@ -83,7 +73,6 @@ pub(crate) fn set_secure_boot_enable_from_setup(enabled: bool) -> Status {
                 &[value],
             )
         };
-        // With payload MM the MM bridge decides, from this firmware-phase grant.
         #[cfg(target_arch = "x86_64")]
         return crate::efi::payload_mm::with_setup_authorization(
             crabefi_runtime_abi::bridge_operation::AUTHORIZE_SETUP_SECURE_BOOT_ENABLE,
@@ -121,14 +110,11 @@ fn setup_pk_delete_authorized(request: &BridgeRequest, name: &[u16], active: boo
         && request.reserved == 0
 }
 
-/// Firmware without direct-flash persistence rejects every bridge operation.
 #[cfg(not(feature = "variable-store"))]
 pub extern "C" fn dispatch(_request: *const BridgeRequest) -> usize {
     Status::UNSUPPORTED.as_usize()
 }
 
-/// Persist one variable write or deletion requested by the runtime image.
-///
 /// # Safety
 ///
 /// `request` must be null or point to a readable `BridgeRequest` whose name
@@ -151,15 +137,10 @@ pub unsafe extern "C" fn dispatch(request: *const BridgeRequest) -> usize {
     }
 }
 
-/// Test only (runtime-replay-interrupt-test): reset right after the first
-/// persisted write of runtime-image-test's private variable, before replay
-/// can acknowledge its journal record, as a power cut or watchdog would.
-/// Armed once through CMOS byte 0x7e, which survives the reset.
 #[cfg(all(feature = "replay-test-reset-after-persist", target_arch = "x86_64"))]
 mod replay_fault {
     const CMOS_INDEX: u8 = 0x7e;
     const ARMED: u8 = 0xa5;
-    /// GUID of runtime-image-test's private authenticated variable.
     const GUID: [u8; 16] = [
         0x5e, 0x7c, 0x7c, 0x2b, 0x0a, 0x0d, 0x8e, 0x4b, 0x9a, 0x59, 0x5c, 0xe0, 0xc3, 0xa0, 0xe7,
         0xd1,
@@ -229,9 +210,6 @@ unsafe fn persist(request: &BridgeRequest) -> Result<(), Status> {
     }
     let timestamp = (request.timestamp_valid != 0).then_some(request.timestamp);
     let guid = Guid::from_bytes(&request.guid);
-    // Payload MM owns the store: the ring-0 image only persists boot-time
-    // bookkeeping such as the capsule staging reservation, through MM's
-    // firmware-phase variable command.
     #[cfg(target_arch = "x86_64")]
     if crate::efi::payload_mm::active()
         && matches!(
@@ -344,7 +322,6 @@ mod tests {
         ] {
             assert!(!setup_pk_delete_authorized(&invalid, PK_NAME, true));
         }
-        // An ordinary bridge caller cannot grant itself setup authorization.
         assert_eq!(
             unsafe { dispatch(&request) },
             Status::ACCESS_DENIED.as_usize()
@@ -402,7 +379,6 @@ mod tests {
                 Some(0)
             ));
         }
-        // An ordinary bridge caller cannot grant itself setup authorization.
         assert_eq!(
             unsafe { dispatch(&request) },
             Status::ACCESS_DENIED.as_usize()

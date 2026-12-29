@@ -1,154 +1,60 @@
-//! Platform Abstraction Traits
-//!
-//! This module defines the traits that platform firmware must implement to
-//! integrate CrabEFI. These traits decouple the UEFI implementation from
-//! specific hardware, allowing CrabEFI to run on any platform that provides
-//! the required services.
-//!
-//! # Architecture
-//!
-//! ```text
-//! ┌─────────────────────────────────────────────┐
-//! │           External Firmware                  │
-//! │  (coreboot, custom ARM SoC, TF-A, ...)      │
-//! │                                              │
-//! │  Implements: BlockDevice, FirmwareStorage,   │
-//! │  Timer, ResetHandler, DebugOutput, ...       │
-//! └───────────────┬─────────────────────────────┘
-//!                 │  PlatformConfig
-//!                 ▼
-//! ┌─────────────────────────────────────────────┐
-//! │           CrabEFI Library                    │
-//! │                                              │
-//! │  UEFI Boot/Runtime Services, Secure Boot,   │
-//! │  Boot Manager, Filesystem, PE Loader         │
-//! └─────────────────────────────────────────────┘
-//! ```
-//!
-//! # Quick Start
-//!
-//! External firmware builds a [`PlatformConfig`] by providing trait
-//! implementations for the platform's hardware, then calls
-//! [`crate::init_platform()`] to hand off to the UEFI boot manager.
-//! This function never returns (`-> !`).
-//!
-//! ```ignore
-//! let mut config = crabefi::PlatformConfig::new(
-//!     &my_memory_map,
-//!     &my_timer,
-//!     &my_reset_handler,
-//!     &mut [&mut my_emmc],
-//!     runtime_image_source,
-//!     runtime_platform_config,
-//! );
-//! config.framebuffer = Some(my_framebuffer);
-//! crabefi::init_platform(config); // never returns
-//! ```
-
-// ============================================================================
-// Memory Map
-// ============================================================================
-
 pub use crabefi_memmap::{MemoryRegion, RegionType as MemoryType};
 
-// ============================================================================
-// Block Device
-// ============================================================================
-
-/// Block-level storage device interface, its information and error types.
 pub use crate::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
 
-// ============================================================================
-// Raw Storage Backend
-// ============================================================================
-
-/// Errors returned by raw storage operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StorageError {
-    /// Storage device not initialized.
     NotInitialized,
-    /// Storage is write-protected.
     WriteProtected,
-    /// Access denied (locked region).
     AccessDenied,
-    /// Operation timed out.
     Timeout,
-    /// Invalid address or length.
     InvalidArgument,
-    /// Generic I/O error.
     IoError,
-    /// Operation not supported by this backend.
     NotSupported,
 }
 
-/// Byte range within a firmware storage device.
 #[cfg(feature = "spi-flash")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirmwareStorageRegion {
-    /// Absolute byte offset from the start of the firmware storage device.
     pub offset: u64,
-    /// Region size in bytes.
     pub size: u64,
 }
 
-/// CPU-visible mapping window for a firmware storage device.
 #[cfg(feature = "spi-flash")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FirmwareMmapWindow {
-    /// Physical address where this storage window is visible to the CPU.
     pub phys_base: u64,
-    /// Firmware-storage offset corresponding to [`Self::phys_base`].
     pub storage_offset: u64,
-    /// Window size in bytes.
     pub size: u64,
 }
 
-/// Platform-described firmware storage location.
 #[cfg(feature = "spi-flash")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FirmwareStorageLocation {
-    /// The platform already described the region as a firmware-storage offset.
     Offset(FirmwareStorageRegion),
-    /// The platform described the region as a firmware-storage offset, and also
-    /// provided a CPU-visible read mapping for the same bytes.
     OffsetWithMappedRead {
-        /// Absolute byte range in firmware storage.
         region: FirmwareStorageRegion,
-        /// Physical address where `region.offset` is readable by the CPU.
         phys_base: u64,
     },
-    /// The platform described the region by its CPU-visible physical mapping.
     Mapped {
-        /// Physical base address of the mapped storage region.
         phys_base: u64,
-        /// Region size in bytes.
         size: u64,
     },
 }
 
-/// Firmware storage access used for persistent variable storage.
-///
-/// All read/write/erase operations are addressed by absolute firmware-storage
-/// offsets. Platforms that describe regions by CPU-visible memory mappings can
-/// expose generic mmap windows or override [`resolve_mapped_region()`](Self::resolve_mapped_region)
-/// to translate those physical addresses into storage offsets.
 #[cfg(feature = "spi-flash")]
 pub trait FirmwareStorage {
-    /// Backend name for logging.
     fn name(&self) -> &str;
 
-    /// Total storage capacity in bytes, if known.
     fn capacity(&self) -> Option<u64> {
         None
     }
 
-    /// CPU-visible mapping windows for this storage device, if known.
     fn mmap_windows(&self) -> &[FirmwareMmapWindow] {
         &[]
     }
 
-    /// Resolve a platform-described location to an offset-addressed region.
     fn resolve_location(&self, location: FirmwareStorageLocation) -> Option<FirmwareStorageRegion> {
         match location {
             FirmwareStorageLocation::Offset(region)
@@ -161,8 +67,6 @@ pub trait FirmwareStorage {
         }
     }
 
-    /// Validate that an offset-addressed region is internally consistent and,
-    /// when capacity is known, contained within this storage device.
     fn validate_region(&self, region: FirmwareStorageRegion) -> Option<FirmwareStorageRegion> {
         if region.size == 0 {
             return None;
@@ -178,7 +82,6 @@ pub trait FirmwareStorage {
         Some(region)
     }
 
-    /// Resolve a CPU-visible physical mapping to a firmware-storage offset.
     fn resolve_mapped_region(&self, phys_base: u64, size: u64) -> Option<FirmwareStorageRegion> {
         if size == 0 {
             return None;
@@ -196,38 +99,24 @@ pub trait FirmwareStorage {
         })
     }
 
-    /// Enable writes to the storage backend.
     fn enable_writes(&mut self) -> Result<(), StorageError>;
 
-    /// Read bytes from storage at an absolute storage offset.
     fn read(&mut self, offset: u64, buffer: &mut [u8]) -> Result<(), StorageError>;
 
-    /// Write bytes to storage at an absolute storage offset.
     fn write(&mut self, offset: u64, data: &[u8]) -> Result<(), StorageError>;
 
-    /// Erase bytes in storage at an absolute storage offset.
     fn erase(&mut self, offset: u64, size: u64) -> Result<(), StorageError>;
 }
 
-/// A located variable-store region in firmware storage.
 #[cfg(feature = "spi-flash")]
 #[derive(Debug, Clone)]
 pub struct VariableStoreRegion {
-    /// Region name for logging, for example `SMMSTORE`.
     pub name: heapless::String<32>,
-    /// Platform-described storage location.
     pub location: FirmwareStorageLocation,
 }
 
 #[cfg(feature = "spi-flash")]
 impl VariableStoreRegion {
-    /// Create an offset-addressed variable-store region descriptor.
-    ///
-    /// # Arguments
-    /// * `name` - Human-readable region name. Names longer than 32 bytes are
-    ///   truncated for logging.
-    /// * `offset` - Absolute byte offset from the start of firmware storage.
-    /// * `size` - Region size in bytes.
     pub fn from_offset(name: &str, offset: u64, size: u64) -> Self {
         Self::new(
             name,
@@ -235,15 +124,6 @@ impl VariableStoreRegion {
         )
     }
 
-    /// Create an offset-addressed variable-store region descriptor with a
-    /// CPU-visible read mapping for the same bytes.
-    ///
-    /// # Arguments
-    /// * `name` - Human-readable region name. Names longer than 32 bytes are
-    ///   truncated for logging.
-    /// * `offset` - Absolute byte offset from the start of firmware storage.
-    /// * `phys_base` - CPU-visible physical mapping address for `offset`.
-    /// * `size` - Region size in bytes.
     pub fn from_offset_with_mapped_read(
         name: &str,
         offset: u64,
@@ -259,13 +139,6 @@ impl VariableStoreRegion {
         )
     }
 
-    /// Create a mapped variable-store region descriptor.
-    ///
-    /// # Arguments
-    /// * `name` - Human-readable region name. Names longer than 32 bytes are
-    ///   truncated for logging.
-    /// * `phys_base` - CPU-visible physical mapping address.
-    /// * `size` - Region size in bytes.
     pub fn from_mapped(name: &str, phys_base: u64, size: u64) -> Self {
         Self::new(name, FirmwareStorageLocation::Mapped { phys_base, size })
     }
@@ -285,46 +158,22 @@ impl VariableStoreRegion {
     }
 }
 
-/// Platform-specific locator for the persistent EFI variable store.
-///
-/// CrabEFI's library code knows how to read and write an EDK2 variable store
-/// once it has resolved a raw storage region, but it does not know how a
-/// platform describes its flash layout. Coreboot can implement this by checking
-/// SMMSTORE table records and FMAP; other integrations can use device-tree
-/// properties, fixed board configuration, SMM, or any other platform-specific
-/// mechanism.
 #[cfg(feature = "spi-flash")]
 pub trait VariableStoreLocator {
-    /// Locate the persistent EFI variable-store region.
-    ///
-    /// # Arguments
-    /// * `storage` - Firmware storage access for probing layout metadata.
-    ///
-    /// # Returns
-    /// The storage location to use, or `None` if this platform has no persistent
-    /// variable store available.
     fn locate_variable_store(
         &self,
         storage: &mut dyn FirmwareStorage,
     ) -> Option<VariableStoreRegion>;
 }
 
-/// The bounded variable-region storage contract (no whole-device write authority).
 pub use crate::efi::varstore::storage::StorageBackend;
 
-/// Source of the boot-time persistent variable region.
-///
-/// Platform backends own trusted region bounds and remain borrowed until boot
-/// services end. They are never retained as runtime/SVAM callable trait objects.
 #[cfg(feature = "variable-store")]
 #[derive(Default)]
 pub enum VariableStorage<'a> {
-    /// Variables are volatile; durable writes fail.
     #[default]
     None,
-    /// Host-owned backend exposing only the selected variable region.
     Platform(&'a mut dyn StorageBackend),
-    /// Standalone payload's explicit whole-device SPI discovery adapter.
     #[cfg(feature = "spi-flash")]
     Spi(&'a dyn VariableStoreLocator),
 }
@@ -348,173 +197,55 @@ pub enum VolatileVariableStorage {
     None,
 }
 
-// ============================================================================
-// Capsule Update
-// ============================================================================
-
-/// Firmware identity and version information.
-///
-/// Used by the ESRT (EFI System Resource Table) to advertise firmware
-/// components to the OS, and by the capsule update logic to validate
-/// incoming update images (GUID match, version >= LSV).
-///
-/// Platform firmware populates this from:
-/// - Coreboot's `LB_TAG_EFI_FW_INFO` table entry
-/// - Build-time configuration
-/// - Device tree / ACPI tables
 #[derive(Debug, Clone, Copy)]
 pub struct FirmwareInfo {
-    /// Firmware class GUID (identifies this firmware component for updates).
-    ///
-    /// This GUID must match between the installed firmware, the ESRT entry,
-    /// and the capsule's `UpdateImageTypeId` for an update to be accepted.
     pub guid: [u8; 16],
-
-    /// Current firmware version.
-    ///
-    /// Higher values represent more recent versions. Encoding is
-    /// platform-defined; coreboot uses `(major << 16) | minor`.
     pub version: u32,
-
-    /// Lowest supported firmware version (rollback prevention).
-    ///
-    /// Capsule updates with a version below this value are rejected.
-    /// Typically set equal to the current version or to a known-good
-    /// minimum.
     pub lowest_supported_version: u32,
-
-    /// Size of the firmware image in bytes.
     pub fw_size: u32,
 }
 
-/// A region of memory containing a single coalesced capsule.
-///
-/// These are produced by coreboot's capsule parsing code (from
-/// `CapsuleUpdateData*` EFI variables) and published as
-/// `LB_TAG_CAPSULE` entries in the coreboot table.
 #[derive(Debug, Clone, Copy)]
 pub struct CapsuleRegion {
-    /// Physical base address of the capsule data in memory.
     pub base: u64,
-    /// Size of the capsule data in bytes.
     pub size: u32,
 }
 
-/// How the platform delivers firmware updates. A deferred variable buffer
-/// is independent of this choice: it can carry just `OsIndications`.
 #[derive(Clone, Copy)]
 pub enum CapsuleDelivery<'a> {
-    /// Accept only ESP files requested via `OsIndications`. The platform
-    /// reserves any deferred variable buffer itself across warm resets.
     DiskOnly,
-    /// Also accept `UpdateCapsule()` at runtime. The platform coalesces
-    /// the descriptors on reboot and supplies the resulting regions here.
     RuntimeAndDisk(&'a [CapsuleRegion]),
 }
 
-/// What makes CrabEFI look for capsule files on the ESP.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CapsuleFileTrigger {
-    /// The OS asked for it in `OsIndications`.
     #[default]
     OsIndications,
-    /// A file in `\EFI\UpdateCapsule` with a newer release is enough. For
-    /// platforms where `OsIndications` does not survive the reset that reopens
-    /// the flash. Every boot must then be able to update the firmware until
-    /// [`CapsuleBackend::lock_firmware`].
-    ///
-    /// Needs [`CapsuleBackend::firmware_slots`]. In a boot that has none, only
-    /// `OsIndications` starts an update.
-    ///
-    /// CrabEFI deletes the file before it installs it, and does not install a
-    /// file it cannot delete. External disks count only if
-    /// [`BootPolicy::external_boot`](crate::BootPolicy::external_boot) lets
-    /// them boot automatically.
     FilePresent,
 }
 
-/// An FMAP region descriptor.
-///
-/// Represents a named region within the SPI flash layout. Used by the
-/// capsule update logic to validate RMAP manifests and determine where
-/// firmware images should be written.
 #[derive(Debug, Clone)]
 pub struct FmapRegion {
-    /// Region name (e.g., "COREBOOT", "SMMSTORE", "FMAP")
     pub name: heapless::String<32>,
-    /// Offset within the flash device
     pub offset: u32,
-    /// Size in bytes
     pub size: u32,
 }
 
-/// Firmware slots of a platform that boots one of two copies (A/B).
-///
-/// Each slot is a flash range. In A/B mode a capsule may only write regions
-/// that lie entirely inside the inactive slot; regions inside the running
-/// slot are skipped and anything else is rejected, so the running copy and
-/// shared regions are never touched. The regions need not come from an
-/// on-flash FMAP: a platform without one describes its layout through
-/// [`CapsuleBackend::fmap_regions`] and these slots.
 #[derive(Debug, Clone)]
 pub struct FirmwareSlots {
-    /// The copy that booted; a capsule never writes it.
     pub running: FmapRegion,
-    /// The copy a capsule writes and then activates.
     pub inactive: FmapRegion,
 }
 
-/// Capsule update backend.
-///
-/// Implemented by platform firmware to provide the low-level operations
-/// needed for capsule update support. The capsule processing library
-/// (`efi::capsule`) calls these methods during capsule application.
-///
-/// # Trust Model
-///
-/// The `capsule_trust_store()` method provides the root certificates
-/// used to verify capsule PKCS#7 signatures. These are separate from
-/// Secure Boot's `db`/`dbx` — a capsule can be signed by a different
-/// key than the boot images.
 pub trait CapsuleBackend {
-    /// End the firmware update window before dispatching external code.
-    /// Called even when no update was requested or persistence failed.
-    /// Platforms that leave flash writable for updates must apply and verify
-    /// their hardware protection here. An error stops boot. This does not
-    /// close the separate EFI variable store used by the boot manager.
     fn lock_firmware(&mut self) -> Result<(), StorageError>;
 
-    /// Firmware identity and version information.
-    ///
-    /// Returns `None` if the platform doesn't support capsule updates.
     fn firmware_info(&self) -> Option<&FirmwareInfo>;
 
-    /// DER-encoded X.509 certificates trusted for PKCS#7 capsule signature
-    /// verification (`EFI_CERT_TYPE_PKCS7_GUID`).
-    ///
-    /// Returns an empty slice by default, which rejects PKCS#7 capsules.
     fn capsule_trust_store(&self) -> &[&[u8]] {
         &[]
     }
 
-    /// Authenticate a non-PKCS#7 (`CertType != EFI_CERT_TYPE_PKCS7_GUID`)
-    /// `WIN_CERTIFICATE_UEFI_GUID` capsule envelope in the backend.
-    ///
-    /// Standard PKCS#7 capsules always use CrabEFI's built-in verifier against
-    /// [`capsule_trust_store`](Self::capsule_trust_store) and never invoke this
-    /// hook. For any other `CertType` GUID, CrabEFI calls this method:
-    /// - `cert_type` is the 16-byte `EFI_GUID` in on-wire little-endian layout.
-    /// - `cert_data` is the non-empty signature payload from `WIN_CERTIFICATE_UEFI_GUID`.
-    /// - The signed message per UEFI 2.10 Section 23.1 covers
-    ///   `signed_image || monotonic_count.to_le_bytes()`.
-    ///
-    /// Implementations must check `cert_type`, validate `cert_data`'s exact
-    /// length, and cryptographically verify `signed_image` together with
-    /// `monotonic_count` before returning `true`. Defaults to `false`
-    /// (fail-closed).
-    ///
-    /// CrabEFI may verify several images in a boot. Those it writes are always
-    /// from the image it verified last.
     fn verify_vendor_capsule_auth(
         &self,
         _cert_type: &[u8; 16],
@@ -525,14 +256,6 @@ pub trait CapsuleBackend {
         false
     }
 
-    /// Write a firmware image to a named FMAP region.
-    ///
-    /// The implementation should:
-    /// 1. Enable writes on the storage backend
-    /// 2. Erase the target region
-    /// 3. Write the image data
-    ///
-    /// `offset` is relative to the start of the named region.
     fn write_firmware_region(
         &mut self,
         region_name: &str,
@@ -540,39 +263,20 @@ pub trait CapsuleBackend {
         data: &[u8],
     ) -> Result<(), StorageError>;
 
-    /// Get all FMAP regions for RMAP manifest validation.
     fn fmap_regions(&mut self) -> &[FmapRegion];
 
-    /// Flash offset of the running firmware, if known. The capsule region
-    /// holding it is written last, so with A/B copies a power loss during the
-    /// update leaves the running copy intact.
     fn running_firmware_offset(&self) -> Option<u32> {
         None
     }
 
-    /// A/B firmware slots, if the platform boots by slot. A capsule then
-    /// writes only the inactive slot, reads it back, records a trial and
-    /// activates the slot; the running copy stays as the fallback.
-    ///
-    /// CrabEFI counts the trial boots of the new slot and rolls back when the
-    /// OS does not confirm it. It can only do that when the new firmware
-    /// reaches CrabEFI: a slot that hangs earlier needs the platform's own
-    /// fallback (its slot selector or a watchdog) to boot the other copy.
     fn firmware_slots(&mut self) -> Option<FirmwareSlots> {
         None
     }
 
-    /// Whether the flash is laid out for A/B slots, even when
-    /// [`firmware_slots`](Self::firmware_slots) cannot resolve them (a slot
-    /// header lost to a power cut). Updates are then refused rather than
-    /// written as one image over the running copy.
     fn firmware_slots_expected(&mut self) -> bool {
         false
     }
 
-    /// Read back `buffer.len()` bytes at `offset` within the named region.
-    /// An update only succeeds, and a slot is only activated, once the
-    /// contents match the authenticated image.
     fn read_firmware_region(
         &mut self,
         region_name: &str,
@@ -580,81 +284,34 @@ pub trait CapsuleBackend {
         buffer: &mut [u8],
     ) -> Result<(), StorageError>;
 
-    /// Boot `slot` from the next reset on. CrabEFI calls this only after the
-    /// slot was written and verified and its trial record is stored, or to
-    /// roll back to the previous slot.
-    ///
-    /// Return [`StorageError::WriteProtected`] when slot selection can only
-    /// change in a capsule-update boot; CrabEFI then requests one and resets.
-    /// After any other error either slot may boot next: CrabEFI keeps the
-    /// trial record, and the next boot compares it with the slot that runs.
     fn activate_slot(&mut self, _slot: &FmapRegion) -> Result<(), StorageError> {
         Err(StorageError::NotSupported)
     }
 
-    /// Whether the platform (for example an immutable RO boot selector with a
-    /// dedicated flash journal) owns A/B trial tracking and rollback. When
-    /// `true`, CrabEFI skips its EFI-variable trial (`CrabEFIFirmwareTrial`)
-    /// and delegates admission and trial activation to the backend.
     fn platform_owns_trial(&self) -> bool {
         false
     }
 }
 
-// ============================================================================
-// Platform lifecycle hooks
-// ============================================================================
-
-/// Optional platform callbacks for UEFI lifecycle transitions.
-///
-/// Platforms use these hooks for integration-specific cleanup that the core
-/// library must not know about (for example invalidating platform handoff data
-/// or disabling non-runtime debug buffers before the OS takes over).
 pub trait PlatformHooks {
-    /// Whether firmware can expose this host bridge window in the EFI map.
     fn pci_window_accessible(&self, _window: &crate::fdt::PciWindow) -> bool {
         true
     }
 
-    /// Called after `ExitBootServices()` succeeds, before the system table's
-    /// Boot Services pointer is cleared.
-    ///
-    /// Security-state transitions must be explicitly owned by the platform;
-    /// generic EFI code never infers a vendor SMC ABI from PSCI support.
-    /// Any transition must preserve access to the caller and continuation.
     fn on_exit_boot_services(&self) {}
 
-    /// Stop DMA of platform-owned devices CrabEFI does not drive (for example
-    /// a storage controller behind a platform block device) before every OS
-    /// handoff: `ExitBootServices()` and direct Linux boot. Runs before
-    /// CrabEFI shuts its own drivers down and clears PCI bus mastering.
     fn quiesce_dma(&self) {}
 
-    /// Called after TCG2 has initialized a platform-provided event log area
-    /// with a bound hardware TPM 2.0 (after copying any pre-existing log into
-    /// the area).
-    ///
-    /// Platforms that defer updating firmware tables (such as the ACPI `TPM2`
-    /// table's LASA/LAML pointer) until a replacement log is ready use this
-    /// hook to publish the new area, leaving the original table intact if TPM
-    /// binding fails.
     fn on_tpm2_log_area_ready(&self, _address: u64, _size: usize) {}
 
-    /// Return whether the platform exposes a firmware settings UI.
     fn firmware_settings_available(&self) -> bool {
         false
     }
 
-    /// Show the platform-specific firmware settings UI.
-    ///
-    /// Returns `true` when a platform UI was shown and `false` when the
-    /// platform has no firmware settings provider.
     fn show_firmware_settings(&self) -> bool {
         false
     }
 
-    /// Graphical settings may navigate directly to another menu screen.
-    /// Existing providers retain their show-and-return behavior by default.
     #[cfg(feature = "ui")]
     fn show_graphical_firmware_settings(&self) -> crate::ui::ScreenNav {
         self.show_firmware_settings();
@@ -662,265 +319,80 @@ pub trait PlatformHooks {
     }
 }
 
-// ============================================================================
-// Timer
-// ============================================================================
-
-/// Monotonic timer / clock source.
-///
-/// Provides time measurement for UEFI `Stall()` boot service, EFI timer
-/// events, and internal timeout handling.
-///
-/// # Implementation Notes
-///
-/// - The counter must be monotonically increasing and not wrap during a single
-///   boot (64-bit counters at GHz frequencies won't wrap for centuries).
-/// - `stall()` must busy-wait for at least the requested duration.
-/// - The timer does not need to survive `ExitBootServices` (UEFI timer events
-///   are boot-services-only).
 pub use crabefi_drivers::platform::Timer;
 
-// ============================================================================
-// Boot Timestamp Recording
-// ============================================================================
-
-/// Platform boot timestamp sink.
-///
-/// CrabEFI records well-known boot milestones through this trait. Platforms
-/// that have a firmware-visible timestamp log (for example coreboot's CBMEM
-/// timestamp table) can implement this trait and pass it in
-/// [`PlatformConfig::timestamp_recorder`]. Platforms without such a facility
-/// can leave the field as `None`; timestamp recording then becomes a no-op.
 pub trait TimestampRecorder {
-    /// Record the current platform timestamp for `id`.
     fn record(&self, id: u32);
 }
 
-// ============================================================================
-// Reset
-// ============================================================================
-
-/// Reset type for `ResetSystem` runtime service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResetType {
-    /// Cold reset (full power cycle).
     Cold,
-    /// Warm reset (CPU reset without full power cycle).
     Warm,
-    /// System shutdown (power off).
     Shutdown,
 }
 
-/// System reset and shutdown handler.
-///
-/// Used only by boot-time menus and fatal paths. Runtime `ResetSystem` uses
-/// the separate image's value-only [`RuntimePlatformConfig`] mechanism.
 pub trait ResetHandler {
-    /// Perform a system reset or shutdown.
-    ///
-    /// This function must not return.
     fn reset(&self, reset_type: ResetType) -> !;
 }
 
-// ============================================================================
-// Random Number Generation
-// ============================================================================
-
-/// Errors returned by the RNG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RngError {
-    /// No hardware RNG available.
     Unsupported,
-    /// Hardware RNG failure.
     HardwareError,
-    /// RNG not ready (transient, caller should retry).
     NotReady,
 }
 
-/// Hardware random number generator.
-///
-/// Used by the UEFI `EFI_RNG_PROTOCOL`. Implementations should use a
-/// hardware entropy source (e.g., x86 RDRAND/RDSEED, ARM RNDR).
 pub trait Rng {
-    /// Fill `buffer` with random bytes.
     fn get_random(&self, buffer: &mut [u8]) -> Result<(), RngError>;
 }
 
-// ============================================================================
-// Debug Output
-// ============================================================================
-
-/// Debug/log output channel (serial port or equivalent).
-///
-/// CrabEFI uses this for `log` crate output and EFI `SerialIO` protocol.
-/// The implementation should be safe to call from any context (including
-/// panic handlers), so it must not allocate or take locks that could deadlock.
-///
-/// For the coreboot target, the implementation typically multiplexes output
-/// to a UART and the CBMEM console.
 pub use crabefi_drivers::platform::{ConsoleInput, DebugOutput, Key, KeyState};
-
-// ============================================================================
-// Framebuffer
-// ============================================================================
 
 pub use crabefi_ui::FramebufferConfig;
 
-// ============================================================================
-// TPM Event Log
-// ============================================================================
-
-/// TPM event-log and hardware backend configuration.
-///
-/// When the platform (e.g., coreboot) has already started measured boot and
-/// maintains a TPM event log, it can pass that log data to CrabEFI via this
-/// configuration. CrabEFI will copy the existing log. It appends new
-/// PCR-extending measurements only when an attestable hardware/platform TPM
-/// backend is configured and available.
-///
-/// # Coreboot Integration
-///
-/// Coreboot stores standard TPM event logs in CBMEM with IDs
-/// `CBMEM_ID_TCPA_TCG_LOG` (0x54445041, TPM 1.2) and
-/// `CBMEM_ID_TPM2_TCG_LOG` (0x54504d32, TPM 2.0). The coreboot payload can
-/// read these regions and pass them here. The log format depends on the TPM
-/// version:
-///
-/// - **TPM 2.0**: Crypto-agile log (`TCG_PCR_EVENT2`) with a `SpecIdEvent`
-///   header. Uses SHA-256 (and optionally SHA-1) digests.
-/// - **TPM 1.2**: SHA1-only log (`TCG_PCClientPCREvent`).
-///
-/// # Library Integration
-///
-/// When CrabEFI is used as a library, the caller can provide an event log
-/// from any source — a hardware TPM driver, a pre-boot firmware phase, or
-/// a hypervisor. The format must match the [`TpmLogFormat`] specified.
 pub struct TpmEventLogConfig<'a> {
-    /// Pre-existing event log data bytes.
-    ///
-    /// If `None`, CrabEFI starts a fresh log buffer. Without an available TPM
-    /// backend, that buffer is exposed only for log discovery and is not used
-    /// to create software-only attestable measurements.
     pub existing_log: Option<&'a [u8]>,
-
-    /// A log the platform firmware started in memory it owns, continued in
-    /// place instead of copied; takes precedence over `existing_log`.
-    ///
-    /// Use it when a table already points at the log, such as the log area
-    /// (LASA) of the ACPI `TPM2` or `TCPA` table: the OS then finds every
-    /// event of the boot there, not only the platform firmware's.
     pub log_area: Option<PlatformEventLog>,
-
-    /// Event log format of the existing data.
-    ///
-    /// This also determines which TCG protocol is installed:
-    /// - `CryptoAgile`: installs `EFI_TCG2_PROTOCOL` (TPM 2.0)
-    /// - `Sha1Only`: installs `EFI_TCG_PROTOCOL` (TPM 1.2)
-    /// - `Both`: installs both protocols
     pub format: TpmLogFormat,
-
-    /// TPM 2.0 device used for attestable PCR extension and raw command passthrough.
-    ///
-    /// This is separate from the event log source: a platform may provide an
-    /// existing firmware log without exposing a TPM transport, or it may expose
-    /// a TPM device while asking CrabEFI to start a fresh event log. Without a
-    /// TPM device, `EFI_TCG2_PROTOCOL` is log-discovery/non-attestable: it
-    /// reports no TPM, rejects PCR-extending measurements, and returns
-    /// unsupported for raw TPM commands. Coreboot payloads commonly use
-    /// [`Tpm2DeviceConfig::TisMmio`], while library users can pass a `'static`
-    /// driver implementing [`Tpm2Device`].
     pub tpm2_device: Tpm2DeviceConfig,
-
-    /// Optional MMIO base of a TPM 1.2 device using the TIS FIFO transport.
-    ///
-    /// When present with [`TpmLogFormat::Sha1Only`] or [`TpmLogFormat::Both`],
-    /// CrabEFI installs a hardware-backed `EFI_TCG_PROTOCOL` and forwards SHA-1
-    /// PCR extensions and raw TPM 1.2 commands to this device.
     pub tpm1_tis_base: Option<u64>,
 }
 
-/// A TCG event log in platform-owned memory, see
-/// [`TpmEventLogConfig::log_area`].
-///
-/// An earlier log (from `existing_log` or here) means the platform firmware
-/// is the static root of trust and measured itself, so CrabEFI does not
-/// record an S-CRTM version of its own.
 pub struct PlatformEventLog {
-    /// The whole log area; the log is in its first `used` bytes and the rest
-    /// is free.
     pub area: &'static mut [u8],
-    /// Bytes of the log written so far; must be less than `area.len()`.
-    /// Invalid or full areas are rejected without modifying their contents.
     pub used: usize,
 }
 
-/// TPM event log format selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TpmLogFormat {
-    /// Crypto-agile log for TPM 2.0 only (SHA-256 + optional SHA-1).
     CryptoAgile,
-    /// SHA-1-only log for TPM 1.2 only.
     Sha1Only,
-    /// Both TPM 2.0 (crypto-agile) and TPM 1.2 (SHA-1) logs.
     Both,
 }
 
-/// TPM 2.0 hardware source for library and payload integrations.
 pub enum Tpm2DeviceConfig {
-    /// Do not use a hardware TPM.
-    ///
-    /// In this mode TCG2 is non-attestable and log-discovery only:
-    /// `GetCapability` reports no TPM, PCR-extending measurements fail with a
-    /// device error, and raw TPM command passthrough returns unsupported.
-    /// CrabEFI does not present software PCR state as hardware-backed measured
-    /// boot evidence.
     None,
-    /// Probe a memory-mapped TPM TIS device at `base`.
-    ///
-    /// This is useful for coreboot/QEMU x86 payloads where firmware can safely
-    /// access the standard TIS MMIO window directly.
     TisMmio { base: u64 },
-    /// Use the TPM 2.0 Command Response Buffer interface whose control area
-    /// is at `control_area`, as the ACPI `TPM2` table describes it.
     Crb { control_area: u64, start: CrbStart },
-    /// Use a platform-provided TPM 2.0 driver.
-    ///
-    /// This is the preferred library abstraction for non-TIS hardware, firmware
-    /// that already owns the TPM transport, or tests/hypervisors that proxy TPM
-    /// commands without exposing MMIO to CrabEFI.
-    ///
-    /// The driver reference must be `'static` because the installed
-    /// `EFI_TCG2_PROTOCOL` is stored in global firmware state and can be used
-    /// until ExitBootServices. Shorter-lived platform drivers should be placed
-    /// in static storage by the embedding firmware before being passed here.
     Driver(&'static mut dyn Tpm2Device),
 }
 
-/// How a CRB TPM is told to run a command, from the ACPI `TPM2` start method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrbStart {
-    /// Start method 7: the full CRB register set, with locality and idle
-    /// control.
+    /// ACPI TPM2 start method 7 (full CRB register set).
     Crb,
-    /// Start methods 2 and 8, firmware TPMs such as AMD's: only the start
-    /// doorbell, the error bit and the buffer registers exist.
+    /// ACPI TPM2 start methods 2 and 8 (start doorbell, error bit, buffer regs only).
     Acpi,
 }
 
 impl Tpm2DeviceConfig {
-    /// Return true when a hardware TPM source is configured.
     pub fn is_some(&self) -> bool {
         !matches!(self, Self::None)
     }
 }
 
-/// Fixed-capacity list of active TPM PCR bank algorithms.
-///
-/// CrabEFI's TCG2 measured-boot implementation supports SHA-1, SHA-256,
-/// SHA-384, and SHA-512 banks. A platform driver must report every active bank;
-/// CrabEFI rejects hardware-backed measured boot if any active bank is unsupported
-/// rather than leaving that bank unextended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TpmPcrBanks {
     algorithms: [u16; 16],
@@ -929,7 +401,6 @@ pub struct TpmPcrBanks {
 }
 
 impl TpmPcrBanks {
-    /// Create a PCR bank list from TPM algorithm IDs.
     pub fn new(algorithms: &[u16]) -> Self {
         let count = algorithms.len().min(16);
         let mut out = [0u16; 16];
@@ -942,321 +413,126 @@ impl TpmPcrBanks {
         }
     }
 
-    /// Return the active TPM algorithm IDs.
     pub fn algorithms(&self) -> &[u16] {
         &self.algorithms[..self.count]
     }
 
-    /// Return true when `algorithm` is active.
     pub fn contains(&self, algorithm: u16) -> bool {
         self.algorithms().contains(&algorithm)
     }
 
-    /// Return true if the supplied active-bank list exceeded this structure's
-    /// fixed capacity and therefore cannot be represented safely.
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
 }
 
-/// Digest view passed to a platform TPM 2.0 driver for PCR extension.
 #[derive(Clone, Copy)]
 pub struct TpmDigest<'a> {
-    /// TPM algorithm ID, for example `0x000B` for SHA-256.
     pub algorithm: u16,
-    /// Digest bytes for `algorithm`.
     pub digest: &'a [u8],
 }
 
-/// Errors returned by platform TPM drivers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TpmError {
-    /// The TPM or transport returned an unspecified device error.
     DeviceError,
-    /// A caller supplied invalid parameters.
     InvalidParameter,
-    /// The provided response buffer is too small.
     BufferTooSmall,
-    /// The requested TPM operation or algorithm is unsupported.
     Unsupported,
 }
 
-/// Platform-provided TPM 2.0 device abstraction.
-///
-/// Implement this when CrabEFI is used as a library and the embedding firmware
-/// owns TPM discovery/transport. The trait deliberately models the operations
-/// CrabEFI needs rather than a specific bus: PCR extension for measured boot,
-/// raw command passthrough for `EFI_TCG2_PROTOCOL.SubmitCommand`, and cached
-/// capability metadata for `GetCapability`.
 pub trait Tpm2Device: Send {
-    /// Return active PCR bank algorithm IDs.
-    ///
-    /// CrabEFI accepts SHA-1 (`0x0004`), SHA-256 (`0x000B`), SHA-384
-    /// (`0x000C`), and SHA-512 (`0x000D`) for measured boot. If additional
-    /// algorithms are active, CrabEFI rejects hardware-backed measured boot so
-    /// it never leaves an active TPM bank unextended.
     fn active_pcr_banks(&self) -> TpmPcrBanks;
 
-    /// Return the TPM manufacturer ID reported in `GetCapability`.
     fn manufacturer_id(&self) -> u32 {
         0
     }
 
-    /// Return the TPM maximum command size, or zero if unknown.
     fn max_command_size(&self) -> u16 {
         0
     }
 
-    /// Return the TPM maximum response size, or zero if unknown.
     fn max_response_size(&self) -> u16 {
         0
     }
 
-    /// Extend `pcr_index` with one digest per CrabEFI-supported active bank
-    /// (SHA-1, SHA-256, SHA-384, and/or SHA-512).
     fn pcr_extend(&mut self, pcr_index: u32, digests: &[TpmDigest<'_>]) -> Result<(), TpmError>;
 
-    /// Submit a raw TPM 2.0 command and write the response into `response`.
     fn submit_command(&mut self, command: &[u8], response: &mut [u8]) -> Result<usize, TpmError>;
 }
 
-// ============================================================================
-// Platform Configuration
-// ============================================================================
-
-/// Normalized runtime image and payload-bound integrity digest.
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeImageSource<'a> {
-    /// Checked normalized image bytes.
     pub bytes: &'a [u8],
-    /// SHA-256 committed by the containing boot image.
     pub expected_sha256: [u8; 32],
 }
 
-/// Optional warm-reset-preserved storage owned exclusively by the separate
-/// runtime image.
-///
-/// The buffer must have a nonzero, page-aligned physical base and size, be
-/// reserved as `RuntimeServicesData`, and overlap neither the runtime image nor
-/// any external runtime MMIO range. No boot or operating-system component may
-/// reuse it. Its contents and physical address must survive a warm reset so
-/// deferred variable writes and staged capsules can be replayed on the next
-/// boot. Use [`Self::disabled()`] to omit retained staging; this does not
-/// disable boot-time persistent writes through a bounded platform backend.
 #[derive(Debug, Clone, Copy)]
 pub struct DeferredBufferConfig {
-    /// Page-aligned physical base of the exclusively owned retained buffer.
+    /// Page-aligned physical base.
     pub base: u64,
-    /// Page-aligned size, at least 12 KiB and below 4 GiB. The first
-    /// two pages are reserved for the optional capsule descriptors.
+    /// Page-aligned size, at least 12 KiB and below 4 GiB. First two pages
+    /// are reserved for optional capsule descriptors.
     pub size: usize,
 }
 
 impl DeferredBufferConfig {
-    /// Omit retained staging. Post-EBS NV writes/capsules are unsupported unless
-    /// a future genuinely persistent runtime backend is supplied.
     pub const fn disabled() -> Self {
         Self { base: 0, size: 0 }
     }
 }
 
-/// Value-only runtime platform mechanisms and retained external ranges.
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimePlatformConfig<'a> {
-    /// Runtime time mechanism.
     pub time: crabefi_runtime_abi::RuntimeTimeConfig,
-    /// Runtime reset mechanism.
     pub reset: crabefi_runtime_abi::RuntimeResetConfig,
-    /// Explicit MMIO ranges that remain reachable after EBS.
     pub external_ranges: &'a [crabefi_runtime_abi::RuntimeExternalRange],
-    /// Optional, exclusively owned warm-reset-preserved deferred storage.
     pub deferred_buffer: DeferredBufferConfig,
-    /// Variables served by a payload MM image in SMM (disabled by default). Its
-    /// buffer must be RuntimeServicesData.
     pub mm_proxy: crabefi_runtime_abi::MmProxyConfig,
 }
 
-/// One PCIe ECAM allocation and the read widths it supports.
 pub use crabefi_drivers::platform::{EcamReadWidth, PciEcamRegion};
 
-/// Platform configuration for CrabEFI.
-///
-/// This is the main integration point. External firmware populates this
-/// struct with platform-specific trait implementations, then calls
-/// [`crate::init_platform()`] to start the UEFI boot manager.
-///
-/// # Lifetime
-///
-/// All references in this struct must remain valid for the duration of
-/// [`crate::init_platform()`]. Since `init_platform()` is `-> !` (never
-/// returns), drivers on the caller's stack naturally satisfy this — no
-/// `'static` bounds required.
-///
-/// # Minimal Configuration
-///
-/// At minimum, provide `memory_map`, `timer`, `reset`, `runtime_image`, and
-/// `runtime`. Everything else is optional (with reduced functionality).
 pub struct PlatformConfig<'a> {
-    // ---- Required ----
-    /// Physical memory map describing all RAM, MMIO, and reserved regions.
     pub memory_map: &'a [MemoryRegion],
-
-    /// Monotonic timer for `Stall()` and EFI timer events.
     pub timer: &'a dyn Timer,
-
-    /// Optional firmware-visible boot timestamp recorder.
     pub timestamp_recorder: Option<&'a dyn TimestampRecorder>,
-
-    /// System reset handler for `ResetSystem` runtime service.
     pub reset: &'a dyn ResetHandler,
-
-    // ---- Storage ----
-    /// Block devices to expose via `EFI_BLOCK_IO_PROTOCOL`.
-    ///
-    /// Each device gets its own EFI handle. The boot manager searches
-    /// these for ESP partitions and boot entries.
     pub block_devices: &'a mut [&'a mut dyn BlockDevice],
-
-    /// Persistent variables through a platform-owned, bounded region.
-    ///
-    /// `Platform` never discovers/unlocks whole-chip flash. The optional `Spi`
-    /// adapter preserves standalone coreboot discovery. `None` keeps variables
-    /// volatile and rejects durable writes. The backend is boot-lifetime only.
     pub variable_storage: VariableStorage<'a>,
-
-    // ---- Console ----
-    /// Debug/log output (serial port or equivalent).
-    ///
-    /// Also used for `EFI_SERIAL_IO_PROTOCOL` if no other serial is available.
     pub debug_output: Option<&'a mut dyn DebugOutput>,
-
-    /// Keyboard/console input for `SimpleTextInput` and the boot menu.
     pub console_input: Option<&'a mut dyn ConsoleInput>,
-
-    /// Devices on platform-owned buses, bound to CrabEFI's drivers.
     pub peripherals: alloc::vec::Vec<crate::peripheral::Peripheral>,
-
-    /// Framebuffer for `EFI_GRAPHICS_OUTPUT_PROTOCOL` and the boot menu.
     pub framebuffer: Option<FramebufferConfig>,
-
-    // ---- Platform Tables ----
-    /// ACPI RSDP physical address. Required for ACPI-based OS boot (Linux, Windows).
     pub acpi_rsdp: Option<u64>,
-
-    /// SMBIOS entry point physical address.
     pub smbios: Option<u64>,
-
-    /// Flattened Device Tree blob (for DT-based platforms).
     pub fdt: Option<&'a [u8]>,
-
-    /// Platform-discovered ACPI topology (e.g. MCFG/DSDT), when available.
     pub acpi_info: Option<crate::fdt::PlatformInfo>,
-
-    /// Discover MMIO regions from the FDT when the memory map omits them.
-    /// Leave disabled when the supplied memory map already covers MMIO.
     pub discover_mmio: bool,
-
-    /// Firmware identity and version information for ESRT/capsule updates.
     pub firmware_info: Option<FirmwareInfo>,
-
-    /// Capsule transports supported by this platform.
     pub capsule_delivery: CapsuleDelivery<'a>,
-
-    /// What starts an update from a capsule file on the ESP.
     pub capsule_file_trigger: CapsuleFileTrigger,
-
-    /// Backend used to validate and apply pending firmware capsules.
     pub capsule_backend: Option<&'a mut dyn CapsuleBackend>,
-
-    /// Events of this boot from the platform firmware, as a coreboot event
-    /// log image (`commonlib/bsd/elog.h`), appended to the boot event log;
-    /// see [`crate::boot_event_log`].
     pub boot_events: Option<&'a [u8]>,
-
-    /// Optional platform lifecycle callbacks.
     pub hooks: Option<&'a dyn PlatformHooks>,
-
-    // ---- Optional Hardware ----
-    /// Hardware random number generator for `EFI_RNG_PROTOCOL`.
     pub rng: Option<&'a dyn Rng>,
-
-    /// PCI ECAM allocations supplied directly by the platform.
-    ///
-    /// When empty, CrabEFI falls back to ACPI MCFG, then FDT discovery. On
-    /// x86 only, absence of ECAM falls back to legacy segment-0 CF8/CFC.
     pub ecam_regions: &'a [PciEcamRegion],
-
-    // ---- Runtime Support ----
-    /// Mandatory normalized separate Runtime Services image.
     pub runtime_image: RuntimeImageSource<'a>,
-
-    /// Value-only runtime mechanism and external-range configuration.
     pub runtime: RuntimePlatformConfig<'a>,
-
-    // ---- Measured Boot ----
-    /// TPM event log configuration for measured boot.
-    ///
-    /// When provided, CrabEFI installs `EFI_TCG_PROTOCOL` and/or
-    /// `EFI_TCG2_PROTOCOL` and exposes the configured event log. TCG2
-    /// measurements are attestable only when `tpm2_device` provides an
-    /// available hardware/platform TPM backend; with [`Tpm2DeviceConfig::None`]
-    /// the protocol is log-discovery/non-attestable and rejects PCR-extending
-    /// measurements. If `existing_log` data is provided (e.g., from coreboot's
-    /// CBMEM), CrabEFI appends its own measurements only when backed by TPM
-    /// hardware.
-    ///
-    /// When `None`, no TCG protocols are installed (bootloaders will see
-    /// "protocol not found" and skip measured boot).
     #[cfg(feature = "tpm")]
     pub tpm_event_log: Option<TpmEventLogConfig<'a>>,
-
-    // ---- Boot ----
-    /// When USB comes up and which media may boot; see [`crate::boot_policy`].
     pub boot_policy: crate::boot_policy::BootPolicy,
-
-    // ---- Pre-initialization ----
-    /// Whether the page allocator and heap were initialized before entry.
-    ///
-    /// When [`HeapInit::PreInitialized`], `init_platform()` skips heap
-    /// initialization. The EFI tables and protocols are still set up by
-    /// `init_platform()`.
-    ///
-    /// This allows platforms to perform heap-dependent initialization
-    /// (e.g., ACPI AML parsing, firmware configuration parsing) *before*
-    /// handing off to the library, removing the need for a callback.
     pub heap_init: HeapInit,
 }
 
-/// Whether the platform already initialized the CrabEFI heap before entry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HeapInit {
-    /// Let `init_platform()` initialize the heap allocator.
     #[default]
     Managed,
-    /// Caller already initialized the page allocator and heap.
     PreInitialized,
 }
 
 impl<'a> PlatformConfig<'a> {
-    /// A config with the inputs every platform must provide.
-    ///
-    /// Everything else starts out absent or disabled. Set the fields the
-    /// platform supports before calling [`crate::init_platform()`]:
-    ///
-    /// ```ignore
-    /// let mut config = crabefi::PlatformConfig::new(
-    ///     &memory_map,
-    ///     &timer,
-    ///     &reset,
-    ///     &mut block_devices,
-    ///     crabefi::BUNDLED_RUNTIME_IMAGE,
-    ///     runtime,
-    /// );
-    /// config.framebuffer = Some(fb);
-    /// config.acpi_rsdp = Some(rsdp);
-    /// crabefi::init_platform(config); // never returns
-    /// ```
     pub fn new(
         memory_map: &'a [MemoryRegion],
         timer: &'a dyn Timer,
@@ -1282,7 +558,6 @@ impl<'a> PlatformConfig<'a> {
             acpi_info: None,
             discover_mmio: false,
             firmware_info: None,
-            // Runtime delivery requires a platform coalescer on the next boot.
             capsule_delivery: CapsuleDelivery::DiskOnly,
             capsule_file_trigger: CapsuleFileTrigger::OsIndications,
             capsule_backend: None,
@@ -1299,7 +574,6 @@ impl<'a> PlatformConfig<'a> {
         }
     }
 
-    /// A native boot config, without an EFI Runtime Services image.
     #[cfg(all(
         feature = "native-boot",
         target_arch = "x86_64",
@@ -1331,14 +605,11 @@ impl<'a> PlatformConfig<'a> {
     }
 }
 
-/// Method-chaining form of [`PlatformConfig::new`], kept for existing
-/// integrations.
 #[deprecated(note = "use PlatformConfig::new and set its fields")]
 pub struct PlatformConfigBuilder<'a>(PlatformConfig<'a>);
 
 #[expect(deprecated, reason = "implements the deprecated builder")]
 impl<'a> PlatformConfigBuilder<'a> {
-    /// See [`PlatformConfig::new`].
     pub fn new(
         memory_map: &'a [MemoryRegion],
         timer: &'a dyn Timer,
@@ -1357,7 +628,6 @@ impl<'a> PlatformConfigBuilder<'a> {
         ))
     }
 
-    /// See [`PlatformConfig::new_native`].
     #[cfg(all(
         feature = "native-boot",
         target_arch = "x86_64",
@@ -1377,145 +647,119 @@ impl<'a> PlatformConfigBuilder<'a> {
         ))
     }
 
-    /// Firmware-visible boot timestamp recorder.
     pub fn timestamp_recorder(mut self, value: &'a dyn TimestampRecorder) -> Self {
         self.0.timestamp_recorder = Some(value);
         self
     }
 
-    /// Backend that locates persistent variable storage.
     #[cfg(feature = "spi-flash")]
     pub fn variable_store_locator(mut self, value: &'a dyn VariableStoreLocator) -> Self {
         self.0.variable_storage = VariableStorage::Spi(value);
         self
     }
 
-    /// Use an already bounded, platform-owned variable region during boot.
     #[cfg(feature = "variable-store")]
     pub fn variable_storage(mut self, value: &'a mut dyn StorageBackend) -> Self {
         self.0.variable_storage = VariableStorage::Platform(value);
         self
     }
 
-    /// Debug/log output (also backs `EFI_SERIAL_IO_PROTOCOL` if alone).
     pub fn debug_output(mut self, value: &'a mut dyn DebugOutput) -> Self {
         self.0.debug_output = Some(value);
         self
     }
 
-    /// Keyboard/console input for `SimpleTextInput` and the boot menu.
     pub fn console_input(mut self, value: &'a mut dyn ConsoleInput) -> Self {
         self.0.console_input = Some(value);
         self
     }
 
-    /// Add a device on a platform-owned bus.
     pub fn peripheral(mut self, value: crate::peripheral::Peripheral) -> Self {
         self.0.peripherals.push(value);
         self
     }
 
-    /// Framebuffer for GOP and the boot menu.
     pub fn framebuffer(mut self, value: FramebufferConfig) -> Self {
         self.0.framebuffer = Some(value);
         self
     }
 
-    /// ACPI RSDP physical address.
     pub fn acpi_rsdp(mut self, value: u64) -> Self {
         self.0.acpi_rsdp = Some(value);
         self
     }
 
-    /// SMBIOS entry point physical address.
     pub fn smbios(mut self, value: u64) -> Self {
         self.0.smbios = Some(value);
         self
     }
 
-    /// Flattened Device Tree blob.
     pub fn fdt(mut self, value: &'a [u8]) -> Self {
         self.0.fdt = Some(value);
         self
     }
 
-    /// ACPI topology discovered before entering the boot library.
     pub fn acpi_info(mut self, value: crate::fdt::PlatformInfo) -> Self {
         self.0.acpi_info = Some(value);
         self
     }
 
-    /// Populate omitted MMIO regions from the FDT on AArch64/RISC-V.
     pub fn discover_mmio(mut self, value: bool) -> Self {
         self.0.discover_mmio = value;
         self
     }
 
-    /// Firmware identity for ESRT/capsule updates.
     pub fn firmware_info(mut self, value: FirmwareInfo) -> Self {
         self.0.firmware_info = Some(value);
         self
     }
 
-    /// Select how the platform delivers capsules. Defaults to disk only:
-    /// runtime delivery requires a platform coalescer on the next boot.
     pub fn capsule_delivery(mut self, value: CapsuleDelivery<'a>) -> Self {
         self.0.capsule_delivery = value;
         self
     }
 
-    /// Backend used to validate and apply pending capsules.
     pub fn capsule_backend(mut self, value: &'a mut dyn CapsuleBackend) -> Self {
         self.0.capsule_backend = Some(value);
         self
     }
 
-    /// See [`PlatformConfig::boot_events`].
     pub fn boot_events(mut self, value: &'a [u8]) -> Self {
         self.0.boot_events = Some(value);
         self
     }
 
-    /// Platform lifecycle callbacks.
     pub fn hooks(mut self, value: &'a dyn PlatformHooks) -> Self {
         self.0.hooks = Some(value);
         self
     }
 
-    /// Hardware RNG for `EFI_RNG_PROTOCOL`.
     pub fn rng(mut self, value: &'a dyn Rng) -> Self {
         self.0.rng = Some(value);
         self
     }
 
-    /// PCI ECAM allocations (skips ACPI MCFG/FDT discovery when set).
     pub fn ecam_regions(mut self, value: &'a [PciEcamRegion]) -> Self {
         self.0.ecam_regions = value;
         self
     }
 
-    /// TPM event log configuration for measured boot.
     #[cfg(feature = "tpm")]
     pub fn tpm_event_log(mut self, value: TpmEventLogConfig<'a>) -> Self {
         self.0.tpm_event_log = Some(value);
         self
     }
 
-    /// Boot device policy.
     pub fn boot_policy(mut self, value: crate::boot_policy::BootPolicy) -> Self {
         self.0.boot_policy = value;
         self
     }
 
-    /// Configure whether the caller already initialized the heap.
-    ///
-    /// See [`PlatformConfig::heap_init`] for the contract.
     pub fn heap_init(mut self, value: HeapInit) -> Self {
         self.0.heap_init = value;
         self
     }
 
-    /// Finish the config for [`crate::init_platform()`].
     pub fn build(self) -> PlatformConfig<'a> {
         self.0
     }

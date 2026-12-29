@@ -1,45 +1,24 @@
-//! Global Allocator for CrabEFI
-//!
-//! This module provides the global allocator used by `alloc`. Its backing pages
-//! are BootServicesData and intentionally disappear after ExitBootServices.
-//! The separate runtime image uses fixed stack buffers instead and never
-//! reaches this boot allocator.
-
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use linked_list_allocator::LockedHeap;
 
-/// Heap size (2 MB should be sufficient for crypto operations and EFI state).
 const HEAP_SIZE: usize = 4 * 1024 * 1024;
 
-/// Page size (4KB).
 const PAGE_SIZE: usize = 4096;
 
-/// Number of pages for the heap.
 const HEAP_PAGES: u64 = (HEAP_SIZE / PAGE_SIZE) as u64;
 
-/// Whether [`ALLOCATOR`] has been initialized.
 static HEAP_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-/// Global allocator instance.
-///
-/// When the `global-allocator` feature is enabled, this is registered as the
-/// allocator. External firmware that provides its own allocator should not
-/// enable that feature.
-// Host workspace tests can unify this feature through the coreboot package;
-// never replace the test harness allocator outside bare-metal targets.
 #[cfg_attr(
     all(feature = "global-allocator", target_os = "none"),
     global_allocator
 )]
 pub static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
-/// Failure to initialize the global allocator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeapInitError {
-    /// [`init()`] was already called successfully.
     AlreadyInitialized,
-    /// The backing page allocation failed with the given EFI status.
     PageAllocation(r_efi::efi::Status),
 }
 
@@ -56,15 +35,6 @@ impl core::fmt::Display for HeapInitError {
     }
 }
 
-/// Initialize the global allocator.
-///
-/// This must be called early in the boot process, after the EFI page allocator
-/// is initialized and before code that uses `alloc`.
-///
-/// # Errors
-///
-/// Returns [`HeapInitError::AlreadyInitialized`] if already initialized, or
-/// [`HeapInitError::PageAllocation`] if the backing pages cannot be allocated.
 pub fn init() -> Result<(), HeapInitError> {
     use crate::efi::allocator::{AllocateType, MemoryType, allocate_pages};
 
@@ -72,7 +42,6 @@ pub fn init() -> Result<(), HeapInitError> {
         return Err(HeapInitError::AlreadyInitialized);
     }
 
-    // The global heap and its in-band free-list metadata are boot-only.
     let mut heap_addr = 0;
     let status = allocate_pages(
         AllocateType::AllocateAnyPages,
@@ -99,10 +68,8 @@ pub fn init() -> Result<(), HeapInitError> {
     Ok(())
 }
 
-/// Proof that the heap accepts allocations.
 pub(crate) struct HeapReady(());
 
-/// Initialize the heap unless the platform already did.
 pub(crate) fn ensure(state: &mut crate::platform::HeapInit) -> HeapReady {
     use crate::platform::HeapInit;
 
@@ -114,12 +81,10 @@ pub(crate) fn ensure(state: &mut crate::platform::HeapInit) -> HeapReady {
     HeapReady(())
 }
 
-/// Check if the allocator is initialized.
 pub fn is_initialized() -> bool {
     HEAP_INITIALIZED.load(Ordering::Acquire)
 }
 
-/// Get heap usage statistics.
 pub fn stats() -> (usize, usize) {
     let heap = ALLOCATOR.lock();
     (heap.used(), heap.size())

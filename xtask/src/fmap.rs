@@ -1,5 +1,3 @@
-//! Read coreboot FMAP tables from flash images.
-
 use anyhow::{Context, Result, bail};
 use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
@@ -36,10 +34,6 @@ pub(crate) struct Fmap<'a> {
 }
 
 impl<'a> Fmap<'a> {
-    /// Locate and validate the FMAP header and area table in `bytes`.
-    ///
-    /// Scans every `__FMAP__` occurrence so string literals inside CBFS code
-    /// placed ahead of the real table do not hide it.
     pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self> {
         let mut start = 0;
         while let Some(rel) = bytes.get(start..).and_then(|rest| {
@@ -95,7 +89,6 @@ impl<'a> Fmap<'a> {
         self.areas_offset
     }
 
-    /// Return `(offset, size)` for FMAP area `name`.
     pub(crate) fn area(&self, name: &str) -> Option<(usize, usize)> {
         self.areas.iter().find_map(|area| {
             let len = area
@@ -108,7 +101,6 @@ impl<'a> Fmap<'a> {
         })
     }
 
-    /// Return `(offset, size)` for FMAP area `name`, failing if absent.
     pub(crate) fn require_area(&self, name: &str) -> Result<(usize, usize)> {
         self.area(name)
             .with_context(|| format!("flash image has no FMAP area {name}"))

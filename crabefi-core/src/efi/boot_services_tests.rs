@@ -1,5 +1,3 @@
-//! End-to-end protocol database tests, including reentrant notification callbacks.
-
 use core::ffi::c_void;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -22,12 +20,10 @@ static COMPLETE: AtomicBool = AtomicBool::new(false);
 
 extern "efiapi" fn observe(_event: efi::Event, context: *mut c_void) {
     CALLS.fetch_add(1, Ordering::Relaxed);
-    // The caller's output handle is already published when callbacks run.
     let handle = unsafe { *(context as *const Handle) };
     let mut interface = null_mut();
     let status = handle_protocol(handle, &mut { B }, &mut interface);
     COMPLETE.store(status == Status::SUCCESS, Ordering::Relaxed);
-    // This open would make rollback fail if callbacks ran inside the transaction.
     assert_eq!(
         open_protocol(
             handle,
@@ -102,7 +98,6 @@ fn failed_first_protocol_install_reclaims_only_the_new_handle() {
     with_tables_mut(|state| *state = Tables::new());
 }
 
-// One test owns the global database throughout: no parallel tests race its cells.
 #[test]
 fn protocol_transactions_cursors_and_open_lifecycle() {
     super::allocator::with_host_pages(check_protocol_lifecycle);
@@ -114,8 +109,6 @@ fn check_protocol_lifecycle() {
     let a = core::ptr::dangling_mut::<u64>().cast::<c_void>();
     let b = core::ptr::dangling_mut::<u32>().cast::<c_void>();
     let mut transaction_handle: Handle = null_mut();
-    // The event context and the output argument must be the same raw
-    // pointer: a fresh `&mut` would invalidate the context the callback reads.
     let transaction_handle_ptr = &raw mut transaction_handle;
     let mut event = null_mut();
     assert_eq!(
@@ -168,7 +161,6 @@ fn check_protocol_lifecycle() {
     assert_eq!(next(registration), Err(Status::NOT_FOUND));
     assert_eq!(close_event(event), Status::SUCCESS);
 
-    // An unsignaled ordinary event lets us explicitly drain registrations.
     assert_eq!(
         create_event(0, 0, None, null_mut(), &mut event),
         Status::SUCCESS
@@ -181,8 +173,8 @@ fn check_protocol_lifecycle() {
         locate_protocol(&mut { A }, registration, &mut interface),
         Status::SUCCESS
     );
-    assert_eq!(interface, a); // preexisting instance
-    assert_eq!(next(registration), Ok(second)); // shared LocateProtocol/LocateHandle cursor
+    assert_eq!(interface, a);
+    assert_eq!(next(registration), Ok(second));
     assert_eq!(
         locate_protocol(&mut { A }, registration, &mut interface),
         Status::NOT_FOUND
@@ -205,7 +197,6 @@ fn check_protocol_lifecycle() {
     assert_eq!(remove_protocol(first, &A, Some(b)), Status::SUCCESS);
     assert_eq!(remove_protocol(second, &A, Some(b)), Status::SUCCESS);
 
-    // Both a deleted handle and a surviving handle that lost A must be skipped.
     let deleted = install(A, a);
     let surviving = install(A, a);
     assert_eq!(install_protocol(surviving, &B, b), Status::SUCCESS);
@@ -223,7 +214,7 @@ fn check_protocol_lifecycle() {
         ),
         Status::BUFFER_TOO_SMALL
     );
-    assert_eq!(next(registration), Ok(live)); // sizing did not consume
+    assert_eq!(next(registration), Ok(live));
     assert_eq!(next(registration), Err(Status::NOT_FOUND));
     assert_eq!(remove_protocol(live, &A, Some(b)), Status::SUCCESS);
     let handles: alloc::vec::Vec<_> = (0..80).map(|_| install(A, a)).collect();
@@ -314,7 +305,6 @@ fn check_protocol_lifecycle() {
     assert_eq!(remove_protocol(handle, &A, Some(b)), Status::SUCCESS);
     assert!(tables().open_protocols.is_empty());
 
-    // Give the synthetic image an owned page so real UnloadImage can free it.
     let handle = handles[2];
     let alloc_base = crate::efi::allocate_pages(1).unwrap().as_ptr() as u64;
     with_tables_mut(|state| {
@@ -393,8 +383,6 @@ fn check_protocol_lifecycle() {
     with_tables_mut(|state| *state = Tables::new());
 }
 
-// Six NVMe drives with partitions need far more than the 128 handles and
-// eight protocols per handle the database used to hold.
 #[test]
 fn handle_database_grows_past_old_fixed_limits() {
     const HANDLES: usize = 300;
@@ -435,7 +423,6 @@ fn handle_database_grows_past_old_fixed_limits() {
     }
     assert_eq!(get_protocol_on_handle(last, &A), interface);
 
-    // Removing the last protocol reclaims each handle.
     for disk in disks {
         assert_eq!(remove_protocol(disk, &A, None), Status::SUCCESS);
     }
@@ -449,7 +436,6 @@ fn foreign_calls_reject_a_live_firmware_borrow() {
     let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Unwind inside the lock so the shared test lock is not poisoned.
     let panic = std::panic::catch_unwind(|| {
         let _tables = tables();
         with_image_callback(|| ());
@@ -467,8 +453,6 @@ fn foreign_calls_reject_a_live_firmware_borrow() {
 fn foreign_calls_ignore_borrows_on_other_test_threads() {
     let cell = crate::cell::Local::new(1);
     let borrow = cell.borrow();
-    // The test thread owns this borrow throughout the foreign call on the
-    // other thread. The other thread does not access the cell.
     let result = std::thread::spawn(|| with_image_callback(|| 7)).join();
     assert_eq!(*borrow, 1);
     assert_eq!(result.unwrap(), 7);

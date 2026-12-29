@@ -1,5 +1,3 @@
-//! AArch64 PL031 time and PSCI reset mechanisms.
-
 use crabefi_runtime_abi::{ResetMechanism, TimeMechanism};
 
 use crate::{

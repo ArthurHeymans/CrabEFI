@@ -1,8 +1,3 @@
-//! EFI system table and services
-//!
-//! This module provides the UEFI system table, boot services, and runtime services
-//! implementations.
-
 pub mod allocator;
 pub mod auth;
 pub mod boot_services;
@@ -28,32 +23,23 @@ pub mod varstore;
 use r_efi::efi::Guid;
 use r_efi::efi::{self, Status};
 
-/// Give cooperative firmware work a turn while an EFI app polls for input.
-/// Call before borrowing the input registries: discovery can add/remove devices.
 fn poll_idle() {
     crate::exec::poll_background();
     boot_services::poll_signal_timers();
 }
 
-/// Bring up the page allocator, reserve the firmware's own memory and start
-/// the heap.
 pub(crate) fn prepare_memory(
     config: &mut crate::platform::PlatformConfig,
 ) -> crate::heap::HeapReady {
-    // Initialize the memory allocator from the platform memory map
     allocator::init_from_platform(config.memory_map);
     dma::register_efi_hooks();
     crabefi_drivers::hooks::set_internal_hot_plug_sata(config.boot_policy.internal_hot_plug_sata);
 
-    // Explicit platform maps are authoritative. Coreboot's memory map omits
-    // some MMIO windows; it opts into adding those found in the FDT instead.
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     if config.discover_mmio {
         add_platform_mmio_regions(config.hooks);
     }
 
-    // On aarch64, reserve EL2 page tables if running at EL2.
-    // A loader may also start CrabEFI at EL1; then there is nothing to do.
     #[cfg(target_arch = "aarch64")]
     {
         let current_el: u64;
@@ -72,16 +58,12 @@ pub(crate) fn prepare_memory(
         }
     }
 
-    // The payload itself is boot-lifetime memory. Only the separately loaded
-    // runtime image and explicit external ranges receive Runtime memory types.
     #[cfg(feature = "platform-entry")]
     allocator::reserve_boot_image_region();
 
-    // Last: the heap must not land in memory reserved above.
     crate::heap::ensure(&mut config.heap_init)
 }
 
-/// Initialize the EFI environment from platform configuration.
 pub(crate) fn init_from_platform(
     config: &mut crate::platform::PlatformConfig,
     _heap: &crate::heap::HeapReady,
@@ -103,10 +85,8 @@ pub(crate) fn init_from_platform(
         .unwrap_or_else(|error| panic!("mandatory runtime image failed to load: {:?}", error));
     runtime_image::install(runtime_client);
 
-    // The System and Runtime tables are image-owned.
     system_table::init();
 
-    // Install platform tables
     if let Some(rsdp) = config.acpi_rsdp {
         system_table::install_acpi_tables(rsdp);
     } else {
@@ -124,10 +104,7 @@ pub(crate) fn init_from_platform(
     let console_handle = init_console();
 
     if let Some(fb) = config.framebuffer {
-        // Store globally so menus and boot_manager can access it via
-        // handoff::framebuffer() — works for both coreboot and platform paths.
         crate::handoff::store_framebuffer(fb);
-        // GRUB looks for GOP on the ConOut handle.
         if let Some(handle) = console_handle {
             use protocols::graphics_output::{GRAPHICS_OUTPUT_GUID, create_gop};
             install(
@@ -140,14 +117,10 @@ pub(crate) fn init_from_platform(
         protocols::console::init_framebuffer(fb);
     }
 
-    // Install standard protocols and finalize tables (shared with init)
     install_standard_protocols_and_finalize();
 
-    // Bind platform-described devices once the allocator, heap and timer are
-    // up, and before measured boot, so a TPM peripheral can back it.
     crate::peripheral::bind(core::mem::take(&mut config.peripherals));
 
-    // A described TPM backs measured boot unless the platform chose another.
     #[cfg(feature = "tpm")]
     if let Some(tpm) = crate::peripheral::take_tpm() {
         let tpm_config = config
@@ -166,24 +139,17 @@ pub(crate) fn init_from_platform(
         }
     }
 
-    // Install TCG protocols for measured boot if the platform requested it.
     #[cfg(feature = "tpm")]
     if let Some(ref mut tpm_config) = config.tpm_event_log {
         init_tcg_protocols(tpm_config);
         system_table::update_crc32();
     }
 
-    // Dump the full memory map for debugging (output goes directly to serial,
-    // bypassing EFI ConOut — safe even if ConOut has issues).
     allocator::dump_memory_map();
 
     log::info!("EFI environment initialized (platform path)");
 }
 
-/// Install standard EFI protocols and finalize table checksums.
-///
-/// None of these depend on discovered devices. The RNG protocol is left out when
-/// the architecture code finds no working random number source.
 fn install_standard_protocols_and_finalize() {
     init_hii();
     init_unicode_collation();
@@ -197,19 +163,6 @@ fn install_standard_protocols_and_finalize() {
     system_table::update_crc32();
 }
 
-// ============================================================================
-// TCG Protocol Initialization
-// ============================================================================
-
-/// Initialize TCG (TPM 1.2) and/or TCG2 (TPM 2.0) protocols.
-///
-/// Called from `init_from_platform()` when the platform provides a
-/// [`TpmEventLogConfig`](crate::platform::TpmEventLogConfig). Allocates
-/// event log buffers, initializes TPM-backed measurement state when available,
-/// and installs the appropriate protocol(s) on a dedicated handle.
-///
-/// Each protocol is initialized independently so a failure in one does
-/// not prevent the other from being installed.
 #[cfg(feature = "tpm")]
 fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
     use crate::platform::{Tpm2DeviceConfig, TpmLogFormat};
@@ -221,13 +174,8 @@ fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
     );
     let install_tcg1 = matches!(config.format, TpmLogFormat::Sha1Only | TpmLogFormat::Both);
 
-    // A platform log area is continued in place: `from_existing` copies the
-    // log back to where it already is, so the area keeps the whole log.
     let mut log_area = config.log_area.take();
     if let Some(log) = log_area.as_ref().filter(|log| log.used >= log.area.len()) {
-        // The platform started measured boot, but its log cannot be
-        // continued (invalid length or no append capacity): a fresh log
-        // would no longer match the PCRs.
         log::error!(
             "Platform event log area invalid ({} bytes used of {}); measured boot not continued",
             log.used,
@@ -235,7 +183,6 @@ fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
         );
         return;
     }
-    // An empty area holds no log yet: CrabEFI starts one there.
     let area_log = log_area
         .as_ref()
         .filter(|log| log.used != 0)
@@ -274,7 +221,6 @@ fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
                             tcg2::init_state_with_platform_tpm(buffer, existing_log, tpm)
                         })
                     }
-                    // The log area stays for the log-only fallback.
                     Err(_) => Err("CRB TPM probe failed"),
                 }
             }
@@ -292,16 +238,11 @@ fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
         }
 
         if let Err(e) = tcg2_result {
-            // If a requested hardware TPM is unavailable, keep the event log
-            // discoverable but do not advertise an attestable TPM or accept
-            // PCR-extending operations.
             if has_hardware_tpm {
                 log::warn!(
                     "Hardware TPM not available: {}; installing TCG2 log-only protocol",
                     e
                 );
-                // Without the area the log-only copy is reachable through
-                // GetEventLog only: the platform's (ACPI) log area stops here.
                 if had_area && area.is_none() {
                     log::error!(
                         "Platform event log area abandoned; ACPI log readers miss later events"
@@ -319,8 +260,6 @@ fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
     }
 
     if install_tcg1 {
-        // For the TPM 1.2 log, only pass existing data if the format is Sha1Only
-        // (if Both, the existing data is likely crypto-agile and not directly usable).
         let (existing, area) = if config.format == TpmLogFormat::Sha1Only {
             (existing_log, log_area.take().map(|log| log.area))
         } else {
@@ -332,13 +271,10 @@ fn init_tcg_protocols(config: &mut crate::platform::TpmEventLogConfig) {
     }
 }
 
-/// An earlier firmware phase started the event log: it is the S-CRTM and
-/// measured itself.
 #[cfg(feature = "tpm")]
 static PLATFORM_MEASURED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// The platform's log area, or a fresh event log buffer.
 #[cfg(feature = "tpm")]
 fn event_log_buffer(area: Option<&'static mut [u8]>) -> Result<&'static mut [u8], &'static str> {
     use tcg::event_log::DEFAULT_EVENT_LOG_SIZE;
@@ -352,7 +288,6 @@ fn event_log_buffer(area: Option<&'static mut [u8]>) -> Result<&'static mut [u8]
         .ok_or("failed to allocate the event log buffer")
 }
 
-/// Start the TPM 2.0 event log with `init` and install EFI_TCG2_PROTOCOL.
 #[cfg(feature = "tpm")]
 fn init_tcg2_protocol(
     area: Option<&'static mut [u8]>,
@@ -368,7 +303,6 @@ fn init_tcg2_protocol(
     Ok(())
 }
 
-/// Install a TPM protocol on a handle of its own.
 #[cfg(feature = "tpm")]
 fn install_tpm_protocol(
     guid: &efi::Guid,
@@ -386,24 +320,15 @@ fn install_tpm_protocol(
     Ok(())
 }
 
-/// Perform automatic firmware measurements.
-///
-/// This measures:
-/// - S-CRTM version into PCR 0
-/// - Secure Boot variables into PCR 7 (with separator)
 #[cfg(feature = "tpm")]
 pub(crate) fn measure_initial_boot() {
-    // Measure S-CRTM version (build identifier, see build.rs) into PCR 0,
-    // unless the platform firmware that started the log is the S-CRTM.
     if !PLATFORM_MEASURED.load(core::sync::atomic::Ordering::Relaxed) {
         tcg::measured_boot::measure_s_crtm_version_all(env!("CRABEFI_SCRTM_VERSION"));
     }
 
-    // Measure Secure Boot policy variables into PCR 7.
     tcg::measured_boot::measure_secure_boot_variables_all();
 }
 
-/// Initialize and install EFI_TCG_PROTOCOL (TPM 1.2).
 #[cfg(feature = "tpm")]
 fn init_tcg1_protocol(
     existing_log: Option<&[u8]>,
@@ -438,7 +363,6 @@ fn init_tcg1_protocol(
     )
 }
 
-/// Install `interface` on `handle`. A failure is logged and never fatal.
 pub(crate) fn install(
     name: &str,
     handle: efi::Handle,
@@ -458,7 +382,6 @@ pub(crate) fn install(
     true
 }
 
-/// A new handle for protocols that belong to no device.
 fn new_handle(name: &str) -> Option<efi::Handle> {
     let handle = boot_services::create_handle();
     if handle.is_none() {
@@ -467,8 +390,6 @@ fn new_handle(name: &str) -> Option<efi::Handle> {
     handle
 }
 
-/// Initialize console I/O
-/// Returns the console handle so GOP can be installed on it
 fn init_console() -> Option<efi::Handle> {
     use protocols::console::{
         SIMPLE_TEXT_INPUT_PROTOCOL_GUID, SIMPLE_TEXT_OUTPUT_PROTOCOL_GUID, get_text_input_protocol,
@@ -479,7 +400,6 @@ fn init_console() -> Option<efi::Handle> {
 
     let handle = new_handle("console")?;
 
-    // GRUB needs a device path on the console handle for GOP.
     install(
         "console device path",
         handle,
@@ -507,7 +427,6 @@ fn init_console() -> Option<efi::Handle> {
         output.cast(),
     );
 
-    // Set up boot-only console fields in the image-owned System Table.
     system_table::set_console_in(handle, input);
     system_table::set_console_out(handle, output);
     system_table::set_std_err(handle, output);
@@ -515,7 +434,6 @@ fn init_console() -> Option<efi::Handle> {
     Some(handle)
 }
 
-/// Initialize the HII Database and String protocols required by UEFI applications.
 fn init_hii() {
     use r_efi::protocols::{hii_database, hii_string};
 
@@ -538,7 +456,6 @@ fn init_hii() {
     }
 }
 
-/// Initialize both versions of the Unicode Collation protocol.
 fn init_unicode_collation() {
     use protocols::unicode_collation::{
         UNICODE_COLLATION_PROTOCOL_GUID, UNICODE_COLLATION_PROTOCOL2_GUID, get_protocol_void,
@@ -561,7 +478,6 @@ fn init_unicode_collation() {
     }
 }
 
-/// Initialize Serial IO protocol
 fn init_serial_io() {
     use protocols::serial_io::{SERIAL_IO_PROTOCOL_GUID, create_protocol};
 
@@ -575,11 +491,9 @@ fn init_serial_io() {
     }
 }
 
-/// Initialize RNG protocol, if the CPU has a working generator.
 fn init_rng() {
     use protocols::rng::{RNG_PROTOCOL_GUID, create_protocol, init, is_supported};
 
-    // Initialize RDRAND support (CPUID check + broken RDRAND test)
     init();
     if is_supported()
         && let Some(handle) = new_handle("RNG")
@@ -588,7 +502,6 @@ fn init_rng() {
     }
 }
 
-/// Initialize Console Control protocol (legacy Intel EFI protocol)
 fn init_console_control() {
     use protocols::console_control::{CONSOLE_CONTROL_PROTOCOL_GUID, create_protocol};
 
@@ -602,9 +515,6 @@ fn init_console_control() {
     }
 }
 
-/// Initialize Device Path utility protocols (Utilities, ToText, FromText)
-///
-/// All three are installed on a single shared handle, matching EDK2 behavior.
 fn init_device_path_protocols() {
     use protocols::{device_path_from_text, device_path_to_text, device_path_utilities};
 
@@ -629,29 +539,14 @@ fn init_device_path_protocols() {
     );
 }
 
-// ============================================================================
-// RISC-V EFI Boot Protocol
-// ============================================================================
-
-/// Boot hart ID saved by the platform entry point before calling the library.
-///
-/// Stored as an `AtomicU64` so `riscv_get_boot_hartid` can read it without
-/// `unsafe`.  Written once at entry (before any UEFI code runs) and then
-/// only ever read.
 #[cfg(target_arch = "riscv64")]
 static RISCV_BOOT_HARTID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Set the boot hart ID from the platform entry point.
-///
-/// Must be called before `init_platform()` installs the RISC-V EFI Boot
-/// Protocol so the correct value is visible to `riscv_get_boot_hartid`.
 #[cfg(target_arch = "riscv64")]
 pub fn set_boot_hartid(hartid: u64) {
     RISCV_BOOT_HARTID.store(hartid, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// RISCV_EFI_BOOT_PROTOCOL GUID
-/// {ccd15fec-6f73-4eec-8395-3e69e4b940bf}
 #[cfg(target_arch = "riscv64")]
 const RISCV_EFI_BOOT_PROTOCOL_GUID: Guid = Guid::from_fields(
     0xccd15fec,
@@ -662,11 +557,6 @@ const RISCV_EFI_BOOT_PROTOCOL_GUID: Guid = Guid::from_fields(
     &[0x3e, 0x69, 0xe4, 0xb9, 0x40, 0xbf],
 );
 
-/// RISC-V EFI Boot Protocol structure.
-///
-/// This protocol provides the boot hart ID to the Linux EFI stub.
-/// The struct layout must match what Linux expects:
-///   `{ u64 revision; efi_status_t (*get_boot_hartid)(this, *hartid); }`
 #[cfg(target_arch = "riscv64")]
 #[repr(C)]
 struct RiscvEfiBootProtocol {
@@ -683,7 +573,6 @@ extern "efiapi" fn riscv_get_boot_hartid(
     if boot_hartid.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    // Read the hart ID that was saved at firmware entry from OpenSBI's a0.
     // SAFETY: caller guarantees boot_hartid is a valid pointer.
     unsafe {
         *boot_hartid = RISCV_BOOT_HARTID.load(core::sync::atomic::Ordering::Relaxed);
@@ -691,16 +580,12 @@ extern "efiapi" fn riscv_get_boot_hartid(
     Status::SUCCESS
 }
 
-/// Static instance of the RISC-V boot protocol.
 #[cfg(target_arch = "riscv64")]
 static RISCV_BOOT_PROTOCOL: RiscvEfiBootProtocol = RiscvEfiBootProtocol {
     revision: 1,
     get_boot_hartid: riscv_get_boot_hartid,
 };
 
-/// Install the RISC-V EFI Boot Protocol.
-///
-/// Linux's EFI stub uses this to discover the boot hart ID.
 #[cfg(target_arch = "riscv64")]
 fn init_riscv_boot_protocol() {
     let protocol = core::ptr::from_ref(&RISCV_BOOT_PROTOCOL).cast_mut().cast();
@@ -719,26 +604,16 @@ fn init_riscv_boot_protocol() {
     }
 }
 
-/// Get the EFI system table pointer
 pub fn get_system_table() -> *mut efi::SystemTable {
     system_table::get_system_table_efi()
 }
 
-/// Get a firmware image handle (used as parent handle for loaded images)
-/// This creates a dummy handle to represent the firmware itself
 pub fn get_firmware_handle() -> efi::Handle {
-    // Use a fixed value for the firmware handle
-    // This is just a unique identifier, not a real pointer
     FIRMWARE_HANDLE as *mut core::ffi::c_void
 }
 
-// Constant for firmware handle (high address unlikely to conflict)
 const FIRMWARE_HANDLE: usize = 0xF1F1_F1F1;
 
-/// Allocate pages of memory (convenience function for drivers)
-///
-/// Returns a mutable byte slice covering the allocated pages, or None if allocation failed.
-/// The slice has a `'static` lifetime since the memory remains valid until explicitly freed.
 pub fn allocate_pages(num_pages: u64) -> Option<&'static mut [u8]> {
     let mut addr = 0u64;
     let status = allocator::allocate_pages(
@@ -757,16 +632,11 @@ pub fn allocate_pages(num_pages: u64) -> Option<&'static mut [u8]> {
     }
 }
 
-/// Free previously allocated pages (convenience function for drivers)
-///
-/// Pass the slice returned by `allocate_pages` (or a subslice starting at the same address).
 pub fn free_pages(memory: &mut [u8], num_pages: u64) {
     let addr = memory.as_ptr() as u64;
     let _ = allocator::free_pages(addr, num_pages);
 }
 
-/// Fill gaps only. Existing firmware descriptors take precedence even when
-/// they cover just part of a discovered PCI window.
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn add_platform_mmio_regions(hooks: Option<&dyn crate::platform::PlatformHooks>) {
     let add = |base: u64, size: u64| {
@@ -790,17 +660,6 @@ fn add_platform_mmio_regions(hooks: Option<&dyn crate::platform::PlatformHooks>)
     }
 }
 
-/// Reserve the EL2 MMU page table memory (aarch64 only)
-///
-/// Coreboot sets up page tables (L0/L1/L2/L3) at TTBR0_EL2 and CrabEFI
-/// continues using them at EL2. The coreboot memory map reports the
-/// containing RAM region as ConventionalMemory, which means our allocator
-/// can hand out pages that overlap the active page tables. Once those
-/// pages are overwritten, the MMU faults with a level 0/1 translation
-/// error and the system crashes.
-///
-/// We read TTBR0_EL2 to find the root table, then walk the tables and reserve
-/// the page of each.
 #[cfg(target_arch = "aarch64")]
 fn reserve_el2_page_tables() {
     let (sctlr, tcr, ttbr0): (u64, u64, u64);
@@ -825,25 +684,20 @@ fn reserve_el2_page_tables() {
         log::error!("Cannot reserve the EL2 page tables: unknown layout, TCR_EL2={tcr:#x}");
         return;
     };
-    // A root table with few entries may start inside a page.
     let address = ttbr0 & 0x0000_FFFF_FFFF_FFFE & !(root.entries as u64 * 8 - 1);
     let tables = reserve_page_table(address, root.entries, root.levels);
     log::info!("Reserved {tables} EL2 page tables, root at {address:#x}");
 }
 
-/// The first page table of an EL2 address space with 4 KiB pages.
 #[cfg(any(target_arch = "aarch64", test))]
 #[derive(Debug, PartialEq, Eq)]
 struct RootTable {
-    /// Levels of tables, this one included.
     levels: u32,
     entries: usize,
 }
 
 #[cfg(any(target_arch = "aarch64", test))]
 impl RootTable {
-    /// Decode TCR_EL2. `None` for larger pages or address sizes that need
-    /// more than four levels.
     fn from_tcr(tcr: u64) -> Option<Self> {
         const PAGE_BITS: u32 = 12;
         const BITS_PER_LEVEL: u32 = 9;
@@ -861,19 +715,14 @@ impl RootTable {
     }
 }
 
-/// Reserve the page table at `table`, the first of `levels`, and those below
-/// it. Returns their number.
 #[cfg(target_arch = "aarch64")]
 fn reserve_page_table(table: u64, entries: usize, levels: u32) -> usize {
     use allocator::PAGE_SIZE;
 
     const DESCRIPTOR_TYPE: u64 = 0b11;
-    /// In a table of the last level the same value means a page.
     const TABLE: u64 = 0b11;
     const TABLE_ADDRESS: u64 = 0x0000_FFFF_FFFF_F000;
 
-    // mark_as_reserved() splits the ConventionalMemory entry, so the
-    // allocator never hands out the page.
     if let Err(e) = allocator::mark_as_reserved(table & !(PAGE_SIZE - 1), 1) {
         log::error!("Failed to reserve the EL2 page table at {table:#x}: {e:?}");
     }
@@ -897,11 +746,9 @@ mod page_table_tests {
     #[test]
     fn the_root_table_follows_the_address_size() {
         let root = |tcr| RootTable::from_tcr(tcr).map(|root| (root.levels, root.entries));
-        // coreboot and CrabEFI map 48 bits, fstart 39.
         assert_eq!(root(0x8084_3510), Some((4, 512)));
         assert_eq!(root(25), Some((3, 512)));
         assert_eq!(root(32), Some((3, 4)));
-        // 64 KiB pages.
         assert_eq!(root(16 | 1 << 14), None);
     }
 }

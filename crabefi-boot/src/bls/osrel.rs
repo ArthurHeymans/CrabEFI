@@ -1,5 +1,3 @@
-//! Parser for `.osrel` (systemd `os-release`) sections embedded in UKIs.
-//!
 //! Reference: <https://www.freedesktop.org/software/systemd/man/latest/os-release.html>
 #![deny(
     clippy::indexing_slicing,
@@ -10,10 +8,8 @@
 
 use alloc::string::String;
 
-/// Maximum byte length of any parsed `.osrel` field.
 pub const MAX_OSREL_FIELD_LEN: usize = 256;
 
-/// Metadata extracted from a UKI `.osrel` section.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OsRelease {
     pub pretty_name: String,
@@ -25,7 +21,6 @@ pub struct OsRelease {
 }
 
 impl OsRelease {
-    /// Parse `KEY=VALUE` lines from an `os-release` text payload.
     pub fn parse(content: &str) -> Self {
         let mut out = Self::default();
         for line in content.lines() {
@@ -46,7 +41,6 @@ impl OsRelease {
         out
     }
 
-    /// Best display title per systemd-boot conventions (`PRETTY_NAME`, then `NAME`, then `ID`).
     pub fn display_title(&self) -> Option<&str> {
         if !self.pretty_name.is_empty() {
             Some(&self.pretty_name)
@@ -59,7 +53,6 @@ impl OsRelease {
         }
     }
 
-    /// Best version string (`IMAGE_VERSION`, then `VERSION_ID`).
     pub fn version(&self) -> Option<&str> {
         if !self.image_version.is_empty() {
             Some(&self.image_version)
@@ -70,7 +63,6 @@ impl OsRelease {
         }
     }
 
-    /// Sort key (`SORT_KEY`, falling back to `ID` per systemd-boot).
     pub fn sort_key(&self) -> &str {
         if !self.sort_key.is_empty() {
             &self.sort_key
@@ -80,7 +72,6 @@ impl OsRelease {
     }
 }
 
-/// Split a single `os-release` line into `(key, raw_value)`, skipping blank lines and comments.
 pub(crate) fn split_assignment(line: &str) -> Option<(&str, &str)> {
     let trimmed = line.trim_ascii();
     if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -95,8 +86,6 @@ pub(crate) fn split_assignment(line: &str) -> Option<(&str, &str)> {
     Some((key, value))
 }
 
-/// Unescape a single `os-release` value into `dst`, truncating at a UTF-8 boundary
-/// if the result would exceed `max_len`.
 pub(crate) fn unescape_value_into(raw: &str, dst: &mut String, max_len: usize) {
     dst.clear();
 

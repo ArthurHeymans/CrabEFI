@@ -1,22 +1,3 @@
-//! Automatic measured boot infrastructure.
-//!
-//! This module implements firmware-initiated TCG measurements following the
-//! TCG PC Client Platform Firmware Profile (PFP) specification. CrabEFI
-//! measures:
-//!
-//! - **PCR 0**: S-CRTM version (firmware version string)
-//! - **PCR 1**: Boot variables (BootOrder, Boot####)
-//! - **PCR 2/4**: EFI drivers and applications (PE/COFF authenticode hash)
-//! - **PCR 5**: GPT partition tables, ExitBootServices actions
-//! - **PCR 7**: Secure Boot policy variables (SecureBoot, PK, KEK, db, dbx)
-//! - **PCR 0-7**: Separator events (marking pre-OS to OS transition)
-//!
-//! # References
-//!
-//! - TCG PC Client Specific Platform Firmware Profile Specification
-//! - TCG EFI Protocol Specification, Family "2.0"
-//! - EDK2 SecurityPkg/Tcg/Tcg2Dxe/Tcg2Dxe.c
-
 use alloc::vec::Vec;
 
 use crabefi_efi_types::secure_boot::{
@@ -29,38 +10,15 @@ use crate::efi::utils::ucs2_len;
 
 use super::types::*;
 
-/// Read an EFI variable's data from the authoritative runtime image store.
 fn get_efi_variable(guid: &Guid, name: &[u16]) -> Option<Vec<u8>> {
     crate::efi::runtime_image::client::variables::get(guid, name).map(|(_, data)| data)
 }
 
-// ============================================================================
-// UEFI_VARIABLE_DATA structure for PCR 7
-// ============================================================================
-
-/// Serialize a `UEFI_VARIABLE_DATA` structure for measuring EFI variables.
-///
-/// The TCG PFP spec requires that EFI variables measured into PCR 7 use
-/// this specific structure as the event data, and the hash is computed
-/// over the entire structure (not just the variable value).
-///
-/// Layout:
-/// ```text
-/// UEFI_VARIABLE_DATA {
-///     EFI_GUID  VariableName;      // 16 bytes
-///     UINT64    UnicodeNameLength;  // number of UTF-16 chars (not bytes)
-///     UINT64    VariableDataLength; // size of variable data in bytes
-///     CHAR16[]  UnicodeName;        // UTF-16LE variable name
-///     INT8[]    VariableData;       // raw variable data
-/// }
-/// ```
 fn serialize_uefi_variable_data(
     guid: &Guid,
     name_utf16: &[u16],
     variable_data: &[u8],
 ) -> Option<Vec<u8>> {
-    // EDK2 uses StrLen(VariableName) for UnicodeNameLength and copies only
-    // that many CHAR16s, excluding the terminating NUL if present.
     let name = &name_utf16[..ucs2_len(name_utf16)];
     let name_bytes = name.len().checked_mul(2)?;
     let total = 16usize
@@ -72,7 +30,6 @@ fn serialize_uefi_variable_data(
 
     let mut off = 0;
 
-    // EFI_GUID (16 bytes, same layout as r-efi::Guid)
     buf[off..off + 16].copy_from_slice(guid.as_bytes());
     off += 16;
 
@@ -80,17 +37,14 @@ fn serialize_uefi_variable_data(
     buf[off..off + 8].copy_from_slice(&(name.len() as u64).to_le_bytes());
     off += 8;
 
-    // VariableDataLength
     buf[off..off + 8].copy_from_slice(&(variable_data.len() as u64).to_le_bytes());
     off += 8;
 
-    // UnicodeName (UTF-16LE, no NUL)
     for &ch in name {
         buf[off..off + 2].copy_from_slice(&ch.to_le_bytes());
         off += 2;
     }
 
-    // VariableData
     buf[off..off + variable_data.len()].copy_from_slice(variable_data);
 
     Some(buf)
@@ -135,10 +89,6 @@ fn boot_option_name(option_number: u16) -> [u16; 9] {
     name
 }
 
-// ============================================================================
-// Secure Boot Variable Measurement (PCR 7)
-// ============================================================================
-
 fn log_protocol_result(protocol: &str, context: &str, result: Option<Result<(), TcgError>>) {
     if let Some(Err(e)) = result {
         log::warn!("{} measurement failed for {}: {:?}", protocol, context, e);
@@ -164,7 +114,6 @@ pub fn measure_event_all(
     );
 }
 
-/// Measure Secure Boot policy variables through all installed TCG protocols.
 pub fn measure_secure_boot_variables_all() {
     let global_guid = Guid::from_bytes(&EFI_GLOBAL_VARIABLE_GUID);
     let security_guid = Guid::from_bytes(&EFI_IMAGE_SECURITY_DATABASE_GUID);
@@ -221,7 +170,6 @@ pub fn measure_secure_boot_variables_all() {
     measure_separator_all(7);
 }
 
-/// Measure BootOrder and referenced Boot#### variables into PCR 1.
 pub fn measure_boot_variables_all() {
     let global_guid = Guid::from_bytes(&EFI_GLOBAL_VARIABLE_GUID);
     let boot_order_name: [u16; 10] = [
@@ -267,7 +215,6 @@ pub fn measure_boot_variables_all() {
     }
 }
 
-/// Measure EFI handoff/configuration table pointers into PCR 1.
 const fn bounded_configuration_table_count(count: usize) -> usize {
     if count > crabefi_runtime_abi::MAX_CONFIGURATION_TABLES {
         crabefi_runtime_abi::MAX_CONFIGURATION_TABLES
@@ -329,7 +276,6 @@ pub fn measure_handoff_tables_all() {
     );
 }
 
-/// Measure a separator event through all installed TCG protocols.
 pub fn measure_separator_all(pcr_index: u32) {
     let separator_data = 0u32.to_le_bytes();
     measure_event_all(
@@ -341,14 +287,12 @@ pub fn measure_separator_all(pcr_index: u32) {
     );
 }
 
-/// Measure separator events into PCR 0 through 6 through all installed TCG protocols.
 pub fn measure_all_separators_all() {
     for pcr in 0..7 {
         measure_separator_all(pcr);
     }
 }
 
-/// Measure an EFI action string through all installed TCG protocols.
 pub fn measure_action_all(pcr_index: u32, action: &str) {
     measure_event_all(
         pcr_index,
@@ -359,7 +303,6 @@ pub fn measure_action_all(pcr_index: u32, action: &str) {
     );
 }
 
-/// Measure the S-CRTM version string through all installed TCG protocols.
 pub fn measure_s_crtm_version_all(version: &str) {
     let mut utf16_buf = [0u8; 512];
     let mut off = 0;
@@ -385,7 +328,6 @@ pub fn measure_s_crtm_version_all(version: &str) {
     log::info!("Measured S-CRTM version into PCR 0: \"{}\"", version);
 }
 
-/// Precompute Authenticode digests for installed TCG protocols.
 pub fn precompute_pe_image_digests_all(
     pe_data: &[u8],
 ) -> Result<Option<(usize, [TaggedDigest; 5])>, TcgError> {
@@ -438,7 +380,6 @@ fn merge_digests(out: &mut [TaggedDigest; 5], out_count: &mut usize, digests: &[
     }
 }
 
-/// Extend and log a PE/COFF EFI image with precomputed Authenticode digests.
 pub fn measure_pe_image_digests_all(
     pcr_index: u32,
     event_type: u32,
@@ -469,9 +410,4 @@ pub fn measure_pe_image_digests_all(
     }
 }
 
-// ============================================================================
-// Event type constant missing from types.rs
-// ============================================================================
-
-/// S-CRTM version event type.
 pub const EV_S_CRTM_VERSION: u32 = 0x0000_0008;

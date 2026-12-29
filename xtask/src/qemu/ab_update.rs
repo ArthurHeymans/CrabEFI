@@ -1,26 +1,14 @@
-//! A/B firmware updates on payload MM: signed capsule-on-disk into the
-//! inactive slot, unconfirmed trial boots and the rollback, an OS
-//! confirmation, a capsule that reaches outside the slots, and capsule files
-//! that start an update without a request from the OS. Every boot is a
-//! separate QEMU process on one persistent flash and ESP; ab-update-test
-//! reports the trial and ESRT state and acts on marker files placed here.
 use super::*;
 use crate::capsule::{self, CapsuleSpec, Region, guid, openssl};
 use crate::fmap::Fmap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Synthetic slot regions of the `ab-test-slots` payload, in the blank lower
-/// half of the payload MM fixture ROM.
 const SLOT_A: (&str, usize) = ("AB_TEST_A", 0x10_0000);
 const SLOT_B: (&str, usize) = ("AB_TEST_B", 0x20_0000);
 const SLOT_SIZE: usize = 0x10_0000;
-/// Byte 0 == 0x01 selects slot B.
 const SELECTOR: usize = 0x30_0000;
-/// 0x01 when a capsule file alone starts an update.
 const FILE_TRIGGER: usize = 0x30_1000;
-/// An FMAP region outside both slots that RMAP validation approves. The
-/// capsule carries its current bytes, so a wrong write would not change it.
 const OUTSIDE_REGION: &str = "FMAP";
 
 const FW_CLASS: [u8; 16] = guid(
@@ -35,17 +23,12 @@ const V2: u32 = 0x0001_0002;
 const V3: u32 = 0x0001_0003;
 const V4: u32 = 0x0001_0004;
 const V5: u32 = 0x0001_0005;
-/// Unconfirmed boots of a new slot before the firmware rolls back.
 const MAX_TRIALS: usize = 3;
 
-/// Test-only capsule signer; its certificate is the payload's trust root.
 fn signer_dir() -> PathBuf {
     crate::project_root().join("target/ab-update-test/signer")
 }
 
-/// Create the test signing key once and make its certificate the capsule
-/// trust root of the payload built next (CRABEFI_CAPSULE_TRUST_CERTS).
-/// The key is kept so repeated runs do not rebuild the payload.
 pub(crate) fn prepare_trust_root() -> Result<()> {
     if std::env::var_os("CRABEFI_PAYLOAD_MM").is_none() {
         bail!(
@@ -105,8 +88,6 @@ pub(crate) fn prepare_trust_root() -> Result<()> {
     Ok(())
 }
 
-/// Recognisable contents of one region in the capsule of `version`: 16-byte
-/// records of an ASCII tag and the offset within the region.
 fn region_data(version: u32, slot: &str, size: usize) -> Vec<u8> {
     let tag = format!("v{:x}{}", version & 0xff, &slot[slot.len() - 1..]);
     let mut tag = format!("ABUP{tag:<4}").into_bytes();
@@ -120,8 +101,6 @@ fn region_data(version: u32, slot: &str, size: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A signed FMP capsule for `version` whose image covers `regions` in order,
-/// followed by the RMAP manifest naming them.
 fn build_capsule(version: u32, regions: &[(&str, Vec<u8>)], work: &Path) -> Result<Vec<u8>> {
     let dir = signer_dir();
     let borrowed: Vec<Region<'_>> = regions
@@ -144,7 +123,6 @@ fn build_capsule(version: u32, regions: &[(&str, Vec<u8>)], work: &Path) -> Resu
     Ok(capsule)
 }
 
-/// The ESP of the test disk, changed between boots.
 struct Esp {
     image: String,
 }
@@ -165,7 +143,6 @@ impl Esp {
         Ok(())
     }
 
-    /// Set the read-only attribute: CrabEFI then cannot delete the file.
     fn protect(&self, dest: &str) -> Result<()> {
         let status = Command::new("mattrib")
             .args(["+r", "-i", &self.image])
@@ -178,7 +155,6 @@ impl Esp {
         Ok(())
     }
 
-    /// Check the number of files in the capsule directory.
     fn check_capsules(&self, label: &str, expected: usize) -> Result<()> {
         let output = Command::new("mdir")
             .args(["-a", "-i", &self.image, "::/EFI/UpdateCapsule"])
@@ -217,7 +193,6 @@ fn capsule_path(version: u32) -> String {
     format!("/EFI/UpdateCapsule/AB{:X}.CAP", version & 0xff)
 }
 
-/// Boot once until the guest resets or exits (-no-reboot); return its serial log.
 fn boot(
     config: &QemuConfig,
     flash: &Path,
@@ -237,7 +212,6 @@ fn boot(
         "none",
         "-no-reboot",
     ]);
-    // Like AMD ROM Armor 3, only SMM may write the flash.
     cmd.args(["-global", "driver=cfi.pflash01,property=secure,value=on"]);
     cmd.args([
         "-drive",
@@ -281,16 +255,11 @@ fn boot(
     Ok(log)
 }
 
-/// What one boot must and must not show.
 #[derive(Default)]
 struct Expect<'a> {
-    /// The app ran (`ABTEST DONE`) or the firmware reset before it.
     app: bool,
-    /// The slot the selector picks; any slot the firmware logs must match.
     running: Option<&'a str>,
-    /// Whether `CrabEFIFirmwareTrialPending` exists.
     trial: Option<bool>,
-    /// ESRT LastAttemptVersion and whether LastAttemptStatus is success.
     esrt: Option<(u32, bool)>,
     present: &'a [&'a str],
     absent: &'a [&'a str],
@@ -307,8 +276,6 @@ fn esrt(log: &str) -> Option<(u32, u32)> {
     Some((version, status))
 }
 
-/// Check one boot's log; `flash` is read for the selector, which no boot that
-/// reaches the app changes.
 fn check_boot(log: &str, label: &str, what: &str, expect: &Expect, flash: &Path) -> Result<()> {
     let mut problems = Vec::new();
     let done = log.contains("ABTEST DONE");
@@ -319,8 +286,6 @@ fn check_boot(log: &str, label: &str, what: &str, expect: &Expect, flash: &Path)
             "the app did not run (no ABTEST DONE)".to_owned()
         });
     }
-    // The firmware only logs the slots when it needs them (trials, capsules);
-    // the selector decides which slot runs.
     if let Some(slot) = expect.running {
         let selector = fs::read(flash)?[SELECTOR];
         if (selector == 0x01) != (slot == SLOT_B.0) {
@@ -375,7 +340,6 @@ fn check_boot(log: &str, label: &str, what: &str, expect: &Expect, flash: &Path)
     bail!("{label}: {what} failed: {}", problems.join("; "));
 }
 
-/// Check the slot regions and selector in the flash file.
 fn check_flash(flash: &Path, label: &str, b: &[u8], selected_b: bool) -> Result<()> {
     let bytes = fs::read(flash)?;
     let mut problems = Vec::new();
@@ -411,7 +375,6 @@ fn check_flash(flash: &Path, label: &str, b: &[u8], selected_b: bool) -> Result<
     bail!("{label}: flash check failed: {}", problems.join("; "));
 }
 
-/// Check that `slot` holds `image`.
 fn check_slot(flash: &Path, label: &str, slot: (&str, usize), image: &[u8]) -> Result<()> {
     if fs::read(flash)?[slot.1..slot.1 + SLOT_SIZE] != *image {
         bail!("{label}: {} does not hold the capsule's image", slot.0);
@@ -472,8 +435,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
         check_boot(log, label, what, expect, flash.path())
     };
 
-    // The default log level hides the firmware's slot and trial messages
-    // until the app raises it.
     let log = boot("setup")?;
     check(
         &log,
@@ -485,7 +446,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
         },
     )?;
 
-    // a. Slot A runs; deliver v1, which carries images for both slots.
     esp.put(&v1, &capsule_path(V1))?;
     esp.put(b"1\n", DELIVER)?;
     let log = boot("deliver-v1")?;
@@ -521,8 +481,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
     esp.remove(&capsule_path(V1))?;
     check_flash(flash.path(), "apply-v1", &b1, true)?;
 
-    // b. Never confirmed: trial boots of slot B, then the rollback, although
-    // the OS left an OsIndications the firmware cannot simply update.
     esp.put(b"1\n", ODD_ATTRIBUTES)?;
     let mut trials = 0;
     let (label, log) = loop {
@@ -574,7 +532,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
     )?;
     check_flash(flash.path(), "rollback", &b1, false)?;
 
-    // c. Slot A again; deliver v2 and confirm its first trial boot.
     esp.put(&v2, &capsule_path(V2))?;
     esp.put(b"1\n", DELIVER)?;
     let log = boot("rolled-back")?;
@@ -629,7 +586,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
     )?;
     esp.remove(CONFIRM)?;
 
-    // d. v3 also names a region outside the slots.
     esp.put(&v3, &capsule_path(V3))?;
     esp.put(b"1\n", DELIVER)?;
     let log = boot("confirmed")?;
@@ -680,11 +636,8 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
         },
     )?;
 
-    // e. Slot A was running during both updates and was never written.
     check_flash(flash.path(), "final", &b2, true)?;
 
-    // f. The platform now takes a file alone as the request. Slot A is the
-    // inactive one.
     let mut bytes = fs::read(flash.path())?;
     bytes[FILE_TRIGGER] = 0x01;
     fs::write(flash.path(), &bytes)?;
@@ -722,8 +675,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
     )?;
     esp.remove(CONFIRM)?;
 
-    // g. Files that must not install, and leave the ESRT result of v4 alone:
-    // too many, then garbage, v3 of above and the running release.
     let extra: Vec<String> = (0..17)
         .map(|number| format!("/EFI/UpdateCapsule/X{number}.CAP"))
         .collect();
@@ -766,7 +717,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
     esp.remove(DELIVER)?;
     esp.check_capsules("file-ignored", 3)?;
 
-    // h. The request allows the running release.
     let log = boot("file-requested")?;
     check(
         &log,
@@ -783,7 +733,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
     esp.remove(&extra[0])?;
     esp.remove(&capsule_path(V3))?;
 
-    // i. v5 cannot be deleted, so it must not install.
     let v5_regions = slots(V5);
     let v5 = build_capsule(V5, &v5_regions, &report)?;
     esp.put(b"1\n", CONFIRM)?;
@@ -820,8 +769,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
     check_slot(flash.path(), "file-read-only", SLOT_A, &v4_regions[0].1)?;
     esp.check_capsules("file-read-only", 1)?;
 
-    // j. A second copy can be deleted and installs. It is never confirmed. The
-    // first must not bring it back after the rollback.
     esp.put(&v5, "/EFI/UpdateCapsule/COPY.CAP")?;
     let log = boot("file-v5")?;
     check(

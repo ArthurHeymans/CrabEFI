@@ -1,9 +1,6 @@
-//! What each test app must have printed for its QEMU run to pass.
-
 use super::{StorageType, TestResult};
 use crate::Arch;
 
-/// A marker the output must contain: check name, marker, what it shows.
 type Marker = (&'static str, &'static str, &'static str);
 
 const HELLO: &[Marker] = &[
@@ -155,15 +152,12 @@ const PROTOCOL_NOTIFY: &[Marker] = &[
 ];
 
 const GRUB_LINUX: &[Marker] = &[
-    // Direct Linux boot reaches userspace too, but never runs GRUB.
     (
         "grub_started",
         "GRUB_EFI_STARTED",
         "GRUB ran as an EFI application",
     ),
     ("linux_started", "Linux version", "Linux kernel started"),
-    // Not UROOT_BOOT_SUCCESS: the kernel prints that with its command line, and
-    // on AArch64 and RISC-V init itself cannot print with these test kernels.
     (
         "init_started",
         "Run /bbin/echo as init process",
@@ -263,7 +257,6 @@ const DEVICE_PATH: &[Marker] = &[
     ),
 ];
 
-/// Tests the device path app itself must report as passed.
 const DEVICE_PATH_TESTS: &[&str] = &[
     "locate_utilities",
     "locate_to_text",
@@ -296,7 +289,6 @@ const CAPSULE: &[Marker] = &[
         "Capsule Update Test Suite",
         "Capsule test suite started",
     ),
-    // As read by the app; the firmware's own Info message is off by default.
     (
         "firmware_os_ind",
         "OsIndicationsSupported = ",
@@ -319,7 +311,6 @@ const CAPSULE_TESTS: &[&str] = &[
     "update_capsule_null_rejected",
 ];
 
-/// With `CRABEFI_CAPSULE_ON_DISK_ONLY`.
 const CAPSULE_ON_DISK_ONLY_TESTS: &[&str] = &[
     "os_ind_supported_read",
     "os_ind_fmp_capsule_bit",
@@ -332,7 +323,6 @@ const CAPSULE_ON_DISK_ONLY_TESTS: &[&str] = &[
     "capsule_update_data_deleted",
 ];
 
-/// Every gate must have been checked; a skipped run proves nothing.
 const MM_GATES: &[&str] = &[
     "ping",
     "ring0-flash-write-blocked",
@@ -343,7 +333,6 @@ const MM_GATES: &[&str] = &[
     "mm-still-answers",
 ];
 
-/// The checks of one run, printed as they are made.
 pub(super) struct Report<'a> {
     output: &'a str,
     pub(super) passed: usize,
@@ -378,7 +367,6 @@ impl<'a> Report<'a> {
         }
     }
 
-    /// Tests the app reports itself, as `[PASS] <name>`.
     fn app_tests(&mut self, names: &[&str]) {
         for name in names {
             let passed = self.has(&format!("[PASS] {name}"));
@@ -387,7 +375,6 @@ impl<'a> Report<'a> {
     }
 }
 
-/// Check a finished run of `app`.
 pub(super) fn check<'a>(
     app: &str,
     arch: Arch,
@@ -399,7 +386,6 @@ pub(super) fn check<'a>(
         passed: 0,
         failed: 0,
     };
-    // Only x86-64 QEMU runs carry on after SetVirtualAddressMap or a reset.
     let x86 = arch == Arch::X86_64;
     match app {
         "hello" | "basic-data-test" => {
@@ -448,7 +434,6 @@ pub(super) fn check<'a>(
                 "Storage Security Protocol Test",
                 "Storage security test started",
             )]);
-            // All probes may skip, but an operation error must fail the run.
             r.check(
                 "completed",
                 super::storage_security_test_passed(r.output),
@@ -463,9 +448,6 @@ pub(super) fn check<'a>(
                 r.has("All image exit tests passed!") && !r.has("[FAIL] image_exit"),
                 "Nested Exit, exit data, and image cleanup",
             );
-            // On x86-64 the test also exits Boot Services from an image whose
-            // notify function writes to the console, then resets, which ends
-            // QEMU before the timeout.
             if x86 {
                 let notified = r.has("ExitBootServices notify wrote to the console");
                 r.check(
@@ -519,8 +501,6 @@ pub(super) fn check<'a>(
                     r.has("RUNTIME DEFERRED VARIABLE REPLAY PASSED"),
                     "deferred variable replayed after a reset",
                 );
-                // A reset in the middle of the boot loses the capsule staged
-                // at runtime, so the interrupted run only checks the variables.
                 if !interrupted {
                     r.check(
                         "runtime_capsule",
@@ -531,8 +511,6 @@ pub(super) fn check<'a>(
             }
         }
         app if crate::ext_linux_filesystem(app).is_some() => {
-            // The kernel logs its command line too. Only a standalone marker
-            // line proves that /bbin/echo ran from the ext-backed initramfs.
             let booted = r
                 .output
                 .lines()
@@ -569,7 +547,6 @@ mod tests {
         check(app, Arch::X86_64, &StorageType::Usb, &result).failed == 0
     }
 
-    /// Dropping any one marker from a passing run must fail it.
     #[test]
     fn every_marker_is_required() {
         for (app, markers) in [

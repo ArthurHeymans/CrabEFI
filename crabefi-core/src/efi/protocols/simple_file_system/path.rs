@@ -1,5 +1,3 @@
-//! Bounded EFI path decoding and normalization, independent of device I/O.
-
 use super::MAX_PATH_LEN;
 use r_efi::efi::{Char16, Status};
 
@@ -40,7 +38,6 @@ pub(super) unsafe fn utf16_to_utf8(src: *mut Char16, dst: &mut [u8]) -> Result<u
     Ok(len)
 }
 
-/// shim/GRUB can prepend a textual hardware device path to a file path.
 pub(super) fn strip_device_path_prefix(path: &str) -> &str {
     if !["PciRoot(", "Pci(", "HD(", "Acpi("]
         .iter()
@@ -59,7 +56,6 @@ pub(super) fn build_full_path(
     name: &str,
     output: &mut [u8; MAX_PATH_LEN],
 ) -> Result<usize, Status> {
-    // File.Open on a regular file resolves relative to its containing directory.
     let parent_len = if parent_is_directory {
         parent.len()
     } else {

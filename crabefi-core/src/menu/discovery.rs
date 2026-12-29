@@ -1,5 +1,3 @@
-//! Discover bootable entries on storage devices.
-
 use super::uki::UkiEntry;
 use super::{BootCategory, BootEntry, BootEntryKind, BootMenu, EFI_BOOT_PATH};
 use crate::bls::{BlsEntry, BlsOrderKey, compare_bls_keys};
@@ -12,7 +10,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-/// A deferred `configfile` stub reference waiting for its target volume.
 #[cfg_attr(
     not(all(feature = "ext4", target_arch = "x86_64")),
     expect(dead_code, reason = "only used with ext4 on x86_64")
@@ -22,7 +19,6 @@ struct PendingConfigRef {
     consumed: bool,
 }
 
-/// A deferred cross-partition GRUB entry carrying its default status.
 #[cfg_attr(
     not(all(feature = "ext4", target_arch = "x86_64")),
     expect(dead_code, reason = "only used with ext4 on x86_64")
@@ -32,16 +28,12 @@ struct PendingGrubEntry {
     is_default: bool,
 }
 
-/// Pending cross-partition GRUB references collected while scanning ESPs
-/// (e.g. `EFI/ubuntu/grub.cfg` stubs pointing at an ext4 `/boot` or `/` volume).
 #[derive(Default)]
 struct PendingGrub {
     configfiles: Vec<PendingConfigRef>,
     entries: Vec<PendingGrubEntry>,
 }
 
-/// A unified BLS candidate (Type #1 `.conf` or Type #2 UKI) sorted together
-/// per the UAPI Boot Loader Specification.
 enum EspBlsCandidate {
     Type1 {
         entry: BlsEntry,
@@ -87,11 +79,6 @@ impl EspBlsCandidate {
     }
 }
 
-/// Discover boot entries from all storage devices.
-///
-/// Scans every storage device for ESPs containing the arch-specific EFI
-/// bootloader, BLS Type #2 UKIs, BLS Type #1 entries, and GRUB configs,
-/// falling back to El Torito on disks without a partition table.
 pub fn discover_boot_entries() -> BootMenu {
     discover_entries::<false>()
 }
@@ -105,7 +92,6 @@ pub(crate) fn discover_entries<const NATIVE: bool>() -> BootMenu {
     let mut devices = storage::devices();
     devices.retain(crate::boot_policy::menu_boot_allowed);
     if !crate::boot_policy::automatic_external_allowed() {
-        // Internal entries first, so the default entry is internal.
         crate::sort::sort_by_key(&mut devices, crate::boot_policy::device_is_external);
     }
     for device in &devices {
@@ -127,7 +113,6 @@ pub(crate) fn discover_entries<const NATIVE: bool>() -> BootMenu {
         }
     }
 
-    // Keep FAT volumes and El Torito images ahead of ext boot entries.
     #[cfg(all(feature = "ext4", target_arch = "x86_64"))]
     if NATIVE || !crate::efi::auth::is_secure_boot_enabled() {
         discover_ext_entries(&devices, &mut menu, &mut pending_grub);
@@ -140,18 +125,12 @@ pub(crate) fn discover_entries<const NATIVE: bool>() -> BootMenu {
     menu
 }
 
-/// Discover boot entries on the partitions of one disk.
-///
-/// Check ESP candidates for UEFI, UKI, BLS, and GRUB boot entries.
 fn discover_entries_on_disk<const NATIVE: bool>(
     device: &StorageDevice,
     partitions: &[gpt::Partition],
     menu: &mut BootMenu,
     pending_grub: &mut PendingGrub,
 ) {
-    // Read the policy before borrowing the disk: the variable read calls into
-    // the runtime image, and no firmware borrow may be live across it.
-    // Direct Linux boot (bzImage) is x86_64-only; UKIs still work on all arches via UEFI.
     let direct_linux =
         cfg!(target_arch = "x86_64") && (NATIVE || !crate::efi::auth::is_secure_boot_enabled());
     if !direct_linux {
@@ -164,7 +143,6 @@ fn discover_entries_on_disk<const NATIVE: bool>(
 
         if partition.is_esp || is_potential_esp(partition) {
             boot_fs::with_filesystem(device.id, partition, FilesystemKind::Fat, |fs| {
-                // An empty file cannot be a bootloader.
                 if !NATIVE && matches!(fs.file_size(EFI_BOOT_PATH), Ok(1..)) {
                     let mut name = String::new();
                     let _ = write!(name, "Boot Entry ({})", device.label);
@@ -178,9 +156,6 @@ fn discover_entries_on_disk<const NATIVE: bool>(
                         return;
                     }
                 }
-                // Unified ESP BLS pass: reads `loader.conf` once, sorts Type #1
-                // (when direct Linux is allowed) and Type #2 UKIs (always in UEFI mode)
-                // together per the UAPI BLS specification.
                 scan_esp_bls_and_ukis::<NATIVE>(fs, direct_linux, device, partition, menu);
 
                 if direct_linux {
@@ -198,9 +173,6 @@ fn discover_entries_on_disk<const NATIVE: bool>(
     }
 }
 
-/// Scan an ESP for BLS Type #2 UKIs (in UEFI mode, preserving Secure Boot) and
-/// BLS Type #1 `.conf` entries (when `direct_linux`), sorting both together
-/// using a single `loader.conf` read.
 fn scan_esp_bls_and_ukis<const NATIVE: bool>(
     fs: &mut dyn BootFilesystem,
     direct_linux: bool,
@@ -249,8 +221,6 @@ fn scan_esp_bls_and_ukis<const NATIVE: bool>(
         compare_bls_keys(a.order_key(), b.order_key())
     });
 
-    // Only accept `loader.conf` timeout from internal media so a removable USB
-    // stick with `timeout menu-force` cannot stall an unattended headless boot.
     if menu.discovered_timeout.is_none()
         && !crate::boot_policy::device_is_external(device)
         && let Some(timeout) = loader_conf.as_ref().and_then(|c| c.timeout)
@@ -339,11 +309,9 @@ fn discover_ext_entries(
         for partition in partitions.iter().filter(|partition| !partition.is_esp) {
             boot_fs::with_filesystem(device.id, partition, kind, |fs| {
                 if !scan_bls_from(fs, kind, device, partition, "", menu) {
-                    // On a root volume, BLS paths are relative to /boot.
                     scan_bls_from(fs, kind, device, partition, "boot/", menu);
                 }
 
-                // Follow ESP stub `configfile` references that explicitly target this ext volume.
                 let mut grub_loaded = false;
                 for pending_ref in &mut pending_grub.configfiles {
                     if pending_ref.consumed
@@ -369,7 +337,6 @@ fn discover_ext_entries(
                     }
                 }
 
-                // Otherwise probe standard GRUB config locations on the ext partition.
                 if !grub_loaded && let Ok(grub_config) = crate::grub::parse_config(fs) {
                     add_grub_entries_on_fs(
                         fs,
@@ -382,7 +349,6 @@ fn discover_ext_entries(
                     );
                 }
 
-                // Finally resolve any deferred cross-partition GRUB menuentries targeting this fs.
                 for pending in &pending_grub.entries {
                     if !fs_matches_cross_volume(fs, &pending.entry.volume) {
                         continue;
@@ -407,8 +373,6 @@ fn discover_ext_entries(
     }
 }
 
-/// Same-volume check: `Volume::Current` matches the current volume;
-/// `Volume::Search(target)` must match `fs`; `Volume::Unresolved` never matches.
 fn fs_matches_same_volume(fs: &dyn BootFilesystem, volume: &Volume) -> bool {
     match volume {
         Volume::Current => true,
@@ -417,7 +381,6 @@ fn fs_matches_same_volume(fs: &dyn BootFilesystem, volume: &Volume) -> bool {
     }
 }
 
-/// Cross-volume check: requires an explicit `Volume::Search(target)` matching `fs`.
 #[cfg(all(feature = "ext4", target_arch = "x86_64"))]
 fn fs_matches_cross_volume(fs: &dyn BootFilesystem, volume: &Volume) -> bool {
     match volume {
@@ -435,7 +398,6 @@ fn fs_matches_explicit_target(fs: &dyn BootFilesystem, target: &SearchTarget) ->
     }
 }
 
-/// Try El Torito (ISO9660) boot on a disk without a partition table.
 fn try_el_torito_fallback(device: &StorageDevice, menu: &mut BootMenu) {
     let _ = storage::with_disk(device.id, |disk| {
         let efi_image = match iso9660::find_efi_boot_image(disk) {
@@ -475,27 +437,18 @@ fn try_el_torito_fallback(device: &StorageDevice, menu: &mut BootMenu) {
         let mut name = String::new();
         let _ = write!(name, "ISO Boot ({})", device.label);
 
-        let entry = BootEntry::new(
-            &name,
-            EFI_BOOT_PATH,
-            device,
-            0, // No partition number for El Torito
-            partition,
-        );
+        let entry = BootEntry::new(&name, EFI_BOOT_PATH, device, 0, partition);
 
         menu.add_entry(entry);
     });
 }
 
-/// Check if a partition might be an ESP (fallback heuristic): a small
-/// partition, or a basic data partition as on Windows installation media.
 fn is_potential_esp(partition: &gpt::Partition) -> bool {
     let size_mb = partition.size_bytes() / (1024 * 1024);
     partition.type_guid == gpt::BASIC_DATA_TYPE_GUID
         || (size_mb > 0 && size_mb < 512 && partition.first_lba > 0)
 }
 
-/// Resolve a configured path relative to the boot directory without truncating it.
 fn boot_path(prefix: &str, path: &str) -> Option<String> {
     boot_fs::check_path(path).ok()?;
     let relative = path.trim_start_matches(['/', '\\']);
@@ -512,7 +465,6 @@ fn boot_path(prefix: &str, path: &str) -> Option<String> {
     Some(result)
 }
 
-/// Check if a bootloader exists on the given partition.
 fn check_bootloader_exists(disk: &mut dyn BlockDevice, partition_start: u64) -> bool {
     match FatFilesystem::new(disk, partition_start) {
         Ok(mut fat) => match fat.file_size(EFI_BOOT_PATH) {
@@ -537,8 +489,6 @@ fn check_bootloader_exists(disk: &mut dyn BlockDevice, partition_start: u64) -> 
     }
 }
 
-/// Scan a mounted ESP for GRUB configs, queuing any cross-partition `configfile`
-/// stubs or `search`-targeted entries for ext4 resolution.
 fn scan_grub_on_esp(
     fs: &mut dyn BootFilesystem,
     filesystem: FilesystemKind,
@@ -570,9 +520,6 @@ fn scan_grub_on_esp(
     }
 }
 
-/// Add GRUB entries whose target matches `fs` and whose kernel + initrds exist
-/// on `fs`; defer any entries targeting another volume to `pending_grub`.
-/// Returns whether at least one entry was added on `fs`.
 fn add_grub_entries_on_fs(
     fs: &mut dyn BootFilesystem,
     filesystem: FilesystemKind,
@@ -611,7 +558,6 @@ fn add_grub_entries_on_fs(
     added_any
 }
 
-/// Add a single GRUB entry if its kernel and every initrd exist on `fs`.
 fn try_add_grub_entry(
     fs: &mut dyn BootFilesystem,
     filesystem: FilesystemKind,
@@ -670,7 +616,6 @@ fn try_add_grub_entry(
     true
 }
 
-/// Resolve and verify that a BLS Type #1 entry's kernel and every initrd exist on `fs`.
 fn validate_bls_files(
     fs: &mut dyn BootFilesystem,
     prefix: &str,
@@ -691,8 +636,6 @@ fn validate_bls_files(
     Some((path, initrd_paths))
 }
 
-/// Add only usable BLS Type #1 entries (used for ext4 partitions). Return whether
-/// this location yielded an entry.
 #[cfg(all(feature = "ext4", target_arch = "x86_64"))]
 fn scan_bls_from(
     fs: &mut dyn BootFilesystem,

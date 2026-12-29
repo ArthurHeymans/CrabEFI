@@ -1,8 +1,3 @@
-//! Bounded byte access to a range of device blocks.
-//!
-//! Partial blocks use read-modify-write; full blocks use the device's bulk
-//! interface. A failed write may have changed part of the requested range.
-
 use super::{BlockDevice, BlockError};
 
 #[cfg(test)]
@@ -17,8 +12,6 @@ pub struct BlockRange {
     blocks: u64,
 }
 
-/// Prefix completed by successful device calls. The failed call itself may
-/// have changed additional bytes, which cannot be counted reliably.
 #[derive(Debug)]
 pub struct BlockWriteError {
     pub error: BlockError,
@@ -55,7 +48,6 @@ impl BlockRange {
         offset: u64,
         len: usize,
     ) -> Result<usize, BlockError> {
-        // Recheck live geometry: a borrowed range does not confer media identity.
         Self::new(device, self.start, self.blocks)?;
         let limit = self.byte_len(device)?;
         if offset.checked_add(len as u64).is_none_or(|end| end > limit) {

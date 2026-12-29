@@ -1,5 +1,3 @@
-//! Boot event log: the guest app checks every boot and resets; all boots run
-//! in one QEMU process so CMOS (coreboot's CMOS_POST banks) survives.
 use super::*;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -42,7 +40,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(stderr)
         .spawn()?;
-    // The timeout applies to each of the 33 boots.
     let timeout = Duration::from_secs(config.timeout_secs.unwrap_or(60));
     let boots = |log: &str| log.matches("BEVT BOOT phase=").count();
     let (mut seen, mut deadline) = (0, Instant::now() + timeout);

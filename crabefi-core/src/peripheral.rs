@@ -1,18 +1,9 @@
-//! Platform-described peripherals
-//!
-//! The platform owns the hardware it initializes: bus controllers, clocks,
-//! pads and power. It describes each device on those buses, and each
-//! memory-mapped SoC device, as a [`Peripheral`], handing over working
-//! embedded-hal handles. CrabEFI owns the device drivers and picks one by the
-//! device's identifiers.
-
 use alloc::{boxed::Box, string::String, vec::Vec};
 use embedded_hal::{
     digital::{self, InputPin},
     i2c::{self, I2c, Operation},
 };
 
-/// An I2C bus whose errors are reduced to embedded-hal's error kinds.
 pub struct I2cBus(Box<dyn I2c<Error = i2c::ErrorKind>>);
 
 struct ErasedI2c<B>(B);
@@ -53,7 +44,6 @@ impl I2c for I2cBus {
     }
 }
 
-/// A GPIO input whose errors are reduced to embedded-hal's error kinds.
 pub struct InputLine(Box<dyn InputPin<Error = digital::ErrorKind>>);
 
 struct ErasedPin<P>(P);
@@ -82,23 +72,16 @@ impl InputLine {
     }
 }
 
-/// An edge that the GPIO controller latched.
 pub trait InterruptLatch {
-    /// Whether an edge was latched since the previous call. Clears the latch.
     fn take(&mut self) -> bool;
 }
 
-/// How a device signals data or a finished transaction, polled.
 pub enum Interrupt {
-    /// A level-triggered line read through a GPIO input.
     Level { line: InputLine, active_low: bool },
-    /// An edge-triggered line whose GPIO controller latches the edge.
     Latched(Box<dyn InterruptLatch>),
 }
 
 impl Interrupt {
-    /// Whether the device signals now. A latched edge is consumed; an
-    /// unreadable line reads as idle.
     pub fn is_pending(&mut self) -> bool {
         match self {
             Self::Level { line, active_low } => {
@@ -109,15 +92,12 @@ impl Interrupt {
     }
 }
 
-/// A device on a platform-owned I2C bus.
 pub struct I2cPeripheral {
     /// Identifiers in order of preference, such as an ACPI `_HID` followed by
     /// its `_CID`s.
     pub ids: Vec<String>,
     pub bus: I2cBus,
-    /// Seven-bit target address.
     pub address: u8,
-    /// Data-ready interrupt, if wired.
     pub interrupt: Option<Interrupt>,
     /// HID descriptor register of a HID-over-I2C device, from ACPI `_DSM`
     /// or board data.
@@ -126,14 +106,12 @@ pub struct I2cPeripheral {
 
 pub use crabefi_drivers::platform::MmioPeripheral;
 
-/// A platform-described device that CrabEFI drives.
 pub enum Peripheral {
     I2c(I2cPeripheral),
     Mmio(MmioPeripheral),
 }
 
 impl Peripheral {
-    /// Whether this peripheral binds a TPM 2.0 driver in this build.
     pub fn is_tpm2(&self) -> bool {
         match self {
             Self::I2c(device) => i2c_driver(device.ids.iter().map(String::as_str))
@@ -145,9 +123,7 @@ impl Peripheral {
 
 struct I2cDriver {
     ids: &'static [&'static str],
-    /// Whether this driver provides a TPM 2.0 device via [`provide_tpm`].
     is_tpm2: bool,
-    /// Takes ownership of the device; logs its own failures.
     bind: fn(I2cPeripheral),
 }
 
@@ -174,7 +150,6 @@ const I2C_DRIVERS: &[I2cDriver] = &[
 
 struct MmioDriver {
     ids: &'static [&'static str],
-    /// Takes ownership of the device; logs its own failures.
     bind: fn(MmioPeripheral),
 }
 
@@ -189,7 +164,6 @@ const MMIO_DRIVERS: &[MmioDriver] = &[
     },
 ];
 
-/// A driver table entry, by the identifiers it handles.
 trait Driver {
     fn ids(&self) -> &'static [&'static str];
 }
@@ -206,7 +180,6 @@ impl Driver for MmioDriver {
     }
 }
 
-/// The first driver handling one of `ids`, in the order of `ids`.
 fn find<'a, D: Driver>(
     drivers: &'static [D],
     ids: impl IntoIterator<Item = &'a str>,
@@ -219,9 +192,6 @@ fn i2c_driver<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<&'static I2c
     find(I2C_DRIVERS, ids)
 }
 
-/// Whether this build has a driver for an I2C device with these identifiers.
-///
-/// Lets a platform skip taking over a bus controller nothing will use.
 pub fn i2c_supported<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
     i2c_driver(ids).is_some()
 }
@@ -230,7 +200,6 @@ pub fn i2c_supported<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
 static TPM: crate::cell::Local<Option<Box<dyn crate::platform::Tpm2Device>>> =
     crate::cell::Local::new(None);
 
-/// Offer a bound TPM for measured boot. The first one wins.
 #[cfg(feature = "tpm")]
 pub(crate) fn provide_tpm(tpm: Box<dyn crate::platform::Tpm2Device>) {
     let mut slot = TPM.borrow_mut();
@@ -241,19 +210,15 @@ pub(crate) fn provide_tpm(tpm: Box<dyn crate::platform::Tpm2Device>) {
     *slot = Some(tpm);
 }
 
-/// The TPM a peripheral driver bound, for the rest of boot services.
 #[cfg(feature = "tpm")]
 pub(crate) fn take_tpm() -> Option<&'static mut dyn crate::platform::Tpm2Device> {
     TPM.borrow_mut().take().map(Box::leak)
 }
 
-/// Whether this build has a driver for an MMIO device with these identifiers.
 pub fn mmio_supported<'a>(ids: impl IntoIterator<Item = &'a str>) -> bool {
     find(MMIO_DRIVERS, ids).is_some()
 }
 
-/// Identifiers of every platform-described peripheral driver enabled in this
-/// build (both I2C and MMIO).
 pub fn supported_ids() -> impl Iterator<Item = &'static str> {
     I2C_DRIVERS
         .iter()
@@ -265,7 +230,6 @@ pub fn supported_ids() -> impl Iterator<Item = &'static str> {
         )
 }
 
-/// Hand every peripheral to the first driver that matches its identifiers.
 pub(crate) fn bind(peripherals: Vec<Peripheral>) {
     for peripheral in peripherals {
         match peripheral {

@@ -1,20 +1,3 @@
-//! ESP Capsule-on-Disk Scanner
-//!
-//! Scans the EFI System Partition for capsule files placed by the OS in
-//! `\EFI\UpdateCapsule\`, as defined by the UEFI specification.
-//!
-//! # Flow
-//!
-//! 1. Check `OsIndications` for `EFI_OS_INDICATIONS_FILE_CAPSULE_DELIVERY_SUPPORTED`,
-//!    unless the platform lets the files alone start an update
-//! 2. Locate the EFI System Partition
-//! 3. List the files in `\EFI\UpdateCapsule\`, within limits
-//! 4. Load them one at a time for processing
-//!
-//! # References
-//!
-//! - UEFI Specification 2.10, Section 8.5.5 — Delivery of Capsules via file on Mass Storage device
-
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -28,31 +11,19 @@ use crate::drivers::storage::{self, StorageDevice, StorageId};
 use crate::fs::fat::{DirectoryEntry, FatError, FatFilesystem};
 use crate::fs::gpt::{self, GptError};
 
-/// The directory on the ESP where capsule files are placed.
 pub const CAPSULE_FILE_DIRECTORY: &str = "EFI\\UpdateCapsule";
 
-/// Largest capsule file loaded from the ESP.
-///
-/// Real firmware images are far smaller. The cap keeps a corrupt FAT
-/// directory entry — or a hostile ESP — from forcing an unbounded
-/// allocation before any capsule validation has run.
 pub const MAX_CAPSULE_FILE_SIZE: u32 = 64 * 1024 * 1024;
 
-/// Most ESPs and files a boot looks at, bytes of files it reads, and read
-/// commands it sends to the ESPs. A server can have an ESP on every disk.
 pub(super) const MAX_ESPS: usize = 32;
 pub(super) const MAX_CAPSULE_FILES: usize = 16;
 const MAX_CAPSULE_BYTES: u64 = 2 * MAX_CAPSULE_FILE_SIZE as u64;
 pub(super) const MAX_READS: u32 = 8192;
 
-/// `OsIndications` bit for FMP capsule support.
 pub const EFI_OS_INDICATIONS_FMP_CAPSULE_SUPPORTED: u64 = 0x0000_0000_0000_0008;
 
-/// `OsIndications` bit for file-based capsule delivery support.
 pub const EFI_OS_INDICATIONS_FILE_CAPSULE_DELIVERY_SUPPORTED: u64 = 0x0000_0000_0000_0004;
 
-/// Boot-services pages holding a capsule file. Firmware images are larger
-/// than the global heap, so they get their own pages, freed on drop.
 pub struct PageBuffer {
     address: u64,
     pages: u64,
@@ -110,10 +81,6 @@ impl Drop for PageBuffer {
     }
 }
 
-/// Check if file-based capsule delivery was requested via `OsIndications`.
-///
-/// Reads the `OsIndications` EFI variable and checks whether the
-/// `FILE_CAPSULE_DELIVERY_SUPPORTED` bit is set.
 pub fn is_file_capsule_delivery_requested() -> bool {
     let os_ind_name: &[u16] = &[
         'O' as u16, 's' as u16, 'I' as u16, 'n' as u16, 'd' as u16, 'i' as u16, 'c' as u16,
@@ -128,20 +95,15 @@ pub fn is_file_capsule_delivery_requested() -> bool {
     .is_some_and(|value| value & EFI_OS_INDICATIONS_FILE_CAPSULE_DELIVERY_SUPPORTED != 0)
 }
 
-/// The read commands a boot may still send to find and load capsule files. A
-/// crafted disk could otherwise keep the boot busy.
 pub struct ReadBudget(Cell<u32>);
 
 impl Default for ReadBudget {
-    /// Enough for a 64 MiB image on each of two ESPs with 512-byte clusters.
     fn default() -> Self {
         Self(Cell::new(MAX_READS))
     }
 }
 
 impl ReadBudget {
-    /// For platforms that read files only on request, and to delete a file that
-    /// passed every check.
     pub fn unlimited() -> Self {
         Self(Cell::new(u32::MAX))
     }
@@ -201,7 +163,6 @@ impl Esp {
     }
 }
 
-/// A file in the capsule directory of an ESP.
 pub struct CapsuleFile {
     esp: Esp,
     path: String,
@@ -214,9 +175,6 @@ impl core::fmt::Display for CapsuleFile {
     }
 }
 
-/// Find the files in `\EFI\UpdateCapsule\` on the ESPs of the disks that
-/// `use_disk` accepts. An ESP that cannot be read is skipped. Returns `None`
-/// if there is more than a boot may read.
 pub fn find_capsule_files(
     budget: &ReadBudget,
     use_disk: impl Fn(&StorageDevice) -> bool,
@@ -226,7 +184,6 @@ pub fn find_capsule_files(
     let (mut found, mut bytes) = (0, 0);
     for device in storage::devices().iter().filter(|device| use_disk(device)) {
         for partition in read_partitions(device) {
-            // A partition table can list one ESP twice.
             let id = (device.id, partition.first_lba);
             if !partition.is_esp || esps.contains(&id) {
                 continue;
@@ -274,8 +231,6 @@ pub fn find_capsule_files(
     Some(files)
 }
 
-/// Not counted in the [`ReadBudget`]: a partition table has its own size limit,
-/// and many disks must not use up what the files need.
 fn read_partitions(device: &StorageDevice) -> Vec<gpt::Partition> {
     let partitions = storage::with_disk(device.id, |disk| {
         gpt::Gpt::read(disk).map(gpt::Gpt::into_partitions)
@@ -293,7 +248,6 @@ fn read_partitions(device: &StorageDevice) -> Vec<gpt::Partition> {
         })
 }
 
-/// The capsule files of `esp`, at most one more than a boot may read.
 fn list_files(esp: Esp, fat: &mut FatFilesystem<'_>) -> Result<Vec<CapsuleFile>, FatError> {
     let listed = fat.list_directory_entries(CAPSULE_FILE_DIRECTORY, MAX_CAPSULE_FILES + 1)?;
     Ok(listed
@@ -307,7 +261,6 @@ fn list_files(esp: Esp, fat: &mut FatFilesystem<'_>) -> Result<Vec<CapsuleFile>,
 }
 
 impl CapsuleFile {
-    /// Load the file. A failure is logged.
     pub fn read(&self, budget: &ReadBudget) -> Option<PageBuffer> {
         self.esp
             .with_fat(budget, |fat| {
@@ -321,9 +274,6 @@ impl CapsuleFile {
             .ok()
     }
 
-    /// Whether [`delete`](Self::delete) can delete this file. It goes by name,
-    /// which can lead to another file on a crafted ESP or if it was too long to
-    /// list.
     pub fn is_deletable(&self, budget: &ReadBudget) -> bool {
         self.esp
             .with_fat(budget, |fat| {
@@ -333,7 +283,6 @@ impl CapsuleFile {
             .unwrap_or(false)
     }
 
-    /// Delete the file and check that the medium really dropped it.
     pub fn delete(&self) -> Result<(), FatError> {
         self.esp.with_fat(&ReadBudget::unlimited(), |fat| {
             fat.delete_path(&self.path)?;
@@ -355,10 +304,6 @@ const fn supported_capsule_indications(capsule_delivery_usable: bool) -> u64 {
     }
 }
 
-/// Install the `OsIndicationsSupported` EFI variable.
-///
-/// Publish only usable capsule and firmware-UI capabilities, after validating
-/// persistence, the capsule backend, and the availability of an interactive UI.
 pub fn install_os_indications_supported(capsule_delivery_usable: bool, firmware_ui_usable: bool) {
     let supported = supported_capsule_indications(capsule_delivery_usable)
         | if firmware_ui_usable {
@@ -376,8 +321,7 @@ pub fn install_os_indications_supported(capsule_delivery_usable: bool, firmware_
 
     let data = supported.to_le_bytes();
 
-    // BS + RT (read-only, not NV — the firmware always sets it)
-    let attributes = 0x06u32; // BS | RT
+    let attributes = 0x06u32;
 
     crate::efi::varstore::import_variable_into_runtime(
         &Guid::from_bytes(&EFI_GLOBAL_VARIABLE_GUID),
@@ -394,10 +338,6 @@ pub fn install_os_indications_supported(capsule_delivery_usable: bool, firmware_
     );
 }
 
-/// Clear the capsule-related bits in `OsIndications` after processing.
-///
-/// This prevents re-processing on subsequent boots.
-/// Returns whether no capsule bit is left set (also when there was none).
 pub fn clear_os_indications_capsule_bits() -> bool {
     let os_ind_name: &[u16] = &[
         'O' as u16, 's' as u16, 'I' as u16, 'n' as u16, 'd' as u16, 'i' as u16, 'c' as u16,
@@ -426,7 +366,6 @@ pub fn clear_os_indications_capsule_bits() -> bool {
     true
 }
 
-/// Request a capsule-update boot (file capsule delivery) for the next boot.
 #[cfg(feature = "capsule-update")]
 pub fn request_file_capsule_delivery() -> bool {
     use crate::efi::runtime_image::client::variables;
@@ -438,8 +377,6 @@ pub fn request_file_capsule_delivery() -> bool {
     const NV_BS_RT: u32 = 0x07;
     let guid = Guid::from_bytes(&EFI_GLOBAL_VARIABLE_GUID);
     let mut stored = variables::get(&guid, os_ind_name);
-    // SetVariable keeps the attributes of an existing variable: replace one
-    // the OS created with others. Its requests are not valid and end here.
     if stored
         .take_if(|(attributes, _)| *attributes != NV_BS_RT)
         .is_some()

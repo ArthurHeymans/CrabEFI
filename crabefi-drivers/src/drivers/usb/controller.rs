@@ -1,24 +1,7 @@
-//! USB Core Abstraction Layer
-//!
-//! This module provides common types, traits, and infrastructure for USB
-//! host controller drivers and device class drivers.
-//!
-//! # Architecture
-//!
-//! The USB stack is organized in layers:
-//! - Host Controller Drivers (xHCI, EHCI, OHCI, UHCI) implement the `UsbController` trait
-//! - Device Class Drivers (MSC, HID) use the trait to communicate with devices
-//! - The core layer handles enumeration and device management
-
 use super::port::{self, Control};
 use crate::drivers::pci::PciAddress;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-// ============================================================================
-// USB Speed
-// ============================================================================
-
-/// USB device speed
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum UsbSpeed {
@@ -35,7 +18,6 @@ pub enum UsbSpeed {
 }
 
 impl UsbSpeed {
-    /// Get the default max packet size for control endpoint 0
     pub fn default_max_packet_size(self) -> u16 {
         match self {
             UsbSpeed::Low => 8,
@@ -45,7 +27,6 @@ impl UsbSpeed {
         }
     }
 
-    /// Create from xHCI port speed value
     pub fn from_xhci(speed: u8) -> Option<Self> {
         match speed {
             1 => Some(UsbSpeed::Full),
@@ -66,26 +47,16 @@ impl UsbSpeed {
     }
 }
 
-// ============================================================================
-// USB Endpoint Types
-// ============================================================================
-
-/// USB endpoint transfer type
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum EndpointType {
-    /// Control endpoint
     Control = 0,
-    /// Isochronous endpoint
     Isochronous = 1,
-    /// Bulk endpoint
     Bulk = 2,
-    /// Interrupt endpoint
     Interrupt = 3,
 }
 
 impl EndpointType {
-    /// Create from endpoint descriptor attributes field
     pub fn from_attributes(attr: u8) -> Self {
         match attr & 0x03 {
             0 => EndpointType::Control,
@@ -97,42 +68,26 @@ impl EndpointType {
     }
 }
 
-/// USB transfer direction
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
-    /// Host to device
     Out,
-    /// Device to host
     In,
-    /// Setup packet (control transfers)
     Setup,
 }
 
-// ============================================================================
-// USB Setup Packet
-// ============================================================================
-
-/// USB Setup Packet (8 bytes)
-///
-/// Used for control transfers to send commands to USB devices.
-/// All multi-byte fields are little-endian.
+/// USB Setup Packet (8 bytes, little-endian)
 #[repr(C, packed)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
 pub struct SetupPacket {
     /// Request type (direction, type, recipient)
     pub request_type: u8,
-    /// Specific request
     pub request: u8,
-    /// Value parameter (little-endian)
     pub value: u16,
-    /// Index parameter (little-endian)
     pub index: u16,
-    /// Number of bytes to transfer (little-endian)
     pub length: u16,
 }
 
 impl SetupPacket {
-    /// Create a new setup packet
     pub const fn new(request_type: u8, request: u8, value: u16, index: u16, length: u16) -> Self {
         Self {
             request_type,
@@ -143,17 +98,11 @@ impl SetupPacket {
         }
     }
 
-    /// Get the packet as a byte slice for DMA transfers
     pub fn as_bytes(&self) -> &[u8] {
         <Self as IntoBytes>::as_bytes(self)
     }
 }
 
-// ============================================================================
-// USB Descriptors
-// ============================================================================
-
-/// USB descriptor types
 pub mod desc_type {
     pub const DEVICE: u8 = 1;
     pub const CONFIGURATION: u8 = 2;
@@ -174,33 +123,19 @@ pub mod desc_type {
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Default, Debug)]
 pub struct DeviceDescriptor {
-    /// Size of this descriptor (18)
     pub length: u8,
-    /// Descriptor type (1 = device)
     pub descriptor_type: u8,
-    /// USB specification release number (BCD)
     pub bcd_usb: u16,
-    /// Device class code
     pub device_class: u8,
-    /// Device subclass code
     pub device_subclass: u8,
-    /// Device protocol code
     pub device_protocol: u8,
-    /// Maximum packet size for endpoint 0
     pub max_packet_size0: u8,
-    /// Vendor ID
     pub vendor_id: u16,
-    /// Product ID
     pub product_id: u16,
-    /// Device release number (BCD)
     pub bcd_device: u16,
-    /// Index of manufacturer string descriptor
     pub manufacturer: u8,
-    /// Index of product string descriptor
     pub product: u8,
-    /// Index of serial number string descriptor
     pub serial_number: u8,
-    /// Number of configurations
     pub num_configurations: u8,
 }
 
@@ -208,19 +143,12 @@ pub struct DeviceDescriptor {
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Default, Debug)]
 pub struct ConfigurationDescriptor {
-    /// Size of this descriptor (9)
     pub length: u8,
-    /// Descriptor type (2 = configuration)
     pub descriptor_type: u8,
-    /// Total length of all descriptors for this configuration
     pub total_length: u16,
-    /// Number of interfaces
     pub num_interfaces: u8,
-    /// Configuration value for SET_CONFIGURATION
     pub configuration_value: u8,
-    /// Index of string descriptor for this configuration
     pub configuration: u8,
-    /// Attributes bitmap
     pub attributes: u8,
     /// Maximum power consumption (in 2mA units)
     pub max_power: u8,
@@ -237,23 +165,14 @@ impl ConfigurationDescriptor {
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Default, Debug)]
 pub struct InterfaceDescriptor {
-    /// Size of this descriptor (9)
     pub length: u8,
-    /// Descriptor type (4 = interface)
     pub descriptor_type: u8,
-    /// Interface number
     pub interface_number: u8,
-    /// Alternate setting
     pub alternate_setting: u8,
-    /// Number of endpoints
     pub num_endpoints: u8,
-    /// Interface class code
     pub interface_class: u8,
-    /// Interface subclass code
     pub interface_subclass: u8,
-    /// Interface protocol code
     pub interface_protocol: u8,
-    /// Index of string descriptor for this interface
     pub interface: u8,
 }
 
@@ -261,32 +180,25 @@ pub struct InterfaceDescriptor {
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Default, Debug)]
 pub struct EndpointDescriptor {
-    /// Size of this descriptor (7)
     pub length: u8,
-    /// Descriptor type (5 = endpoint)
     pub descriptor_type: u8,
-    /// Endpoint address (bit 7 = direction: 1=IN, 0=OUT)
+    /// Bit 7 = direction (1=IN, 0=OUT)
     pub endpoint_address: u8,
-    /// Attributes (bits 0-1 = transfer type)
+    /// Bits 0-1 = transfer type
     pub attributes: u8,
-    /// Maximum packet size
     pub max_packet_size: u16,
-    /// Polling interval (for interrupt/isochronous)
     pub interval: u8,
 }
 
 impl EndpointDescriptor {
-    /// Get the endpoint number (0-15)
     pub fn endpoint_number(&self) -> u8 {
         self.endpoint_address & 0x0F
     }
 
-    /// Check if this is an IN endpoint
     pub fn is_in(&self) -> bool {
         (self.endpoint_address & 0x80) != 0
     }
 
-    /// Get the transfer type
     pub fn transfer_type(&self) -> EndpointType {
         EndpointType::from_attributes(self.attributes)
     }
@@ -307,35 +219,20 @@ impl SuperSpeedCompanion {
     const DESCRIPTOR_TYPE: u8 = 48;
 }
 
-// ============================================================================
-// USB Request Types and Standard Requests
-// ============================================================================
-
-/// USB request type fields
 pub mod req_type {
-    /// Direction: Host to Device
     pub const DIR_OUT: u8 = 0x00;
-    /// Direction: Device to Host
     pub const DIR_IN: u8 = 0x80;
 
-    /// Type: Standard
     pub const TYPE_STANDARD: u8 = 0x00;
-    /// Type: Class
     pub const TYPE_CLASS: u8 = 0x20;
-    /// Type: Vendor
     pub const TYPE_VENDOR: u8 = 0x40;
 
-    /// Recipient: Device
     pub const RCPT_DEVICE: u8 = 0x00;
-    /// Recipient: Interface
     pub const RCPT_INTERFACE: u8 = 0x01;
-    /// Recipient: Endpoint
     pub const RCPT_ENDPOINT: u8 = 0x02;
-    /// Recipient: Other
     pub const RCPT_OTHER: u8 = 0x03;
 }
 
-/// USB standard requests
 pub mod request {
     pub const GET_STATUS: u8 = 0x00;
     pub const CLEAR_FEATURE: u8 = 0x01;
@@ -350,7 +247,6 @@ pub mod request {
     pub const SYNCH_FRAME: u8 = 0x0C;
 }
 
-/// USB HID class requests
 pub mod hid_request {
     pub const GET_REPORT: u8 = 0x01;
     pub const GET_IDLE: u8 = 0x02;
@@ -360,140 +256,75 @@ pub mod hid_request {
     pub const SET_PROTOCOL: u8 = 0x0B;
 }
 
-// ============================================================================
-// USB Hub Class Support
-// ============================================================================
-
-/// Hub descriptor type (class-specific)
 pub const HUB_DESCRIPTOR_TYPE: u8 = 0x29;
 
-/// Hub port features for SET_FEATURE/CLEAR_FEATURE
 pub mod hub_feature {
-    /// Port connection status (read-only)
     pub const PORT_CONNECTION: u16 = 0;
-    /// Port enable/disable
     pub const PORT_ENABLE: u16 = 1;
-    /// Port suspend
     pub const PORT_SUSPEND: u16 = 2;
-    /// Port over-current indicator (read-only)
     pub const PORT_OVER_CURRENT: u16 = 3;
-    /// Port reset
     pub const PORT_RESET: u16 = 4;
-    /// Port power
     pub const PORT_POWER: u16 = 8;
-    /// Port low-speed device attached (read-only)
     pub const PORT_LOW_SPEED: u16 = 9;
-    /// Connection change (clear only)
     pub const C_PORT_CONNECTION: u16 = 16;
-    /// Enable change (clear only)
     pub const C_PORT_ENABLE: u16 = 17;
-    /// Suspend change (clear only)
     pub const C_PORT_SUSPEND: u16 = 18;
-    /// Over-current change (clear only)
     pub const C_PORT_OVER_CURRENT: u16 = 19;
-    /// Reset change (clear only)
     pub const C_PORT_RESET: u16 = 20;
 }
 
-/// Hub port status bits (from GET_STATUS)
 pub mod hub_port_status {
-    /// Device is connected
     pub const CONNECTION: u16 = 1 << 0;
-    /// Port is enabled
     pub const ENABLE: u16 = 1 << 1;
-    /// Port is suspended
     pub const SUSPEND: u16 = 1 << 2;
-    /// Over-current condition
     pub const OVER_CURRENT: u16 = 1 << 3;
-    /// Port reset active
     pub const RESET: u16 = 1 << 4;
-    /// Port power is on
     pub const POWER: u16 = 1 << 8;
-    /// Attached device is low-speed
     pub const LOW_SPEED: u16 = 1 << 9;
-    /// Attached device is high-speed
     pub const HIGH_SPEED: u16 = 1 << 10;
 }
 
-/// Hub port status change bits (upper 16 bits of GET_STATUS)
 pub mod hub_port_change {
-    /// Connection status changed
     pub const C_CONNECTION: u16 = 1 << 0;
-    /// Enable status changed
     pub const C_ENABLE: u16 = 1 << 1;
-    /// Suspend status changed
     pub const C_SUSPEND: u16 = 1 << 2;
-    /// Over-current status changed
     pub const C_OVER_CURRENT: u16 = 1 << 3;
-    /// Reset complete
     pub const C_RESET: u16 = 1 << 4;
 }
 
-/// USB device class codes
 pub mod class {
-    /// Use class info in Interface Descriptor
     pub const INTERFACE: u8 = 0x00;
-    /// Audio
     pub const AUDIO: u8 = 0x01;
-    /// Communications and CDC Control
     pub const CDC: u8 = 0x02;
-    /// Human Interface Device
     pub const HID: u8 = 0x03;
-    /// Physical
     pub const PHYSICAL: u8 = 0x05;
-    /// Image
     pub const IMAGE: u8 = 0x06;
-    /// Printer
     pub const PRINTER: u8 = 0x07;
-    /// Mass Storage
     pub const MASS_STORAGE: u8 = 0x08;
-    /// Hub
     pub const HUB: u8 = 0x09;
-    /// CDC-Data
     pub const CDC_DATA: u8 = 0x0A;
-    /// Smart Card
     pub const SMART_CARD: u8 = 0x0B;
-    /// Content Security
     pub const CONTENT_SECURITY: u8 = 0x0D;
-    /// Video
     pub const VIDEO: u8 = 0x0E;
-    /// Personal Healthcare
     pub const HEALTHCARE: u8 = 0x0F;
-    /// Diagnostic Device
     pub const DIAGNOSTIC: u8 = 0xDC;
-    /// Wireless Controller
     pub const WIRELESS: u8 = 0xE0;
-    /// Miscellaneous
     pub const MISC: u8 = 0xEF;
-    /// Application Specific
     pub const APPLICATION: u8 = 0xFE;
-    /// Vendor Specific
     pub const VENDOR: u8 = 0xFF;
 }
 
-// ============================================================================
-// USB Endpoint Info
-// ============================================================================
-
-/// Information about a USB endpoint
 #[derive(Clone, Copy, Debug)]
 pub struct EndpointInfo {
-    /// Endpoint number (0-15)
     pub number: u8,
-    /// Transfer direction
     pub direction: Direction,
-    /// Transfer type
     pub transfer_type: EndpointType,
-    /// Maximum packet size
     pub max_packet_size: u16,
-    /// Polling interval (for interrupt endpoints)
     pub interval: u8,
-    /// Current data toggle state
     pub toggle: bool,
 }
 
 impl EndpointInfo {
-    /// Create from endpoint descriptor
     pub fn from_descriptor(desc: &EndpointDescriptor) -> Self {
         Self {
             number: desc.endpoint_number(),
@@ -509,7 +340,6 @@ impl EndpointInfo {
         }
     }
 
-    /// Create a control endpoint 0
     pub fn control_ep0(max_packet_size: u16) -> Self {
         Self {
             number: 0,
@@ -522,46 +352,24 @@ impl EndpointInfo {
     }
 }
 
-// ============================================================================
-// USB Controller Trait
-// ============================================================================
-
-/// USB controller error types
 #[derive(Debug, Clone, Copy)]
 pub enum UsbError {
-    /// Controller not ready
     NotReady,
-    /// Operation timed out
     Timeout,
-    /// No free device slots
     NoFreeSlots,
-    /// Command failed with completion code
     CommandFailed(u32),
-    /// Memory allocation failed
     AllocationFailed,
-    /// Device not found
     DeviceNotFound,
-    /// Transfer failed with completion code
     TransferFailed(u32),
-    /// Invalid parameter
     InvalidParameter,
-    /// USB transaction error
     TransactionError,
-    /// Endpoint stalled
     Stall,
-    /// Data toggle mismatch
     ToggleError,
-    /// CRC error
     CrcError,
-    /// Babble detected
     Babble,
-    /// NAK (device busy)
     Nak,
-    /// Device disconnected
     Disconnected,
-    /// Operation not supported by this controller
     NotSupported,
-    /// PCI configuration space could not be accessed safely.
     PciConfig,
 }
 
@@ -612,29 +420,11 @@ pub fn detach_legacy_device(
     }
 }
 
-/// Trait for USB host controller drivers
-///
-/// This trait abstracts the differences between xHCI, EHCI, OHCI, and UHCI
-/// controllers, allowing device class drivers to work with any controller type.
 pub trait UsbController {
-    /// Get the controller type name (for debugging)
     fn controller_type(&self) -> &'static str;
 
-    /// Get the PCI address of the controller
     fn pci_address(&self) -> PciAddress;
 
-    /// Perform a control transfer
-    ///
-    /// # Arguments
-    /// * `device` - Device address/slot ID
-    /// * `request_type` - Request type byte (direction, type, recipient)
-    /// * `request` - Request code
-    /// * `value` - wValue field
-    /// * `index` - wIndex field
-    /// * `data` - Optional data buffer (IN or OUT depending on request_type)
-    ///
-    /// # Returns
-    /// Number of bytes transferred on success
     fn control_transfer(
         &mut self,
         device: u8,
@@ -693,16 +483,6 @@ pub trait UsbController {
         8 * 1024
     }
 
-    /// Perform a bulk transfer
-    ///
-    /// # Arguments
-    /// * `device` - Device address/slot ID
-    /// * `endpoint` - Endpoint number (without direction bit)
-    /// * `is_in` - True for IN transfer, false for OUT
-    /// * `data` - Data buffer
-    ///
-    /// # Returns
-    /// Number of bytes transferred on success
     fn bulk_transfer(
         &mut self,
         device: u8,
@@ -731,78 +511,49 @@ pub trait UsbController {
         Err(UsbError::NotSupported)
     }
 
-    /// Return the device table (legacy controllers only).
-    ///
-    /// EHCI/OHCI/UHCI override this to return their `devices` array.
-    /// xHCI uses a separate slot model and overrides the five query
-    /// methods below directly.
-    ///
-    /// The default returns an empty slice, which causes the default
-    /// implementations of the query methods to also return `None`.
     fn devices(&self) -> &[Option<UsbDevice>] {
         &[]
     }
 
-    /// Look up a device by address
     fn get_device(&self, address: u8) -> Option<&UsbDevice> {
         self.devices()
             .iter()
             .find_map(|h| h.as_ref().filter(|h| h.address == address))
     }
 
-    /// Get mouse interrupt endpoint info for a device
     fn get_mouse_interrupt_endpoint(&self, device: u8) -> Option<EndpointInfo> {
         self.get_device(device).and_then(|h| h.mouse_interrupt_in)
     }
 
-    /// Get device info
     fn get_device_info(&self, device: u8) -> Option<DeviceInfo> {
         self.get_device(device).map(UsbDevice::device_info)
     }
 
-    /// Get bulk endpoint info for a device
     fn get_bulk_endpoints(&self, device: u8) -> Option<(EndpointInfo, EndpointInfo)> {
         self.get_device(device)
             .and_then(|d| d.storage.as_ref())
             .map(|s| (s.input.info, s.output.info))
     }
 
-    /// Get interrupt endpoint info for a device
     fn get_interrupt_endpoint(&self, device: u8) -> Option<EndpointInfo> {
         self.get_device(device).and_then(|h| h.interrupt_in)
     }
 }
 
-/// Device information
 #[derive(Clone, Debug)]
 pub struct DeviceInfo {
-    /// USB device address
     pub address: u8,
-    /// Device speed
     pub speed: UsbSpeed,
-    /// Vendor ID
     pub vendor_id: u16,
-    /// Product ID
     pub product_id: u16,
-    /// Device class
     pub device_class: u8,
-    /// Is this a mass storage device?
     pub is_mass_storage: bool,
-    /// Mass storage interface number (for BOT reset recovery)
     pub mass_storage_interface: u8,
-    /// Is this a HID device?
     pub is_hid: bool,
-    /// Is this a keyboard?
     pub is_keyboard: bool,
-    /// Is this a mouse?
     pub is_mouse: bool,
-    /// Is this a hub?
     pub is_hub: bool,
 }
-
-// ============================================================================
-// Common USB Device State
-// ============================================================================
 
 #[cfg(test)]
 #[test]
@@ -833,33 +584,20 @@ fn legacy_detach_removes_hub_children_recursively() {
     assert_eq!(devices[2].as_ref().map(|d| d.address), Some(3));
 }
 
-/// Common USB device state shared across EHCI/OHCI/UHCI controllers
-///
-/// This struct contains all the device information that is common to USB 1.1/2.0
-/// host controllers. xHCI uses a different model (slots) but can embed this
-/// for the device-level information.
 #[derive(Clone)]
 pub struct UsbDevice {
     /// Device address (1-127, 0 = default address before SET_ADDRESS)
     pub address: u8,
-    /// Port number (0-based)
     pub port: u8,
-    /// Device speed
     pub speed: UsbSpeed,
-    /// Device descriptor
     pub device_desc: DeviceDescriptor,
-    /// Configuration info (parsed from configuration descriptor)
     pub config_info: ConfigurationInfo,
     storage: Option<MassStorage>,
-    /// Is USB hub
     pub is_hub: bool,
-    /// Interrupt IN endpoint (keyboard)
     pub interrupt_in: Option<EndpointInfo>,
-    /// Mouse interrupt IN endpoint
     pub mouse_interrupt_in: Option<EndpointInfo>,
-    /// Control endpoint max packet size
     pub ep0_max_packet: u16,
-    /// Hub address for split transactions (0 = directly connected to root hub)
+    /// Hub address for split transactions (0 = root hub)
     pub hub_addr: u8,
     /// Hub port for split transactions (1-based, 0 = root hub)
     pub hub_port: u8,
@@ -916,7 +654,6 @@ impl UsbDevice {
         }
     }
 
-    /// Create a new device with default state
     pub fn new(address: u8, port: u8, speed: UsbSpeed) -> Self {
         Self {
             address,
@@ -934,7 +671,6 @@ impl UsbDevice {
         }
     }
 
-    /// Create a device connected through a hub
     pub fn new_on_hub(address: u8, port: u8, speed: UsbSpeed, hub_addr: u8, hub_port: u8) -> Self {
         let mut device = Self::new(address, port, speed);
         device.hub_addr = hub_addr;
@@ -976,7 +712,6 @@ impl UsbDevice {
         Err(UsbError::InvalidParameter)
     }
 
-    /// Get DeviceInfo for this device
     pub fn device_info(&self) -> DeviceInfo {
         DeviceInfo {
             address: self.address,
@@ -994,18 +729,12 @@ impl UsbDevice {
     }
 }
 
-// ============================================================================
-// Configuration Descriptor Parser
-// ============================================================================
-
-/// Iterator over descriptors in a configuration
 pub struct DescriptorIterator<'a> {
     data: &'a [u8],
     offset: usize,
 }
 
 impl<'a> DescriptorIterator<'a> {
-    /// Create a new iterator over configuration descriptor data
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, offset: 0 }
     }
@@ -1158,7 +887,6 @@ fn parse_configuration_inner(config_data: &[u8]) -> ConfigurationInfo {
         return info;
     }
 
-    // Parse configuration descriptor using zerocopy
     let config = match ConfigurationDescriptor::read_from_prefix(config_data) {
         Ok((c, _)) => c,
         Err(_) => return info,
@@ -1170,7 +898,6 @@ fn parse_configuration_inner(config_data: &[u8]) -> ConfigurationInfo {
     for (desc_type, desc_data) in DescriptorIterator::new(config_data) {
         match desc_type {
             desc_type::INTERFACE => {
-                // Save previous interface if any
                 if let Some(iface) = current_interface.take()
                     && info.num_interfaces < 8
                 {
@@ -1178,7 +905,6 @@ fn parse_configuration_inner(config_data: &[u8]) -> ConfigurationInfo {
                     info.num_interfaces += 1;
                 }
 
-                // Parse interface descriptor using zerocopy
                 if let Ok((iface, _)) = InterfaceDescriptor::read_from_prefix(desc_data)
                     && iface.alternate_setting == 0
                 {
@@ -1215,19 +941,16 @@ fn parse_configuration_inner(config_data: &[u8]) -> ConfigurationInfo {
             desc_type::ENDPOINT => {
                 if let Some(ref mut iface) = current_interface
                     && iface.num_endpoints < 4
+                    && let Ok((ep, _)) = EndpointDescriptor::read_from_prefix(desc_data)
                 {
-                    // Parse endpoint descriptor using zerocopy
-                    if let Ok((ep, _)) = EndpointDescriptor::read_from_prefix(desc_data) {
-                        iface.endpoints[iface.num_endpoints] = EndpointInfo::from_descriptor(&ep);
-                        iface.num_endpoints += 1;
-                    }
+                    iface.endpoints[iface.num_endpoints] = EndpointInfo::from_descriptor(&ep);
+                    iface.num_endpoints += 1;
                 }
             }
             _ => {}
         }
     }
 
-    // Save last interface
     if let Some(iface) = current_interface
         && info.num_interfaces < 8
     {
@@ -1238,7 +961,6 @@ fn parse_configuration_inner(config_data: &[u8]) -> ConfigurationInfo {
     info
 }
 
-/// Parsed configuration information
 #[derive(Clone, Default)]
 pub struct ConfigurationInfo {
     pub configuration_value: u8,
@@ -1246,7 +968,6 @@ pub struct ConfigurationInfo {
     pub num_interfaces: usize,
 }
 
-/// Parsed interface information
 #[derive(Clone, Copy)]
 pub struct InterfaceInfo {
     pub interface_number: u8,
@@ -1276,19 +997,16 @@ impl Default for InterfaceInfo {
 }
 
 impl InterfaceInfo {
-    /// Check if this is a mass storage interface (BBB protocol)
     pub fn is_mass_storage(&self) -> bool {
         self.interface_class == class::MASS_STORAGE && self.interface_protocol == 0x50
     }
 
-    /// Check if this is a HID keyboard interface
     pub fn is_hid_keyboard(&self) -> bool {
         self.alternate_setting == 0 && self.interface_class == class::HID
             && self.interface_subclass == 0x01 // Boot interface
             && self.interface_protocol == 0x01 // Keyboard
     }
 
-    /// Check if this is a HID mouse interface (boot protocol mouse)
     pub fn is_hid_mouse(&self) -> bool {
         self.alternate_setting == 0 && self.interface_class == class::HID
             && self.interface_subclass == 0x01 // Boot interface
@@ -1317,29 +1035,6 @@ impl InterfaceInfo {
     }
 }
 
-// ============================================================================
-// Device Enumeration Helper
-// ============================================================================
-
-/// Helper for enumerating a newly connected USB device
-///
-/// This function handles the common device enumeration sequence used by all
-/// USB host controllers (EHCI, OHCI, UHCI). It performs the following steps:
-///
-/// 1. Get initial 8-byte device descriptor to discover EP0 max packet size
-/// 2. Assign a device address (SET_ADDRESS)
-/// 3. Get full device descriptor
-/// 4. Get configuration descriptor
-/// 5. Parse configuration to find interfaces and endpoints
-/// 6. Set configuration
-///
-/// # Arguments
-/// * `device` - Pre-created UsbDevice with address=0 and appropriate speed
-/// * `address` - The device address to assign
-/// * `do_control` - Callback to perform a control transfer
-///
-/// # Returns
-/// The fully enumerated UsbDevice on success, or an error
 pub(super) async fn enumerate_device(
     mut device: UsbDevice,
     address: u8,
@@ -1380,13 +1075,11 @@ pub(super) async fn enumerate_device(
         port::read_configuration(async |buffer| control(&device, get_config, Some(buffer)).await)
             .await?;
 
-    // Check if this is a hub (device class)
     if device.device_desc.device_class == class::HUB {
         device.is_hub = true;
         log::info!("    USB Hub detected");
     }
 
-    // Find interfaces and their endpoints
     for iface in &device.config_info.interfaces[..device.config_info.num_interfaces] {
         if iface.is_mass_storage() {
             device.storage = device
@@ -1406,7 +1099,6 @@ pub(super) async fn enumerate_device(
         }
     }
 
-    // Step 6: Set configuration
     if device.config_info.configuration_value > 0 {
         control(
             &device,

@@ -1,12 +1,3 @@
-//! OHCI (USB 1.1) Host Controller Interface driver
-//!
-//! This module provides support for USB 1.1 full/low-speed devices via the
-//! Open Host Controller Interface.
-//!
-//! # References
-//! - OHCI Specification 1.0a
-//! - libpayload ohci.c
-
 use crate::arch::{flush_cache_range, invalidate_cache_range};
 use crate::barrier;
 use crate::dma::DmaCell;
@@ -31,23 +22,14 @@ tock_registers::register_bitfields![u32,
     TD_CONTROL [CC OFFSET(28) NUMBITS(4) [NotAccessed = 15]],
 ];
 
-// ============================================================================
-// OHCI Data Structures
-// ============================================================================
-
 /// Host Controller Communication Area (256 bytes, 256-byte aligned)
 #[repr(C, align(256))]
 #[derive(Clone, Copy)]
 pub struct Hcca {
-    /// Interrupt table (32 entries)
     pub interrupt_table: [u32; 32],
-    /// Frame number
     pub frame_number: u16,
-    /// Pad
     pub pad1: u16,
-    /// Done head
     pub done_head: u32,
-    /// Reserved
     pub reserved: [u8; 116],
 }
 
@@ -67,18 +49,13 @@ impl Default for Hcca {
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
 pub struct EndpointDescriptor {
-    /// Control
     pub control: u32,
-    /// Tail TD pointer
     pub tail_td: u32,
-    /// Head TD pointer
     pub head_td: u32,
-    /// Next ED pointer
     pub next_ed: u32,
 }
 
 impl EndpointDescriptor {
-    /// Control field bits
     pub const CTRL_FA_MASK: u32 = 0x7F; // Function address
     pub const CTRL_EN_SHIFT: u32 = 7; // Endpoint number
     pub const CTRL_EN_MASK: u32 = 0xF << 7;
@@ -91,11 +68,9 @@ impl EndpointDescriptor {
     pub const CTRL_MPS_SHIFT: u32 = 16; // Max packet size
     pub const CTRL_MPS_MASK: u32 = 0x7FF << 16;
 
-    /// Head TD bits
     pub const HEAD_HALTED: u32 = 1 << 0;
     pub const HEAD_TOGGLE: u32 = 1 << 1;
 
-    /// Create a new ED
     pub fn new(
         device_addr: u8,
         endpoint: u8,
@@ -145,18 +120,13 @@ impl EndpointDescriptor {
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
 pub struct TransferDescriptor {
-    /// Control
     pub control: u32,
-    /// Current Buffer Pointer
     pub cbp: u32,
-    /// Next TD
     pub next_td: u32,
-    /// Buffer End
     pub be: u32,
 }
 
 impl TransferDescriptor {
-    /// Control field bits
     pub const CTRL_R: u32 = 1 << 18; // Buffer Rounding
     pub const CTRL_DP_SHIFT: u32 = 19; // Direction/PID
     pub const CTRL_DP_SETUP: u32 = 0 << 19;
@@ -200,7 +170,6 @@ impl TransferDescriptor {
         (done < len).then_some(done)
     }
 
-    /// Create a SETUP TD
     pub fn setup(buffer: u32, next: u32) -> Self {
         Self {
             control: Self::CTRL_DP_SETUP | Self::CTRL_T_DATA0 | Self::CTRL_CC_NOT_ACCESSED,
@@ -210,7 +179,6 @@ impl TransferDescriptor {
         }
     }
 
-    /// Create a DATA TD
     pub fn data(buffer: u32, length: usize, is_in: bool, toggle: bool, next: u32) -> Self {
         let mut control = if is_in {
             Self::CTRL_DP_IN
@@ -237,7 +205,6 @@ impl TransferDescriptor {
         }
     }
 
-    /// Create a STATUS TD
     pub fn status(is_in: bool, next: u32) -> Self {
         let mut control = if is_in {
             Self::CTRL_DP_IN
@@ -284,44 +251,26 @@ impl TransferDescriptor {
     }
 }
 
-// ============================================================================
-// OHCI Controller
-// ============================================================================
-
-/// Maximum number of devices
 const MAX_DEVICES: usize = 8;
-
-/// Maximum number of ports
 const MAX_PORTS: usize = 8;
 
-/// The lists that the driver puts EDs on.
 #[derive(Clone, Copy)]
 enum List {
     Control,
     Bulk,
 }
 
-/// OHCI Host Controller
 pub struct OhciController {
-    /// PCI address
     pci_address: PciAddress,
-    /// Pointer to OHCI operational registers (hardware MMIO region)
     regs: *const ohci_regs::OhciRegs,
     /// Base address for port registers (first port at offset 0x54 from MMIO base)
     port_regs_base: u64,
-    /// Number of ports
     num_ports: u8,
-    /// Devices
     devices: [Option<UsbDevice>; MAX_DEVICES],
-    /// Next device address
     next_address: u8,
-    /// HCCA
     hcca: u32,
-    /// Control ED list head
     control_ed: u32,
-    /// Bulk ED list head
     bulk_ed: u32,
-    /// DMA buffer
     dma_buffer: u32,
     /// Set when the controller stopped making frames. It may still hold
     /// descriptors, so they are not used again.
@@ -329,25 +278,20 @@ pub struct OhciController {
 }
 
 impl OhciController {
-    /// DMA buffer size (64KB)
     const DMA_BUFFER_SIZE: usize = 64 * 1024;
 
     /// Descriptors do not share a cache line, so that writing one back does not
     /// undo what the controller wrote to another.
     const DMA_SLOT_SIZE: u32 = 128;
 
-    /// Create a new OHCI controller from a PCI device
     pub async fn new(pci_dev: &PciDevice) -> Result<Self, UsbError> {
         let mmio_base = pci_dev.mmio_base().ok_or(UsbError::NotReady)?;
 
-        // Enable the device (bus master + memory space)
         pci::enable_device(pci_dev);
 
-        // Set up typed register pointers
         let regs = mmio_base as *const ohci_regs::OhciRegs;
         let port_regs_base = mmio_base + ohci_regs::HCRHPORTSTATUS_BASE;
 
-        // Read revision using typed registers
         let regs_ref = unsafe { &*regs };
         let version = regs_ref.hcrevision.read(HCREVISION::REV);
         log::info!(
@@ -356,20 +300,14 @@ impl OhciController {
             OHCI_REVISION::MINOR.read(version)
         );
 
-        // Get number of ports from RhDescriptorA
         let num_ports = regs_ref.hcrhdescriptora.read(HCRHDESCRIPTORA::NDP) as u8;
         log::info!("OHCI: {} ports", num_ports);
 
-        // Allocate HCCA (256-byte aligned)
+        // HCCA requires 256-byte alignment.
         let hcca = super::allocate_dma32(1)?;
-
-        // Allocate control ED
         let control_ed = super::allocate_dma32(1)?;
-
-        // Allocate bulk ED
         let bulk_ed = super::allocate_dma32(1)?;
 
-        // Allocate DMA buffer
         let dma_pages = Self::DMA_BUFFER_SIZE.div_ceil(4096);
         let dma_buffer = super::allocate_dma32(dma_pages as u64)?;
 
@@ -392,13 +330,11 @@ impl OhciController {
         Ok(controller)
     }
 
-    /// Get operational registers reference
     #[inline]
     fn regs(&self) -> &ohci_regs::OhciRegs {
         unsafe { &*self.regs }
     }
 
-    /// Get port registers reference for a specific port
     #[inline]
     fn port(&self, port: u8) -> &ohci_regs::OhciPortRegs {
         unsafe { &*((self.port_regs_base + port as u64 * 4) as *const ohci_regs::OhciPortRegs) }
@@ -485,29 +421,22 @@ impl OhciController {
         })
     }
 
-    /// Initialize the controller
     async fn init(&mut self) -> Result<(), UsbError> {
-        // Save frame interval (raw access for complex bit manipulation)
         let fminterval = self.regs().hcfminterval.get();
         let fminterval_toggle = fminterval & (1 << 31);
 
-        // Check if BIOS owns the controller (SMM)
         if self.regs().hccontrol.is_set(HCCONTROL::IR) {
-            // Request ownership
             self.regs().hccommandstatus.write(HCCOMMANDSTATUS::OCR::SET);
             exec::wait_for(500, || !self.regs().hccontrol.is_set(HCCONTROL::IR)).await;
         }
 
-        // Determine current state
         let current_state = self.regs().hccontrol.read(HCCONTROL::HCFS);
 
         if current_state != 0 {
-            // HCFS::Reset == 0; if not in reset, put into reset
             self.regs().hccontrol.write(HCCONTROL::HCFS::Reset);
             exec::sleep_ms(50).await;
         }
 
-        // Reset the controller
         self.regs().hccommandstatus.write(HCCOMMANDSTATUS::HCR::SET);
 
         if !wait_for(100, || {
@@ -518,9 +447,8 @@ impl OhciController {
 
         // Now in USB Suspend state, we have 2ms to complete setup
 
-        // Set up dummy EDs for control and bulk lists
         let control_ed = unsafe { &mut *(self.control_ed as *mut EndpointDescriptor) };
-        control_ed.control = EndpointDescriptor::CTRL_K; // Skip this ED
+        control_ed.control = EndpointDescriptor::CTRL_K;
         control_ed.next_ed = 0;
 
         let bulk_ed = unsafe { &mut *(self.bulk_ed as *mut EndpointDescriptor) };
@@ -534,31 +462,27 @@ impl OhciController {
         flush_cache_range(u64::from(self.bulk_ed), 32);
         barrier::mmio_write();
 
-        // Set HCCA and ED list heads
         self.regs().hchcca.set(self.hcca);
         self.regs().hccontrolheaded.set(self.control_ed);
         self.regs().hcbulkheaded.set(self.bulk_ed);
 
-        // Restore frame interval with toggle inverted
         // FSLargestDataPacket = ((FrameInterval - 210) * 6 / 7) per OHCI spec
         let frame_interval = fminterval & 0x3FFF;
         let fslpd = ((frame_interval.saturating_sub(210)) * 6) / 7;
         let new_fminterval = frame_interval | (fslpd << 16) | (!fminterval_toggle & (1 << 31));
         self.regs().hcfminterval.set(new_fminterval);
 
-        // Set periodic start (90% of frame interval)
+        // Periodic start = 90% of frame interval.
         let periodic_start = ((fminterval & 0x3FFF) * 9) / 10;
         self.regs().hcperiodicstart.set(periodic_start);
 
-        // Clear interrupt status (W1C - write all 1s to clear)
         self.regs().hcinterruptstatus.set(0xFFFFFFFF);
 
-        // Enable control and bulk lists, go operational
         self.regs()
             .hccontrol
             .write(HCCONTROL::CLE::SET + HCCONTROL::BLE::SET + HCCONTROL::HCFS::Operational);
 
-        // Power on all ports (LPSC - Local Power Status Change)
+        // Power on all ports (LPSC).
         self.regs().hcrhstatus.write(HCRHSTATUS::LPSC::SET);
 
         exec::sleep_ms(100).await; // Wait for power to stabilize
@@ -567,7 +491,6 @@ impl OhciController {
         Ok(())
     }
 
-    /// Internal control transfer
     fn control_transfer_internal(
         &mut self,
         device: super::controller::TransferTarget,
@@ -586,18 +509,15 @@ impl OhciController {
             return Err(UsbError::InvalidParameter);
         }
 
-        // Build setup packet
         let setup_addr = self.setup_addr();
         let setup_packet = SetupPacket::new(request_type, request, value, index, data_len as u16);
         unsafe {
             ptr::copy_nonoverlapping(setup_packet.as_bytes().as_ptr(), setup_addr as *mut u8, 8);
         }
 
-        // Allocate ED and TDs
         let ed_addr = self.ed_addr();
         let data_buffer = self.data_addr();
 
-        // Copy data for OUT
         if let Some(ref d) = data
             && !is_in
         {
@@ -606,7 +526,6 @@ impl OhciController {
             }
         }
 
-        // Create ED
         let ed = unsafe { &mut *(ed_addr as *mut EndpointDescriptor) };
         *ed = EndpointDescriptor::new(
             device.address,
@@ -616,7 +535,6 @@ impl OhciController {
             None,
         );
 
-        // Create TDs: SETUP, DATA if there is any, and STATUS
         let status_slot = if data_len > 0 { 2 } else { 1 };
         let next = |slot| self.td_addr(slot + 1);
         // SAFETY: the TDs are in the DMA buffer, each in its own slot, and the
@@ -662,7 +580,6 @@ impl OhciController {
 
         self.set_first_ed(List::Control, ed_addr);
 
-        // Tell controller list is filled
         self.regs().hccommandstatus.write(HCCOMMANDSTATUS::CLF::SET);
 
         // SAFETY: the ED is published, so access the hardware-written HeadP through its cell.
@@ -680,7 +597,6 @@ impl OhciController {
             unsafe { &*(td_addr as *const TransferDescriptor) }.result()?;
         }
 
-        // Copy data for IN
         if let Some(d) = data
             && is_in
         {
@@ -875,13 +791,7 @@ impl UsbController for OhciController {
 }
 
 impl OhciController {
-    /// Clean up the controller before handing off to the OS
-    ///
-    /// This must be called before ExitBootServices to ensure Linux's OHCI
-    /// driver can properly initialize the controller. Following libpayload's
-    /// ohci_shutdown pattern.
     fn reset_controller(&mut self) -> bool {
-        // 1. Stop the controller (disable all list processing)
         self.regs().hccontrol.modify(
             HCCONTROL::PLE::CLEAR
                 + HCCONTROL::CLE::CLEAR
@@ -889,13 +799,11 @@ impl OhciController {
                 + HCCONTROL::IE::CLEAR,
         );
 
-        // 2. Reset the controller and confirm HCR clears.
         self.regs().hccommandstatus.write(HCCOMMANDSTATUS::HCR::SET);
         let reset_ok = wait_for(100, || {
             !self.regs().hccommandstatus.is_set(HCCOMMANDSTATUS::HCR)
         });
 
-        // 3. Put controller in reset state
         self.regs().hccontrol.set(0);
         crate::time::delay_ms(10);
         reset_ok

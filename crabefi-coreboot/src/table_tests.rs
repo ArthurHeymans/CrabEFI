@@ -1,4 +1,3 @@
-//! Host tests for the payload's table parser, using the real supporting types.
 #![no_std]
 #![cfg(test)]
 #![expect(

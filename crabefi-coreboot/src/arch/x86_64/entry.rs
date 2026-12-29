@@ -1,9 +1,3 @@
-//! Select the payload entry at build time.
-//!
-//! Default builds retain coreboot's 32-bit protected-mode entry. The `entry64`
-//! feature selects a separate long-mode entry for u-root/LinuxBoot. Exactly one
-//! entry is linked; there is no runtime mode detection or fallback.
-
 use crate::boot_memory::MappedMemory;
 use core::ops::Range;
 use crabefi::cell::StaticMut;
@@ -26,8 +20,6 @@ impl PageTable {
     }
 }
 
-/// Both entries map the low 64 GiB with 2 MiB pages before entering Rust,
-/// one page directory per GiB. [`extend_identity_map`] covers the rest.
 const BOOT_MAP_GIB: usize = 64;
 /// One PDPT page maps 512 GiB; together they bound the identity map at 4 TiB.
 const PDPT_PAGES: usize = 8;
@@ -48,14 +40,6 @@ static PDPT: StaticMut<[PageTable; PDPT_PAGES]> =
 static PD: StaticMut<[PageTable; BOOT_MAP_GIB]> =
     StaticMut::new([const { PageTable::empty() }; BOOT_MAP_GIB]);
 
-/// Identity map all memory below `end`, as edk2's DXE IPL builds its map:
-/// 1 GiB pages where the CPU has them, otherwise 2 MiB pages in page
-/// directories taken from the top of RAM below 64 GiB. Unlike edk2 it maps to
-/// the end of the memory map, not the whole physical address width. The map
-/// stops short of `end` only at that width, at 4 TiB, or when no RAM below
-/// 64 GiB can hold the directories.
-///
-/// Call once, from `rust_main`, before anything uses memory above 64 GiB.
 pub(crate) fn extend_identity_map(
     memory: &[crate::memory::MemoryRegion],
     end: u64,
@@ -137,9 +121,6 @@ pub(crate) fn extend_identity_map(
     }
 }
 
-/// `bytes` of page-aligned RAM below 64 GiB, as high as possible and clear
-/// of the payload image. Before the allocator exists, all other published
-/// RAM is unused.
 fn low_ram_for_tables(memory: &[crate::memory::MemoryRegion], bytes: u64) -> Option<Range<u64>> {
     unsafe extern "C" {
         static __boot_code_start: u8;

@@ -1,5 +1,3 @@
-//! xHCI endpoint configuration by device class.
-
 use super::super::controller::ConfigurationInfo;
 use super::{TrbRing, XhciError};
 use crate::barrier;
@@ -32,15 +30,11 @@ mod tests {
 }
 
 impl super::XhciController {
-    /// Configure a mass storage device
-    ///
-    /// Uses the shared parse_configuration_checked() infrastructure from controller.rs
     pub(super) fn configure_mass_storage(
         &mut self,
         slot_id: u8,
         config_info: &ConfigurationInfo,
     ) -> Result<(), XhciError> {
-        // Find mass storage interface
         let mut bulk_in = 0u8;
         let mut bulk_out = 0u8;
         let mut bulk_in_max_packet = 0u16;
@@ -83,7 +77,6 @@ impl super::XhciController {
             return Err(XhciError::InvalidParameter);
         }
 
-        // Configure endpoints
         self.configure_bulk_endpoints(
             slot_id,
             bulk_in,
@@ -92,7 +85,6 @@ impl super::XhciController {
             bulk_out_max_packet,
         )?;
 
-        // Update slot info
         if let Some(slot) = self
             .slots
             .get_mut(slot_id as usize)
@@ -110,15 +102,11 @@ impl super::XhciController {
         Ok(())
     }
 
-    /// Configure a HID keyboard device
-    ///
-    /// Uses the shared parse_configuration_checked() infrastructure from controller.rs
     pub(super) fn configure_hid_keyboard(
         &mut self,
         slot_id: u8,
         config_info: &ConfigurationInfo,
     ) -> Result<(), XhciError> {
-        // Find HID keyboard interface
         let mut interrupt_in = 0u8;
         let mut interrupt_max_packet = 0u16;
         let mut interrupt_interval = 0u8;
@@ -158,7 +146,6 @@ impl super::XhciController {
             interrupt_interval,
         )?;
 
-        // Update slot info after configuring the interrupt pipe.
         if let Some(slot) = self
             .slots
             .get_mut(slot_id as usize)
@@ -174,9 +161,6 @@ impl super::XhciController {
         Ok(())
     }
 
-    /// Configure a HID mouse device.
-    ///
-    /// Configure the interrupt pipe, shared with HID keyboards.
     pub(super) fn configure_hid_mouse(
         &mut self,
         slot_id: u8,
@@ -234,11 +218,7 @@ impl super::XhciController {
         if interrupt_in == 0 || interrupt_in > 15 || interrupt_max_packet == 0 {
             return Err(XhciError::InvalidParameter);
         }
-        // ── Configure the interrupt IN endpoint on the xHC ──
-        //
-        // Allocate a transfer ring and tell the controller about the endpoint
-        // via Configure Endpoint.  This is required for interrupt IN transfers
-        // (many mice stall GET_REPORT so we must use the interrupt pipe).
+        // Many mice stall GET_REPORT, so configure the interrupt IN pipe.
         let in_dci = (interrupt_in as usize * 2) + 1; // Interrupt IN → odd DCI
 
         let context_size = self.context_size;
@@ -294,7 +274,6 @@ impl super::XhciController {
         }
         slot.sync_input_ctx_for_device()?;
 
-        // Issue Configure Endpoint command
         let mut command = command::ConfigureEndpoint::new();
         command
             .set_input_context_pointer(input_dma)

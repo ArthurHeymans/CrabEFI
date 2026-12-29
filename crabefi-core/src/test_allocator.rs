@@ -1,5 +1,3 @@
-//! Host-only allocation fault injection, scoped to the calling test thread.
-
 use core::cell::Cell;
 use std::alloc::{GlobalAlloc, Layout, System};
 
@@ -65,8 +63,6 @@ unsafe impl GlobalAlloc for FailingAllocator {
 #[global_allocator]
 static ALLOCATOR: FailingAllocator = FailingAllocator;
 
-/// Allow this many allocation/reallocation attempts, then return null. Restore
-/// the previous budget even on unwind, and report how many attempts were made.
 pub(crate) fn with_budget<R>(allocations: usize, f: impl FnOnce() -> R) -> (R, usize) {
     struct Reset(Option<Budget>);
     impl Drop for Reset {

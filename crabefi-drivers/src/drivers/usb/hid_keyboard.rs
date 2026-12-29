@@ -1,12 +1,3 @@
-//! USB HID Keyboard Driver
-//!
-//! Prefer boot protocol, with descriptor-defined decoding for keyboards that
-//! reject the boot protocol request (including some BMC KVM gadgets).
-//!
-//! # References
-//! - USB HID Specification 1.11
-//! - libpayload usbhid.c
-
 use super::controller::{EndpointInfo, UsbController, UsbError, hid_request, req_type};
 use super::port::{Control, Pipe, hid_report};
 use crate::drivers::hid_descriptor::{input_capacity, input_size, parse};
@@ -17,51 +8,33 @@ use alloc::vec::Vec;
 #[path = "hid_keyboard_tests.rs"]
 mod tests;
 
-// ============================================================================
-// HID Boot Protocol Keyboard
-// ============================================================================
-
 /// Boot protocol keyboard report (8 bytes)
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct KeyboardReport {
-    /// Modifier keys (Ctrl, Shift, Alt, GUI)
     pub modifiers: u8,
-    /// Reserved byte
     pub reserved: u8,
-    /// Key codes (up to 6 simultaneous keys)
     pub keys: [u8; 6],
 }
 
 impl KeyboardReport {
-    /// Left Control
     pub const MOD_LEFT_CTRL: u8 = 1 << 0;
-    /// Left Shift
     pub const MOD_LEFT_SHIFT: u8 = 1 << 1;
-    /// Left Alt
     pub const MOD_LEFT_ALT: u8 = 1 << 2;
-    /// Left GUI (Windows key)
     pub const MOD_LEFT_GUI: u8 = 1 << 3;
-    /// Right Control
     pub const MOD_RIGHT_CTRL: u8 = 1 << 4;
-    /// Right Shift
     pub const MOD_RIGHT_SHIFT: u8 = 1 << 5;
-    /// Right Alt
     pub const MOD_RIGHT_ALT: u8 = 1 << 6;
-    /// Right GUI
     pub const MOD_RIGHT_GUI: u8 = 1 << 7;
 
-    /// Check if any shift is pressed
     pub fn shift_pressed(&self) -> bool {
         (self.modifiers & (Self::MOD_LEFT_SHIFT | Self::MOD_RIGHT_SHIFT)) != 0
     }
 
-    /// Check if any control is pressed
     pub fn ctrl_pressed(&self) -> bool {
         (self.modifiers & (Self::MOD_LEFT_CTRL | Self::MOD_RIGHT_CTRL)) != 0
     }
 
-    /// Find new keys that weren't in the previous report
     pub fn new_keys<'a>(&'a self, prev: &'a KeyboardReport) -> impl Iterator<Item = u8> + 'a {
         self.keys
             .iter()
@@ -70,80 +43,49 @@ impl KeyboardReport {
     }
 }
 
-// ============================================================================
-// USB HID Keyboard State
-// ============================================================================
-
-/// Initial delay before key repeat starts (ms)
 const REPEAT_INITIAL_DELAY_MS: u64 = 500;
-/// Interval between key repeats (ms) - about 33 chars/sec
 const REPEAT_INTERVAL_MS: u64 = 30;
 
-/// Polling lifecycle for a USB HID keyboard.
 enum PollHealth {
-    /// Actively polling with consecutive error count and next-poll deadline.
     Active {
         errors: u8,
         next_poll: Option<Timeout>,
     },
-    /// Disabled after repeated terminal failures until replug.
     Disabled,
 }
 
-/// USB HID keyboard state
 pub struct UsbHidKeyboard {
-    /// Controller index
     controller_idx: usize,
-    /// Device address
     device_address: u8,
-    /// Interface owning the boot-protocol interrupt endpoint.
     interface_number: u8,
-    /// Interrupt endpoint number (USB endpoint hardware property)
     endpoint: u8,
-    /// Max packet size (USB endpoint hardware property)
     max_packet: u16,
-    /// Polling interval in ms (USB endpoint hardware property)
     #[expect(
         dead_code,
         reason = "endpoint descriptor shadow kept for re-enumeration"
     )]
     interval: u8,
-    /// Key translation, buffer and repeat
     pub(crate) keys: BootKeys,
-    /// Polling health and rate-limiting state
     poll_health: PollHealth,
     report_buffer: Vec<u8>,
     report: Option<crate::drivers::hid_report::Keyboard>,
 }
 
-/// Boot-protocol keyboard reports turned into EFI keys, with a key buffer,
-/// key repeat and lock state. Shared by every HID keyboard transport.
 #[derive(Default)]
 pub struct BootKeys {
-    /// Previous report (for detecting changes)
     pub prev_report: KeyboardReport,
-    /// Caps Lock state
     caps_lock: bool,
-    /// Num Lock state
     num_lock: bool,
-    /// Key buffer
     key_buffer: [u16; 16],
-    /// Modifier/toggle snapshot for each queued press.
     key_states: [crate::platform::KeyState; 16],
-    /// Buffer read index
     read_idx: usize,
-    /// Buffer write index
     write_idx: usize,
-    /// Last key for repeat
     last_key: u16,
-    /// Timeout for initial repeat delay (None = no key held)
     repeat_delay_timeout: Option<Timeout>,
-    /// Timeout for repeat interval
     repeat_interval_timeout: Option<Timeout>,
 }
 
 impl UsbHidKeyboard {
-    /// Create a new USB HID keyboard
     pub fn new(
         controller_idx: usize,
         device_address: u8,
@@ -186,7 +128,6 @@ impl UsbHidKeyboard {
         Ok(())
     }
 
-    /// Set LED state
     pub fn set_leds<C: UsbController + ?Sized>(
         &mut self,
         controller: &mut C,
@@ -198,7 +139,6 @@ impl UsbHidKeyboard {
         if self.keys.caps_lock {
             led_byte |= 2;
         }
-        // Scroll Lock would be bit 2
 
         let led_output = match &self.report {
             Some(report) => report.led_output,
@@ -225,26 +165,21 @@ impl UsbHidKeyboard {
         Ok(())
     }
 
-    /// Get device address
     pub fn device_address(&self) -> u8 {
         self.device_address
     }
 
-    /// Get controller index
     pub fn controller_idx(&self) -> usize {
         self.controller_idx
     }
 }
 
 impl BootKeys {
-    /// Process a keyboard report
     pub fn process_report(&mut self, report: &KeyboardReport) {
-        // Collect new keycodes first to avoid borrow conflict
         let new_keycodes: heapless::Vec<u8, 6> = report.new_keys(&self.prev_report).collect();
 
-        // Process each new keycode
         for keycode in new_keycodes {
-            // Handle lock keys before translation: Caps/Num Lock have no EFI keycode.
+            // Caps/Num Lock have no EFI keycode.
             match keycode {
                 0x39 => {
                     self.caps_lock = !self.caps_lock;
@@ -260,14 +195,12 @@ impl BootKeys {
             if let Some(efi_key) = self.translate_keycode(keycode, report) {
                 self.enqueue_key(efi_key, self.efi_state_for(report.modifiers));
 
-                // Set last key for repeat - start the initial delay timer
                 self.last_key = efi_key;
                 self.repeat_delay_timeout = Some(Timeout::from_ms(REPEAT_INITIAL_DELAY_MS));
                 self.repeat_interval_timeout = None;
             }
         }
 
-        // Check for key release
         if !report.keys.iter().any(|&k| k != 0) {
             self.last_key = 0;
             self.repeat_delay_timeout = None;
@@ -277,36 +210,29 @@ impl BootKeys {
         self.prev_report = *report;
     }
 
-    /// Handle key repeat using Timeout-based timing
     pub fn handle_repeat(&mut self) {
         if self.last_key == 0 {
             return;
         }
 
-        // Check if we're still in the initial delay period
         if let Some(ref delay_timeout) = self.repeat_delay_timeout {
             if !delay_timeout.is_expired() {
-                // Still waiting for initial delay
                 return;
             }
-            // Initial delay expired - start repeating
             self.repeat_delay_timeout = None;
             self.repeat_interval_timeout = Some(Timeout::from_ms(REPEAT_INTERVAL_MS));
             self.enqueue_key(self.last_key, self.efi_state());
             return;
         }
 
-        // Check repeat interval
         if let Some(ref interval_timeout) = self.repeat_interval_timeout
             && interval_timeout.is_expired()
         {
-            // Time for another repeat
             self.enqueue_key(self.last_key, self.efi_state());
             self.repeat_interval_timeout = Some(Timeout::from_ms(REPEAT_INTERVAL_MS));
         }
     }
 
-    /// Enqueue a key
     fn enqueue_key(&mut self, key: u16, state: crate::platform::KeyState) {
         let next_write = (self.write_idx + 1) % self.key_buffer.len();
         if next_write != self.read_idx {
@@ -316,12 +242,10 @@ impl BootKeys {
         }
     }
 
-    /// Check if keys are available
     pub fn has_key(&self) -> bool {
         self.read_idx != self.write_idx
     }
 
-    /// Get a key from the buffer
     pub fn get_key(&mut self) -> Option<u16> {
         if self.read_idx == self.write_idx {
             return None;
@@ -331,16 +255,12 @@ impl BootKeys {
         Some(key)
     }
 
-    /// Translate HID keycode to EFI key
-    ///
-    /// Returns packed (scan_code << 8) | unicode_char
     fn translate_keycode(&self, keycode: u8, report: &KeyboardReport) -> Option<u16> {
         let raw_shift = report.shift_pressed();
         // Caps Lock only affects letter keys (a-z), not numbers/symbols
         let alpha_shift = raw_shift ^ self.caps_lock;
         let ctrl = report.ctrl_pressed();
 
-        // EFI scan codes
         const SCAN_UP: u16 = 0x01;
         const SCAN_DOWN: u16 = 0x02;
         const SCAN_RIGHT: u16 = 0x03;
@@ -365,9 +285,8 @@ impl BootKeys {
         const SCAN_F12: u16 = 0x16;
         const SCAN_ESC: u16 = 0x17;
 
-        // Special keys (return scan_code << 8)
         let scan_code = match keycode {
-            0x29 => return Some(SCAN_ESC << 8), // Escape
+            0x29 => return Some(SCAN_ESC << 8),
             0x3A => return Some(SCAN_F1 << 8),
             0x3B => return Some(SCAN_F2 << 8),
             0x3C => return Some(SCAN_F3 << 8),
@@ -397,9 +316,7 @@ impl BootKeys {
             return Some(scan_code << 8);
         }
 
-        // Character keys
         let ch = match keycode {
-            // Letters (a-z: 0x04-0x1D)
             0x04..=0x1D => {
                 let base = b'a' + (keycode - 0x04);
                 if ctrl {
@@ -411,7 +328,6 @@ impl BootKeys {
                 }
             }
 
-            // Numbers (1-9, 0: 0x1E-0x27)
             0x1E => {
                 if raw_shift {
                     b'!'
@@ -483,11 +399,10 @@ impl BootKeys {
                 }
             }
 
-            // Special characters
-            0x28 => 0x0D, // Enter
-            0x2A => 0x08, // Backspace
-            0x2B => 0x09, // Tab
-            0x2C => b' ', // Space
+            0x28 => 0x0D,
+            0x2A => 0x08,
+            0x2B => 0x09,
+            0x2C => b' ',
             0x2D => {
                 if raw_shift {
                     b'_'
@@ -566,7 +481,6 @@ impl BootKeys {
                 }
             }
 
-            // Keypad numbers (if NumLock is on)
             0x59 => {
                 if self.num_lock {
                     b'1'
@@ -640,12 +554,11 @@ impl BootKeys {
                 }
             }
 
-            // Keypad operators
             0x54 => b'/',
             0x55 => b'*',
             0x56 => b'-',
             0x57 => b'+',
-            0x58 => 0x0D, // Keypad Enter
+            0x58 => 0x0D,
 
             _ => return None,
         };
@@ -654,12 +567,7 @@ impl BootKeys {
     }
 }
 
-// ============================================================================
-// Keyboard lifecycle
-// ============================================================================
-
-/// Minimum poll interval in milliseconds
-/// USB keyboards typically have 8-10ms poll intervals
+/// USB keyboards typically have 8-10ms poll intervals.
 const MIN_POLL_INTERVAL_MS: u64 = 8;
 
 pub(super) async fn bind(pipe: Pipe) -> Result<UsbHidKeyboard, UsbError> {
@@ -729,8 +637,6 @@ impl UsbHidKeyboard {
     const MAX_CONSECUTIVE_ERRORS: u8 = 3;
     const ERROR_BACKOFF_MS: u64 = 500;
 
-    /// Poll for a new report, at most every [`MIN_POLL_INTERVAL_MS`], and
-    /// generate key repeats.
     fn poll<C: UsbController + ?Sized>(&mut self, controller: &mut C) {
         let PollHealth::Active { next_poll, .. } = &mut self.poll_health else {
             return;
@@ -867,7 +773,6 @@ impl crate::drivers::keyboard_common::KeyboardDevice for UsbHidKeyboard {
 }
 
 impl BootKeys {
-    /// The next buffered key as an EFI key.
     pub fn read_key(&mut self) -> Option<crate::platform::Key> {
         let key = self.get_key()?;
         Some(crate::platform::Key {
@@ -883,7 +788,6 @@ impl BootKeys {
         self.read_key().map(|key| (key, state))
     }
 
-    /// EFI shift/toggle state bits, without the VALID flags.
     pub fn efi_state(&self) -> crate::platform::KeyState {
         self.efi_state_for(self.prev_report.modifiers)
     }

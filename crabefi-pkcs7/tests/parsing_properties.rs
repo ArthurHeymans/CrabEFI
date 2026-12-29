@@ -1,5 +1,3 @@
-//! Exercise parsing on the host; none of the test machinery is linked into firmware.
-
 use crabefi_pkcs7::{cms::SignedData, der::Reader, x509::Certificate};
 use proptest::prelude::*;
 
@@ -16,7 +14,6 @@ const SIGNATURES: &[&[u8]] = &[
 
 fn exercise_parsers(bytes: &[u8]) {
     let mut consumed = 0;
-    // Every successful element must consume input; an error ends iteration.
     let mut reader = Reader::new(bytes);
     for _ in 0..bytes.len() + 1 {
         match reader.next() {
@@ -47,7 +44,6 @@ fn exercise_parsers(bytes: &[u8]) {
         assert!(signed.certificates().take(bytes.len() + 1).count() <= bytes.len());
         for (index, signer) in signed.signers().take(bytes.len() + 1).enumerate() {
             assert!(index < bytes.len());
-            // The outer parse validates the signer envelope, not its fields.
             if let Ok(signer) = signer
                 && let Some(attributes) = signer.signed_attributes
             {
@@ -113,8 +109,6 @@ proptest! {
         exercise_parsers(&bytes);
     }
 
-    // SignedData::parse ignores bytes after the outer SEQUENCE, such as
-    // WIN_CERTIFICATE alignment padding; a certificate must be exact.
     #[test]
     fn only_cms_allows_a_suffix(suffix in prop::collection::vec(any::<u8>(), 1..65)) {
         for &fixture in CERTIFICATES {

@@ -222,8 +222,6 @@ fn runtime_image_layout_falls_back_when_the_preferred_split_does_not_fit() {
     map.force_add_region(HIGH, 8, MemoryType::ConventionalMemory)
         .unwrap();
     let key = map.map_key();
-    // Below 4 GiB the split needs five descriptors: head, code, data, tail
-    // and the high region. Above 4 GiB it needs four.
     assert_eq!(
         map.allocate_runtime_image_layout_preferring_below(2, 1, FOUR_GIB - 1),
         Ok(HIGH + 6 * PAGE_SIZE)
@@ -501,7 +499,6 @@ fn address_claim_cannot_span_two_loader_allocations() {
             efi::Status::SUCCESS
         );
     }
-    // Both owners now share one merged LoaderData descriptor.
     assert!(
         allocator
             .entries
@@ -543,13 +540,11 @@ fn runtime_image_layout_fails_without_changing_the_map() {
             ))
             .unwrap();
     };
-    // A full table still fits an all-code image in an exactly sized extent.
     let mut exact = MemoryMap::<2, 4>::new();
     ram(&mut exact, 4);
     assert!(exact.allocate_runtime_image_layout(4, 4).is_ok());
     exact.check_well_formed().unwrap();
 
-    // A residual and a code split need two more slots: refuse up front.
     let mut tight = MemoryMap::<2, 4>::new();
     ram(&mut tight, 4);
     let (entries, key) = (tight.entries.clone(), tight.map_key());
@@ -719,8 +714,6 @@ fn aligned_range_allocation_skips_r500_ramstage_reservation() {
     let kernel_pages = 0x443_a000 / PAGE_SIZE;
     let below_4g = 16 * MIB..=0xffff_ffff;
 
-    // A NixOS kernel's 68 MiB workspace does not fit between 16 MiB and the
-    // reservation, so it goes to the first 2 MiB boundary after it.
     let kernel = map.allocate_pages_in_range(
         MemoryType::LoaderData,
         kernel_pages,
@@ -738,7 +731,6 @@ fn aligned_range_allocation_skips_r500_ramstage_reservation() {
     );
     assert_eq!(small, Ok(16 * MIB));
 
-    // Highest placement fits below the inclusive limit and skips taken pages.
     let initrd = map.allocate_pages_in_range(
         MemoryType::LoaderData,
         8 * MIB / PAGE_SIZE,

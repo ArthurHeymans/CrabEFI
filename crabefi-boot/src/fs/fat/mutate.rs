@@ -1,16 +1,3 @@
-//! FAT32 file and directory mutation.
-//!
-//! Everything here works on byte offsets relative to the partition start and
-//! goes through [`FatFilesystem::partition_read`] / [`FatFilesystem::partition_write`],
-//! so it does not depend on the device block size matching the FAT sector size.
-//! FAT12/16 volumes stay read-only ([`FatError::ReadOnly`]).
-//!
-//! Growth is staged in an unlinked chain, persisted, then linked and published.
-//! Recovery restores directory/FAT pointers before freeing staged allocation.
-//! This is not a journal: crashes or sector corruption can require filesystem
-//! repair. Failed recovery poisons the mount; fresh unclean mounts stay read-only.
-//! Gaps are explicitly zeroed; imported files need not have zeroed EOF slack.
-
 use core::fmt::Write;
 use core::ops::ControlFlow;
 
@@ -22,21 +9,13 @@ use super::{
     FatType, LfnEntry, MAX_BLOCK_SIZE, MAX_LFN_LENGTH,
 };
 
-/// Size of one directory record.
 const SLOT: usize = core::mem::size_of::<DirectoryEntry>();
-/// FAT32 end-of-chain marker written by this driver.
 const END_OF_CHAIN: u32 = 0x0fff_ffff;
-/// Deleted-entry marker for the first byte of a directory record.
 const DELETED: u8 = 0xe5;
 
-/// Identity of a live directory record, independent of filename spelling.
-/// Slots can be reused after deletion; the handle owner must track deletion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FatFileId(u64);
 
-/// Directory-record metadata and a traversal cache, with no cursor or access mode.
-/// Copies are operation snapshots: owners must propagate metadata updates to
-/// all aliases and invalidate them on deletion.
 #[derive(Clone, Copy)]
 pub struct FatFile {
     entry: DirectoryEntry,
@@ -68,15 +47,12 @@ struct ChainTail {
     generation: u64,
 }
 
-/// Only completed transfers inside the committed file size count as written
-/// after recovery. The failing transfer may itself have partially changed data.
 #[derive(Debug)]
 pub struct FatWriteError {
     pub error: FatError,
     pub written: usize,
 }
 
-/// An isolated extension, not linked into the old file until data is durable.
 struct Growth {
     first: u32,
     old_last: Option<u32>,
@@ -86,11 +62,9 @@ struct Growth {
     length: u32,
 }
 
-/// A logically consecutive directory run may span fragmented clusters.
 const MAX_SLOTS: usize = MAX_LFN_LENGTH.div_ceil(13) + 1;
 struct FreeSlots {
     offsets: heapless::Vec<u64, MAX_SLOTS>,
-    // End markers consumed by this run are restored if insertion fails.
     end_offsets: heapless::Vec<u64, MAX_SLOTS>,
     next: Option<u64>,
     old_last: Option<u32>,
@@ -127,8 +101,6 @@ impl FatFilesystem<'_> {
         offset: u64,
         input: &[u8],
     ) -> Result<usize, FatWriteError> {
-        // Failed recovery makes all references uncertain. No later cleanup
-        // may write through this mount, even if the device starts working again.
         (if self.state.failed {
             Err(FatError::InvalidCluster)
         } else {
@@ -189,8 +161,6 @@ impl FatFilesystem<'_> {
         result
     }
 
-    /// Update the authoritative FAT(s), preserving reserved bits. Recovery
-    /// includes the failed copy: its transfer may have partially succeeded.
     fn set_fat32_value(&mut self, cluster: u32, value: u32) -> Result<(), FatError> {
         self.require_fat32()?;
         let mut old = heapless::Vec::<(u64, u32), 2>::new();
@@ -229,10 +199,6 @@ impl FatFilesystem<'_> {
         Ok(())
     }
 
-    /// Zero a whole cluster using a block-sized scratch buffer.
-    ///
-    /// Deliberately avoids a max-cluster-sized (64 KiB) stack buffer: this
-    /// firmware runs on a small fixed stack and these helpers nest.
     fn zero_cluster(&mut self, cluster: u32) -> Result<(), FatError> {
         let cluster_size = self.cluster_size();
         let base = self.cluster_byte_offset(cluster)?;
@@ -245,7 +211,6 @@ impl FatFilesystem<'_> {
             })
     }
 
-    /// Allocate a zeroed cluster and mark it end-of-chain.
     fn allocate_cluster(&mut self) -> Result<u32, FatError> {
         self.require_fat32()?;
         let entries_per_chunk = MAX_BLOCK_SIZE / 4;
@@ -253,7 +218,6 @@ impl FatFilesystem<'_> {
         let mut chunk = [0u8; MAX_BLOCK_SIZE];
 
         let hint = self.state.alloc_hint.clamp(2, cluster_limit);
-        // A hint is not proof that earlier clusters are occupied; wrap once.
         let start = hint - hint % entries_per_chunk as u32;
         for (first, low, high) in (start..cluster_limit)
             .step_by(entries_per_chunk)
@@ -286,13 +250,10 @@ impl FatFilesystem<'_> {
         Err(FatError::NoSpace)
     }
 
-    /// Free a cluster chain. The walk is bounded so a cyclic (corrupt) chain
-    /// cannot hang the firmware.
     fn free_chain(&mut self, first: u32) -> Result<(), FatError> {
         if first == 0 {
             return Ok(());
         }
-        // Validate the entire chain, including cycles, before freeing anything.
         self.chain_end(first)?;
         let mut cluster = first;
         loop {
@@ -305,7 +266,6 @@ impl FatFilesystem<'_> {
         }
     }
 
-    /// Allocate a cluster and link it after `last`.
     fn append_cluster(&mut self, last: u32) -> Result<u32, FatError> {
         let new = self.allocate_cluster()?;
         if let Err(error) = self.set_fat32_value(last, new) {
@@ -327,7 +287,6 @@ impl FatFilesystem<'_> {
         Ok(new)
     }
 
-    /// Follow a chain to its last cluster, returning it with the chain length.
     fn chain_end(&mut self, first: u32) -> Result<(u32, u32), FatError> {
         let mut cluster = first;
         for length in 1..=self.data_clusters {
@@ -339,7 +298,6 @@ impl FatFilesystem<'_> {
         Err(FatError::InvalidCluster)
     }
 
-    /// Split a path into its parent directory cluster and final component.
     fn split_parent<'p>(&mut self, path: &'p str) -> Result<(u32, &'p str), FatError> {
         let path = path.trim_matches(['/', '\\']);
         let (parent, name) = path.rsplit_once(['/', '\\']).unwrap_or(("", path));
@@ -360,10 +318,6 @@ impl FatFilesystem<'_> {
         Ok(matches!(found, ControlFlow::Break(true)))
     }
 
-    /// Pick an unused 8.3 name for `name`.
-    ///
-    /// Returns it with whether a long-name record is needed to preserve the
-    /// exact spelling (any name that is not already an upper-case 8.3 name).
     fn make_short_name(
         &mut self,
         directory: u32,
@@ -386,8 +340,6 @@ impl FatFilesystem<'_> {
             }
         }
 
-        // Numeric tail: "LONGNA~1.TXT". Non-ASCII and punctuation characters
-        // are dropped from the base; the long-name record keeps the spelling.
         let mut base: heapless::Vec<u8, 8> = stem
             .bytes()
             .filter(u8::is_ascii_alphanumeric)
@@ -410,7 +362,6 @@ impl FatFilesystem<'_> {
                 extension.iter().copied(),
             )
         };
-        // One directory scan, not one scan for every colliding numeric tail.
         let mut used = [0u8; 1250];
         let _ = self.for_each_slot(directory, |_, entry| {
             if entry.is_end() {
@@ -441,8 +392,6 @@ impl FatFilesystem<'_> {
             .ok_or(FatError::NoSpace)
     }
 
-    /// Reserve a run in *logical* directory order, including the first EOF
-    /// slot. Bytes beyond EOF are free even if they contain stale records.
     fn find_free_slots(&mut self, directory: u32, count: usize) -> Result<FreeSlots, FatError> {
         if count == 0 || count > MAX_SLOTS {
             return Err(FatError::NoSpace);
@@ -477,7 +426,6 @@ impl FatFilesystem<'_> {
         if let ControlFlow::Continue(mut last) = scan
             && slots.offsets.len() < count
         {
-            // A larger directory could not be read back.
             let clusters = self.chain_end(directory)?.1 as usize;
             let missing = (count - slots.offsets.len()) * SLOT;
             let grown = clusters * self.cluster_size() + missing;
@@ -529,7 +477,6 @@ impl FatFilesystem<'_> {
         self.device.flush().map_err(|_| FatError::WriteError)
     }
 
-    /// Add a directory record (with a long-name run when needed) for `name`.
     fn insert_entry(
         &mut self,
         directory: u32,
@@ -561,7 +508,6 @@ impl FatFilesystem<'_> {
             }
             let checksum = LfnEntry::short_name_checksum(&short);
             for index in 0..lfn_count {
-                // Long-name records are stored last-first.
                 let sequence = lfn_count - index;
                 let first = (sequence - 1) * 13;
                 let units: [u16; 13] =
@@ -590,7 +536,6 @@ impl FatFilesystem<'_> {
         })
     }
 
-    /// Open once by path; subsequent operations use record identity, not lookup.
     pub fn open_file(&mut self, path: &str) -> Result<FatFile, FatError> {
         if self.state.failed {
             return Err(FatError::InvalidCluster);
@@ -627,7 +572,6 @@ impl FatFilesystem<'_> {
             .map(|file| file.entry)
     }
 
-    /// Preserve the FAT attributes requested by the caller.
     pub fn create_with_attributes(
         &mut self,
         path: &str,
@@ -645,7 +589,6 @@ impl FatFilesystem<'_> {
             Err(error) => return Err(error),
         }
         self.begin_mutation()?;
-        // Files get their first cluster on the first write.
         let cluster = if directory {
             self.allocate_cluster()?
         } else {
@@ -665,8 +608,6 @@ impl FatFilesystem<'_> {
                 tail: None,
             }),
             Err(error) => {
-                // Never free allocation if failed recovery may have left a
-                // live directory entry pointing at it.
                 if !self.state.failed && self.free_chain(cluster).is_err() {
                     self.state.failed = true;
                 }
@@ -675,7 +616,6 @@ impl FatFilesystem<'_> {
         }
     }
 
-    /// Write the `.` and `..` records of a new (already zeroed) directory cluster.
     fn init_directory(
         &mut self,
         cluster: u32,
@@ -708,8 +648,6 @@ impl FatFilesystem<'_> {
         file.location.ok_or(FatError::ReadOnly)
     }
 
-    /// Allocate an isolated extension. A retained tail makes repeated appends
-    /// linear rather than walking the whole file on each write.
     fn ensure_clusters(&mut self, file: &FatFile, required: u32) -> Result<Growth, FatError> {
         let first = file.entry.first_cluster();
         let (old_last, existing) = if first == 0 {
@@ -793,7 +731,6 @@ impl FatFilesystem<'_> {
         Ok(cluster)
     }
 
-    /// Write payload or zero a gap through the logical old+staged chain.
     fn write_growth(
         &mut self,
         growth: &Growth,
@@ -861,8 +798,6 @@ impl FatFilesystem<'_> {
             self.device.flush().map_err(|_| FatError::WriteError)?;
         }
         if growth.added != 0 {
-            // If FAT recovery already failed, references are uncertain. Do not
-            // free possibly referenced clusters just to avoid an orphan.
             if self.state.failed {
                 return Err(FatError::InvalidCluster);
             }
@@ -872,8 +807,6 @@ impl FatFilesystem<'_> {
         Ok(())
     }
 
-    /// Write an open file, reporting the committed prefix on failure. Existing
-    /// payload overwrites are not transactional; allocation and pointers are.
     pub fn write_file(
         &mut self,
         file: &mut FatFile,
@@ -894,7 +827,6 @@ impl FatFilesystem<'_> {
                 .ok()
                 .and_then(|len| offset.checked_add(len))
                 .ok_or(FatError::NoSpace)?;
-            // Validate/cache before begin_mutation changes the generation.
             if file.entry.first_cluster() != 0
                 && file
                     .tail
@@ -917,7 +849,7 @@ impl FatFilesystem<'_> {
             let mut entry = file.entry;
             entry.set_first_cluster(growth.first);
             entry.file_size = old_size.max(end);
-            entry.attr |= 0x20; // A modified file is archived.
+            entry.attr |= 0x20;
             let changed = entry.as_bytes() != file.entry.as_bytes();
             let write = (|| {
                 if offset > old_size {
@@ -983,7 +915,6 @@ impl FatFilesystem<'_> {
         Ok((file.entry.file_size(), file.entry.first_cluster()))
     }
 
-    /// Publish a metadata change durably before releasing old allocation.
     fn publish_record(
         &mut self,
         file: &mut FatFile,
@@ -1025,7 +956,6 @@ impl FatFilesystem<'_> {
             entry.set_first_cluster(0);
         }
         self.publish_record(file, entry, location)?;
-        // No need to overwrite EOF slack here: growing writes zero their gap.
         let result = if size == 0 {
             self.free_chain(first)
         } else {
@@ -1111,8 +1041,6 @@ impl FatFilesystem<'_> {
         self.delete_file(&file)
     }
 
-    /// Attribute-only changes may clear read-only protection, but cannot
-    /// convert a directory into a regular file (or vice versa).
     pub fn set_attributes(&mut self, file: &mut FatFile, attributes: u8) -> Result<(), FatError> {
         if attributes & !0x37 != 0 || (attributes ^ file.entry.attr) & ATTR_DIRECTORY != 0 {
             return Err(FatError::InvalidName);
@@ -1124,12 +1052,8 @@ impl FatFilesystem<'_> {
         self.publish_record(file, entry, location)
     }
 
-    /// Commit data and metadata, then persist the FAT clean-shutdown bit. A
-    /// failed mount is never marked clean just because a later flush succeeds.
     pub fn flush(&mut self) -> Result<(), FatError> {
         if self.state.failed {
-            // Persist accepted/uncertain writes without changing metadata or
-            // ever marking the poisoned volume clean.
             let _ = self.device.flush();
             return Err(FatError::InvalidCluster);
         }
@@ -1156,8 +1080,6 @@ impl FatFilesystem<'_> {
             }
             Ok(())
         })();
-        // A clean writable mount has no metadata at risk when a device flush
-        // fails. Still return the error, but only poison pending mutations.
         if result.is_err() && pending {
             // The clean-bit write may already have reached media even when
             // its flush failed. Best-effort restore dirty status before
@@ -1175,10 +1097,6 @@ impl FatFilesystem<'_> {
     }
 }
 
-/// Reject names the FAT long-name format cannot represent.
-///
-/// Only BMP characters are accepted: the name lookup and directory listing
-/// code compares and converts long names one UTF-16 unit per character.
 fn validate_name(name: &str) -> Result<(), FatError> {
     let invalid = name.is_empty()
         || name.chars().count() > MAX_LFN_LENGTH
@@ -1199,7 +1117,6 @@ fn is_short_name_char(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || b"$%'-_@~`!(){}^#&".contains(&byte)
 }
 
-/// Pack an 8.3 name from stem and extension bytes (upper-cased, space padded).
 fn short_name_bytes(
     stem: impl Iterator<Item = u8>,
     extension: impl Iterator<Item = u8>,

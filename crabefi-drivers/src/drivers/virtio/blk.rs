@@ -1,5 +1,3 @@
-//! Virtio block device (Virtio 1.2, section 5.2).
-
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::queue::{Access, Segment, SplitQueue};
@@ -43,7 +41,6 @@ const SECTOR_SIZE: u32 = 512;
 /// The status byte sits on its own cache line, away from the header the CPU
 /// writes.
 const STATUS_OFFSET: usize = 2048;
-/// Staging buffer for data, as in the NVMe driver.
 const STAGING_BYTES: usize = 256 * 1024;
 /// Hosts can stall a request for a while under load.
 const REQUEST_TIMEOUT_MS: u64 = 30_000;
@@ -56,17 +53,11 @@ struct RequestHeader {
     sector: u64,
 }
 
-/// One block request.
 enum Request<'a> {
-    /// Move whole blocks starting at a 512-byte `sector`.
-    Data {
-        sector: u64,
-        data: Transfer<'a>,
-    },
+    Data { sector: u64, data: Transfer<'a> },
     Flush,
 }
 
-/// DMA memory the device knows about once its queue is enabled.
 struct Memory {
     queue: SplitQueue,
     /// Request header at offset 0, status byte at [`STATUS_OFFSET`].
@@ -74,7 +65,6 @@ struct Memory {
     staging: DmaBuffer,
 }
 
-/// An initialized virtio block device with `DRIVER_OK` set.
 pub struct VirtioBlk {
     pci_address: PciAddress,
     device: Attached<Memory>,
@@ -82,7 +72,6 @@ pub struct VirtioBlk {
     block_size: u32,
     num_blocks: u64,
     writes: Writes,
-    /// Largest data transfer in one request, a multiple of the block size.
     max_transfer: usize,
 }
 
@@ -97,7 +86,6 @@ enum Writes {
     WriteBack,
 }
 
-/// Geometry from the device configuration.
 struct Geometry {
     block_size: u32,
     num_blocks: u64,
@@ -227,7 +215,6 @@ impl VirtioBlk {
         self.writes == Writes::Refused
     }
 
-    /// Issue one request and wait for it.
     fn request(&mut self, request: Request<'_>) -> Result<(), VirtioError> {
         let transport = &self.device.device.transport;
         let memory = &mut *self.device.memory;
@@ -330,8 +317,6 @@ impl VirtioBlk {
         )
     }
 
-    /// Read or write `count` blocks at `lba`. The caller validated the range
-    /// and trimmed the buffer to whole blocks.
     pub(in crate::drivers) fn transfer(
         &mut self,
         lba: u64,
@@ -358,7 +343,6 @@ impl VirtioBlk {
         })
     }
 
-    /// Commit written data. Only a write-back cache needs a flush.
     pub(in crate::drivers) fn flush(&mut self) -> Result<(), VirtioError> {
         match self.writes {
             Writes::WriteBack => self.request(Request::Flush),
@@ -366,7 +350,6 @@ impl VirtioBlk {
         }
     }
 
-    /// Reset the device so it stops all DMA before OS handoff.
     fn shutdown(&mut self) -> Result<(), VirtioError> {
         self.device.memory.queue.stop();
         self.device.quiesce().inspect_err(|error| {
@@ -382,18 +365,14 @@ impl VirtioBlk {
 static DEVICES: crate::drivers::ControllerRegistry<VirtioBlk> =
     crate::drivers::ControllerRegistry::new("VirtIO block");
 
-/// Bring up a virtio block device without publishing it.
 pub async fn init_controller(dev: &PciDevice) -> Result<VirtioBlk, VirtioError> {
     VirtioBlk::new(dev).await
 }
 
-/// Publish a device from [`init_controller`] for block I/O. Dropping an
-/// unpublished device resets it first.
 pub fn register_controller(_: PciAddress, device: VirtioBlk) -> Result<(), RegisterError> {
     DEVICES.register(device, drop)
 }
 
-/// Reset every virtio block device before OS handoff.
 pub fn shutdown() -> Result<(), VirtioError> {
     let mut result = Ok(());
     DEVICES.for_each_mut(|device| {
@@ -407,12 +386,10 @@ pub fn shutdown() -> Result<(), VirtioError> {
     result
 }
 
-/// Access one device while holding the registry lock.
 pub fn with_device<R>(index: usize, f: impl FnOnce(&mut VirtioBlk) -> R) -> Option<R> {
     DEVICES.with_mut(index, f)
 }
 
-/// Number of registered virtio block devices.
 pub fn device_count() -> usize {
     DEVICES.count()
 }

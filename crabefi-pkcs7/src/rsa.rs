@@ -1,17 +1,13 @@
-//! RSA PKCS#1 v1.5 signature verification with SHA-256.
-
 use core::cmp::Ordering;
 
 use crate::bigint;
 use crate::der::{Result, Tlv, tag};
 
-/// DER `DigestInfo` prefix for a SHA-256 digest (RFC 8017, section 9.2).
 const SHA256_DIGEST_INFO_PREFIX: &[u8] = &[
     0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
     0x00, 0x04, 0x20,
 ];
 
-/// PKCS#1 `RSAPublicKey` with big-endian magnitudes.
 #[derive(Clone, Copy, Debug)]
 pub struct RsaPublicKey<'a> {
     pub modulus: &'a [u8],
@@ -19,7 +15,6 @@ pub struct RsaPublicKey<'a> {
 }
 
 impl<'a> RsaPublicKey<'a> {
-    /// Parse `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }`.
     pub fn parse(der: &'a [u8]) -> Result<Self> {
         let mut integers = Tlv::parse(der)?.contents(tag::SEQUENCE)?;
         let modulus = integers.read()?.unsigned_integer()?;
@@ -31,7 +26,6 @@ impl<'a> RsaPublicKey<'a> {
         })
     }
 
-    /// Public exponent value, if it fits in 64 bits.
     pub fn exponent(&self) -> Option<u64> {
         (self.public_exponent.len() <= size_of::<u64>()).then(|| {
             self.public_exponent
@@ -40,7 +34,6 @@ impl<'a> RsaPublicKey<'a> {
         })
     }
 
-    /// Modulus length in bits.
     pub fn modulus_bits(&self) -> usize {
         let significant = self.modulus.iter().skip_while(|byte| **byte == 0);
         let Some(&top) = significant.clone().next() else {
@@ -49,8 +42,6 @@ impl<'a> RsaPublicKey<'a> {
         significant.count() * 8 - top.leading_zeros() as usize
     }
 
-    /// Whether the key is arithmetically usable: odd modulus, odd exponent
-    /// of at least 3 that fits in 64 bits, and exponent below the modulus.
     pub fn is_well_formed(&self) -> bool {
         bigint::is_odd_nonzero(self.modulus)
             && self
@@ -59,13 +50,6 @@ impl<'a> RsaPublicKey<'a> {
             && bigint::cmp_be(self.public_exponent, self.modulus) == Ordering::Less
     }
 
-    /// Verify an RSASSA-PKCS1-v1_5 signature over a SHA-256 `digest` for a
-    /// modulus of at most `LIMBS * 64` bits.
-    ///
-    /// A signature one octet shorter than the modulus is accepted as a
-    /// minimally encoded value with its leading zero octet stripped.
-    /// Malformed keys, out-of-range signatures and oversized moduli verify as
-    /// `false`.
     pub fn verify_pkcs1v15_sha256<const LIMBS: usize>(
         &self,
         signature: &[u8],
@@ -89,7 +73,6 @@ impl<'a> RsaPublicKey<'a> {
     }
 }
 
-/// Check `EM = 0x00 || 0x01 || PS (>= 8 x 0xff) || 0x00 || DigestInfo(SHA-256, digest)`.
 fn is_pkcs1v15_sha256_encoding(encoded: &[u8], digest: &[u8; 32]) -> bool {
     let Some(([0x00, 0x01], rest)) = encoded.split_first_chunk() else {
         return false;
@@ -133,8 +116,6 @@ mod tests {
             public_exponent,
         };
         assert!(key(&[0x0c, 0xa1], &[0x11]).is_well_formed());
-        // Even modulus, even exponent, exponent 1, exponent >= modulus,
-        // exponent wider than 64 bits.
         assert!(!key(&[0x0c, 0xa0], &[0x11]).is_well_formed());
         assert!(!key(&[0x0c, 0xa1], &[0x10]).is_well_formed());
         assert!(!key(&[0x0c, 0xa1], &[0x01]).is_well_formed());

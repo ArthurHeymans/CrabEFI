@@ -1,9 +1,3 @@
-//! PXE- and HTTP-Boot-aware DHCPv4 client (RFC 2131 / RFC 4578) over `smoltcp` UDP.
-//!
-//! Built directly on a `smoltcp` UDP socket rather than `smoltcp::socket::dhcpv4`
-//! so we control PXE client architecture options (60, 93) and parse BOOTP
-//! `siaddr`/`file` alongside DHCP options 66 (TFTP server) and 67 (bootfile).
-
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
@@ -49,13 +43,10 @@ const OPT_CLIENT_ARCH: u8 = 93;
 const OPT_CLIENT_NDI: u8 = 94;
 const OPT_END: u8 = 255;
 
-/// DHCPv4 message up to its options (RFC 2131).
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 struct DhcpHeader {
-    /// 1 = BOOTREQUEST, 2 = BOOTREPLY
     op: u8,
-    /// 1 = Ethernet
     hardware_type: u8,
     hardware_address_len: u8,
     hops: u8,
@@ -73,10 +64,8 @@ struct DhcpHeader {
     magic_cookie: [u8; 4],
 }
 
-/// Ask servers to reply by broadcast.
 const FLAG_BROADCAST: u16 = 0x8000;
 
-/// PXE / network-boot client architecture advertised in DHCP options 93, 94, and 60.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientArch {
     /// Legacy BIOS x86 (PC/AT) — RFC 4578 Option 93 = `0x0000` (`crabios`).
@@ -90,7 +79,6 @@ pub enum ClientArch {
 }
 
 impl ClientArch {
-    /// RFC 4578 Client System Architecture Type (DHCP Option 93).
     pub const fn arch_id(self) -> u16 {
         match self {
             Self::BiosX86 => 0x0000,
@@ -100,7 +88,6 @@ impl ClientArch {
         }
     }
 
-    /// PXE Vendor Class Identifier (DHCP Option 60).
     pub const fn vendor_class(self) -> &'static [u8] {
         match self {
             Self::BiosX86 => b"PXEClient:Arch:00000:UNDI:002001",
@@ -110,7 +97,6 @@ impl ClientArch {
         }
     }
 
-    /// Client Network Interface Identifier (DHCP Option 94: type, major, minor).
     pub const fn ndi(self) -> [u8; 3] {
         match self {
             Self::BiosX86 => [0x01, 0x02, 0x01],
@@ -119,7 +105,6 @@ impl ClientArch {
     }
 }
 
-/// Result of a completed DHCPv4 lease negotiation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DhcpLease {
     pub client_ip: Ipv4Addr,
@@ -131,7 +116,6 @@ pub struct DhcpLease {
     pub bootfile: Option<String>,
 }
 
-/// Parsed fields from an incoming DHCP OFFER or ACK packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedDhcpReply {
     pub msg_type: u8,
@@ -148,7 +132,6 @@ pub(crate) struct ParsedDhcpReply {
 }
 
 impl ParsedDhcpReply {
-    /// Whether this reply looks like a PXE 2.1 ProxyDHCP OFFER.
     pub(crate) fn is_proxy_offer(&self) -> bool {
         if self.msg_type != MSG_OFFER {
             return false;
@@ -159,16 +142,12 @@ impl ParsedDhcpReply {
             || self.bootfile.is_some()
     }
 
-    /// Control-plane server IP advertised in this reply (Option 54 preferred over `siaddr`),
-    /// used for ProxyDHCP UDP 4011 queries.
     pub(crate) fn reply_server_ip(&self) -> Option<Ipv4Addr> {
         self.server_id
             .filter(|ip| !ip.is_unspecified())
             .or_else(|| (!self.siaddr.is_unspecified()).then_some(self.siaddr))
     }
 
-    /// Boot-server IP advertised in this reply (`siaddr` preferred over Option 54),
-    /// used when the ProxyDHCP server delegates TFTP to a different host.
     pub(crate) fn boot_server_ip(&self) -> Option<Ipv4Addr> {
         (!self.siaddr.is_unspecified())
             .then_some(self.siaddr)
@@ -207,10 +186,6 @@ pub(crate) fn mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
     Some(ones as u8)
 }
 
-/// Build a DHCPv4 DISCOVER or REQUEST packet.
-///
-/// When `client_ip` is `Some` (ProxyDHCP unicast Stage 2 on UDP port 4011),
-/// sets `ciaddr = client_ip` and clears the broadcast flag.
 pub(crate) fn build_dhcp_packet(
     mac: MacAddress,
     arch: ClientArch,
@@ -226,7 +201,6 @@ pub(crate) fn build_dhcp_packet(
     header.hardware_address_len = 6;
     header.transaction_id.set(xid);
     if let Some(ciaddr) = client_ip {
-        // Unicast ProxyDHCP REQUEST: set ciaddr, leave broadcast flag 0.
         header.client_ip = ciaddr.octets();
     } else {
         // Servers must reply to 255.255.255.255 before an IP is bound.
@@ -238,22 +212,17 @@ pub(crate) fn build_dhcp_packet(
     header.magic_cookie = DHCP_MAGIC_COOKIE;
     let mut pkt = header.as_bytes().to_vec();
 
-    // Option 53: DHCP Message Type
     pkt.extend_from_slice(&[OPT_MSG_TYPE, 1, msg_type]);
     // Option 57: Max DHCP Message Size = 1472
     pkt.extend_from_slice(&[OPT_MAX_MSG_SIZE, 2, 0x05, 0xc0]);
-    // Option 93: Client System Architecture Type (RFC 4578)
     let arch_bytes = arch.arch_id().to_be_bytes();
     pkt.extend_from_slice(&[OPT_CLIENT_ARCH, 2, arch_bytes[0], arch_bytes[1]]);
-    // Option 94: Client Network Interface Identifier
     let ndi = arch.ndi();
     pkt.extend_from_slice(&[OPT_CLIENT_NDI, 3, ndi[0], ndi[1], ndi[2]]);
-    // Option 60: Vendor Class Identifier (PXEClient)
     let vendor_class = arch.vendor_class();
     pkt.push(OPT_VENDOR_CLASS);
     pkt.push(vendor_class.len() as u8);
     pkt.extend_from_slice(vendor_class);
-    // Option 55: Parameter Request List
     pkt.extend_from_slice(&[
         OPT_PARAM_LIST,
         5,
@@ -281,7 +250,6 @@ pub(crate) fn build_dhcp_packet(
     pkt
 }
 
-/// Parse an incoming DHCPv4 reply packet (`BOOTREPLY`).
 pub(crate) fn parse_dhcp_reply(data: &[u8]) -> Option<ParsedDhcpReply> {
     let (header, options) = DhcpHeader::ref_from_prefix(data).ok()?;
     if header.op != 2
@@ -394,7 +362,6 @@ pub(crate) fn parse_dhcp_reply(data: &[u8]) -> Option<ParsedDhcpReply> {
     })
 }
 
-/// Query a PXE 2.1 ProxyDHCP server on UDP port 4011 after obtaining an IPv4 lease.
 #[expect(
     clippy::too_many_arguments,
     reason = "existing signature; bundle into a struct if touched further"
@@ -475,16 +442,12 @@ fn query_proxy_dhcp_4011(
     None
 }
 
-/// Run a DHCPv4 `DISCOVER -> OFFER -> REQUEST -> ACK` handshake on `iface`,
-/// with PXE 2.1 ProxyDHCP (UDP port 4011) support when the main DHCP server
-/// does not advertise a bootfile.
 pub fn acquire_lease(
     phy: &mut NetDevicePhy<'_>,
     iface: &mut Interface,
     mac: MacAddress,
     arch: ClientArch,
 ) -> Result<DhcpLease, NetBootError> {
-    // Allow receiving broadcast replies before an IP is assigned.
     iface.update_ip_addrs(|addrs| {
         addrs.clear();
         let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED), 0));
@@ -510,7 +473,6 @@ pub fn acquire_lease(
     let xid = u32::from_be_bytes([b[2], b[3], b[4], b[5]]) ^ (time::rdtsc() as u32);
     let bcast = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::BROADCAST), DHCP_SERVER_PORT);
 
-    // Phase 1: DISCOVER -> collect IP OFFER and optional ProxyDHCP OFFER.
     let mut offer: Option<ParsedDhcpReply> = None;
     let mut proxy_offer: Option<ParsedDhcpReply> = None;
     let discover = build_dhcp_packet(mac, arch, xid, MSG_DISCOVER, None, None, None);
@@ -541,7 +503,6 @@ pub fn acquire_lease(
                         let has_bootfile = reply.bootfile.is_some();
                         offer = Some(reply);
                         if !has_bootfile && proxy_offer.is_none() {
-                            // Wait briefly for a concurrent ProxyDHCP OFFER.
                             proxy_grace = Some(time::Timeout::from_ms(300));
                         }
                     } else if reply.yiaddr.is_unspecified()
@@ -580,7 +541,6 @@ pub fn acquire_lease(
         server_ip
     );
 
-    // Phase 2: REQUEST -> ACK with the main DHCP server.
     let request = build_dhcp_packet(
         mac,
         arch,
@@ -660,7 +620,6 @@ pub fn acquire_lease(
     let mut tftp_server_name = ack.tftp_server_name.or(offer.tftp_server_name);
     let mut bootfile = ack.bootfile.or(offer.bootfile);
 
-    // Phase 3: If main DHCP gave no bootfile, use ProxyDHCP (direct OFFER or UDP 4011).
     if bootfile.is_none()
         && let Some(po) = proxy_offer
     {

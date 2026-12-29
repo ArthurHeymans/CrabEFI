@@ -1,12 +1,6 @@
-//! CrabEFI - A minimal UEFI implementation as a coreboot payload
-//!
-//! This library provides the core functionality for a minimal UEFI environment
-//! that can boot Linux via shim+GRUB2 or systemd-boot on real laptop hardware.
-
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-// Enable alloc crate for heap allocations (needed for RustCrypto)
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
@@ -72,7 +66,6 @@ pub mod ui;
 
 use firmware_phase::{FirmwareLock, ReadyToBoot};
 
-/// Perform a system reset using the platform handler when available.
 pub fn reset_system() -> ! {
     log::info!("System reset requested");
 
@@ -85,7 +78,6 @@ pub fn reset_system() -> ! {
     arch::reset::triple_fault();
 }
 
-// Re-export the public platform API at the crate root for ergonomic access.
 pub use boot_policy::{BootPolicy, DirectLinux, ExternalBoot, UsbInit};
 #[cfg(feature = "bundled-runtime-image")]
 pub use bundled_runtime::BUNDLED_RUNTIME_IMAGE;
@@ -110,19 +102,13 @@ pub use platform::{
     VariableStoreLocator, VariableStoreRegion,
 };
 
-/// Display a Secure Boot violation error on screen
-///
-/// This function displays a prominent red error message in the center of the screen
-/// when Secure Boot verification fails. It also outputs to the serial console.
-/// The display persists for a few seconds so the user can see it.
 #[cfg(feature = "secure-boot")]
 pub fn display_secure_boot_error() {
     use framebuffer_console::{Color, DEFAULT_BG, FramebufferConsole};
 
     const ERROR_MESSAGE: &str = "SECURE BOOT VIOLATION: Image not authorized";
 
-    // Output to serial console with red color (ANSI escape codes)
-    drivers::serial::write_str("\r\n\x1b[1;31m"); // Bold red
+    drivers::serial::write_str("\r\n\x1b[1;31m");
     drivers::serial::write_str(
         "================================================================================\r\n",
     );
@@ -132,33 +118,26 @@ pub fn display_secure_boot_error() {
     drivers::serial::write_str(
         "================================================================================\r\n",
     );
-    drivers::serial::write_str("\x1b[0m\r\n"); // Reset color
+    drivers::serial::write_str("\x1b[0m\r\n");
 
-    // Output to framebuffer if available
     if let Some(fb_info) = handoff::framebuffer() {
         let mut console = FramebufferConsole::new(&fb_info);
 
-        // Calculate center position
         let rows = console.rows();
         let center_row = rows / 2;
 
-        // Set red foreground color
-        let error_color = Color::new(255, 0, 0); // Bright red
+        let error_color = Color::new(255, 0, 0);
 
-        // Draw a border above the message
         console.set_colors(error_color, DEFAULT_BG);
         console.write_centered(center_row - 2, "========================================");
 
-        // Draw the error message
         console.write_centered(center_row, ERROR_MESSAGE);
 
-        // Draw a border below the message
         console.write_centered(center_row + 2, "========================================");
 
         console.reset_colors();
     }
 
-    // Wait 3 seconds so the user can see the message
     time::delay_ms(3000);
 }
 
@@ -197,68 +176,28 @@ const fn checked_linker_range_size(start: usize, end: usize) -> Option<usize> {
     end.checked_sub(start)
 }
 
-/// Initialize CrabEFI with a platform configuration.
-///
-/// This is the primary entry point for the CrabEFI library. External firmware
-/// builds a [`PlatformConfig`] with platform-specific trait implementations
-/// and calls this function to start the UEFI boot manager.
-///
-/// # Never returns
-///
-/// This function never returns (`-> !`). When a UEFI application calls
-/// `ExitBootServices`, the OS takes control. If no boot device is found or
-/// all boot attempts fail, CrabEFI halts the CPU.
-///
-/// Because `init_platform` never returns, all references in [`PlatformConfig`]
-/// remain valid for the entire firmware lifetime. This allows CrabEFI to use
-/// platform-provided drivers (e.g., `debug_output`) directly — no `'static`
-/// bounds required at the call site.
-///
-/// # Example
-///
-/// ```ignore
-/// let mut config = crabefi::PlatformConfig::new(
-///     &memory_regions,
-///     &my_timer,
-///     &my_reset,
-///     &mut [],
-///     crabefi::BUNDLED_RUNTIME_IMAGE,
-///     runtime,
-/// );
-/// config.debug_output = Some(&mut my_uart);
-/// crabefi::init_platform(config); // never returns
-/// ```
 pub fn init_platform(config: PlatformConfig) -> ! {
     init_platform_inner(config, BootManager::<false>)
 }
 
-/// Initialize UEFI and dispatch a single caller-staged image, without driving hardware.
 pub fn init_memory_boot<'a>(config: PlatformConfig<'a>, image: StagedImage<'a>) -> ! {
     assert!(config.peripherals.is_empty() && config.block_devices.is_empty());
     assert!(config.console_input.is_none());
     init_platform_inner(config, image)
 }
 
-/// What the shared setup prepares for.
 #[derive(PartialEq, Eq)]
 enum Mode {
-    /// EFI services and the boot manager.
     Uefi,
-    /// Native Linux boot without EFI services.
     Native,
-    /// EFI services for one staged application; no keyboards, no hardware.
     Staged,
 }
 
-/// What a boot sets up and runs once the shared environment is up. Each
-/// public entry point uses one, so a memory boot links no boot manager.
 trait BootTail {
     const MODE: Mode;
     fn run(self, config: PlatformConfig<'static>) -> !;
 }
 
-/// Discover hardware and boot devices, then run the boot manager: the
-/// UEFI one, or the native Linux one if `NATIVE`.
 struct BootManager<const NATIVE: bool>;
 
 impl<const NATIVE: bool> BootTail for BootManager<NATIVE> {
@@ -275,10 +214,6 @@ impl BootTail for StagedImage<'_> {
     }
 }
 
-/// Start the x86-64 native Linux boot menu without publishing EFI services.
-/// EFI-only configuration fields (including the runtime image) are unused.
-/// Call [`prepare_native_memory`] first only if the platform needs to allocate
-/// before entry. This entry point is not available with `secure-boot-enforced`.
 #[cfg(all(
     feature = "native-boot",
     target_arch = "x86_64",
@@ -288,11 +223,6 @@ pub fn init_native_platform(config: PlatformConfig) -> ! {
     init_platform_inner(config, BootManager::<true>)
 }
 
-/// Initialize native boot memory before optional platform discovery.
-///
-/// The allocator and heap are normally initialized by [`init_native_platform`].
-/// Platforms that need to allocate earlier should call this instead of bootstrapping
-/// the heap directly, so ACPI and the linked payload are protected before use.
 #[cfg(all(
     feature = "native-boot",
     target_arch = "x86_64",
@@ -313,9 +243,6 @@ fn prepare_native_memory_inner(config: &mut PlatformConfig<'_>) -> heap::HeapRea
     heap::ensure(&mut config.heap_init)
 }
 
-/// Extend the borrows in `config` to the rest of the firmware's life, so the
-/// logger, timer, callbacks and storage can keep them in statics.
-///
 /// # Safety
 ///
 /// Everything `config` borrows must stay valid and otherwise unused until the
@@ -326,8 +253,6 @@ unsafe fn assume_static(config: PlatformConfig<'_>) -> PlatformConfig<'static> {
     unsafe { core::mem::transmute::<PlatformConfig<'_>, PlatformConfig<'static>>(config) }
 }
 
-/// Register the PS/2 keyboard and the platform's console input. The keyboard
-/// list is on the heap.
 fn register_keyboards(
     console_input: Option<&'static mut dyn ConsoleInput>,
     _heap: &heap::HeapReady,
@@ -344,16 +269,8 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
     // SAFETY: this function never returns, and it owns `config`.
     let mut config = unsafe { assume_static(config) };
 
-    // ---- 1. Install exception / interrupt vectors ----
-    //
-    // On aarch64: without this, VBAR_ELx defaults to 0x0 and any exception
-    // during shim/GRUB execution would vector to address 0x0 (fstart's
-    // _start), causing silent infinite loops instead of a diagnostic halt.
-    //
-    // On x86_64: install the IDT for exception handling.
-    //
-    // On riscv64: install CrabEFI's handler to ensure proper interrupt
-    // masking and exception diagnostics during UEFI app execution.
+    // On aarch64, VBAR_ELx defaults to 0x0 and any exception would vector to
+    // address 0x0 (_start).
     #[cfg(target_arch = "aarch64")]
     unsafe {
         arch::aarch64::exceptions::install_exception_vectors_auto();
@@ -363,18 +280,11 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
     #[cfg(target_arch = "riscv64")]
     arch::riscv64::trap::install_trap_vectors();
 
-    // ---- 2. Initialize serial output from platform debug_output ----
-    //
-    // The logger is a static, so the serial subsystem keeps the reference.
     if let Some(debug_output) = config.debug_output.take() {
         // SAFETY: the 'static reference is handed over and not used again.
         unsafe { drivers::serial::init_from_platform_raw(debug_output) };
     }
 
-    // ---- 3. Initialize logging ----
-    //
-    // Idempotent: safe even if the caller already called logger::init()
-    // for early debug output.
     logger::init();
 
     log::info!(
@@ -382,16 +292,11 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
         env!("CARGO_PKG_VERSION")
     );
 
-    // ---- 4. Store ACPI RSDP in driver state ----
     if let Some(rsdp) = config.acpi_rsdp {
         handoff::with_mut(|h| h.acpi_rsdp = Some(rsdp));
         log::info!("ACPI RSDP: {:#x}", rsdp);
     }
 
-    // ---- 5. Parse FDT if provided ----
-    //
-    // Must happen before efi::prepare_memory() which uses fdt_info for
-    // MMIO regions on aarch64 (GIC, PCIe windows, UART).
     if let Some(fdt_bytes) = config.fdt {
         let fdt_addr = fdt_bytes.as_ptr() as u64;
         let fdt_size = fdt_bytes.len() as u32;
@@ -408,7 +313,6 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
         }
     }
 
-    // ---- 6. Store platform-provided firmware metadata ----
     handoff::set_callbacks(handoff::Callbacks {
         hooks: config.hooks,
         reset: Some(config.reset),
@@ -417,11 +321,9 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
     handoff::with_mut(|h| {
         h.efi_fw_info = config.firmware_info;
         h.acpi_info = config.acpi_info.clone().unwrap_or_default();
-        // Direct Linux boot consumes the same finalized map as the EFI allocator.
         h.memory_regions.clear();
         if config.memory_map.len() <= h.memory_regions.capacity() {
             for region in config.memory_map {
-                // Capacity was checked for the entire map above.
                 let _ = h.memory_regions.push(*region);
             }
         } else {
@@ -430,20 +332,13 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
         h.boot_events.clear();
         if let Some(events) = config.boot_events {
             let events = boot_event_log::platform_events(events);
-            // platform_events() stays within the capacity.
             let _ = h.boot_events.extend_from_slice(&events);
         }
     });
 
-    // ---- 7. Initialize timing subsystem from platform timer ----
-    //
-    // In library mode the platform-provided Timer is the source of truth.
-    // This works on any architecture (x86, aarch64, riscv64) without
-    // architecture-specific hardware detection inside the library.
     time::init_from_platform(config.timer);
     timestamp::record(timestamp::TS_CRABEFI_COUNTER_CALIBRATED);
 
-    // Print memory summary
     let total_ram: u64 = config
         .memory_map
         .iter()
@@ -454,21 +349,16 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
 
     boot_policy::configure(config.boot_policy);
 
-    // Everything from here on may allocate.
     let heap = if T::MODE == Mode::Native {
         prepare_native_memory_inner(&mut config)
     } else {
         efi::prepare_memory(&mut config)
     };
 
-    // ---- 8. Initialize keyboard subsystem ----
     if T::MODE != Mode::Staged {
         register_keyboards(config.console_input.take(), &heap);
     }
 
-    // ---- 9. Initialize the boot environment ----
-    // Both modes need the allocator for DMA and Linux's E820 map. Only
-    // UEFI mode installs system tables, protocols and a runtime image.
     if T::MODE == Mode::Native {
         if let Some(fb) = config.framebuffer {
             handoff::store_framebuffer(fb);
@@ -479,8 +369,6 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
         timestamp::record(timestamp::TS_CRABEFI_EFI_INIT);
     }
 
-    // Initialize mouse cursor system (ui feature only).
-    // The boot environment stores the framebuffer in global state above.
     #[cfg(feature = "ui")]
     {
         drivers::pointer::init();
@@ -489,11 +377,6 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
         }
     }
 
-    // ---- 9b. Install the initial ESRT ----
-    //
-    // The ESRT is built from platform-provided firmware info and installed as
-    // an EFI Configuration Table for fwupd/LVFS discovery. Delivery flags and
-    // OsIndicationsSupported are finalized after persistence is initialized.
     let firmware_info = handoff::get().efi_fw_info;
     if T::MODE != Mode::Native {
         if let Some(fw_info) = firmware_info {
@@ -508,10 +391,6 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
 }
 
 fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'static>) -> ! {
-    // ---- 12. Discover PCI ECAM and initialize PCI ----
-    //
-    // Priority: explicit platform regions, then all ACPI MCFG allocations,
-    // then the FDT host bridge. Absence is explicit off x86.
     if !config.ecam_regions.is_empty() {
         log::info!(
             "PCI ECAM regions from platform: {}",
@@ -545,7 +424,6 @@ fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'static>) -> 
     drivers::pci::init();
     timestamp::record(timestamp::TS_CRABEFI_PCI_INIT);
 
-    // ---- 14. Register platform block devices ----
     if !config.block_devices.is_empty() {
         // SAFETY: init_platform() is -> !, so the block device references in
         // config.block_devices live forever.
@@ -563,7 +441,6 @@ fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'static>) -> 
         }
     }
 
-    // ---- 16. Variable persistence, Secure Boot, and boot manager ----
     let ready = firmware_phase::Variables::load(
         config.runtime,
         config.variable_storage,
@@ -586,7 +463,6 @@ fn finish_platform_boot<const NATIVE: bool>(config: PlatformConfig<'static>) -> 
     }
 }
 
-/// The runtime image, which every EFI boot loads during setup.
 fn installed_runtime() -> efi::runtime_image::client::RuntimeImageClient {
     efi::runtime_image::installed().expect("EFI setup loads the runtime image")
 }

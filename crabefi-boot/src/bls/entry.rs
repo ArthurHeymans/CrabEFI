@@ -1,8 +1,3 @@
-//! BLS Entry Parser
-//!
-//! Parses individual Boot Loader Specification Type #1 entry files.
-//! These are text files in `/loader/entries/*.conf` format.
-//!
 //! Reference: <https://uapi-group.org/specifications/specs/boot_loader_specification/>
 #![cfg_attr(
     not(test),
@@ -18,41 +13,24 @@ use crate::bounded::{self, BoundError};
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Maximum byte length for display/metadata BLS fields (truncated at UTF-8 boundary).
 pub const MAX_METADATA_LEN: usize = 256;
-/// Maximum byte length for boot-critical file paths (entry rejected if exceeded).
 pub const MAX_PATH_LEN: usize = 512;
-/// Maximum byte length for the combined kernel command line (entry rejected if exceeded).
 pub const MAX_OPTIONS_LEN: usize = crabefi_ui::MAX_CMDLINE_LEN;
-/// The most initrds an entry may load (e.g. microcode, then the initramfs).
 pub const MAX_INITRDS: usize = crabefi_ui::MAX_INITRDS;
-/// The initrds of an entry, in load order.
 pub type Initrds = crabefi_ui::Initrds;
 
-/// A parsed BLS Type #1 entry.
 #[derive(Debug, Clone)]
 pub struct BlsEntry {
-    /// Entry ID: filename without `.conf`, which `loader.conf`'s `default` names.
     pub id: String,
-    /// Display title for the menu.
     pub title: String,
-    /// Kernel version string.
     pub version: String,
-    /// Path to the Linux kernel (relative to ESP root).
     pub linux: String,
-    /// The initrds, in order (relative to ESP root).
     pub initrds: Initrds,
-    /// Kernel command line options (multiple `options` lines joined with spaces).
     pub options: String,
-    /// Machine ID (for sorting).
     pub machine_id: String,
-    /// Sort key (for ordering entries).
     pub sort_key: String,
-    /// Device tree path (optional, mainly for ARM/RISC-V).
     pub devicetree: String,
-    /// Architecture (`x64`, `aa64`, `riscv64`, etc.).
     pub architecture: String,
-    /// Directory order, used as the final tie-breaker when sorting boot entries.
     pub(super) scan_order: usize,
 }
 
@@ -63,7 +41,6 @@ impl Default for BlsEntry {
 }
 
 impl BlsEntry {
-    /// Create a new empty BLS entry.
     pub const fn new() -> Self {
         Self {
             id: String::new(),
@@ -80,12 +57,10 @@ impl BlsEntry {
         }
     }
 
-    /// Check if this entry is valid (has required fields).
     pub fn is_valid(&self) -> bool {
         (!self.title.is_empty() || !self.version.is_empty()) && !self.linux.is_empty()
     }
 
-    /// Whether this entry's `architecture` field (if specified) matches the firmware's native arch.
     pub fn matches_native_architecture(&self) -> bool {
         if self.architecture.is_empty() {
             return true;
@@ -106,7 +81,6 @@ impl BlsEntry {
         !NATIVE_ARCH.is_empty() && self.architecture.eq_ignore_ascii_case(NATIVE_ARCH)
     }
 
-    /// Get a display title, using version or id as fallback.
     pub fn display_title(&self) -> &str {
         if !self.title.is_empty() {
             &self.title
@@ -119,11 +93,6 @@ impl BlsEntry {
         }
     }
 
-    /// Parse a BLS entry from text content.
-    ///
-    /// Boot-critical fields (`linux`, `initrd`, `devicetree`, `options`) reject
-    /// the entry on overflow or invalid path traversal rather than silently truncating.
-    /// Display/metadata fields are truncated at a UTF-8 boundary if oversized.
     pub fn parse(content: &str) -> Result<Self, BlsParseError> {
         let mut entry = BlsEntry::new();
 
@@ -203,24 +172,16 @@ fn map_path_err(err: BoundError) -> BlsParseError {
     }
 }
 
-/// Error parsing a BLS entry.
 #[derive(Debug, PartialEq, Eq)]
 pub enum BlsParseError {
-    /// Missing required fields (title/version or linux).
     MissingRequired,
-    /// An initrd path longer than supported, invalid, or more than [`MAX_INITRDS`].
     Initrd,
-    /// A boot-critical path (`linux` or `devicetree`) contained NUL or `..`.
     InvalidPath,
-    /// A boot-critical path (`linux` or `devicetree`) exceeded [`MAX_PATH_LEN`].
     PathTooLong,
-    /// Combined `options` exceeded [`MAX_OPTIONS_LEN`].
     OptionsTooLong,
-    /// Heap allocation failed.
     OutOfMemory,
 }
 
-/// Split a line into key and value using ASCII whitespace.
 pub(crate) fn split_key_value(line: &str) -> Option<(&str, &str)> {
     let line = line.trim_ascii();
     let ws = line
@@ -237,7 +198,6 @@ pub(crate) fn split_key_value(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Validate and normalize a BLS path (strip leading `/`, reject empty, NUL, or `..`).
 fn validate_bls_path(path: &str) -> Option<&str> {
     if path.as_bytes().contains(&0) {
         return None;
@@ -249,23 +209,16 @@ fn validate_bls_path(path: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-/// Timeout policy parsed from `loader.conf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoaderTimeout {
-    /// Boot default after `n` seconds (`0` means immediate autoboot).
     Seconds(u32),
-    /// `menu-force`: always show menu and wait indefinitely.
     MenuForce,
-    /// `menu-hidden`: boot default immediately without showing the menu.
     MenuHidden,
 }
 
-/// BLS `loader.conf` settings consumed by CrabEFI.
 #[derive(Debug, Clone)]
 pub struct LoaderConf {
-    /// Raw default entry pattern (may include `.conf` or `.efi` suffix).
     pub default: String,
-    /// Configured timeout policy, if any.
     pub timeout: Option<LoaderTimeout>,
 }
 
@@ -276,7 +229,6 @@ impl Default for LoaderConf {
 }
 
 impl LoaderConf {
-    /// Create a new empty `loader.conf`.
     pub const fn new() -> Self {
         Self {
             default: String::new(),
@@ -284,7 +236,6 @@ impl LoaderConf {
         }
     }
 
-    /// Parse `loader.conf` content.
     pub fn parse(content: &str) -> Self {
         let mut conf = LoaderConf::new();
 

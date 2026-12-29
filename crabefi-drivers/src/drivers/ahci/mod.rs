@@ -1,8 +1,3 @@
-//! AHCI (Advanced Host Controller Interface) driver for CrabEFI
-//!
-//! This module provides a minimal AHCI driver for reading from SATA devices.
-//! It implements the basic AHCI command set needed for booting.
-
 mod debounce;
 pub mod logic;
 pub mod regs;
@@ -45,28 +40,23 @@ pub struct CommandHeader {
 }
 
 impl CommandHeader {
-    /// Set command FIS length (in DWORDs)
     fn set_cfl(&mut self, len: u8) {
         self.dw0 = COMMAND_HEADER::CFL.val(u32::from(len)).modify(self.dw0);
     }
 
-    /// Set write bit
     fn set_write(&mut self, write: bool) {
         self.dw0 = COMMAND_HEADER::WRITE.val(u32::from(write)).modify(self.dw0);
     }
 
-    /// Set PRDT length (stored in upper 16 bits of DW0)
     fn set_prdtl(&mut self, len: u16) {
         self.dw0 = COMMAND_HEADER::PRDTL.val(u32::from(len)).modify(self.dw0);
     }
 
-    /// Set command table address
     fn set_ctba(&mut self, addr: u64) {
         self.ctba = addr as u32;
         self.ctbau = (addr >> 32) as u32;
     }
 
-    /// Initialise a command header for an ATAPI command
     fn init_atapi(&mut self) {
         self.dw0 = (COMMAND_HEADER::CFL.val(5)
             + COMMAND_HEADER::ATAPI::SET
@@ -76,19 +66,13 @@ impl CommandHeader {
     }
 }
 
-/// How a drive moves the data of a command that comes in both variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataProtocol {
-    /// Programmed I/O.
     Pio,
-    /// DMA.
     Dma,
 }
 
-/// Extract the ATA model string from an IDENTIFY buffer (words 27-46).
-///
-/// ATA strings are stored with bytes swapped within each 16-bit word.
-/// Returns a 40-byte buffer containing the model string.
+/// ATA IDENTIFY model string (words 27-46); bytes are swapped within each 16-bit word.
 fn extract_ata_model(identify: &[u16]) -> [u8; 40] {
     let mut model = [0u8; 40];
     for i in 0..20 {
@@ -280,34 +264,23 @@ impl WritePolicy {
                 return Self::WriteThrough;
             }
         }
-        // Never accept writes if we cannot establish durability.
         Self::ReadOnly
     }
 }
 
-/// AHCI Port state
 pub struct AhciPort {
-    /// Port number
     pub port_num: u8,
-    /// Owns all memory programmed into CLB/FB/CTBA registers.
     cmd_list_dma: DmaBuffer,
     _received_fis_dma: DmaBuffer,
     cmd_tables_dma: DmaBuffer,
-    /// Device type
     pub device_type: DeviceType,
-    /// Sector count (for SATA drives)
     pub sector_count: u64,
-    /// Sector size
     pub sector_size: u32,
-    /// ATA address encoding selected from IDENTIFY DEVICE.
     addressing: Option<AtaAddressing>,
     write_policy: WritePolicy,
-    /// An external SATA (eSATA) port: PxCMD.ESP on an HBA with CAP.SXS, as
-    /// Linux decides.
+    /// External SATA (eSATA) port: PxCMD.ESP on an HBA with CAP.SXS.
     pub esata: bool,
-    /// A hot-plug capable port (PxCMD.HPCP), such as a drive bay. Linux also
-    /// treats these as external, but some desktop boards set it on internal
-    /// connectors (see [`crate::BootPolicy::internal_hot_plug_sata`]).
+    /// Hot-plug capable port (PxCMD.HPCP).
     pub hot_plug: bool,
 }
 
@@ -316,7 +289,6 @@ impl AhciPort {
         self.write_policy == WritePolicy::ReadOnly
     }
 
-    /// The medium can change: optical and other ATAPI packet devices.
     pub fn removable_media(&self) -> bool {
         self.device_type == DeviceType::Satapi
     }
@@ -331,7 +303,6 @@ impl AhciPort {
     }
 }
 
-/// Device type detected on port
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceType {
     None,
@@ -372,56 +343,31 @@ fn needs_intel_pcs_quirk(pci_dev: &PciDevice) -> bool {
     )
 }
 
-/// AHCI Controller
 pub struct AhciController {
-    /// PCI address (bus:device.function)
     pci_address: pci::PciAddress,
-    /// MMIO base address (for port register calculation)
     mmio_base: u64,
-    /// Number of command slots
     num_cmd_slots: u8,
-    /// Ports implemented bitmap
     ports_implemented: u32,
-    /// Whether PxCMD.CLO is implemented.
     supports_clo: bool,
-    /// Address mask applied to every HBA-visible allocation.
     dma_mask: DmaMask,
-    /// Bitmap of ports whose recovery failed; commands must not reuse their
-    /// command lists or tables until the port is reinitialized.
     quarantined_ports: core::sync::atomic::AtomicU32,
-    /// Active ports
     ports: heapless::Vec<AhciPort, 32>,
 }
 
-/// AHCI error type
 #[derive(Debug)]
 pub enum AhciError {
-    /// No device on port
     NoDevice,
-    /// Port not ready
     PortNotReady,
-    /// Device completed command with a task-file error (`PxTFD.STS.ERR`) and no
-    /// host-bus/interface transport fault.
     DeviceError { tfd: u32 },
-    /// Host-bus, interface, overflow, or unexpected `BSY`/`DRQ` transport error.
     TransportError { is: u32, tfd: u32 },
-    /// Timeout
     Timeout,
-    /// Allocation failed
     AllocationFailed,
-    /// Invalid parameter
     InvalidParameter,
-    /// AHCI mode could not be established.
     AhciModeUnavailable,
-    /// Host reset did not complete.
     ResetFailed,
-    /// Port recovery could not produce a usable link/engine.
     RecoveryFailed,
-    /// Device does not advertise usable LBA addressing.
     UnsupportedAddressing,
-    /// No explicit platform DMA translation domain is available.
     DmaDomainUnavailable,
-    /// DMA allocation or synchronization failed.
     DmaError,
 }
 
@@ -448,7 +394,6 @@ impl core::fmt::Display for AhciError {
 }
 
 impl AhciController {
-    /// Get reference to port registers
     #[inline]
     fn port_regs(&self, port: u8) -> &AhciPortRegisters {
         let port_addr = self.mmio_base + PORT_BASE + (port as u64) * PORT_SIZE;
@@ -517,7 +462,6 @@ impl AhciController {
             .map_err(|_| AhciError::AllocationFailed)
     }
 
-    /// Create a new AHCI controller from a PCI device
     pub async fn new(pci_dev: &PciDevice) -> Result<Self, AhciError> {
         // Per the AHCI specification the HBA register block (ABAR) lives in
         // BAR5 (PCI config offset 0x24). Other memory BARs on SATA controllers
@@ -530,7 +474,6 @@ impl AhciController {
         let mmio_base = abar.address;
         let hba_regs = mmio_base as *const AhciHbaRegisters;
 
-        // Enable the device (bus master + memory space)
         pci::enable_device(pci_dev);
 
         log::debug!("AHCI: ABAR (BAR5) at {:#x}", mmio_base);
@@ -543,7 +486,6 @@ impl AhciController {
         Self::reset_hba(hba)?;
         log::debug!("AHCI: HBA reset complete, AHCI mode enabled");
 
-        // Read capabilities using typed access
         let num_cmd_slots = (hba.cap.read(CAP::NCS) + 1) as u8;
         let num_ports = (hba.cap.read(CAP::NP) + 1) as u8;
         let ports_implemented = hba.pi.get();
@@ -555,7 +497,6 @@ impl AhciController {
             DmaMask::bits32()
         };
 
-        // Read version
         let major = hba.vs.read(VS::MJR);
         let minor = hba.vs.read(VS::MNR);
         log::info!("AHCI version: {}.{}", major, minor);
@@ -580,7 +521,6 @@ impl AhciController {
 
         controller.apply_intel_pcs_quirk(pci_dev);
 
-        // Initialize ports (pass SSS capability)
         controller.init_ports_with_sss(supports_sss).await?;
 
         Ok(controller)
@@ -597,16 +537,10 @@ impl AhciController {
             / freq
     }
 
-    /// Bring up the SATA link of one port.
-    ///
-    /// Waits for an established link and gives DET=1/slow links one COMRESET.
-    /// Only touches this port's registers, so ports can be brought up
-    /// concurrently.
     async fn establish_link(&self, port_num: u8, supports_sss: bool) -> bool {
         let t0 = crate::time::read_counter();
         let port_regs = self.port_regs(port_num);
 
-        // If staggered spin-up is supported, spin up the device
         if supports_sss {
             port_regs.cmd.modify(PORT_CMD::SUD::SET);
         }
@@ -638,7 +572,6 @@ impl AhciController {
         det == 3
     }
 
-    /// Initialize all implemented ports (with staggered spin-up support)
     async fn init_ports_with_sss(&mut self, supports_sss: bool) -> Result<(), AhciError> {
         let implemented: Vec<u8> = (0..32u8)
             .filter(|port_num| self.ports_implemented & (1 << port_num) != 0)
@@ -699,16 +632,13 @@ impl AhciController {
         Ok(())
     }
 
-    /// Initialize a port with an established link and return it if usable.
     async fn probe_port(&self, port_num: u8) -> Option<AhciPort> {
         log::debug!("AHCI: Probing port {}...", port_num);
 
-        // Clear error and interrupt status before init
         let port_regs = self.port_regs(port_num);
         port_regs.serr.set(0xFFFFFFFF);
         port_regs.is.set(0xFFFFFFFF);
 
-        // Device is connected - initialize the port
         match self.init_port(port_num).await {
             Ok(port) => {
                 if port.device_type == DeviceType::Sata {
@@ -752,9 +682,7 @@ impl AhciController {
         }
     }
 
-    /// Initialize a single port
     async fn init_port(&self, port_num: u8) -> Result<AhciPort, AhciError> {
-        // Stop command processing
         self.stop_port(port_num)?;
 
         let cmd_list_dma = self.allocate_dma(1024)?;
@@ -769,7 +697,6 @@ impl AhciController {
         for i in 0..self.num_cmd_slots as usize {
             let table_addr = cmd_tables_page + (i * core::mem::size_of::<CommandTable>()) as u64;
 
-            // Set command table address in command header
             let header = unsafe { &mut *(cmd_list_cpu as *mut CommandHeader).add(i) };
             header.set_ctba(table_addr);
         }
@@ -784,18 +711,13 @@ impl AhciController {
             .map_err(|_| AhciError::DmaError)?;
         barrier::mmio_write();
 
-        // Set command list and FIS addresses (re-borrow port_regs for this block)
         {
             let port_regs = self.port_regs(port_num);
             port_regs.clb.set(cmd_list_addr as u32);
             port_regs.clbu.set((cmd_list_addr >> 32) as u32);
             port_regs.fb.set(received_fis_addr as u32);
             port_regs.fbu.set((received_fis_addr >> 32) as u32);
-
-            // Clear error register
             port_regs.serr.set(0xFFFFFFFF);
-
-            // Clear interrupt status
             port_regs.is.set(0xFFFFFFFF);
         }
         self.clear_port_quarantine(port_num);
@@ -867,7 +789,6 @@ impl AhciController {
             return Err(error);
         }
 
-        // Read the signature
         let sig = self.port_regs(port_num).sig.get();
 
         let device_type = match classify_signature(sig) {
@@ -883,7 +804,6 @@ impl AhciController {
         };
         port.device_type = device_type;
 
-        // Identify the device
         let t_id = crate::time::read_counter();
         if device_type == DeviceType::Sata {
             if let Err(error) = self.identify_device(&mut port) {
@@ -910,7 +830,6 @@ impl AhciController {
         Ok(port)
     }
 
-    /// Stop command processing on a port
     fn discard_port(&self, port: AhciPort) -> Result<(), AhciError> {
         match self.stop_port(port.port_num) {
             Ok(()) => Ok(()),
@@ -951,7 +870,6 @@ impl AhciController {
     fn stop_port(&self, port_num: u8) -> Result<(), AhciError> {
         let port_regs = self.port_regs(port_num);
 
-        // Clear ST (Start) bit
         port_regs.cmd.modify(PORT_CMD::ST::CLEAR);
 
         // Wait for CR (Command List Running) to clear (AHCI spec: up to 500ms)
@@ -964,7 +882,6 @@ impl AhciController {
         // shutdown/recovery still attempts to stop FIS DMA writes.
         port_regs.cmd.modify(PORT_CMD::FRE::CLEAR);
 
-        // Wait for FR (FIS Receive Running) to clear
         let fr_cleared = wait_for(500, || !port_regs.cmd.is_set(PORT_CMD::FR));
         if !fr_cleared {
             log::error!("AHCI Port {}: Timeout waiting for FR to clear", port_num);
@@ -976,7 +893,6 @@ impl AhciController {
         Ok(())
     }
 
-    /// Enable FIS receive on a stopped port before waiting for readiness.
     fn enable_fis_receive(&self, port_num: u8) -> Result<(), AhciError> {
         let port_regs = self.port_regs(port_num);
         if !wait_for(500, || !port_regs.cmd.is_set(PORT_CMD::CR)) {
@@ -986,7 +902,6 @@ impl AhciController {
         Ok(())
     }
 
-    /// Enable the command engine on an idle (`!BSY && !DRQ`) port.
     fn start_command_engine(&self, port_num: u8) -> Result<(), AhciError> {
         let port_regs = self.port_regs(port_num);
         if !wait_for(500, || !port_regs.cmd.is_set(PORT_CMD::CR)) {
@@ -1018,7 +933,6 @@ impl AhciController {
         }
     }
 
-    /// Find a free command slot
     fn find_free_slot(&self, port_num: u8) -> Option<u8> {
         if self.is_port_quarantined(port_num) {
             return None;
@@ -1031,21 +945,16 @@ impl AhciController {
         (0..self.num_cmd_slots).find(|&i| slots & (1 << i) == 0)
     }
 
-    /// Issue a command and wait for completion
-    ///
-    /// On error or timeout, performs port recovery per AHCI spec section 6.2.2:
-    /// stops the command engine, clears error bits, and restarts.
+    /// Performs port recovery per AHCI spec section 6.2.2 on error or timeout.
     fn issue_command(&self, port: &AhciPort, slot: u8) -> Result<(), AhciError> {
         self.issue_command_with_timeout(port, slot, 30000)
     }
 
-    /// Identify a SATA device
     fn identify_device(&self, port: &mut AhciPort) -> Result<(), AhciError> {
         let slot = self
             .find_free_slot(port.port_num)
             .ok_or(AhciError::PortNotReady)?;
 
-        // Allocate buffer for identify data (512 bytes)
         let mut buffer = self.allocate_dma(512)?;
         buffer.as_mut_slice().fill(0);
         let buffer_addr = buffer.dma_address();
@@ -1053,7 +962,6 @@ impl AhciController {
             .sync_for_device(0..buffer.len(), DmaDirection::FromDevice)
             .map_err(|_| AhciError::DmaError)?;
 
-        // Setup command header
         let header = unsafe { &mut *port.command_header_ptr(slot) };
         header.dw0 = 0;
         header.set_cfl(5); // 5 DWORDs for H2D FIS
@@ -1061,20 +969,16 @@ impl AhciController {
         header.set_prdtl(1);
         header.prdbc = 0;
 
-        // Setup command table
         let table = unsafe { &mut *port.command_table_ptr(slot) };
         *table = CommandTable::default();
 
-        // Setup FIS
         let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
         *fis = FisRegH2D::new();
         fis.set_command(ATA_CMD_IDENTIFY);
 
-        // Setup PRDT
         table.prdt[0].set_address(buffer_addr);
         table.prdt[0].set_byte_count(512, true)?;
 
-        // Issue command
         let result = self.issue_command(port, slot);
         let buffer = Self::finish_dma_command(buffer, result)?;
 
@@ -1108,13 +1012,11 @@ impl AhciController {
         Ok(())
     }
 
-    /// Identify a SATAPI device (CD/DVD)
     fn identify_device_atapi(&self, port: &mut AhciPort) -> Result<(), AhciError> {
         let slot = self
             .find_free_slot(port.port_num)
             .ok_or(AhciError::PortNotReady)?;
 
-        // Allocate buffer for identify data (512 bytes)
         let mut buffer = self.allocate_dma(512)?;
         buffer.as_mut_slice().fill(0);
         buffer
@@ -1131,16 +1033,13 @@ impl AhciController {
         header.set_prdtl(1);
         header.prdbc = 0;
 
-        // Setup command table
         let table = unsafe { &mut *port.command_table_ptr(slot) };
         *table = CommandTable::default();
 
-        // Setup FIS for IDENTIFY PACKET DEVICE
         let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
         *fis = FisRegH2D::new();
         fis.set_command(ATA_CMD_IDENTIFY_PACKET);
 
-        // Setup PRDT
         let buffer_addr = buffer.dma_address();
         table.prdt[0].set_address(buffer_addr);
         table.prdt[0].set_byte_count(512, true)?;
@@ -1161,27 +1060,15 @@ impl AhciController {
 
         log::info!("AHCI Port {}: ATAPI device: {}", port.port_num, model_str);
 
-        // Now get the capacity using READ CAPACITY
         self.read_capacity_atapi(port)?;
 
         Ok(())
     }
 
-    /// Maximum immediate retries for ATAPI `UNIT ATTENTION` during capacity probe.
     const ATAPI_MAX_UNIT_ATTENTION_RETRIES: u32 = 3;
-    /// Maximum delayed retries for ATAPI `NOT READY (04h/01h: becoming ready)`.
     const ATAPI_MAX_BECOMING_READY_RETRIES: u32 = 20;
-    /// Delay between `NOT READY (04h/01h)` retries in microseconds (100 ms).
     const ATAPI_BECOMING_READY_DELAY_US: u64 = 100_000;
 
-    /// Read capacity from ATAPI device using SCSI READ CAPACITY(10).
-    ///
-    /// On a device `CHECK CONDITION` with `NOT READY` or `UNIT ATTENTION` in
-    /// `PxTFD`, issues SCSI `REQUEST SENSE` to inspect Sense Key / ASC / ASCQ:
-    /// - `UNIT ATTENTION` (`0x06`): cleared by `REQUEST SENSE`, retry immediately.
-    /// - `NOT READY` (`0x02`, `04h/01h`): becoming ready, wait and retry.
-    /// - All other sense codes (including `3Ah` medium not present) and all
-    ///   transport errors fail immediately.
     fn read_capacity_atapi(&self, port: &mut AhciPort) -> Result<(), AhciError> {
         let mut ua_retries = 0u32;
         let mut not_ready_retries = 0u32;
@@ -1239,8 +1126,6 @@ impl AhciController {
         }
     }
 
-    /// Issue SCSI `REQUEST SENSE` (18 bytes) via ATAPI PACKET to read and clear
-    /// the current sense state.
     fn request_sense_atapi(&self, port: &AhciPort) -> Result<Option<AtapiSense>, AhciError> {
         const SENSE_LEN: u32 = 18;
         let slot = self
@@ -1282,13 +1167,11 @@ impl AhciController {
         Ok(AtapiSense::parse(&buffer.as_slice()[..SENSE_LEN as usize]))
     }
 
-    /// Issue one SCSI READ CAPACITY(10) command via ATAPI PACKET.
     fn read_capacity_atapi_once(&self, port: &mut AhciPort) -> Result<(), AhciError> {
         let slot = self
             .find_free_slot(port.port_num)
             .ok_or(AhciError::PortNotReady)?;
 
-        // Allocate buffer for capacity data (8 bytes)
         let mut buffer = self.allocate_dma(8)?;
         buffer.as_mut_slice().fill(0);
         let buffer_addr = buffer.dma_address();
@@ -1296,15 +1179,12 @@ impl AhciController {
             .sync_for_device(0..buffer.len(), DmaDirection::FromDevice)
             .map_err(|_| AhciError::DmaError)?;
 
-        // Setup command header (set ATAPI bit)
         let header = unsafe { &mut *port.command_header_ptr(slot) };
         header.init_atapi();
 
-        // Setup command table
         let table = unsafe { &mut *port.command_table_ptr(slot) };
         *table = CommandTable::default();
 
-        // Setup FIS for ATAPI PACKET command
         let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
         *fis = FisRegH2D::new();
         fis.set_command(ATA_CMD_PACKET);
@@ -1312,10 +1192,8 @@ impl AhciController {
         fis.lba1 = 8; // Byte count limit (low)
         fis.lba2 = 0; // Byte count limit (high)
 
-        // Setup ATAPI command (SCSI READ CAPACITY(10))
         table.acmd[0] = SCSI_CMD_READ_CAPACITY_10;
 
-        // Setup PRDT
         table.prdt[0].set_address(buffer_addr);
         table.prdt[0].set_byte_count(8, true)?;
 
@@ -1351,12 +1229,9 @@ impl AhciController {
         Ok(())
     }
 
-    /// Maximum sectors per ATA READ DMA EXT command (64KB at 512-byte sectors)
     const MAX_SATA_SECTORS_PER_CMD: u32 = 128;
-    /// Maximum sectors per ATAPI PACKET READ(10) command (32KB at 2048-byte sectors)
-    /// Limited by the 16-bit byte count field in the PACKET FIS
+    /// Limited by the 16-bit byte count field in the PACKET FIS.
     const MAX_ATAPI_SECTORS_PER_CMD: u32 = 16;
-    /// Maximum number of retries for a failed read
     const MAX_RETRIES: u32 = 3;
 
     pub(super) fn transfer(
@@ -1399,24 +1274,20 @@ impl AhciController {
             start_lba,
             sector_size as usize,
             max_chunk,
-            |lba, count, chunk| {
-                match chunk {
-                    Transfer::Read(data) => self.read_chunk_with_retry(
-                        port_index,
-                        device_type,
-                        lba,
-                        count,
-                        data,
-                        sector_size,
-                    ),
-                    // A failed command may already have written part of the range.
-                    Transfer::Write(_) => self.transfer_sata(port_index, lba, count, chunk),
-                }
+            |lba, count, chunk| match chunk {
+                Transfer::Read(data) => self.read_chunk_with_retry(
+                    port_index,
+                    device_type,
+                    lba,
+                    count,
+                    data,
+                    sector_size,
+                ),
+                Transfer::Write(_) => self.transfer_sata(port_index, lba, count, chunk),
             },
         )
     }
 
-    /// Read a single chunk with retry logic
     fn read_chunk_with_retry(
         &mut self,
         port_index: usize,
@@ -1578,7 +1449,6 @@ impl AhciController {
             .map_err(|_| AhciError::DmaError)
     }
 
-    /// Read sectors from a SATAPI device using ATAPI PACKET
     fn read_sectors_atapi(
         &mut self,
         port_index: usize,
@@ -1935,36 +1805,19 @@ impl AhciController {
         );
     }
 
-    /// Get the number of active ports
     pub fn num_active_ports(&self) -> usize {
         self.ports.len()
     }
 
-    /// Get port info
     pub fn get_port(&self, index: usize) -> Option<&AhciPort> {
         self.ports.get(index)
     }
 
-    /// Get the PCI address of this controller
     pub fn pci_address(&self) -> pci::PciAddress {
         self.pci_address
     }
 
-    // ========================================================================
-    // Security Commands (TCG Opal, IEEE 1667)
-    // ========================================================================
-
-    /// Read a response from the security subsystem.
-    ///
-    /// # Arguments
-    /// * `port_index` - Port index
-    /// * `protocol` - How the drive moves the data
-    /// * `protocol_id` - Security Protocol ID (0x00=enumerate, 0x01=TCG, 0xEE=IEEE 1667)
-    /// * `sp_specific` - Protocol-specific value (e.g., ComID for TCG)
-    /// * `buffer` - Buffer to receive data
-    ///
-    /// # Returns
-    /// Number of bytes transferred on success
+    /// `protocol_id`: 0x00 = enumerate, 0x01 = TCG, 0xEE = IEEE 1667.
     pub fn trusted_receive(
         &mut self,
         port_index: usize,
@@ -1983,8 +1836,6 @@ impl AhciController {
         Ok(len)
     }
 
-    /// Send a command to the security subsystem, padded with zeros to whole
-    /// 512-byte blocks. Arguments as for [`Self::trusted_receive`].
     pub fn trusted_send(
         &mut self,
         port_index: usize,
@@ -2001,7 +1852,6 @@ impl AhciController {
         self.trusted(port_index, command, protocol_id, sp_specific, data)
     }
 
-    /// Run a security command that has no payload.
     pub fn trusted_non_data(
         &mut self,
         port_index: usize,
@@ -2094,11 +1944,9 @@ impl AhciController {
     }
 }
 
-/// Registry of initialized AHCI controllers
 static AHCI_CONTROLLERS: super::ControllerRegistry<AhciController> =
     super::ControllerRegistry::new("AHCI");
 
-/// Bring up an AHCI controller and its ports without publishing it.
 pub async fn init_controller(dev: &pci::PciDevice) -> Result<AhciController, AhciError> {
     log::info!(
         "Initializing AHCI controller at {}: {:04x}:{:04x}",
@@ -2110,7 +1958,6 @@ pub async fn init_controller(dev: &pci::PciDevice) -> Result<AhciController, Ahc
     AhciController::new(dev).await
 }
 
-/// Publish a controller from [`init_controller`] for block I/O.
 pub fn register_controller(
     address: pci::PciAddress,
     controller: AhciController,
@@ -2120,20 +1967,15 @@ pub fn register_controller(
     Ok(())
 }
 
-/// Shutdown all AHCI controllers
-///
-/// Called during ExitBootServices to prepare for OS handoff.
 pub fn shutdown() {
     AHCI_CONTROLLERS.for_each_mut(AhciController::shutdown_controller);
     AHCI_CONTROLLERS.shutdown_log();
 }
 
-/// Access one AHCI controller while retaining exclusive registry ownership.
 pub fn with_controller<R>(index: usize, f: impl FnOnce(&mut AhciController) -> R) -> Option<R> {
     AHCI_CONTROLLERS.with_mut(index, f)
 }
 
-/// Return the number of registered AHCI controllers.
 pub fn controller_count() -> usize {
     AHCI_CONTROLLERS.count()
 }

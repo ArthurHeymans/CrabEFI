@@ -18,15 +18,12 @@ pub enum EditEvent {
     Apply,
     Cancel,
 }
-/// Caret editor model. Focus stops: 0 field, 1 Cancel, 2 Apply.
 pub struct Editor {
     pub value: String,
     pub caret: usize,
     pub focus: usize,
     pub error: Option<&'static str>,
     limit: usize,
-    /// Whether Space on the Apply button commits. Off when Apply boots:
-    /// Space never boots.
     pub space_commits: bool,
 }
 impl Editor {
@@ -136,20 +133,15 @@ impl Editor {
     }
 }
 
-/// What a single-line field editor asks for.
 #[derive(Clone, Copy)]
 pub struct Prompt<'a> {
     pub title: &'a str,
     pub hint: &'a str,
     pub initial: &'a str,
-    /// Maximum length in bytes.
     pub limit: usize,
-    /// Whether Space on the Apply button commits.
     pub space_commits: bool,
 }
 
-/// Single-line field editor. With an anchor it is a popover on the row;
-/// without one it is a modal over the dimmed screen.
 pub async fn input(
     fb: &crate::Surface,
     backdrop: Backdrop<'_>,
@@ -182,7 +174,6 @@ pub async fn input(
             let h = m.small_line + 13 + field_h + message_h + m.button + 36;
             let rect = popover_rect(fb, anchor, w, h);
             backdrop();
-            // The page behind a popover is visible but not clickable.
             controls::clear_buttons(fb);
             let top = popover_frame(fb, rect, title);
             (rect.0 + 12, top + 10, rect.2 - 24, rect)

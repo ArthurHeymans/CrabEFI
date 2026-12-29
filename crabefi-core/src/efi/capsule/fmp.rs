@@ -1,49 +1,3 @@
-//! Firmware Management Protocol (FMP) Capsule Parsing
-//!
-//! This module parses the internal structure of FMP capsules, which contain
-//! one or more firmware update images.
-//!
-//! # FMP Capsule Structure
-//!
-//! ```text
-//! +------------------------------------------+
-//! | EFI_CAPSULE_HEADER                       |  (28 bytes, parsed by header.rs)
-//! +------------------------------------------+
-//! | EFI_FIRMWARE_MANAGEMENT_CAPSULE_HEADER   |  (8 bytes + offset array)
-//! |   version: u32                           |
-//! |   embedded_driver_count: u16             |
-//! |   payload_item_count: u16                |
-//! |   item_offset_list[]: u64[]              |  (one per driver + payload)
-//! +------------------------------------------+
-//! | Embedded Driver #0 (optional)            |
-//! +------------------------------------------+
-//! | ...                                      |
-//! +------------------------------------------+
-//! | EFI_FIRMWARE_MANAGEMENT_CAPSULE_IMAGE_HEADER #0  |
-//! |   version: u32                           |
-//! |   update_image_type_id: GUID             |
-//! |   update_image_index: u8                 |
-//! |   reserved[3]: u8                        |
-//! |   update_image_size: u32                 |
-//! |   update_vendor_code_size: u32           |
-//! |   (v2) update_hardware_instance: u64     |
-//! |   (v3) image_capsule_support: u64        |
-//! +------------------------------------------+
-//! | EFI_FIRMWARE_IMAGE_AUTHENTICATION        |  (PKCS#7 signature)
-//! |   monotonic_count: u64                   |
-//! |   auth_info: WIN_CERTIFICATE_UEFI_GUID   |
-//! +------------------------------------------+
-//! | Firmware Image Payload                   |
-//! +------------------------------------------+
-//! | Vendor Code (optional)                   |
-//! +------------------------------------------+
-//! ```
-//!
-//! # References
-//!
-//! - UEFI Specification 2.10, Section 23.1 — Firmware Management Protocol
-//! - EDK2 `MdePkg/Include/Guid/FmpCapsule.h`
-
 use crabefi_efi_types::capsule::{
     RawFirmwareImageAuth, RawFmpCapsuleHeader, RawFmpImageHeaderV1, RawFmpImageHeaderV2,
     RawFmpImageHeaderV3, RawFmpPayloadHeader,
@@ -54,115 +8,59 @@ use zerocopy::little_endian::U64;
 
 use super::header::CapsuleError;
 
-// ============================================================================
-// FMP Capsule Header
-// ============================================================================
-
-/// Parsed FMP capsule header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FmpCapsuleHeader<'a> {
-    /// Header version (must be 1).
     pub version: u32,
-    /// Number of embedded EFI drivers in the capsule.
     pub embedded_driver_count: u16,
-    /// Number of firmware update payload items.
     pub payload_item_count: u16,
-    /// Offsets to each item (drivers first, then payloads).
-    /// Offsets are relative to the start of the FMP capsule header.
     pub item_offsets: &'a [U64],
 }
 
-/// Minimum FMP capsule header size (version + counts, no offsets).
 const FMP_CAPSULE_HEADER_MIN_SIZE: usize = core::mem::size_of::<RawFmpCapsuleHeader>();
 
-// ============================================================================
-// FMP Capsule Image Header
-// ============================================================================
-
-/// Parsed FMP capsule image header (per-payload).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FmpImageHeader {
-    /// Header version (1, 2, or 3).
     pub version: u32,
-    /// GUID identifying the target firmware component.
     pub update_image_type_id: Guid,
-    /// Index of the firmware image within its device (usually 1).
     pub update_image_index: u8,
-    /// Size of the update image (including auth header if present).
     pub update_image_size: u32,
-    /// Size of vendor-specific update data after the image.
     pub update_vendor_code_size: u32,
-    /// Hardware instance (v2+), 0 = all instances.
     pub update_hardware_instance: u64,
-    /// Capsule support flags (v3+).
     pub image_capsule_support: u64,
 }
 
-/// Minimum FMP image header size (v1: 32 bytes).
 const FMP_IMAGE_HEADER_V1_SIZE: usize = core::mem::size_of::<RawFmpImageHeaderV1>();
-/// FMP image header v2 size (40 bytes).
 const FMP_IMAGE_HEADER_V2_SIZE: usize = core::mem::size_of::<RawFmpImageHeaderV2>();
-/// FMP image header v3 size (48 bytes).
 const FMP_IMAGE_HEADER_V3_SIZE: usize = core::mem::size_of::<RawFmpImageHeaderV3>();
 
-// ============================================================================
-// EDK2 FMP payload metadata
-// ============================================================================
-
-/// Signed EDK2 FMP payload header (`MSS1`) preceding the raw firmware image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FmpPayloadHeader {
-    /// Header size, including any future extension fields.
     pub header_size: u32,
-    /// Version of the firmware being installed.
     pub firmware_version: u32,
-    /// Rollback floor advertised by the incoming firmware.
     pub lowest_supported_version: u32,
 }
 
 const FMP_PAYLOAD_HEADER_SIGNATURE: [u8; 4] = *b"MSS1";
 const FMP_PAYLOAD_HEADER_MIN_SIZE: usize = core::mem::size_of::<RawFmpPayloadHeader>();
 
-// ============================================================================
-// EFI_FIRMWARE_IMAGE_AUTHENTICATION
-// ============================================================================
-
-/// Parsed authentication header wrapping an FMP update image.
-///
-/// Follows the UEFI 2.10 `EFI_FIRMWARE_IMAGE_AUTHENTICATION` envelope layout
-/// (`MonotonicCount` + `WIN_CERTIFICATE_UEFI_GUID`). Standard UEFI FMP
-/// capsules use [`EFI_CERT_TYPE_PKCS7_GUID`]; CrabEFI also allows backends to
-/// authenticate vendor-defined `CertType` GUIDs inside the same envelope via
-/// [`crate::platform::CapsuleBackend::verify_vendor_capsule_auth`].
 #[derive(Debug, Clone, Copy)]
 pub struct FirmwareImageAuth<'a> {
-    /// Monotonic count value (for anti-replay).
     pub monotonic_count: u64,
-    /// Size of the entire WIN_CERTIFICATE (including header).
     pub auth_info_size: u32,
-    /// `WIN_CERTIFICATE_UEFI_GUID.CertType` GUID.
     pub cert_type: Guid,
-    /// Borrowed payload bytes following the `WIN_CERTIFICATE_UEFI_GUID` header
-    /// (PKCS#7 DER for [`EFI_CERT_TYPE_PKCS7_GUID`], or backend-defined bytes).
     pub cert_data: &'a [u8],
 }
 
-/// WIN_CERTIFICATE header size: dwLength(4) + wRevision(2) + wCertificateType(2) = 8 bytes.
 const WIN_CERT_HEADER_SIZE: usize = 8;
 
-/// WIN_CERTIFICATE_UEFI_GUID header: WIN_CERT(8) + CertType GUID(16) = 24 bytes.
 const WIN_CERT_UEFI_GUID_HEADER_SIZE: usize = WIN_CERT_HEADER_SIZE + 16;
 
-/// EFI_FIRMWARE_IMAGE_AUTHENTICATION: monotonic_count(8) + WIN_CERT_UEFI_GUID.
-const AUTH_HEADER_MIN_SIZE: usize = core::mem::size_of::<RawFirmwareImageAuth>(); // 32 bytes
+const AUTH_HEADER_MIN_SIZE: usize = core::mem::size_of::<RawFirmwareImageAuth>();
 
-/// Expected `WIN_CERTIFICATE.wRevision` (`WIN_CERT_REVISION_2_0`).
 const WIN_CERT_REVISION_2_0: u16 = 0x0200;
 
-/// Expected certificate type for GUID-identified signatures.
 const WIN_CERT_TYPE_EFI_GUID: u16 = 0x0EF1;
 
-/// GUID identifying a PKCS#7 certificate in WIN_CERTIFICATE_UEFI_GUID.
 pub const EFI_CERT_TYPE_PKCS7_GUID: Guid = Guid::from_fields(
     0x4AAFD29D,
     0x68DF,
@@ -172,13 +70,6 @@ pub const EFI_CERT_TYPE_PKCS7_GUID: Guid = Guid::from_fields(
     &[0x34, 0x7D, 0x37, 0x56, 0x65, 0xA7],
 );
 
-// ============================================================================
-// Parsing Functions
-// ============================================================================
-
-/// Parse the FMP capsule header from the capsule payload (after EFI_CAPSULE_HEADER).
-///
-/// `data` should start at the first byte after the `EFI_CAPSULE_HEADER`.
 pub fn parse_fmp_capsule_header(data: &[u8]) -> Result<FmpCapsuleHeader<'_>, CapsuleError> {
     let (raw, rest) =
         RawFmpCapsuleHeader::ref_from_prefix(data).map_err(|_| CapsuleError::InvalidFmpHeader)?;
@@ -219,9 +110,6 @@ pub fn parse_fmp_capsule_header(data: &[u8]) -> Result<FmpCapsuleHeader<'_>, Cap
     })
 }
 
-/// Parse an FMP capsule image header at the given offset within the FMP payload.
-///
-/// `data` should start at the beginning of the `EFI_FIRMWARE_MANAGEMENT_CAPSULE_IMAGE_HEADER`.
 pub fn parse_fmp_image_header(data: &[u8]) -> Result<FmpImageHeader, CapsuleError> {
     let (v1, rest) = RawFmpImageHeaderV1::ref_from_prefix(data)
         .map_err(|_| CapsuleError::InvalidFmpImageHeader)?;
@@ -271,7 +159,6 @@ pub fn parse_fmp_image_header(data: &[u8]) -> Result<FmpImageHeader, CapsuleErro
     })
 }
 
-/// Get the size of the FMP image header based on its version.
 pub fn fmp_image_header_size(version: u32) -> usize {
     match version {
         3.. => FMP_IMAGE_HEADER_V3_SIZE,
@@ -280,7 +167,6 @@ pub fn fmp_image_header_size(version: u32) -> usize {
     }
 }
 
-/// Parse signed EDK2 `MSS1` metadata and return the raw firmware payload.
 pub fn parse_fmp_payload_header(data: &[u8]) -> Result<(FmpPayloadHeader, &[u8]), CapsuleError> {
     let (raw, _) = RawFmpPayloadHeader::ref_from_prefix(data)
         .map_err(|_| CapsuleError::InvalidFmpPayloadHeader)?;
@@ -305,13 +191,6 @@ pub fn parse_fmp_payload_header(data: &[u8]) -> Result<(FmpPayloadHeader, &[u8])
     ))
 }
 
-/// Parse the authentication header from the start of an FMP update image.
-///
-/// `data` should start at the first byte of the update image payload
-/// (i.e., immediately after the FMP image header).
-///
-/// Returns the parsed auth header and the offset of the actual firmware
-/// image data within `data` (after the auth header).
 pub fn parse_firmware_image_auth(
     data: &[u8],
 ) -> Result<(FirmwareImageAuth<'_>, usize), CapsuleError> {
@@ -351,7 +230,6 @@ pub fn parse_firmware_image_auth(
         return Err(CapsuleError::AuthenticationFailed);
     }
 
-    // Total auth header size = monotonic_count(8) + WIN_CERTIFICATE(dwLength)
     let auth_total_size = 8usize
         .checked_add(dw_length)
         .ok_or(CapsuleError::AuthenticationFailed)?;
@@ -364,7 +242,6 @@ pub fn parse_firmware_image_auth(
         return Err(CapsuleError::AuthenticationFailed);
     }
 
-    // Signature/certificate payload follows the WIN_CERTIFICATE_UEFI_GUID header.
     let cert_data = &data[AUTH_HEADER_MIN_SIZE..auth_total_size];
 
     Ok((

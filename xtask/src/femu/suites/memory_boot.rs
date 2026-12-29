@@ -1,11 +1,3 @@
-//! LinuxBoot memory-only handoff: the memory-boot CrabEFI ELF starts one EFI
-//! application staged in a CEFI CBMEM record and drives no device.
-//!
-//! Needs the memory-boot ELF and `memory-boot-test.efi`:
-//! `cargo build -p crabefi-coreboot --release --target x86_64-unknown-none
-//! --no-default-features --features memory-boot`, then
-//! `verify femu --suite memory-boot --elf <that ELF>`.
-
 use femu_bus::{Clock, Device, Width};
 use femu_nvme::{Nvme, NvmeConfig, NvmeNamespaceConfig};
 use femu_pc::coreboot::{CbFramebuffer, CbmemEntry, CorebootConfig};
@@ -16,9 +8,7 @@ use crate::femu::{Build, BuiltProfile, Expect, Milestone, Profile, Suite};
 
 const RAM_BYTES: usize = 256 * 1024 * 1024;
 const FB_ADDR: u64 = 0x0700_0000;
-/// Page-aligned reserved allocation holding the CEFI record.
 const RECORD_ADDR: u64 = 0x0800_0000;
-/// CBMEM ID `CEFI` (`docs/X86_ENTRY_ABI.md`).
 const CBMEM_ID_EFI_IMAGE: u32 = 0x4345_4649;
 const LOAD_OPTIONS: &str = "femu memory boot";
 
@@ -33,8 +23,6 @@ pub(crate) const SUITE: Suite = Suite {
     profiles: PROFILES,
 };
 
-/// The version 1 CEFI record: header, UTF-16LE load options with their NUL,
-/// then the PE image.
 fn cefi_record(image: &[u8]) -> Vec<u8> {
     const HEADER_SIZE: u32 = 24;
     let options: Vec<u8> = LOAD_OPTIONS
@@ -53,9 +41,6 @@ fn cefi_record(image: &[u8]) -> Vec<u8> {
     record
 }
 
-/// Stage the app the way LinuxBoot does, next to an NVMe disk and a
-/// framebuffer: memory boot must not touch the disk, and must invalidate the
-/// coreboot framebuffer record at ExitBootServices.
 fn build_staged_app(clock: Clock, app: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let nvme = Nvme::with_config(

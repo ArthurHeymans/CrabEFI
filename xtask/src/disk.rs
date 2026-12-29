@@ -1,7 +1,3 @@
-//! Disk Image Creation
-//!
-//! Creates GPT disk images for CrabEFI integration tests.
-
 use anyhow::{Context, Result, bail};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -10,33 +6,22 @@ use std::process::Command;
 
 use crate::Arch;
 
-/// Default disk size for small EFI app tests.
 const DEFAULT_DISK_SIZE: u64 = 64 * 1024 * 1024;
-/// Larger disk size for Windows/WinPE media. WinPE boot.wim is far larger than
-/// the default 64 MiB smoke-test disk.
 const WINDOWS_MEDIA_DISK_SIZE: u64 = 1024 * 1024 * 1024;
 const SECTOR_SIZE: u64 = 512;
-/// The sole test partition starts at 1 MiB to leave room for GPT.
 const PARTITION_START_SECTOR: u64 = 2048;
 
-/// GPT signature "EFI PART"
 const GPT_SIGNATURE: u64 = 0x5452415020494645;
-/// GPT Header size
 const GPT_HEADER_SIZE: u32 = 92;
-/// GPT Partition entry size
 const GPT_ENTRY_SIZE: u32 = 128;
-/// Number of partition entries
 const GPT_NUM_ENTRIES: u32 = 128;
 
-/// EFI System Partition GUID: C12A7328-F81F-11D2-BA4B-00A0C93EC93B
 const ESP_TYPE_GUID: [u8; 16] = [
     0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 ];
-/// Basic data GUID: EBD0A0A2-B9E5-4433-87C0-68B6B72699C7.
 const BASIC_DATA_TYPE_GUID: [u8; 16] = [
     0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7,
 ];
-/// Linux filesystem data GUID: 0FC63DAF-8483-4772-8E79-3D69D8477DE4.
 const LINUX_TYPE_GUID: [u8; 16] = [
     0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
 ];
@@ -57,19 +42,11 @@ impl DiskGeometry {
         Self {
             disk_size,
             total_sectors,
-            // Last usable sector before the 33-sector backup GPT area.
             partition_end_sector: total_sectors - 34,
         }
     }
 }
 
-/// Return an mtools image specifier for the ESP inside a generated disk image.
-///
-/// # Arguments
-/// * `disk_path` - Path to the raw GPT disk image
-///
-/// # Returns
-/// An mtools `-i` argument that points at the ESP byte offset.
 pub fn mtools_esp_image(disk_path: &Path) -> String {
     format!(
         "{}@@{}",
@@ -78,8 +55,6 @@ pub fn mtools_esp_image(disk_path: &Path) -> String {
     )
 }
 
-/// Check a generated test disk's ESP with dosfstools without repairing it.
-/// The extracted copy contains only the partition, not either GPT header.
 pub fn check_test_filesystem(disk_path: &Path) -> Result<()> {
     let mut disk = File::open(disk_path)?;
     let geometry = DiskGeometry::new(disk.metadata()?.len());
@@ -105,12 +80,6 @@ pub fn check_test_filesystem(disk_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Create a test disk image with GPT partition table and FAT32 ESP
-///
-/// # Arguments
-/// * `output` - Path for the output disk image
-/// * `efi_app` - Optional path to an EFI application to install as boot application
-/// * `arch` - Target architecture (determines EFI boot path name)
 pub fn create_test_disk(output: &str, efi_app: Option<&str>, arch: Arch) -> Result<()> {
     create_test_disk_with_size(output, efi_app, arch, DEFAULT_DISK_SIZE)
 }
@@ -131,7 +100,6 @@ fn create_test_disk_with_size(
         geometry.partition_end_sector,
     )?;
 
-    // If we have an EFI app, copy it
     if let Some(app_path) = efi_app {
         install_efi_app(output, app_path, arch)?;
     }
@@ -140,8 +108,6 @@ fn create_test_disk_with_size(
     Ok(())
 }
 
-/// Create a disk laid out like Windows installation media: one FAT32 basic
-/// data partition, too large to pass as a small ESP-like partition.
 pub fn create_basic_data_test_disk(output: &str, efi_app: &str, arch: Arch) -> Result<()> {
     let geometry = DiskGeometry::new(WINDOWS_MEDIA_DISK_SIZE);
     create_partitioned_disk(
@@ -158,7 +124,6 @@ pub fn create_basic_data_test_disk(output: &str, efi_app: &str, arch: Arch) -> R
     install_efi_app(output, efi_app, arch)
 }
 
-/// Build a GPT disk with one partition, using the same entry bytes for both copies and their CRC.
 fn create_partitioned_disk(
     output: &Path,
     geometry: DiskGeometry,
@@ -180,16 +145,12 @@ fn create_partitioned_disk(
     Ok(())
 }
 
-/// Write a protective MBR for GPT
 fn write_protective_mbr(file: &mut File, geometry: DiskGeometry) -> Result<()> {
     let mut mbr = [0u8; 512];
 
-    // Boot signature
     mbr[510] = 0x55;
     mbr[511] = 0xAA;
 
-    // Partition entry 1 (at offset 446)
-    // Status: 0x00 (not bootable)
     mbr[446] = 0x00;
     // CHS start: 0x000200 (head=0, sector=2, cylinder=0)
     mbr[447] = 0x00;
@@ -201,9 +162,7 @@ fn write_protective_mbr(file: &mut File, geometry: DiskGeometry) -> Result<()> {
     mbr[451] = 0xFF;
     mbr[452] = 0xFF;
     mbr[453] = 0xFF;
-    // LBA start: 1
     mbr[454..458].copy_from_slice(&1u32.to_le_bytes());
-    // LBA count: total sectors - 1
     let sectors = (geometry.total_sectors - 1).min(0xFFFFFFFF) as u32;
     mbr[458..462].copy_from_slice(&sectors.to_le_bytes());
 
@@ -212,7 +171,6 @@ fn write_protective_mbr(file: &mut File, geometry: DiskGeometry) -> Result<()> {
     Ok(())
 }
 
-/// Write GPT header (primary or backup)
 fn write_gpt_header(
     file: &mut File,
     primary: bool,
@@ -222,22 +180,14 @@ fn write_gpt_header(
 ) -> Result<()> {
     let mut header = [0u8; 512];
 
-    // Signature "EFI PART"
     header[0..8].copy_from_slice(&GPT_SIGNATURE.to_le_bytes());
 
-    // Revision 1.0
     header[8..12].copy_from_slice(&0x00010000u32.to_le_bytes());
 
-    // Header size
     header[12..16].copy_from_slice(&GPT_HEADER_SIZE.to_le_bytes());
 
-    // Header CRC32 (will be calculated after filling other fields)
-    // Skip for now, fill with 0
-
-    // Reserved
     header[20..24].copy_from_slice(&0u32.to_le_bytes());
 
-    // Current LBA
     let current_lba = if primary {
         1
     } else {
@@ -245,7 +195,6 @@ fn write_gpt_header(
     };
     header[24..32].copy_from_slice(&current_lba.to_le_bytes());
 
-    // Backup LBA
     let backup_lba = if primary {
         geometry.total_sectors - 1
     } else {
@@ -253,38 +202,29 @@ fn write_gpt_header(
     };
     header[32..40].copy_from_slice(&backup_lba.to_le_bytes());
 
-    // First usable LBA (after primary GPT + partition entries)
-    let first_usable = 34u64; // LBA 34 typically
+    let first_usable = 34u64;
     header[40..48].copy_from_slice(&first_usable.to_le_bytes());
 
-    // Last usable LBA (before backup GPT)
     let last_usable = geometry.partition_end_sector;
     header[48..56].copy_from_slice(&last_usable.to_le_bytes());
 
-    // Disk GUID (random but deterministic for testing)
     let disk_guid: [u8; 16] = [
         0xCA, 0xFE, 0xBA, 0xBE, 0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE,
         0xF0,
     ];
     header[56..72].copy_from_slice(&disk_guid);
 
-    // Partition entries starting LBA
     header[72..80].copy_from_slice(&entries_lba.to_le_bytes());
 
-    // Number of partition entries
     header[80..84].copy_from_slice(&GPT_NUM_ENTRIES.to_le_bytes());
 
-    // Size of partition entry
     header[84..88].copy_from_slice(&GPT_ENTRY_SIZE.to_le_bytes());
 
-    // CRC32 of partition entries
     header[88..92].copy_from_slice(&entries_crc.to_le_bytes());
 
-    // Calculate header CRC32
     let header_crc = crc32(&header[0..GPT_HEADER_SIZE as usize]);
     header[16..20].copy_from_slice(&header_crc.to_le_bytes());
 
-    // Write header
     let offset = current_lba * SECTOR_SIZE;
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(&header)?;
@@ -293,29 +233,23 @@ fn write_gpt_header(
 }
 
 fn gpt_partition_entries(geometry: DiskGeometry, type_guid: [u8; 16], name: &str) -> Vec<u8> {
-    // Each entry is 128 bytes, we have 128 entries = 16384 bytes = 32 sectors
     let entries_size = (GPT_NUM_ENTRIES * GPT_ENTRY_SIZE) as usize;
     let mut entries = vec![0u8; entries_size];
 
-    // First (and only) entry
     let entry = &mut entries[0..128];
     entry[0..16].copy_from_slice(&type_guid);
 
-    // Unique partition GUID
     let part_guid: [u8; 16] = [
         0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
         0x10,
     ];
     entry[16..32].copy_from_slice(&part_guid);
 
-    // Starting and ending LBA
     entry[32..40].copy_from_slice(&PARTITION_START_SECTOR.to_le_bytes());
     entry[40..48].copy_from_slice(&geometry.partition_end_sector.to_le_bytes());
 
-    // Attributes (none)
     entry[48..56].copy_from_slice(&0u64.to_le_bytes());
 
-    // Partition name (UTF-16LE)
     for (field, unit) in entry[56..]
         .as_chunks_mut::<2>()
         .0
@@ -327,7 +261,6 @@ fn gpt_partition_entries(geometry: DiskGeometry, type_guid: [u8; 16], name: &str
     entries
 }
 
-/// Simple CRC32 implementation (IEEE polynomial)
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFFFFFFu32;
     for &byte in data {
@@ -343,22 +276,17 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Create FAT32 filesystem in the partition
 fn create_fat32_in_partition(disk_path: &str, start_sector: u64, end_sector: u64) -> Result<()> {
-    // Calculate partition size in sectors
     let partition_sectors = end_sector - start_sector + 1;
     let partition_size = partition_sectors * SECTOR_SIZE;
 
-    // Create a temporary file for the FAT32 image
     let fat_temp = format!("{}.fat", disk_path);
 
-    // Create empty FAT image
     let mut fat_file = File::create(&fat_temp)?;
     fat_file.set_len(partition_size)?;
     fat_file.flush()?;
     drop(fat_file);
 
-    // Format with mkfs.fat
     let status = Command::new("mkfs.fat")
         .args(["-F", "32", "-n", "ESP", &fat_temp])
         .status()
@@ -369,15 +297,13 @@ fn create_fat32_in_partition(disk_path: &str, start_sector: u64, end_sector: u64
         bail!("mkfs.fat failed");
     }
 
-    // Copy FAT image into the disk at the partition offset
     let mut fat_file = File::open(&fat_temp)?;
     let mut disk_file = OpenOptions::new().write(true).open(disk_path)?;
 
     let offset = start_sector * SECTOR_SIZE;
     disk_file.seek(SeekFrom::Start(offset))?;
 
-    // Copy in chunks
-    let mut buffer = vec![0u8; 1024 * 1024]; // 1MB buffer
+    let mut buffer = vec![0u8; 1024 * 1024];
     loop {
         let bytes_read = fat_file.read(&mut buffer)?;
         if bytes_read == 0 {
@@ -388,13 +314,11 @@ fn create_fat32_in_partition(disk_path: &str, start_sector: u64, end_sector: u64
 
     disk_file.flush()?;
 
-    // Clean up temp file
     let _ = std::fs::remove_file(&fat_temp);
 
     Ok(())
 }
 
-/// Get the EFI boot filename for the given architecture
 fn efi_boot_filename(arch: Arch) -> &'static str {
     match arch {
         Arch::X86_64 => "BOOTX64.EFI",
@@ -403,16 +327,13 @@ fn efi_boot_filename(arch: Arch) -> &'static str {
     }
 }
 
-/// Install EFI application to the disk
 fn install_efi_app(disk_path: &str, app_path: &str, arch: Arch) -> Result<()> {
     if !Path::new(app_path).exists() {
         bail!("EFI application not found: {}", app_path);
     }
 
-    // Use mtools -i option with @@ offset syntax to access partition
     let disk_with_offset = mtools_esp_image(Path::new(disk_path));
 
-    // Create directory structure
     let _ = Command::new("mmd")
         .args(["-i", &disk_with_offset, "::/EFI"])
         .status();
@@ -421,7 +342,6 @@ fn install_efi_app(disk_path: &str, app_path: &str, arch: Arch) -> Result<()> {
         .args(["-i", &disk_with_offset, "::/EFI/BOOT"])
         .status();
 
-    // Copy EFI application
     let boot_filename = efi_boot_filename(arch);
     let dest = format!("::/EFI/BOOT/{}", boot_filename);
     let status = Command::new("mcopy")
@@ -438,29 +358,15 @@ fn install_efi_app(disk_path: &str, app_path: &str, arch: Arch) -> Result<()> {
     Ok(())
 }
 
-/// Install EFI application and populate \EFI\Linux with LFN test files.
-///
-/// Creates a disk image with:
-///   - \EFI\BOOT\<BOOT_EFI>  (the test app, arch-dependent name)
-///   - \EFI\Linux\nixos-kernel-6.12.9-linux-x86_64-5kg0k0b55f3mz75b7bl2fvkl0cqkzmam.efi  (71 chars)
-///   - \EFI\Linux\nixos-6.6.0.efi  (short name)
-///
-/// The long filename is specifically chosen to exceed 64 characters, which
-/// previously triggered a truncation bug in the FAT LFN -> heapless::String<64>
-/// conversion.
 pub fn create_directory_test_disk(output: &str, efi_app: &str, arch: Arch) -> Result<()> {
-    // Start with a normal test disk that has the EFI app
     create_test_disk(output, Some(efi_app), arch)?;
 
     let disk_with_offset = mtools_esp_image(Path::new(output));
 
-    // Create \EFI\Linux directory
     let _ = Command::new("mmd")
         .args(["-i", &disk_with_offset, "::/EFI/Linux"])
         .status();
 
-    // Create a small fake PE file to use as UKI stubs.
-    // A valid PE needs at least a DOS header with the magic 'MZ'.
     let fake_efi = tempfile::NamedTempFile::new()?;
     {
         let mut f = std::io::BufWriter::new(fake_efi.as_file());
@@ -472,7 +378,6 @@ pub fn create_directory_test_disk(output: &str, efi_app: &str, arch: Arch) -> Re
     }
     let fake_path = fake_efi.path().to_string_lossy().to_string();
 
-    // Long filename: 71 characters - exceeds old 64-byte heapless::String limit
     let long_name = "nixos-kernel-6.12.9-linux-x86_64-5kg0k0b55f3mz75b7bl2fvkl0cqkzmam.efi";
     let long_dest = format!("::/EFI/Linux/{}", long_name);
     let status = Command::new("mcopy")
@@ -484,7 +389,6 @@ pub fn create_directory_test_disk(output: &str, efi_app: &str, arch: Arch) -> Re
     }
     println!("Installed {} (len={})", long_name, long_name.len());
 
-    // Short filename (< 64 chars)
     let short_name = "nixos-6.6.0.efi";
     let short_dest = format!("::/EFI/Linux/{}", short_name);
     let status = Command::new("mcopy")
@@ -499,11 +403,6 @@ pub fn create_directory_test_disk(output: &str, efi_app: &str, arch: Arch) -> Re
     Ok(())
 }
 
-/// Create the boot policy test's internal (NVMe) and external (USB) disks.
-///
-/// Both start `efi_app` from the removable-media default path. The internal
-/// disk adds an unloadable `\EFI\POLICY\BROKEN.EFI`, the external disk the
-/// app again as `\EFI\POLICY\USB.EFI`, and under a long name.
 pub fn create_boot_policy_disks(
     internal: &Path,
     external: &Path,
@@ -535,8 +434,6 @@ pub fn create_boot_policy_disks(
     Ok(())
 }
 
-/// Install the Secure Boot test app, signed with the test-only db signing key
-/// so it still boots once Secure Boot enforces, and copy `fixtures/esp`.
 pub fn create_secure_boot_auth_disk(
     output: &str,
     efi_app: &str,
@@ -560,25 +457,12 @@ pub fn create_secure_boot_auth_disk(
     create_test_disk(output, Some(&signed.path().to_string_lossy()), arch)?;
     let image = mtools_esp_image(Path::new(output));
     copy_tree_to_esp(&image, &fixtures.join("esp"), "::")?;
-    // Opt-in Ubuntu shim from `./crabefi fetch-shim`; not redistributed here.
     if let Some(shim) = std::env::var_os("CRABEFI_SB_SHIM_DIR") {
         copy_tree_to_esp(&image, Path::new(&shim), "::/sbtest/ubuntu")?;
     }
     Ok(())
 }
 
-/// Create a disk image for the GRUB + Linux boot-chain test.
-///
-/// Disk layout:
-///   /EFI/BOOT/BOOTX64.EFI          GRUB standalone EFI binary
-///   /boot/grub/grub.cfg             GRUB configuration
-///   /vmlinuz                        Linux kernel
-///   /initramfs.cpio                 u-root initramfs
-///
-/// CrabEFI discovers the ESP, loads GRUB as the default UEFI boot
-/// application, GRUB reads its embedded config, loads the kernel and
-/// initramfs, and boots Linux into a u-root userspace that prints a
-/// test marker to the serial console.
 pub fn create_grub_linux_disk(
     output: &str,
     grub_efi: &str,
@@ -587,7 +471,6 @@ pub fn create_grub_linux_disk(
     grub_cfg: &str,
     arch: Arch,
 ) -> Result<()> {
-    // Sanity-check inputs
     for (label, path) in [
         ("GRUB EFI", grub_efi),
         ("kernel", kernel),
@@ -601,12 +484,10 @@ pub fn create_grub_linux_disk(
 
     println!("Creating GRUB+Linux test disk: {}", output);
 
-    // Start with a bare GPT + ESP disk
     create_test_disk(output, None, arch)?;
 
     let disk_with_offset = mtools_esp_image(Path::new(output));
 
-    // ── Install GRUB as the default UEFI boot application ────────────
     let _ = Command::new("mmd")
         .args(["-i", &disk_with_offset, "::/EFI"])
         .status();
@@ -625,7 +506,6 @@ pub fn create_grub_linux_disk(
     }
     println!("  Installed GRUB as EFI/BOOT/{}", boot_filename);
 
-    // ── Install grub.cfg on disk ─────────────────────────────────────
     let _ = Command::new("mmd")
         .args(["-i", &disk_with_offset, "::/boot"])
         .status();
@@ -642,7 +522,6 @@ pub fn create_grub_linux_disk(
     }
     println!("  Installed boot/grub/grub.cfg");
 
-    // ── Install the Linux kernel ─────────────────────────────────────
     let status = Command::new("mcopy")
         .args(["-i", &disk_with_offset, kernel, "::/vmlinuz"])
         .status()
@@ -652,7 +531,6 @@ pub fn create_grub_linux_disk(
     }
     println!("  Installed vmlinuz");
 
-    // ── Install the initramfs ────────────────────────────────────────
     let status = Command::new("mcopy")
         .args(["-i", &disk_with_offset, initramfs, "::/initramfs.cpio"])
         .status()
@@ -666,8 +544,6 @@ pub fn create_grub_linux_disk(
     Ok(())
 }
 
-/// Create a FAT disk with three choices: an EFI fallback (which must be
-/// ignored), a broken default BLS entry, and a working native GRUB entry.
 pub fn create_native_fat_disk(output: &Path, efi_app: &str, kernel: &Path) -> Result<()> {
     let fixture = tempfile::tempdir()?;
     let root = fixture.path().join("root");
@@ -739,7 +615,6 @@ pub fn create_native_fat_disk(output: &Path, efi_app: &str, kernel: &Path) -> Re
     Ok(())
 }
 
-/// Create a test disk with no ESP, so the kernel and initramfs can only be read through ext.
 pub fn create_ext_linux_disk(
     output: &Path,
     kernel: &Path,
@@ -759,7 +634,6 @@ pub fn create_ext_linux_disk(
         ),
     )?;
 
-    // A parseable but unusable root entry must not hide the /boot entry.
     let loader = root.path().join("loader");
     std::fs::create_dir_all(loader.join("entries"))?;
     std::fs::write(loader.join("loader.conf"), "default stale\n")?;
@@ -768,8 +642,6 @@ pub fn create_ext_linux_disk(
         "title Stale entry\nlinux /boot/vmlinuz\ninitrd /missing.cpio\n",
     )?;
 
-    // Larger than the small FAT candidate heuristic. Explicitly bound mke2fs
-    // to whole filesystem blocks inside the partition; leave backup GPT intact.
     const BLOCK_SIZE: u64 = 4096;
     let geometry = DiskGeometry::new(546 * 1024 * 1024);
     create_partitioned_disk(output, geometry, LINUX_TYPE_GUID, "Linux filesystem")?;
@@ -791,22 +663,6 @@ pub fn create_ext_linux_disk(
     Ok(())
 }
 
-/// Create a disk image for the UEFI SCT smoke test.
-///
-/// Disk layout:
-///   /EFI/BOOT/<BOOT_EFI>          EDK2 UEFI Shell
-///   /startup.nsh                  Shell script that launches SCT
-///   /Sct/...                      Contents of the SCT architecture directory
-///   /Sct/Sequence/smoke.seq       Minimal sequence file
-///
-/// # Arguments
-/// * `output` - Path for the output disk image
-/// * `shell_efi` - Path to a UEFI Shell binary for `arch`
-/// * `sct_dir` - Path to the SCT architecture directory, e.g. `SctPackageX64/X64`
-/// * `arch` - Target architecture
-///
-/// # Returns
-/// `Ok(())` when the disk image is created and populated.
 pub fn create_uefi_sct_smoke_disk(
     output: &str,
     shell_efi: &str,
@@ -857,8 +713,6 @@ reset -s
     copy_tree_to_esp(&disk_with_offset, sct_dir, "::/Sct")?;
     write_text_file_to_esp(&disk_with_offset, "::/Sct/.passive.mode", "\n")?;
 
-    // SCT insists on these directories even though the package ships them
-    // empty, and empty directories do not survive the CI artifact upload.
     for dir in ["Application", "Proxy", "Report", "Sequence"] {
         create_mtools_dir(&disk_with_offset, &format!("::/Sct/{dir}"))?;
     }
@@ -869,19 +723,6 @@ reset -s
     Ok(())
 }
 
-/// Create a disk image from a Windows/WinPE boot media directory.
-///
-/// The media directory is expected to be the contents of a FAT-formatted
-/// Windows or WinPE boot device, for example the `media` directory produced by
-/// Microsoft ADK `copype` after customizing `sources/boot.wim`.
-///
-/// # Arguments
-/// * `output` - Path for the output disk image
-/// * `media_dir` - Directory tree to copy to the ESP root
-/// * `arch` - Target architecture
-///
-/// # Returns
-/// `Ok(())` when the disk image is created and populated.
 pub fn create_windows_media_disk(output: &str, media_dir: &Path, arch: Arch) -> Result<()> {
     if !media_dir.is_dir() {
         bail!(
@@ -912,10 +753,6 @@ fn mtools_dir_exists(disk_with_offset: &str, path: &str) -> Result<bool> {
 }
 
 pub(crate) fn create_mtools_dir(disk_with_offset: &str, path: &str) -> Result<()> {
-    // `mmd` fails when the directory already exists and offers no reliable way
-    // to tell that apart from a real failure, so probe first and only create
-    // when missing. Callers ensure parent directories repeatedly, so this needs
-    // to stay idempotent without swallowing genuine errors.
     if mtools_dir_exists(disk_with_offset, path)? {
         return Ok(());
     }
@@ -926,8 +763,6 @@ pub(crate) fn create_mtools_dir(disk_with_offset: &str, path: &str) -> Result<()
         .context("Failed to run mmd")?;
 
     if !status.success() {
-        // Tolerate a lost race / mtools quirk only when the directory is
-        // actually there afterwards.
         if mtools_dir_exists(disk_with_offset, path)? {
             return Ok(());
         }

@@ -1,36 +1,3 @@
-//! Direct Linux Boot Support
-//!
-//! This module provides direct Linux kernel booting capabilities, bypassing
-//! the need for a UEFI bootloader like GRUB or systemd-boot. It supports:
-//!
-//! - Loading bzImage format kernels
-//! - Loading initrd/initramfs
-//! - Setting up the boot parameters (zero page)
-//! - Direct 64-bit entry or EFI handover protocol
-//!
-//! # Boot Methods
-//!
-//! ## Direct Boot
-//!
-//! The traditional Linux boot protocol:
-//! 1. Load protected-mode kernel at or above its preferred address (below 4GB)
-//! 2. Load initrd near top of memory (below 4GB, 2MB aligned)
-//! 3. Copy command line to low memory (~0x4b000)
-//! 4. Set up boot_params with memory map, ACPI info
-//! 5. Jump to entry point with boot_params pointer in RSI
-//!
-//! ## EFI Handover
-//!
-//! For kernels with CONFIG_EFI_STUB:
-//! 1. Load kernel and initrd as above
-//! 2. Set up boot_params
-//! 3. Call EFI handover entry point with:
-//!    - RDI: EFI handle
-//!    - RSI: EFI system table pointer
-//!    - RDX: boot_params pointer
-//!
-//! The kernel can then use EFI runtime services.
-
 pub mod bzimage;
 pub mod params;
 #[cfg(test)]
@@ -44,11 +11,6 @@ use core::ops::RangeInclusive;
 
 use crabefi_drivers::dma::PAGE_SIZE;
 
-/// Firmware memory & E820 backend for direct Linux `bzImage` loading.
-///
-/// - **CrabEFI** implements this over `efi::allocator`.
-/// - **crabios** implements this over its E820 table and reserved memory.
-///
 /// # Safety
 ///
 /// A successful claim or allocation must reserve a single, exclusive range of
@@ -57,13 +19,10 @@ use crabefi_drivers::dma::PAGE_SIZE;
 /// it mapped and reserved until released or transferred to the kernel.
 /// The pages need not be initialized.
 pub unsafe trait LinuxMemoryBackend: Sync {
-    /// Populate the E820 memory map inside `params` and return the entry count.
     fn populate_e820(&self, params: &mut BootParams) -> Result<usize, E820MapError>;
 
-    /// Claim `pages` contiguous 4 KiB pages starting at exact physical `address`.
     fn claim_address(&self, address: u64, pages: u64) -> bool;
 
-    /// Allocate `pages` contiguous 4 KiB pages inside `range` aligned to `alignment`.
     fn allocate_in_range(
         &self,
         pages: u64,
@@ -72,8 +31,6 @@ pub unsafe trait LinuxMemoryBackend: Sync {
         placement: Placement,
     ) -> Option<u64>;
 
-    /// Release `pages` pages previously claimed or allocated.
-    ///
     /// # Safety
     ///
     /// The caller must own this exact live reservation and end all access to
@@ -81,32 +38,17 @@ pub unsafe trait LinuxMemoryBackend: Sync {
     unsafe fn free_pages(&self, address: u64, pages: u64) -> bool;
 }
 
-/// Maximum kernel size we support (64 MB)
 const MAX_KERNEL_SIZE: usize = 64 * 1024 * 1024;
 
-/// Maximum initrd size we support (256 MB)
 const MAX_INITRD_SIZE: usize = 256 * 1024 * 1024;
 
-/// Linux initrd placement alignment.
 const INITRD_ALIGN: u64 = 2 * 1024 * 1024;
 
 /// Highest initrd byte for kernels that leave `initrd_addr_max` at zero.
 const DEFAULT_INITRD_ADDR_MAX: u64 = 0x37ff_ffff;
 
-/// End of low memory: Linux-owned buffers placed by search stay above it.
 const LOW_MEMORY_END: u64 = 0x10_0000;
 
-/// Check if an address range is usable RAM according to the boot params memory map
-///
-/// # Arguments
-///
-/// * `boot_params` - Boot parameters containing the E820 memory map
-/// * `addr` - Start address of the region to check
-/// * `size` - Size of the region in bytes
-///
-/// # Returns
-///
-/// `true` if the entire address range falls within a usable RAM region
 fn is_valid_ram_region(boot_params: &BootParams, addr: u64, size: u64) -> bool {
     for i in 0..boot_params.num_e820_entries() {
         if let Some(entry) = boot_params.e820_entry(i)
@@ -115,7 +57,6 @@ fn is_valid_ram_region(boot_params: &BootParams, addr: u64, size: u64) -> bool {
             let region_end = entry.addr.saturating_add(entry.size);
             let range_end = addr.saturating_add(size);
 
-            // Check if our range is fully contained in this RAM region
             if addr >= entry.addr && range_end <= region_end {
                 return true;
             }
@@ -124,26 +65,16 @@ fn is_valid_ram_region(boot_params: &BootParams, addr: u64, size: u64) -> bool {
     false
 }
 
-/// Errors that can occur during Linux boot
 #[derive(Debug)]
 pub enum LinuxBootError {
-    /// Failed to load kernel
     KernelLoad(BzImageError),
-    /// Failed to read file from filesystem
     FileRead,
-    /// File not found
     FileNotFound,
-    /// Kernel does not support EFI handover
     NoEfiHandover,
-    /// Memory allocation failed
     MemoryError,
-    /// No aligned free range for the kernel image and decompression workspace
     NoKernelMemory,
-    /// Kernel too large
     KernelTooLarge,
-    /// Initrd too large
     InitrdTooLarge,
-    /// Effective firmware memory map exceeds the Linux E820 table
     MemoryMapTooLarge,
 }
 
@@ -161,8 +92,6 @@ impl From<E820MapError> for LinuxBootError {
     }
 }
 
-/// Keep each Linux destination out of the firmware allocator until handoff.
-/// On error (or if a loaded kernel is discarded), release it for the next boot.
 struct BootPages<'a> {
     backend: &'a dyn LinuxMemoryBackend,
     base: u64,
@@ -187,8 +116,6 @@ impl<'a> BootPages<'a> {
         })
     }
 
-    /// Claim `size` bytes at the `placement` end of the inclusive `range`,
-    /// starting at a multiple of the power-of-two `alignment`.
     fn allocate(
         backend: &'a dyn LinuxMemoryBackend,
         size: u64,
@@ -210,7 +137,6 @@ impl<'a> BootPages<'a> {
         })
     }
 
-    /// Claim a fixed low-memory range that Linux must also see as RAM.
     fn claim_ram(
         backend: &'a dyn LinuxMemoryBackend,
         boot_params: &BootParams,
@@ -245,7 +171,6 @@ impl Drop for BootPages<'_> {
     }
 }
 
-/// Memory reserved for Linux until handoff.
 struct LinuxPages<'a> {
     _params: BootPages<'a>,
     _cmdline: BootPages<'a>,
@@ -253,35 +178,23 @@ struct LinuxPages<'a> {
     _initrd: Option<BootPages<'a>>,
 }
 
-/// Loaded Linux kernel ready for boot
 pub struct LoadedLinux<'a> {
-    /// Boot parameters (zero page)
     pub boot_params: BootParams,
-    /// Address where kernel is loaded
     kernel_addr: u64,
-    /// Kernel entry point (64-bit)
     pub entry_point: u64,
-    /// EFI handover entry point (if available)
     pub efi_handover_entry: Option<u64>,
-    /// Initrd address (if loaded)
     initrd_addr: Option<u64>,
-    /// Initrd size
     initrd_size: u32,
-    /// Bytes of protected-mode kernel loaded at `kernel_addr`. Private like
-    /// the address fields: [`Self::kernel_bytes`] reads memory through them.
     kernel_size: usize,
-    // Retain the reservations across the filesystem borrow and DMA shutdown.
     _pages: LinuxPages<'a>,
 }
 
 impl LoadedLinux<'_> {
-    /// Borrow the loaded protected-mode kernel bytes (valid until drop/handoff).
     pub fn kernel_bytes(&self) -> &[u8] {
         // SAFETY: the loader filled this range and `_pages` retains it.
         unsafe { core::slice::from_raw_parts(self.kernel_addr as *const u8, self.kernel_size) }
     }
 
-    /// Borrow the loaded initrd bytes, if any (valid until drop/handoff).
     pub fn initrd_bytes(&self) -> Option<&[u8]> {
         self.initrd_addr.map(|addr| {
             // SAFETY: the loader filled this range and `_pages` retains it.
@@ -289,10 +202,6 @@ impl LoadedLinux<'_> {
         })
     }
 
-    /// Boot the loaded Linux kernel using direct boot protocol
-    ///
-    /// This function does not return on success.
-    ///
     /// # Safety
     ///
     /// The kernel and boot parameters must be properly set up. The embedding
@@ -302,9 +211,6 @@ impl LoadedLinux<'_> {
         unsafe { self.boot_direct_with_platform_quiesce(|| {}) }
     }
 
-    /// Boot directly, first calling `quiesce_platform_dma` to stop devices
-    /// owned by the embedding firmware, then shutting down the shared drivers.
-    ///
     /// # Safety
     ///
     /// The kernel and boot parameters must be properly set up, and the callback
@@ -318,7 +224,6 @@ impl LoadedLinux<'_> {
             self.entry_point
         );
 
-        // Validate that the boot params address is in usable RAM
         let boot_params_size = core::mem::size_of::<BootParams>() as u64;
         if !is_valid_ram_region(&self.boot_params, BOOT_PARAMS_ADDR, boot_params_size) {
             panic!(
@@ -327,8 +232,6 @@ impl LoadedLinux<'_> {
             );
         }
 
-        // Copy boot_params to fixed address (0x10000) so it survives the jump
-        // The stack-allocated boot_params would be corrupted when Linux sets up its own stack
         let boot_params_ptr = BOOT_PARAMS_ADDR as *mut BootParams;
         // SAFETY: Caller guarantees kernel and boot parameters are properly set up.
         // BOOT_PARAMS_ADDR was validated above to be in usable RAM.
@@ -371,15 +274,6 @@ impl LoadedLinux<'_> {
         }
     }
 
-    /// Boot the loaded Linux kernel using EFI handover protocol
-    ///
-    /// This allows the kernel to use EFI runtime services.
-    ///
-    /// # Arguments
-    ///
-    /// * `image_handle` - EFI image handle
-    /// * `system_table` - EFI system table pointer
-    ///
     /// # Safety
     ///
     /// The kernel, boot parameters, and EFI structures must be valid.
@@ -421,27 +315,6 @@ impl LoadedLinux<'_> {
     }
 }
 
-/// Load a Linux kernel directly to memory
-///
-/// This function reads the kernel file and loads it directly to the target
-/// memory address chosen from the kernel header and firmware memory map.
-///
-/// # Arguments
-///
-/// * `fs` - Filesystem holding the kernel and initrds
-/// * `memory` - Firmware memory and E820 backend for page reservations
-/// * `kernel_path` - Path to the kernel file
-/// * `initrd_paths` - The initrd files, loaded back to back in order
-/// * `cmdline` - Kernel command line
-/// * `acpi_rsdp` - ACPI RSDP address (optional)
-/// * `framebuffer` - Framebuffer info (optional)
-/// * `use_efi_handover` - Whether to use EFI handover if available
-///
-/// # Returns
-///
-/// `LoadedLinux` ready to boot.
-// Boot inputs span disk, kernel, and platform concerns; callers pass them
-// straight through from handoff data, so a parameter struct adds no clarity.
 #[expect(
     clippy::too_many_arguments,
     reason = "existing signature; bundle into a struct if touched further"
@@ -458,7 +331,6 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
 ) -> Result<LoadedLinux<'a>, LinuxBootError> {
     log::info!("Loading Linux kernel: {}", kernel_path);
 
-    // Get kernel file size
     let kernel_size = fs.file_size(kernel_path).map_err(|e| {
         log::error!("Failed to get kernel file size: {:?}", e);
         LinuxBootError::FileNotFound
@@ -479,7 +351,6 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
         return Err(LinuxBootError::KernelTooLarge);
     }
 
-    // Read the first 1KB to parse the header
     let mut header_buf = [0u8; 1024];
     let bytes_read = fs
         .read_file_at(kernel_path, 0, &mut header_buf)
@@ -492,7 +363,6 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
         return Err(LinuxBootError::KernelLoad(BzImageError::FileTooSmall));
     }
 
-    // Parse the bzImage header
     let bzimage = BzImage::parse_header(&header_buf, kernel_size as u32)?;
 
     if use_efi_handover && !bzimage.has_efi_handover() {
@@ -500,7 +370,6 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
         return Err(LinuxBootError::NoEfiHandover);
     }
 
-    // Read the protected-mode kernel into the destination, skipping setup sectors.
     let setup_size = bzimage.setup_size;
     let pm_kernel_size = bzimage.kernel_size as usize;
 
@@ -523,7 +392,7 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
         return Err(BzImageError::CmdLineTooLong.into());
     }
 
-    let cmdline_size = cmdline.len() as u64 + 1; // +1 for null terminator
+    let cmdline_size = cmdline.len() as u64 + 1;
     let params_size = core::mem::size_of::<BootParams>() as u64;
     let kernel_span = (pm_kernel_size as u64).max(u64::from(bzimage.header.init_size));
     let params_pages = BootPages::claim_ram(memory, &boot_params, BOOT_PARAMS_ADDR, params_size)?;
@@ -583,7 +452,6 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
 
     log::info!("Kernel loaded directly to {kernel_addr:#x} ({bytes_read} bytes)");
 
-    // Set up command line
     unsafe {
         bzimage::set_cmdline(cmdline, CMDLINE_ADDR)?;
     }
@@ -594,9 +462,6 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
         efi_handover_entry
     );
 
-    // Load the initrds back to back, each padded to 4 bytes, as one range:
-    // the kernel unpacks concatenated cpio archives (e.g. microcode first,
-    // then the initramfs).
     let mut initrd_addr = None;
     let mut initrd_size = 0u32;
     let mut initrd_pages = None;
@@ -627,7 +492,6 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
                 LinuxBootError::InitrdTooLarge
             })?;
 
-        // The allocator already excludes the kernel workspace claimed above.
         let initrd_addr_max = match boot_params.hdr.initrd_addr_max {
             0 => DEFAULT_INITRD_ADDR_MAX,
             max => u64::from(max),
@@ -674,7 +538,6 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
             offset = padded;
         }
 
-        // Update boot params with initrd info
         boot_params.set_initrd(initrd_load_addr as u32, total as u32);
         initrd_addr = Some(initrd_load_addr);
         initrd_size = total as u32;

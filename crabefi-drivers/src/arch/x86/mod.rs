@@ -1,5 +1,3 @@
-//! x86 / x86_64 hardware primitives for drivers.
-
 pub mod cache;
 pub mod io;
 pub mod port_regs;
@@ -24,9 +22,6 @@ pub fn rdtsc() -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
-/// Miri cannot run inline assembly. Host tests under Miri get a counter that
-/// advances on every read, like a running TSC (0.1 ms per read at the default
-/// 2 GHz placeholder frequency so timeout loops stay fast under interpretation).
 #[cfg(miri)]
 pub fn rdtsc() -> u64 {
     use core::sync::atomic::{AtomicU64, Ordering};

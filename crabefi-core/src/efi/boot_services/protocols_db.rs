@@ -1,7 +1,3 @@
-//! EFI Boot Services handle and protocol database.
-//!
-//! Install/locate/open/close protocol interfaces on handles.
-
 use super::super::guid_fmt::GuidFmt;
 use super::super::system_table;
 use super::super::tables::{
@@ -19,10 +15,6 @@ use r_efi::efi::{self, Guid, Handle, Status};
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 
 use crate::efi::protocols::device_path_view::DevicePath;
-
-// ============================================================================
-// Protocol Handler Functions
-// ============================================================================
 
 pub(super) extern "efiapi" fn install_protocol_interface(
     handle: *mut Handle,
@@ -43,7 +35,6 @@ pub(super) extern "efiapi" fn install_protocol_interface(
         let Some(new_handle) = create_handle() else {
             return Status::OUT_OF_RESOURCES;
         };
-        // Publish before installation, so notification callbacks can see it.
         unsafe { *handle = new_handle };
         new_handle
     } else {
@@ -52,7 +43,6 @@ pub(super) extern "efiapi" fn install_protocol_interface(
 
     let status = install_protocol(target_handle, &unsafe { *protocol }, interface);
     if new && status != Status::SUCCESS {
-        // Failed installation does not signal callbacks or add any protocol.
         reclaim_empty_handle(target_handle);
         unsafe { *handle = core::ptr::null_mut() };
     }
@@ -90,8 +80,6 @@ pub(super) extern "efiapi" fn reinstall_protocol_interface(
                 && open.protocol == guid
                 && protocol_open_blocks_removal(open.attributes)
         }) {
-            // Built-in drivers have no DisconnectController implementation. Do not
-            // replace an interface while a driver or exclusive user still holds it.
             return (Status::ACCESS_DENIED, heapless::Vec::new());
         }
         efi_state
@@ -103,8 +91,6 @@ pub(super) extern "efiapi" fn reinstall_protocol_interface(
         efi_state.protocol_generation = generation;
         protocol_entry.generation = generation;
         protocol_entry.interface = new_interface;
-        // Per the UEFI spec a reinstall notifies registrations just like an
-        // install, so drivers can rebind to the replacement interface.
         let events = protocol_notification_events(efi_state, &guid);
         (Status::SUCCESS, events)
     });
@@ -143,13 +129,12 @@ pub(super) extern "efiapi" fn handle_protocol(
         GuidFmt(guid)
     );
 
-    // Forward to open_protocol with simpler semantics
     let status = super::open_protocol(
         handle,
         protocol,
         interface,
-        core::ptr::null_mut(), // agent_handle
-        core::ptr::null_mut(), // controller_handle
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
         efi::OPEN_PROTOCOL_BY_HANDLE_PROTOCOL,
     );
 
@@ -181,7 +166,6 @@ pub(super) extern "efiapi" fn register_protocol_notify(
     }
 }
 
-/// Validate the live event and allocate its notification registration together.
 fn register_notify(state: &mut Tables, protocol: Guid, event: efi::Event) -> Result<usize, Status> {
     if event_id_for_handle(&state.events, event).is_none() {
         return Err(Status::INVALID_PARAMETER);
@@ -248,7 +232,6 @@ mod tests {
     }
 }
 
-/// Collect events to signal after releasing the database borrow.
 pub(super) fn protocol_notification_events(
     efi_state: &Tables,
     guid: &Guid,
@@ -261,7 +244,6 @@ pub(super) fn protocol_notification_events(
         .collect()
 }
 
-/// Peek the next live instance without advancing a registration's shared cursor.
 pub(super) fn next_registered_protocol(
     efi_state: &Tables,
     token: usize,
@@ -337,10 +319,6 @@ pub(super) extern "efiapi" fn locate_handle(
         });
     }
 
-    // Collect matching handles based on search type. The handle database grows
-    // past its preallocated size, so this collects onto the heap rather than
-    // into a fixed-capacity buffer that would silently truncate the result.
-    //
     let matching = {
         let efi_state = tables();
         match search_type {
@@ -370,7 +348,6 @@ pub(super) extern "efiapi" fn locate_handle(
         }
     };
 
-    // Check for no matches FIRST, before buffer size checks
     if matching.is_empty() {
         log::debug!("  -> NOT_FOUND (no matching handles)");
         return Status::NOT_FOUND;
@@ -384,7 +361,6 @@ pub(super) extern "efiapi" fn locate_handle(
         return Status::BUFFER_TOO_SMALL;
     }
 
-    // Copy handles to buffer using slice copy
     let dest = unsafe { core::slice::from_raw_parts_mut(buffer, matching.len()) };
     dest.copy_from_slice(&matching[..]);
     unsafe { *buffer_size = required_size };
@@ -393,14 +369,6 @@ pub(super) extern "efiapi" fn locate_handle(
     Status::SUCCESS
 }
 
-/// Collect the handles matching `filter` onto the firmware heap.
-///
-/// # Arguments
-/// * `efi_state` - Borrowed EFI state.
-/// * `filter` - Predicate applied to each live handle entry.
-///
-/// # Returns
-/// The matching handles, or `Err(OUT_OF_RESOURCES)` when the heap cannot hold them.
 fn collect_handles(
     efi_state: &Tables,
     filter: impl Fn(&HandleEntry) -> bool,
@@ -442,9 +410,6 @@ pub(super) extern "efiapi" fn locate_device_path(
         return Status::NOT_FOUND;
     };
 
-    // Find the handle with both the specified protocol and a DEVICE_PATH protocol.
-    // UEFI requires the longest matching prefix, so evaluate every candidate
-    // and keep the one that consumes the most bytes of the input path.
     let efi_state = tables();
 
     let found = efi_state
@@ -469,7 +434,6 @@ pub(super) extern "efiapi" fn locate_device_path(
             // SAFETY: installed device path interfaces are readable paths;
             // a malformed one simply never matches.
             let handle_path = unsafe { DevicePath::from_raw(handle_dp) }?;
-            // UEFI matches against the first instance of the input only.
             let consumed = input.strip_prefix(handle_path)?;
             // SAFETY: `consumed` is a node boundary inside the input path.
             let remaining = unsafe { input_dp.cast::<u8>().add(consumed) }.cast();

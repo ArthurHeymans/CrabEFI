@@ -1,5 +1,3 @@
-//! Lazy cached FAT ESP disk images for `ExitBootServices` and EFI-app profiles.
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +10,6 @@ const DEFAULT_EXIT_APP: &str =
 
 type CachedEsp = Result<Arc<[u8]>, String>;
 
-/// Lazily builds and caches FAT ESP disk images keyed by EFI application path.
 pub(crate) struct EspCache {
     root: PathBuf,
     override_app: Option<PathBuf>,
@@ -28,12 +25,10 @@ impl EspCache {
         }
     }
 
-    /// Returns the cached default `image-exit-test.efi` ESP image bytes.
     pub(crate) fn get(&self) -> Result<Arc<[u8]>> {
         self.get_app(DEFAULT_EXIT_APP)
     }
 
-    /// Network boot serves the EFI binary itself, without a disk or partition table.
     pub(crate) fn raw_app(&self, default: &str) -> Result<Arc<[u8]>> {
         let path = self
             .override_app
@@ -44,7 +39,6 @@ impl EspCache {
             .with_context(|| format!("reading {}", path.display()))
     }
 
-    /// Returns a cached ESP image for `relative_default` (or the `--efi-app` override).
     pub(crate) fn get_app(&self, relative_default: &str) -> Result<Arc<[u8]>> {
         let app_path = match &self.override_app {
             Some(path) => path.clone(),

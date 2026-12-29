@@ -1,23 +1,4 @@
-//! EFI TCG Protocol (TPM 1.2) implementation.
-//!
-//! This module implements `EFI_TCG_PROTOCOL` as defined in the TCG EFI
-//! Protocol Specification for TPM Family 1.1 or 1.2. It provides:
-//!
-//! - `StatusCheck`: Report whether a physical TPM 1.2 backend is available.
-//! - `HashAll`: Hash data using SHA-1.
-//! - `LogEvent`: Append an event to the SHA1 event log.
-//! - `PassThroughToTpm`: Forward raw commands to a TPM 1.2 backend.
-//! - `HashLogExtendEvent`: Hash data, extend PCRs, and log only when a physical
-//!   TPM 1.2 backend is configured.
-//!
-//! Without a hardware backend the legacy protocol remains available for
-//! event-log discovery and SHA-1 hashing compatibility, but does not advertise
-//! TPM presence or accept PCR-extending operations.
-//!
-//! # Reference
-//!
-//! - TCG EFI Protocol Specification, for TPM Family 1.1 or 1.2
-//! - EDK2 `SecurityPkg/Tcg/TcgDxe/TcgDxe.c`
+//! Reference: TCG EFI Protocol Specification, for TPM Family 1.1 or 1.2
 
 use alloc::boxed::Box;
 use core::ffi::c_void;
@@ -33,28 +14,13 @@ use crate::efi::tcg::tpm_tis::Tpm12Tis;
 use crate::efi::tcg::types::*;
 use crate::efi::utils::allocate_protocol_value_with_log;
 
-// ============================================================================
-// Global TCG state
-// ============================================================================
-
-/// Global TCG (TPM 1.2) state.
-///
-/// Boxed so the uninitialized `None` state is a zero-initialized pointer in
-/// `.bss` rather than a non-zero niche in `.data`.
 static TCG_STATE: Mutex<Option<Box<TcgState>>> = Mutex::new(None);
 
 struct TcgState {
-    /// SHA-1-only event log.
     event_log: Sha1EventLog,
-    /// Physical TPM 1.2 backend used for PCR extension and passthrough.
     hardware_tpm: Option<Tpm12Tis>,
 }
 
-/// Initialize the TCG (TPM 1.2) state.
-///
-/// # Arguments
-/// * `buffer` - Pre-allocated buffer for the SHA-1 event log.
-/// * `existing_log` - Optional pre-existing log data to prepend.
 pub fn init_state(buffer: &'static mut [u8], existing_log: Option<&[u8]>) -> Result<(), TcgError> {
     let event_log = if let Some(existing) = existing_log {
         Sha1EventLog::from_existing(buffer, existing)?
@@ -70,8 +36,6 @@ pub fn init_state(buffer: &'static mut [u8], existing_log: Option<&[u8]>) -> Res
     Ok(())
 }
 
-/// Initialize the TCG state with a physical TPM 1.2 TIS backend.
-///
 /// # Safety
 /// `tpm_base` must point to a valid TIS MMIO region.
 pub unsafe fn init_state_with_hardware(
@@ -123,7 +87,6 @@ fn extend_and_log(
     }
 
     let tpm = state.hardware_tpm.as_mut().ok_or(TcgError::InternalError)?;
-    // Extend first, so that a full log cannot hide the measurement.
     tpm.pcr_extend(pcr_index, sha1_digest)?;
     state
         .event_log
@@ -131,9 +94,6 @@ fn extend_and_log(
     Ok(())
 }
 
-/// Measure a non-PE event through TCG (TPM 1.2) state.
-///
-/// Returns `None` if the TCG protocol is not installed.
 pub fn measure_event(
     pcr_index: u32,
     event_type: u32,
@@ -154,9 +114,6 @@ pub fn measure_event(
     ))
 }
 
-/// Precompute PE/COFF Authenticode digests for TCG (TPM 1.2).
-///
-/// Returns `None` if the TCG protocol is not installed.
 pub fn precompute_pe_image_digests(
     pe_data: &[u8],
 ) -> Option<Result<(usize, [TaggedDigest; 5]), TcgError>> {
@@ -168,9 +125,6 @@ pub fn precompute_pe_image_digests(
     )
 }
 
-/// Measure a PE/COFF image through TCG (TPM 1.2) with precomputed digests.
-///
-/// Returns `None` if the TCG protocol is not installed.
 pub fn measure_pe_image_digests_event(
     pcr_index: u32,
     event_type: u32,
@@ -199,9 +153,6 @@ pub fn measure_pe_image_digests_event(
     })())
 }
 
-/// Measure a PE/COFF image through TCG (TPM 1.2) state using Authenticode hashing.
-///
-/// Returns `None` if the TCG protocol is not installed.
 pub fn measure_pe_image_event(
     pcr_index: u32,
     event_type: u32,
@@ -216,11 +167,6 @@ pub fn measure_pe_image_event(
     }
 }
 
-// ============================================================================
-// Protocol function pointers (extern "efiapi")
-// ============================================================================
-
-/// `EFI_TCG_PROTOCOL.StatusCheck`
 extern "efiapi" fn tcg_status_check(
     _this: *mut TcgProtocolFfi,
     protocol_capability: *mut TcgBootServiceCapability,
@@ -253,7 +199,7 @@ extern "efiapi" fn tcg_status_check(
                     rev_major: 0,
                     rev_minor: 0,
                 },
-                hash_algorithm_bitmap: 0x01, // SHA-1
+                hash_algorithm_bitmap: 0x01,
                 tpm_present_flag: u8::from(state.hardware_tpm.is_some()),
                 tpm_deactivated_flag: 0,
             };
@@ -294,9 +240,6 @@ extern "efiapi" fn tcg_status_check(
     Status::SUCCESS
 }
 
-/// `EFI_TCG_PROTOCOL.HashAll`
-///
-/// Hash the provided data using SHA-1.
 extern "efiapi" fn tcg_hash_all(
     _this: *mut TcgProtocolFfi,
     hash_data: *const u8,
@@ -346,7 +289,6 @@ extern "efiapi" fn tcg_hash_all(
         }
     };
 
-    // We only support SHA-1 (algorithm ID 0x04 / TPM_ALG_SHA1).
     let data = if hash_data_len == 0 {
         &[]
     } else {
@@ -362,9 +304,6 @@ extern "efiapi" fn tcg_hash_all(
     Status::SUCCESS
 }
 
-/// `EFI_TCG_PROTOCOL.LogEvent`
-///
-/// Append an event to the SHA-1 event log without extending PCRs.
 extern "efiapi" fn tcg_log_event(
     _this: *mut TcgProtocolFfi,
     event: *const c_void,
@@ -377,7 +316,6 @@ extern "efiapi" fn tcg_log_event(
 
     log::debug!("TCG.LogEvent()");
 
-    // Parse the legacy event header.
     let hdr = unsafe { &*(event as *const TcgPcrEventHdr) };
     let pcr_index = hdr.pcr_index;
     let event_type = hdr.event_type;
@@ -422,7 +360,6 @@ extern "efiapi" fn tcg_log_event(
     Status::SUCCESS
 }
 
-/// `EFI_TCG_PROTOCOL.PassThroughToTpm`
 extern "efiapi" fn tcg_pass_through_to_tpm(
     this: *mut TcgProtocolFfi,
     tpm_input_size: u32,
@@ -453,9 +390,6 @@ extern "efiapi" fn tcg_pass_through_to_tpm(
     }
 }
 
-/// `EFI_TCG_PROTOCOL.HashLogExtendEvent`
-///
-/// Hash data with SHA-1, extend the specified PCR, and log the event.
 extern "efiapi" fn tcg_hash_log_extend_event(
     _this: *mut TcgProtocolFfi,
     hash_data: u64,
@@ -486,7 +420,6 @@ extern "efiapi" fn tcg_hash_log_extend_event(
         return Status::INVALID_PARAMETER;
     };
 
-    // Parse the legacy event header.
     let hdr = unsafe { &*(event as *const TcgPcrEventHdr) };
     let pcr_index = hdr.pcr_index;
     let event_type = hdr.event_type;
@@ -512,7 +445,6 @@ extern "efiapi" fn tcg_hash_log_extend_event(
         &[]
     };
 
-    // Hash the data with SHA-1.
     if hash_data == 0 && hash_data_len > 0 {
         return Status::INVALID_PARAMETER;
     }
@@ -556,14 +488,6 @@ extern "efiapi" fn tcg_hash_log_extend_event(
     Status::SUCCESS
 }
 
-// ============================================================================
-// Protocol struct (matches EFI_TCG_PROTOCOL ABI)
-// ============================================================================
-
-/// FFI-compatible `EFI_TCG_PROTOCOL` structure.
-///
-/// Layout matches the TCG EFI Protocol Specification for TPM 1.1/1.2 and
-/// `uefi-raw`'s `TcgProtocol` struct.
 #[repr(C)]
 pub struct TcgProtocolFfi {
     pub status_check: extern "efiapi" fn(
@@ -581,15 +505,6 @@ pub struct TcgProtocolFfi {
         extern "efiapi" fn(*mut Self, u64, u64, u32, *mut c_void, *mut u32, *mut u64) -> Status,
 }
 
-// ============================================================================
-// Public API
-// ============================================================================
-
-/// Create and initialize the TCG (TPM 1.2) Protocol.
-///
-/// Returns a pointer to the protocol instance, or null on allocation failure.
-/// The protocol's internal state must be initialized via [`init_state`] before
-/// calling this.
 pub fn create_protocol() -> *mut c_void {
     let ptr = allocate_protocol_value_with_log(
         "TCGProtocol",

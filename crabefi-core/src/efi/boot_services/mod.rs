@@ -1,13 +1,3 @@
-//! EFI Boot Services
-//!
-//! This module implements the EFI Boot Services table, which provides
-//! memory allocation, protocol handling, and image loading services.
-//!
-//! # State Management
-//!
-//! Boot Services state (handles, events, loaded images) lives in
-//! [`super::tables`]. Access it via `tables()` and `with_tables_mut()`.
-
 mod events;
 mod images;
 mod memory;
@@ -38,30 +28,18 @@ use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 use crabefi_efi_types::crc32;
 use r_efi::efi::{self, Boolean, Guid, Handle, Status, TableHeader, Tpl};
 
-/// Depth of firmware-to-image callbacks, distinct from nested StartImage calls.
 static IMAGE_CALLBACK_DEPTH: LocalCell<usize> = LocalCell::new(0);
 static CURRENT_TPL: LocalCell<Tpl> = LocalCell::new(efi::TPL_APPLICATION);
 
-// Host tests that invoke foreign code share the single-hart execution globals.
 #[cfg(test)]
 pub(crate) static IMAGE_EXECUTION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Return the callback depth that an image invocation may safely Exit through.
 pub(crate) fn image_callback_depth() -> usize {
     IMAGE_CALLBACK_DEPTH.get()
 }
 
-/// Call foreign code without allowing Exit to abandon the calling Rust frames.
-///
-/// # Arguments
-/// * `callback` - An image-provided event, protocol method, or unload callback.
-///
-/// # Returns
-/// The callback's return value. A nested StartImage establishes its own boundary
-/// at this depth and can still Exit normally.
 #[track_caller]
 pub(crate) fn with_image_callback<R>(callback: impl FnOnce() -> R) -> R {
-    // Foreign code may call any Boot Service, which may borrow any cell.
     crate::cell::assert_no_live_borrows();
     let next = image_callback_depth()
         .checked_add(1)
@@ -70,13 +48,10 @@ pub(crate) fn with_image_callback<R>(callback: impl FnOnce() -> R) -> R {
     callback()
 }
 
-/// Boot Services signature "BOOTSERV"
 const EFI_BOOT_SERVICES_SIGNATURE: u64 = 0x56524553544F4F42;
 
-/// Boot Services revision (matches system table)
 const EFI_BOOT_SERVICES_REVISION: u32 = (2 << 16) | 100;
 
-/// Static boot services table
 static BOOT_SERVICES: StaticMut<efi::BootServices> = StaticMut::new(efi::BootServices {
     hdr: TableHeader {
         signature: EFI_BOOT_SERVICES_SIGNATURE,
@@ -123,9 +98,6 @@ static BOOT_SERVICES: StaticMut<efi::BootServices> = StaticMut::new(efi::BootSer
     protocols_per_handle,
     locate_handle_buffer,
     locate_protocol,
-    // r-efi's function-pointer aliases omit the variadic tail. These entry
-    // points preserve the real UEFI ABI and parse protocol/interface pairs
-    // through the terminating NULL protocol argument.
     install_multiple_protocol_interfaces: INSTALL_MULTIPLE_PROTOCOL_INTERFACES,
     uninstall_multiple_protocol_interfaces: UNINSTALL_MULTIPLE_PROTOCOL_INTERFACES,
     calculate_crc32,
@@ -134,14 +106,9 @@ static BOOT_SERVICES: StaticMut<efi::BootServices> = StaticMut::new(efi::BootSer
     create_event_ex: events::create_event_ex,
 });
 
-/// Get a pointer to the boot services table
 pub fn get_boot_services() -> *mut efi::BootServices {
     BOOT_SERVICES.get()
 }
-
-// ============================================================================
-// TPL (Task Priority Level) Functions
-// ============================================================================
 
 pub(crate) fn poll_signal_timers() {
     events::advance_timers();
@@ -163,10 +130,6 @@ extern "efiapi" fn restore_tpl(old_tpl: Tpl) {
     }
 }
 
-// ============================================================================
-// Miscellaneous Functions
-// ============================================================================
-
 extern "efiapi" fn get_next_monotonic_count(count: *mut u64) -> Status {
     if count.is_null() {
         return Status::INVALID_PARAMETER;
@@ -181,7 +144,6 @@ extern "efiapi" fn get_next_monotonic_count(count: *mut u64) -> Status {
 
 extern "efiapi" fn stall(microseconds: usize) -> Status {
     log::debug!("BS.Stall({}us)", microseconds);
-    // Use TSC-calibrated delay for accurate timing
     crate::time::delay_us(microseconds as u64);
     events::advance_timers();
     Status::SUCCESS
@@ -198,10 +160,6 @@ extern "efiapi" fn set_watchdog_timer(
         timeout,
         watchdog_code
     );
-    // Accept the call but don't implement actual watchdog.
-    // The UEFI spec default is a 5-minute watchdog that bootloaders disable
-    // by calling SetWatchdogTimer(0, 0, 0, NULL). Returning SUCCESS lets
-    // Windows Boot Manager proceed without error.
     Status::SUCCESS
 }
 
@@ -226,11 +184,6 @@ extern "efiapi" fn connect_controller(
     if !handle_exists {
         return Status::INVALID_PARAMETER;
     }
-    // CrabEFI doesn't implement the UEFI Driver Binding model -- all firmware
-    // drivers are built-in. When a caller passes a non-empty list of explicit
-    // driver image handles (e.g. iPXE's `efi_driver_connect`), return NOT_FOUND
-    // so its direct DriverBinding fallback runs; keep SUCCESS for the NULL or
-    // empty-list case that bootloaders like Windows Boot Manager rely on.
     if !driver_image_handle.is_null() {
         // SAFETY: UEFI passes a NULL-terminated array of `Handle` when non-null.
         let first_driver = unsafe { *driver_image_handle };
@@ -247,7 +200,6 @@ extern "efiapi" fn disconnect_controller(
     _child_handle: Handle,
 ) -> Status {
     log::debug!("BS.DisconnectController(handle={:?})", controller_handle);
-    // No-op for the same reason as ConnectController.
     if controller_handle.is_null() {
         return Status::INVALID_PARAMETER;
     }
@@ -315,14 +267,10 @@ pub(super) extern "efiapi" fn open_protocol(
         let protocol_interface = protocol_entry.interface;
         let exclusive = attributes & efi::OPEN_PROTOCOL_EXCLUSIVE != 0;
 
-        // Ordinary opens with an agent are observable through OpenProtocolInformation
-        // and CloseProtocol, but do not prevent interface teardown.
         if agent_handle.is_null() {
             return Ok(protocol_interface);
         }
 
-        // A repeated driver open returns its existing interface without adding
-        // another relationship, including BY_DRIVER | EXCLUSIVE.
         if attributes & efi::OPEN_PROTOCOL_BY_DRIVER != 0
             && efi_state.open_protocols.iter().any(|open| {
                 open.handle == handle
@@ -336,8 +284,6 @@ pub(super) extern "efiapi" fn open_protocol(
             return Err(Status::ALREADY_STARTED);
         }
 
-        // There is no driver-disconnect implementation to evict an existing
-        // owner. Reject rather than pretending to grant exclusive access.
         if (exclusive || base_attributes == efi::OPEN_PROTOCOL_BY_DRIVER)
             && efi_state.open_protocols.iter().any(|open| {
                 open.handle == handle
@@ -408,7 +354,6 @@ extern "efiapi" fn close_protocol(
 
     with_tables_mut(|efi_state| {
         let previous_len = efi_state.open_protocols.len();
-        // CloseProtocol closes all matching records, regardless of OpenCount.
         efi_state.open_protocols.retain(|open| {
             !(open.handle == handle
                 && open.protocol == guid
@@ -502,7 +447,6 @@ extern "efiapi" fn protocols_per_handle(
 
     let efi_state = tables();
 
-    // Find the handle entry
     let entry = match efi_state.handle(handle) {
         Some(e) => e,
         None => {
@@ -514,7 +458,6 @@ extern "efiapi" fn protocols_per_handle(
     let count = entry.protocols.len();
 
     if count == 0 {
-        // No protocols on this handle -- return empty buffer
         unsafe {
             *protocol_buffer = core::ptr::null_mut();
             *protocol_buffer_count = 0;
@@ -523,10 +466,6 @@ extern "efiapi" fn protocols_per_handle(
         return Status::SUCCESS;
     }
 
-    // Allocate a single contiguous buffer: array of Guid pointers followed by
-    // the Guid values themselves. Per UEFI spec, the caller frees only the
-    // returned buffer with a single FreePool call, so all data must live in
-    // one allocation.
     let ptrs_size = count * core::mem::size_of::<*mut Guid>();
     let guids_size = count * core::mem::size_of::<Guid>();
     let total_size = ptrs_size + guids_size;
@@ -535,7 +474,6 @@ extern "efiapi" fn protocols_per_handle(
         Err(_) => return Status::OUT_OF_RESOURCES,
     };
 
-    // Layout: [*mut Guid; count] [Guid; count]
     let ptr_array = buf as *mut *mut Guid;
     let guid_array = unsafe { buf.add(ptrs_size) } as *mut Guid;
 
@@ -583,7 +521,6 @@ extern "efiapi" fn locate_handle_buffer(
         return Status::INVALID_PARAMETER;
     }
 
-    // First, call locate_handle with null buffer to get required size
     let mut buffer_size: usize = 0;
     let status = protocols_db::locate_handle(
         search_type,
@@ -593,7 +530,6 @@ extern "efiapi" fn locate_handle_buffer(
         core::ptr::null_mut(),
     );
 
-    // If no handles found, buffer_size is 0
     if status == Status::NOT_FOUND {
         unsafe {
             *no_handles = 0;
@@ -603,16 +539,13 @@ extern "efiapi" fn locate_handle_buffer(
         return Status::NOT_FOUND;
     }
 
-    // Should get BUFFER_TOO_SMALL with required size
     if status != Status::BUFFER_TOO_SMALL {
         log::debug!("  -> {:?} (unexpected from locate_handle)", status);
         return status;
     }
 
-    // Calculate number of handles
     let handle_count = buffer_size / core::mem::size_of::<Handle>();
 
-    // Allocate buffer for handles
     let alloc_result = allocator::allocate_pool(MemoryType::BootServicesData, buffer_size);
     let handle_buffer = match alloc_result {
         Ok(ptr) => ptr as *mut Handle,
@@ -622,7 +555,6 @@ extern "efiapi" fn locate_handle_buffer(
         }
     };
 
-    // Call locate_handle again with the allocated buffer
     let status = protocols_db::locate_handle(
         search_type,
         protocol,
@@ -632,13 +564,11 @@ extern "efiapi" fn locate_handle_buffer(
     );
 
     if status != Status::SUCCESS {
-        // Free the allocated buffer on failure
         let _ = allocator::free_pool(handle_buffer as *mut u8);
         log::debug!("  -> {:?} (second locate_handle call failed)", status);
         return status;
     }
 
-    // Return results to caller
     unsafe {
         *no_handles = handle_count;
         *buffer = handle_buffer;
@@ -678,7 +608,6 @@ extern "efiapi" fn locate_protocol(
 
     let efi_state = tables();
 
-    // Find first handle with this protocol
     let found = efi_state
         .handles
         .iter()
@@ -811,8 +740,6 @@ fn install_multiple_pairs(handle: *mut Handle, pairs: &[(Guid, *mut c_void)]) ->
     };
 
     for (index, (guid, interface)) in pairs.iter().enumerate() {
-        // No callbacks may observe a partial transaction or acquire opens that
-        // prevent rollback. Publish notifications only after every pair succeeds.
         let status = install_protocol_internal(target_handle, guid, *interface, false);
         if status != Status::SUCCESS {
             let mut rollback_complete = true;
@@ -857,7 +784,6 @@ fn reclaim_empty_handle(handle: Handle) -> bool {
             .iter()
             .position(|entry| entry.handle == handle)
         else {
-            // Removing the final installed protocol already reclaimed it.
             return true;
         };
         if !efi_state.handles[index].protocols.is_empty() {
@@ -899,7 +825,6 @@ fn uninstall_multiple_pairs(handle: Handle, pairs: &[(Guid, *mut c_void)]) -> St
         }
     }
 
-    // Mutation must not overlap the validation borrow of the handle database.
     drop(validation);
     for (guid, interface) in pairs {
         let status = remove_protocol(handle, guid, Some(*interface));
@@ -1060,7 +985,6 @@ extern "efiapi" fn set_mem(buffer: *mut c_void, size: usize, value: u8) {
     unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, size).fill(value) };
 }
 
-/// Create a dynamic `EVT_NOTIFY_WAIT` event for a firmware protocol.
 #[cfg(feature = "net")]
 pub(crate) fn create_wait_event(
     notify: efi::EventNotify,
@@ -1077,19 +1001,16 @@ pub(crate) fn create_wait_event(
     (status == Status::SUCCESS && !event.is_null()).then_some(event)
 }
 
-/// Signal an internal firmware event.
 #[cfg(feature = "net")]
 pub(crate) fn signal_event_internal(event: efi::Event) {
     let _ = events::signal_event(event);
 }
 
-/// Close an internal firmware event (e.g., on protocol install rollback).
 #[cfg(feature = "net")]
 pub(crate) fn close_event_internal(event: efi::Event) {
     let _ = events::close_event(event);
 }
 
-/// Create a new handle and register it
 pub fn create_handle() -> Option<Handle> {
     with_tables_mut(|efi_state| {
         if efi_state.handles.try_reserve(1).is_err() {
@@ -1104,7 +1025,6 @@ pub fn create_handle() -> Option<Handle> {
     })
 }
 
-/// Driver, child-controller and exclusive relationships require an explicit close.
 pub(super) fn protocol_open_blocks_removal(attributes: u32) -> bool {
     attributes
         & (efi::OPEN_PROTOCOL_BY_DRIVER
@@ -1113,7 +1033,6 @@ pub(super) fn protocol_open_blocks_removal(attributes: u32) -> bool {
         != 0
 }
 
-/// Remove one protocol interface and reclaim an empty handle slot.
 pub(super) fn remove_protocol(
     handle: Handle,
     guid: &Guid,
@@ -1155,8 +1074,6 @@ pub(super) fn remove_protocol(
     })
 }
 
-/// Remove those of `guids` that are on `handle`: all of them, or none when an
-/// agent such as a resident driver still holds one. An empty handle goes away.
 pub(crate) fn uninstall_protocols(handle: Handle, guids: &[Guid]) -> Status {
     let pairs: Vec<(Guid, *mut c_void)> = guids
         .iter()
@@ -1166,12 +1083,10 @@ pub(crate) fn uninstall_protocols(handle: Handle, guids: &[Guid]) -> Status {
     uninstall_multiple_pairs(handle, &pairs)
 }
 
-/// Install a protocol on an existing handle
 pub fn install_protocol(handle: Handle, guid: &Guid, interface: *mut c_void) -> Status {
     install_protocol_internal(handle, guid, interface, true)
 }
 
-/// Install an instance, optionally deferring notification until a transaction commits.
 fn install_protocol_internal(
     handle: Handle,
     guid: &Guid,
@@ -1180,7 +1095,6 @@ fn install_protocol_internal(
 ) -> Status {
     let (status, notify_events) = with_tables_mut(|efi_state| {
         if let Some(entry) = efi_state.handles.iter_mut().find(|e| e.handle == handle) {
-            // Check if protocol already installed
             if entry.protocols.iter().any(|p| p.guid == *guid) {
                 return (Status::INVALID_PARAMETER, heapless::Vec::new());
             }
@@ -1209,8 +1123,6 @@ fn install_protocol_internal(
         (Status::INVALID_PARAMETER, heapless::Vec::new())
     });
 
-    // Signaled outside the state borrow: notify callbacks call back into Boot
-    // Services, and a nested mutable borrow trips the state re-entrancy guard.
     for event in notify_events {
         events::signal_event(event);
     }
@@ -1218,9 +1130,6 @@ fn install_protocol_internal(
     status
 }
 
-/// Look up a protocol interface on a handle (internal helper).
-///
-/// Returns the interface pointer, or null if not found.
 pub fn get_protocol_on_handle(handle: Handle, guid: &Guid) -> *mut c_void {
     let efi_state = tables();
 

@@ -54,17 +54,13 @@ pub(crate) mod ports {
     pub const STATUS_CMD: u16 = 0x64;
 }
 
-/// A value read from the status register.
 pub(super) type StatusByte = LocalRegisterCopy<u8, Status::Register>;
-/// The controller configuration byte.
 pub(super) type ConfigByte = LocalRegisterCopy<u8, Config::Register>;
 
 const POLL_US: u64 = 50;
 const CONTROLLER_TIMEOUT_US: u64 = 500_000;
 const ACK_TIMEOUT_US: u64 = 200_000;
 
-/// Small I/O boundary so command ordering and timeouts can be tested without
-/// executing privileged port instructions.
 pub(super) trait Controller {
     fn status(&self) -> StatusByte;
     fn read_data(&self) -> u8;
@@ -85,8 +81,6 @@ pub(super) trait Controller {
         crate::time::delay_us(POLL_US);
     }
 
-    /// Poll selected status bits with an elapsed-time bound, not a CPU-speed
-    /// dependent iteration count.
     fn wait_status(&self, expected: FieldValue<u8, Status::Register>) -> bool {
         let start = self.now_us();
         loop {
@@ -137,8 +131,6 @@ pub(super) trait Controller {
         self.send_device_byte_with(aux, byte, |_| {})
     }
 
-    /// Variant of [`Self::send_device_byte`] that forwards any unrelated AUX
-    /// bytes read while waiting for a keyboard command ACK.
     fn send_device_byte_with(
         &self,
         aux: bool,
@@ -229,10 +221,8 @@ pub(super) fn init_aux<C: Controller>(
         init(io)
     })();
     if !result && aux_enabled {
-        // Re-inhibit AUX on failed discovery before restoring the keyboard.
         let _ = io.send_controller_cmd(0xA7);
     }
-    // Restore the keyboard on every exit, including failed AUX discovery.
     let restored = io.send_controller_cmd(0xAE);
     if restored && restore_keyboard_scanning {
         let _ = io.send_device_byte_with(false, 0xF4, |byte| {

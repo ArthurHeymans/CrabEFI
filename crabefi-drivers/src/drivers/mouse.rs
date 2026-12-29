@@ -1,34 +1,3 @@
-//! PS/2 Mouse Driver (i8042 Controller AUX Port)
-//!
-//! Supports standard 3-button PS/2 mice **and** Synaptics touchpads in
-//! absolute mode with TrackPoint pass-through — the configuration found on
-//! ThinkPad T480 / T470s / X280 / X1C5 / X1C6 and similar models.
-//!
-//! # T480 / ThinkPad Architecture
-//!
-//! On these machines Linux uses SMBus for the Synaptics touchpad (richer
-//! protocol, multi-touch).  In our firmware there is no SMBus driver, so
-//! the Synaptics runs in basic PS/2 mode as the only device on the AUX
-//! port.  The TrackPoint sits behind the Synaptics **pass-through port**
-//! and is **invisible** in basic relative mode.
-//!
-//! To access the TrackPoint we must:
-//!  1. Detect the Synaptics (magic E8×4 + E9 identify query).
-//!  2. Read its capability register to confirm pass-through support.
-//!  3. Switch it to absolute mode (6-byte packets).
-//!  4. Recognise pass-through packets and extract the 3-byte TrackPoint
-//!     sub-packet (bytes 1, 4, 5 of the 6-byte frame).
-//!  5. Also convert the touchpad's absolute X/Y to relative motion so the
-//!     touchpad itself still works as a pointing device.
-//!
-//! # References
-//!
-//! - `linux/drivers/input/mouse/synaptics.c` — detection, capabilities,
-//!   absolute mode, pass-through packet signature
-//! - `linux/drivers/input/mouse/trackpoint.c` — TrackPoint protocol
-//! - `linux/drivers/input/mouse/psmouse-base.c` — probe ordering, resets
-//! - libpayload `payloads/libpayload/drivers/i8042/mouse.c`
-
 use spin::Mutex;
 use tock_registers::interfaces::{Readable, Writeable};
 
@@ -36,10 +5,6 @@ use super::i8042::{Status, StatusByte, ports};
 use crate::arch::x86::port_regs::{PortAliased8, PortReadWrite8};
 
 use super::i8042::{self, Controller};
-
-// ============================================================================
-// PS/2 Mouse Constants
-// ============================================================================
 
 mod mouse_cmd {
     pub const SET_SAMPLE_RATE: u8 = 0xF3;
@@ -99,15 +64,9 @@ const SYN_Z_THRESHOLD: i32 = 30;
 /// pixel motion. Larger → slower cursor; tune to taste.
 const SYN_MOTION_SCALE: i32 = 8;
 
-// ============================================================================
-// Protocol
-// ============================================================================
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MouseProtocol {
-    /// Standard PS/2 mouse — 3-byte packets.
     Standard,
-    /// Microsoft IntelliMouse — 4-byte packets with scroll wheel.
     IntelliMouse,
     /// Synaptics touchpad in absolute mode — 6-byte packets.
     /// Pass-through (TrackPoint) packets are embedded inside these.
@@ -124,25 +83,16 @@ impl MouseProtocol {
     }
 }
 
-// ============================================================================
-// State
-// ============================================================================
-
-/// Initialization lifecycle for the PS/2 AUX pointing device.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MouseInit {
-    /// Keyboard BAT not yet complete; AUX init has not been attempted.
     Pending,
-    /// AUX init was attempted and no supported pointing device responded.
     Unavailable,
-    /// AUX pointing device is initialized and ready for packets.
     Ready,
 }
 
 struct MouseState {
     init: MouseInit,
     protocol: MouseProtocol,
-    /// Packet assembly buffer — large enough for 6-byte Synaptics packets.
     packet_buf: [u8; 6],
     packet_idx: usize,
     rel_x: i32,
@@ -161,12 +111,8 @@ struct MouseState {
     clickpad: bool,
     data_port: PortReadWrite8<()>,
     status_port: PortAliased8<Status::Register, ()>,
-    // Synaptics absolute → relative state
-    /// Previous absolute X (Synaptics 12-bit, 0 = invalid / no finger).
     syn_prev_x: i32,
-    /// Previous absolute Y (Synaptics 12-bit, 0 = invalid / no finger).
     syn_prev_y: i32,
-    /// Previous Z (pressure, 0 = no contact).
     syn_prev_z: i32,
 }
 
@@ -217,8 +163,6 @@ impl MouseState {
         }
     }
 
-    // ── Port helpers ──────────────────────────────────────────────────────────
-
     fn wait_aux_output(&self) -> bool {
         self.wait_status(Status::OUTPUT_FULL::SET + Status::AUX_DATA::SET)
     }
@@ -231,7 +175,6 @@ impl MouseState {
         self.send_device_byte(true, b)
     }
 
-    /// Send a two-byte command + argument to the AUX device, both with ACKs.
     fn send_mouse_cmd_data(&self, cmd: u8, data: u8) -> bool {
         self.send_mouse_byte(cmd) && self.send_mouse_byte(data)
     }
@@ -248,8 +191,6 @@ impl MouseState {
         self.status()
             .matches_all(Status::OUTPUT_FULL::SET + Status::AUX_DATA::SET)
     }
-
-    // ── Synaptics helpers ─────────────────────────────────────────────────────
 
     /// Encode `byte` as a Synaptics "sliced command": four consecutive
     /// `SET_RESOLUTION` bytes carrying 2 bits each (MSB pair first).
@@ -271,7 +212,6 @@ impl MouseState {
         true
     }
 
-    /// Read N bytes from the AUX port (no ACK expected — raw data bytes).
     fn read_aux_bytes<const N: usize>(&self) -> Option<[u8; N]> {
         let mut out = [0u8; N];
         for b in &mut out {
@@ -292,7 +232,6 @@ impl MouseState {
     ///   `cap[2]` bit 7 = pass-through port present (valid only when
     ///   `SYN_CAP_EXTENDED` is set).
     fn detect_synaptics(&mut self) -> Option<bool> {
-        // ── Identify ──────────────────────────────────────────────────────────
         if !self.synaptics_sliced_cmd(0x00) {
             return None;
         }
@@ -301,7 +240,7 @@ impl MouseState {
         }
         let id = self.read_aux_bytes::<3>()?;
         if id[1] != SYN_ID_MAGIC {
-            return None; // Not Synaptics
+            return None;
         }
         log::info!(
             "Synaptics touchpad detected (id={:#x},{:#x},{:#x})",
@@ -310,7 +249,6 @@ impl MouseState {
             id[2]
         );
 
-        // ── Capabilities (query 0x02) ─────────────────────────────────────────
         if !self.synaptics_sliced_cmd(0x02) {
             return None;
         }
@@ -372,9 +310,6 @@ impl MouseState {
         self.send_mouse_cmd_data(mouse_cmd::SET_SAMPLE_RATE, SYN_PT_COMMIT_RATE)
     }
 
-    /// Detect Synaptics + enable absolute mode + enable TrackPoint via PT.
-    ///
-    /// Returns `true` if Synaptics is present and absolute mode was enabled.
     fn try_synaptics_init(&mut self) -> bool {
         match self.detect_synaptics() {
             None => return false,
@@ -386,7 +321,6 @@ impl MouseState {
             }
         }
 
-        // Switch to absolute mode
         if !self.synaptics_set_absolute_mode() {
             log::warn!("Failed to set Synaptics absolute mode");
             return false;
@@ -419,8 +353,6 @@ impl MouseState {
 
         true
     }
-
-    // ── Packet processing ──────────────────────────────────────────────────────
 
     fn process_byte(&mut self, byte: u8) {
         if self.packet_idx == 0 {
@@ -512,8 +444,7 @@ impl MouseState {
     fn decode_synaptics_packet(&mut self) {
         let buf = self.packet_buf;
 
-        // ── Pass-through check (TrackPoint data) ──────────────────────────────
-        // Signature from Linux `synaptics_is_pt_packet()`.
+        // Pass-through signature from Linux `synaptics_is_pt_packet()`.
         if (buf[0] & 0xFC) == 0x84 && (buf[3] & 0xCC) == 0xC4 {
             // TrackPoint 3-byte PS/2 packet is at bytes 1, 4, 5.
             // (byte 2 would carry a 4th wheel byte in 4-byte mode, but we
@@ -533,9 +464,7 @@ impl MouseState {
             return;
         }
 
-        // ── Synaptics absolute touchpad motion ────────────────────────────────
-        // New-abs format (all modern Synaptics devices).
-        // Reference: `synaptics_parse_hw_state()`, NEWABS branch in Linux.
+        // New-abs format (synaptics_parse_hw_state(), NEWABS branch in Linux).
         let x =
             (((buf[3] as u32 & 0x10) << 8) | ((buf[1] as u32 & 0x0f) << 8) | buf[4] as u32) as i32;
         let y =
@@ -564,28 +493,13 @@ impl MouseState {
     }
 }
 
-// ============================================================================
-// Global state
-// ============================================================================
-
 static MOUSE: Mutex<MouseState> = Mutex::new(MouseState::new());
 
-// ============================================================================
-// Public API
-// ============================================================================
-
-/// Forward an AUX byte captured by the keyboard driver.
 pub fn push_aux_byte(byte: u8) {
     let mut fifo = AUX_FIFO.lock();
     let _ = fifo.push_back(byte);
 }
 
-/// Initialize the PS/2 mouse.
-///
-/// After basic PS/2 init, detects whether the AUX device is a Synaptics
-/// touchpad.  If so, switches it to absolute mode and enables TrackPoint
-/// pass-through — this is the path required on ThinkPad T480 / T470s /
-/// X280 and similar models.
 pub fn init() {
     let mut mouse = MOUSE.lock();
     if mouse.init != MouseInit::Pending {
@@ -717,7 +631,6 @@ pub fn poll() {
         return;
     }
 
-    // Drain the FIFO filled by keyboard::try_read_key()
     {
         let mut fifo = AUX_FIFO.lock();
         while let Some(byte) = fifo.pop_front() {
@@ -725,7 +638,6 @@ pub fn poll() {
         }
     }
 
-    // Also poll the i8042 directly for any pending AUX bytes
     for _ in 0..64 {
         if !mouse.has_aux_data() {
             break;
@@ -735,7 +647,6 @@ pub fn poll() {
     }
 }
 
-/// Get and reset accumulated relative motion.
 pub fn get_relative_motion() -> (i32, i32, i32) {
     let mut mouse = MOUSE.lock();
     let (dx, dy, dz) = (mouse.rel_x, mouse.rel_y, mouse.rel_z);
@@ -751,12 +662,10 @@ pub fn get_buttons() -> u32 {
     MOUSE.lock().take_buttons()
 }
 
-/// Returns `true` if the PS/2 mouse (or Synaptics+TrackPoint) is ready.
 pub fn is_available() -> bool {
     MOUSE.lock().init == MouseInit::Ready
 }
 
-/// The i8042 AUX device as a pointing device.
 pub struct Ps2Mouse;
 
 impl super::pointer::PointerDevice for Ps2Mouse {
@@ -786,7 +695,6 @@ mod click_tests {
 
     #[test]
     fn negotiate_relative_protocol_uses_final_id_and_resets_partial_knock() {
-        // IntelliMouse knock succeeds and reports ID 0x03.
         let mut rates = alloc::vec::Vec::new();
         let proto = negotiate_relative_protocol(
             |_| true,
@@ -800,7 +708,6 @@ mod click_tests {
         assert_eq!(proto, Some(MouseProtocol::IntelliMouse));
         assert_eq!(rates, alloc::vec![200, 100, 80]);
 
-        // Partial knock failure triggers full PS/2 RESET (0xFF) and waits for 0xAA 0x00.
         let mut single_cmds = alloc::vec::Vec::new();
         let mut reset_replies = [0xAA, 0x00].into_iter();
         let proto = negotiate_relative_protocol(

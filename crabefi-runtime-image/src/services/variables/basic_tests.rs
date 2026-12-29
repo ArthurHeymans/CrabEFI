@@ -1,5 +1,3 @@
-//! Runtime policy checks without UEFI authentication support.
-
 use super::{VariableContext, VariableRequest, apply_variable};
 use crate::{
     efi::{self, VariableAttributes},
@@ -11,7 +9,6 @@ use crabefi_efi_types::secure_boot;
 const ATTRIBUTES: VariableAttributes =
     VariableAttributes::BOOTSERVICE_ACCESS.union(VariableAttributes::RUNTIME_ACCESS);
 
-/// Apply a request without a boot bridge or retained buffer.
 fn apply(
     store: &mut VariableStore,
     transaction: &mut VariableTransaction,
@@ -25,8 +22,6 @@ fn apply(
     efi::status(apply_variable(context, request))
 }
 
-/// Volatile variables work during boot and are read-only after
-/// ExitBootServices (UEFI 2.10, 8.2 SetVariable).
 #[test]
 fn volatile_variables_work_at_boot_and_are_read_only_at_runtime() {
     let mut store = VariableStore::new();

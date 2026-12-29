@@ -1,29 +1,14 @@
-//! ROM Preparation
-//!
-//! This module handles preparing the coreboot ROM with CrabEFI payload.
-
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::{Arch, Machine, project_root};
 
-/// Prepared firmware files ready for QEMU
 pub struct PreparedFirmware {
-    /// Path to the main coreboot ROM (with CrabEFI payload)
     pub coreboot_rom: PathBuf,
-    /// Path to TF-A flash image (aarch64 only, used as pflash0)
     pub tfa_flash: Option<PathBuf>,
 }
 
-/// Prepare a coreboot ROM with CrabEFI as the payload
-///
-/// This function:
-/// 1. Decompresses the base ROM from firmware/
-/// 2. Uses cbfstool to add the CrabEFI payload
-/// 3. Returns the prepared firmware paths
-///
-/// For aarch64 (SBSA), also decompresses the TF-A flash image.
 pub fn prepare_rom(
     crabefi_elf: &Path,
     output_dir: &Path,
@@ -46,10 +31,8 @@ pub fn prepare_rom(
     }
 }
 
-/// Prepare x86_64 (Q35) firmware
 fn prepare_rom_x86_64(crabefi_elf: &Path, output_dir: &Path) -> Result<PreparedFirmware> {
     let output_rom = output_dir.join("coreboot.rom");
-    // A payload-less q35 ROM built elsewhere, e.g. coreboot with PAYLOAD_MM_INTERFACE.
     if let Some(base) = std::env::var_os("CRABEFI_Q35_ROM") {
         println!("Using base ROM {}", Path::new(&base).display());
         std::fs::copy(&base, &output_rom).context("Failed to copy CRABEFI_Q35_ROM")?;
@@ -59,7 +42,6 @@ fn prepare_rom_x86_64(crabefi_elf: &Path, output_dir: &Path) -> Result<PreparedF
             tfa_flash: None,
         });
     }
-    // Payload MM runs need coreboot's payload MM interface (see firmware/README.md).
     let compressed_rom = project_root().join(if std::env::var_os("CRABEFI_PAYLOAD_MM").is_some() {
         "firmware/coreboot-qemu-q35-payload-mm.rom.zst"
     } else {
@@ -70,7 +52,6 @@ fn prepare_rom_x86_64(crabefi_elf: &Path, output_dir: &Path) -> Result<PreparedF
         bail!("Base coreboot ROM not found: {}", compressed_rom.display());
     }
 
-    // Decompress the ROM
     println!("Decompressing base ROM...");
     let status = Command::new("zstd")
         .args(["-d", "-f"])
@@ -93,7 +74,6 @@ fn prepare_rom_x86_64(crabefi_elf: &Path, output_dir: &Path) -> Result<PreparedF
     })
 }
 
-/// Prepare aarch64 (SBSA) firmware — coreboot ROM + TF-A flash
 fn prepare_rom_aarch64_sbsa(crabefi_elf: &Path, output_dir: &Path) -> Result<PreparedFirmware> {
     let compressed_tfa = project_root().join("firmware/tfa-sbsa.fd.zst");
     let compressed_rom = project_root().join("firmware/coreboot-qemu-sbsa.rom.zst");
@@ -117,7 +97,6 @@ fn prepare_rom_aarch64_sbsa(crabefi_elf: &Path, output_dir: &Path) -> Result<Pre
     let output_tfa = output_dir.join("tfa-sbsa.fd");
     let output_rom = output_dir.join("coreboot-sbsa.rom");
 
-    // Decompress TF-A flash
     println!("Decompressing TF-A flash...");
     let status = Command::new("zstd")
         .args(["-d", "-f"])
@@ -131,7 +110,6 @@ fn prepare_rom_aarch64_sbsa(crabefi_elf: &Path, output_dir: &Path) -> Result<Pre
         bail!("Failed to decompress TF-A flash");
     }
 
-    // Decompress coreboot SBSA ROM
     println!("Decompressing coreboot SBSA ROM...");
     let status = Command::new("zstd")
         .args(["-d", "-f"])
@@ -157,7 +135,6 @@ fn prepare_rom_aarch64_sbsa(crabefi_elf: &Path, output_dir: &Path) -> Result<Pre
     })
 }
 
-/// Prepare aarch64 (virt) firmware — single coreboot ROM (BL31 embedded)
 fn prepare_rom_aarch64_virt(crabefi_elf: &Path, output_dir: &Path) -> Result<PreparedFirmware> {
     let compressed_rom = project_root().join("firmware/coreboot-qemu-aarch64.rom.zst");
 
@@ -171,7 +148,6 @@ fn prepare_rom_aarch64_virt(crabefi_elf: &Path, output_dir: &Path) -> Result<Pre
 
     let output_rom = output_dir.join("coreboot-aarch64.rom");
 
-    // Decompress the ROM
     println!("Decompressing coreboot aarch64-virt ROM...");
     let status = Command::new("zstd")
         .args(["-d", "-f"])
@@ -200,7 +176,6 @@ fn prepare_rom_aarch64_virt(crabefi_elf: &Path, output_dir: &Path) -> Result<Pre
     })
 }
 
-/// Pad a ROM file to the given size with zeros (if smaller).
 fn pad_rom(rom_path: &Path, target_size: u64) -> Result<()> {
     let metadata = std::fs::metadata(rom_path)?;
     let current_size = metadata.len();
@@ -219,13 +194,9 @@ fn pad_rom(rom_path: &Path, target_size: u64) -> Result<()> {
     Ok(())
 }
 
-/// Inject CrabEFI as the coreboot payload using cbfstool
 fn inject_crabefi_payload(rom_path: &Path, crabefi_elf: &Path) -> Result<()> {
     println!("Preparing ROM with CrabEFI payload...");
 
-    // The checked-in base ROMs carry no payload, but a ROM with one must have
-    // it replaced: silently keeping a stale payload would make the QEMU run
-    // test the wrong CrabEFI build.
     if cbfstool_contains_payload(rom_path)? {
         let status = Command::new("cbfstool")
             .arg(rom_path)
@@ -272,7 +243,6 @@ fn cbfstool_contains_payload(rom_path: &Path) -> Result<bool> {
         .any(|line| line.split_whitespace().next() == Some("fallback/payload")))
 }
 
-/// Prepare riscv64 (QEMU virt) firmware — single coreboot ROM (OpenSBI embedded)
 fn prepare_rom_riscv64(crabefi_elf: &Path, output_dir: &Path) -> Result<PreparedFirmware> {
     let compressed_rom = project_root().join("firmware/coreboot-qemu-riscv64.rom.zst");
 
@@ -286,7 +256,6 @@ fn prepare_rom_riscv64(crabefi_elf: &Path, output_dir: &Path) -> Result<Prepared
 
     let output_rom = output_dir.join("coreboot-riscv64.rom");
 
-    // Decompress the ROM
     println!("Decompressing coreboot riscv64 ROM...");
     let status = Command::new("zstd")
         .args(["-d", "-f"])
@@ -311,12 +280,10 @@ fn prepare_rom_riscv64(crabefi_elf: &Path, output_dir: &Path) -> Result<Prepared
     })
 }
 
-/// Get the path to the CrabEFI ELF
 pub fn get_crabefi_elf(arch: Arch) -> PathBuf {
     get_crabefi_elf_in("target", arch)
 }
 
-/// Release payload ELF built into `target_dir` (relative to the project root).
 pub fn get_crabefi_elf_in(target_dir: &str, arch: Arch) -> PathBuf {
     let target_triple = match arch {
         Arch::X86_64 => "x86_64-unknown-none",

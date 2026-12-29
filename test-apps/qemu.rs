@@ -1,4 +1,3 @@
-/// Log directly to QEMU's UART, including after ExitBootServices.
 pub fn serial(text: &str) {
     text.bytes().for_each(serial_byte);
 }
@@ -16,7 +15,6 @@ pub fn serial_byte(byte: u8) {
     }
 }
 
-/// Terminate QEMU through its debug-exit device; markers determine success.
 pub fn exit() -> ! {
     unsafe {
         core::arch::asm!("out dx, eax", in("dx") 0xf4u16, in("eax") 0x10u32, options(nomem, nostack));

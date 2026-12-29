@@ -1,4 +1,3 @@
-//! Seed a USB-first BootOrder from the NVMe disk in the hotplug fixture.
 use core::ptr;
 use r_efi::efi::{self, Guid, Handle, Status, SystemTable};
 use r_efi::protocols::{device_path, loaded_image};
@@ -22,7 +21,7 @@ fn name(key: &str) -> [u16; 16] {
 
 fn file_option(path: &str) -> ([u8; 160], usize) {
     let mut option = [0; 160];
-    option[..4].copy_from_slice(&1u32.to_le_bytes()); // Active.
+    option[..4].copy_from_slice(&1u32.to_le_bytes());
     let mut pos = 6;
     for ch in "Cold USB fixture\0".encode_utf16() {
         option[pos..pos + 2].copy_from_slice(&ch.to_le_bytes());

@@ -1,10 +1,3 @@
-//! Security commands from an EFI application to emulated Opal drives.
-//!
-//! Each drive logs the commands it decodes, and sits where a wrong path or port
-//! number shows: behind a bridge, on SATA port 1, or behind a USB hub.
-//!
-//! Needs a build of `storage-security-test` of its own, see `docs/BUILDING.md`.
-
 use femu_ahci::{AhciConfig, AhciController, AhciDevice, SataDisk};
 use femu_bus::{Clock, Device as _, Width};
 use femu_nvme::{Nvme, NvmeConfig, NvmeNamespaceConfig};
@@ -31,10 +24,8 @@ pub(crate) const SUITE: Suite = Suite {
     profiles: PROFILES,
 };
 
-/// Direction, Security Protocol, ComID, length, and whether the drive accepts.
 type Command = (Direction, u8, u16, usize, bool);
 
-/// What the application sends each disk through Storage Security.
 const STORAGE_SECURITY: [Command; 8] = [
     (Receive, 0, 0, 512, true),
     (Receive, 1, 1, 2048, true),
@@ -68,7 +59,6 @@ const SCSI_PASS_THRU: [Command; 5] = [
     (Receive, 1, BASE_COM_ID, 512, true),
 ];
 
-/// Check the log of each drive against Storage Security, then `pass_thru`.
 fn finish(
     board: TestBoard,
     drives: Vec<SecuritySubsystem>,
@@ -102,14 +92,11 @@ fn finish(
     }
 }
 
-/// `Buffer::pattern()` in the application.
 fn carries_the_pattern(command: &SecurityCommand) -> bool {
     let mut data = command.data.iter().enumerate();
     data.all(|(i, &byte)| byte == (i % 251) as u8)
 }
 
-/// Two drives that are both device 0, function 0, behind different bridges. The
-/// second is not the one that boots.
 fn build_nvme_behind_bridges(clock: Clock, esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut drives = Vec::new();
@@ -134,7 +121,6 @@ fn build_nvme_behind_bridges(clock: Clock, esp: &[u8]) -> BuiltProfile {
         let namespaces = vec![NvmeNamespaceConfig::new_512(1, disk)];
         let mut nvme = Nvme::with_config(config, namespaces, Some(clock.clone()));
         nvme.pci.write(0x10, Width::B4, base.into());
-        // Keeps the BAR inside the window of its own bridge.
         board
             .pci
             .insert_endpoint(Bdf::new(bus, 0, 0), Box::new(nvme));
@@ -143,7 +129,6 @@ fn build_nvme_behind_bridges(clock: Clock, esp: &[u8]) -> BuiltProfile {
     finish(board, drives, &NVME_PASS_THRU)
 }
 
-/// Port 0 is empty, so the port number is not the index of the drive.
 fn build_sata_port_1(clock: Clock, esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let config = AhciConfig {

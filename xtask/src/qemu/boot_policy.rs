@@ -1,15 +1,11 @@
-//! On-demand USB and the external boot policy: cold boots with an NVMe and a
-//! USB disk that share one persistent variable store.
 use super::*;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The external (USB) disk created next to the internal (NVMe) one.
 pub(crate) fn usb_disk_path(disk: &Path) -> PathBuf {
     disk.with_extension("usb.img")
 }
 
-/// Boot once until the guest resets or exits (-no-reboot) and return its serial log.
 fn boot(
     config: &QemuConfig,
     flash: &Path,
@@ -29,7 +25,6 @@ fn boot(
         "none",
         "-no-reboot",
     ]);
-    // Payload MM runs: like AMD ROM Armor 3, only SMM may write the flash.
     if std::env::var_os("CRABEFI_PAYLOAD_MM").is_some() {
         cmd.args(["-global", "driver=cfi.pflash01,property=secure,value=on"]);
     }
@@ -62,8 +57,6 @@ fn boot(
         ),
     ]);
     cmd.args(["-device", "usb-storage,drive=usbdisk,bus=xhci.0"]);
-    // A SATA optical drive with a blank disc: removable media on the q35
-    // AHCI controller, which the policy must treat as external.
     cmd.args([
         "-drive",
         &format!(
@@ -122,9 +115,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
     let flash = prepare_runtime_test_flash(Path::new(&config.coreboot_rom))?;
     let boot = |label: &str| boot(config, flash.path(), disk, &report, label);
 
-    // No BootOrder: the removable-media path needs USB first.
-    // The default Error log level hides firmware markers until phase 0
-    // raises it; the menu itself shows the USB disk.
     let log = boot("fallback")?;
     expect(
         &log,

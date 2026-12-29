@@ -1,10 +1,3 @@
-//! Runtime Services table entries that switch to the private stack on x86-64.
-//!
-//! Only `SetVirtualAddressMap` and `SetVariable` exceed the 4 KiB x64 UEFI
-//! caller stack floor. All other services fit within the caller's stack and
-//! are installed directly from [`crate::services`]. On AArch64 and RISC-V
-//! [`crate::stack::run`] calls the service directly on the caller's stack.
-
 use core::ffi::c_void;
 
 use crate::{efi, services, stack};

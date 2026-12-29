@@ -1,10 +1,8 @@
-//! Fail-closed validation of the SCT StandardTest summary format.
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const SMOKE_SEQUENCE: &str = include_str!("../../../ci/sct/smoke.seq");
 
-/// The same sequence controls both SCT dispatch and fail-closed validation.
 pub(crate) struct Sequence {
     pub text: String,
     pub names: Vec<String>,
@@ -123,7 +121,6 @@ fn count(line: &str, label: &str) -> Result<u64> {
         .context("invalid SCT assertion count")
 }
 
-/// Check the framework's dispatch records, including every protocol instance.
 fn dispatched_instances(serial: &str, sequence: &Sequence) -> Result<BTreeMap<String, usize>> {
     let mut pending = None;
     let mut progress: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
@@ -136,8 +133,6 @@ fn dispatched_instances(serial: &str, sequence: &Sequence) -> Result<BTreeMap<St
         ]
         .iter()
         .find_map(|prefix| {
-            // A test's output without a trailing newline (BlockIo Reset_Func)
-            // can precede the record on the same line.
             line.split_once(prefix)
                 .map(|(_, name)| (name.trim(), *prefix == "Protocol test:"))
         });
@@ -216,7 +211,6 @@ pub(super) fn validate(serial: &str, summary: &str, sequence: &Sequence) -> Resu
         ] {
             ensure!(!text.contains(marker), "SCT failure marker: {marker}");
         }
-        // Counters are decimal, not a fixed list of single-digit failures.
         for line in text.lines().map(str::trim) {
             if line.starts_with("Errors.") {
                 ensure!(count(line, "Errors")? == 0, "SCT reported assertion errors");
@@ -231,8 +225,6 @@ pub(super) fn validate(serial: &str, summary: &str, sequence: &Sequence) -> Resu
     }
     let instances = dispatched_instances(&serial[start..done], sequence)?;
     let lines: Vec<_> = summary.lines().map(str::trim).collect();
-    // StandardTest repeats the GUID in each block's opening header and
-    // closing footer. Require both, in order, around exactly one result.
     enum SummaryBlock<'a> {
         Idle,
         Open(&'a str),

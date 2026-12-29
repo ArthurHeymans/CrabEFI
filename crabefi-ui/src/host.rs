@@ -31,7 +31,6 @@ pub enum Outcome {
     Reset,
     Exit,
 }
-/// Entries in each Secure Boot signature database.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeyCounts {
     pub pk: usize,
@@ -51,7 +50,6 @@ pub struct SecurityState {
     pub enforcing: bool,
     pub keys: KeyCounts,
     pub has_stored_keys: bool,
-    /// Stored key data was malformed or only partly loaded; counts fall short.
     pub keys_incomplete: bool,
 }
 #[derive(Debug, Clone, Copy)]
@@ -63,8 +61,6 @@ pub enum SecurityAction {
     ClearKeys,
 }
 
-/// The host owns the verified bytes until the UI's review has completed.
-/// Firmware uses an opaque owned payload; no reopening a file after consent.
 pub struct ImportReview {
     pub payload: Box<dyn Any>,
     pub intro: OwnedVec<Block>,
@@ -72,25 +68,18 @@ pub struct ImportReview {
     pub outro: OwnedVec<Block>,
 }
 
-/// What the Firmware tab shows. The backend is not borrowed while it runs.
 pub enum FirmwarePage {
-    /// CFR settings drawn by the shared page on the current surface.
     #[cfg(feature = "cfr")]
     Cfr(alloc::rc::Rc<dyn crate::cfr::SettingsModel>),
-    /// A platform-owned settings UI, run to completion. Returns the next page.
     Platform(Box<dyn FnOnce() -> crate::screens::ScreenNav>),
 }
 
-/// Services, not UI policy. `poll_frame` yields in an event-loop host and may
-/// block in firmware. No borrowed backend guard survives a frame boundary.
 pub trait Backend {
     fn poll_pointer(&mut self) -> (i32, i32);
     fn read_key(&mut self) -> Option<KeyPress>;
     fn now_ms(&self) -> u64;
     fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<()>;
-    /// Flush pending drawing from a shadow framebuffer to the display.
     fn present(&mut self) {}
-    /// Mark the display contents stale so the next `present` repaints everything.
     fn invalidate_damage(&mut self) {}
     fn firmware_page(&mut self) -> Option<FirmwarePage> {
         None
@@ -112,32 +101,24 @@ pub trait Backend {
     fn enrolled_keys(&self) -> OwnedVec<ReviewSection> {
         OwnedVec::new()
     }
-    /// The F8 text-size choice a new surface starts with.
     fn text_size(&self) -> TextSize {
         TextSize::Auto
     }
-    /// Keep the F8 choice for later surfaces (firmware nests one per page).
     fn set_text_size(&mut self, _size: TextSize) {}
     fn observe(&mut self, _state: UiState) {}
     fn observe_dialog(&mut self, _title: Option<&str>) {}
-    /// Whether the boot entries supplied to this surface need to be rebuilt.
     fn boot_entries_stale(&self) -> bool {
         false
     }
 }
 
-/// A framebuffer and its host services. Drawing primitives still use the
-/// unmodified framebuffer type; interactive screens borrow this surface.
 pub struct Surface {
     framebuffer: FramebufferConfig,
     backend: RefCell<Box<dyn Backend>>,
     pointer: Cell<(i32, i32)>,
     reset: Cell<bool>,
     interacted: Cell<bool>,
-    /// One Secure Boot snapshot per frame: firmware reads variables for it,
-    /// and a single repaint consults it for every header chip and action row.
     security: Cell<Option<SecurityState>>,
-    // Paint state of this UI session.
     dim: Cell<bool>,
     text_size: Cell<TextSize>,
     buttons: RefCell<OwnedVec<PaintedButton>>,
@@ -165,11 +146,9 @@ impl Surface {
             firmware_dirty: Cell::new(false),
         }
     }
-    /// Whether painting currently targets a dimmed modal backdrop.
     pub fn is_dimmed(&self) -> bool {
         self.dim.get()
     }
-    /// Paint `f` with the dimmed palette.
     pub fn dimmed<R>(&self, f: impl FnOnce() -> R) -> R {
         let previous = self.dim.replace(true);
         let result = f();
@@ -183,11 +162,9 @@ impl Surface {
         self.text_size.set(size);
         self.backend.borrow_mut().set_text_size(size);
     }
-    /// Buttons painted on the live surface, for pointer hover and clicks.
     pub(crate) fn buttons(&self) -> core::cell::RefMut<'_, OwnedVec<PaintedButton>> {
         self.buttons.borrow_mut()
     }
-    /// Firmware settings hold unsaved drafts; shown as "Firmware *".
     pub fn firmware_dirty(&self) -> bool {
         self.firmware_dirty.get()
     }
@@ -214,7 +191,6 @@ impl Surface {
     pub(crate) fn note_interaction(&self) {
         self.interacted.set(true);
     }
-    /// Whether this menu session received input, even on the no-media page.
     pub fn interacted(&self) -> bool {
         self.interacted.get()
     }

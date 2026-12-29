@@ -1,5 +1,3 @@
-//! Intel 700-series (i40e) Admin Queue (ATQ/ARQ) and firmware commands.
-
 use core::ptr;
 
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U16};
@@ -100,16 +98,10 @@ pub struct AqDesc {
 
 const _: () = assert!(core::mem::size_of::<AqDesc>() == AQ_DESC_SIZE);
 
-/// Result of querying link status over the Admin Queue (`0x0607`).
-#[derive(Clone, Copy, Debug)]
 pub struct LinkStatus {
     pub up: bool,
 }
 
-/// Polled Admin Transmit Queue with a single reusable 4 KiB indirect buffer.
-///
-/// ARQ is intentionally kept disabled because this firmware driver only polls
-/// synchronous ATQ commands and does not post async receive buffers.
 pub struct AdminQueue {
     asq_ring: DmaBuffer,
     cmd_buf: DmaBuffer,
@@ -118,7 +110,6 @@ pub struct AdminQueue {
 }
 
 impl AdminQueue {
-    /// Allocate and enable the PF Admin Transmit Queue (keeping ARQ disabled).
     pub fn init(mmio: MmioRegion, dma: DmaDomain) -> Result<Self, NetError> {
         let asq_ring =
             DmaBuffer::allocate_in_domain(AQ_RING_LEN * AQ_DESC_SIZE, DmaMask::bits64(), dma)?;
@@ -196,7 +187,6 @@ impl AdminQueue {
         };
     }
 
-    /// Submit one Admin Queue command and wait up to 250 ms for firmware completion.
     fn send_command(
         &mut self,
         mmio: MmioRegion,
@@ -284,14 +274,12 @@ impl AdminQueue {
         Ok(wb)
     }
 
-    /// Clear any lingering PXE mode firmware state (`0x0110`).
     pub fn clear_pxe_mode(&mut self, mmio: MmioRegion) {
         let mut params = [0u8; 16];
         params[0] = 0x2; // rx_cnt = 2 (matches Linux i40e_aq_clear_pxe_mode)
         let _ = self.send_command(mmio, OPC_CLEAR_PXE_MODE, 0, params, None, false);
     }
 
-    /// Query the default switch configuration (`0x0200`) and return the PF's main VSI SEID.
     pub fn get_default_vsi_seid(&mut self, mmio: MmioRegion) -> Result<u16, NetError> {
         if self.faulted {
             return Err(NetError::DeviceError);
@@ -321,7 +309,6 @@ impl AdminQueue {
         Err(NetError::DeviceError)
     }
 
-    /// Read VSI parameters (`0x0212`), configure queue 0 mapping (`0x0211`), and return `qs_handle[0]`.
     pub fn configure_vsi_queue0(&mut self, mmio: MmioRegion, seid: u16) -> Result<u16, NetError> {
         if self.faulted {
             return Err(NetError::DeviceError);
@@ -331,7 +318,6 @@ impl AdminQueue {
         let mut params = [0u8; 16];
         params[0..2].copy_from_slice(&seid.to_le_bytes());
 
-        // 1. Get current VSI properties
         let _ = self.send_command(
             mmio,
             OPC_GET_VSI_PARAMS,
@@ -343,7 +329,6 @@ impl AdminQueue {
         let mut props = [0u8; VSI_DATA_LEN];
         self.read_cmd_buf(&mut props);
 
-        // 2. Update VSI to map TC0 -> queue 0 (contiguous, 2^0 = 1 queue) and pass VLANs
         let valid_sections = VSI_PROP_QUEUE_MAP_VALID | VSI_PROP_VLAN_VALID;
         props[VSI_OFF_VALID_SECTIONS..VSI_OFF_VALID_SECTIONS + 2]
             .copy_from_slice(&valid_sections.to_le_bytes());
@@ -384,8 +369,6 @@ impl AdminQueue {
         Ok(handle)
     }
 
-    /// Add a unicast MAC filter on `seid` (`0x0250`) so the hardware switch
-    /// delivers frames addressed to `mac` (ignoring VLAN tag) to queue 0.
     pub fn add_macvlan(
         &mut self,
         mmio: MmioRegion,
@@ -415,7 +398,6 @@ impl AdminQueue {
         Ok(())
     }
 
-    /// Update VSI unicast/multicast/broadcast promiscuous flags (`0x0254`).
     pub fn set_vsi_promiscuous(
         &mut self,
         mmio: MmioRegion,
@@ -443,7 +425,6 @@ impl AdminQueue {
         Ok(())
     }
 
-    /// Query PHY/link state (`0x0607`).
     pub fn get_link_status(&mut self, mmio: MmioRegion) -> Result<LinkStatus, NetError> {
         let mut params = [0u8; 16];
         // LSE disable (0x2) — we poll rather than using link-status interrupts.
@@ -454,7 +435,6 @@ impl AdminQueue {
         })
     }
 
-    /// Inform firmware of driver unload (`0x0003`) and disable ATQ/ARQ registers.
     pub fn shutdown(&mut self, mmio: MmioRegion) {
         let mut params = [0u8; 16];
         params[0..4].copy_from_slice(&1u32.to_le_bytes()); // I40E_AQ_DRIVER_UNLOADING

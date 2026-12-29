@@ -1,20 +1,8 @@
-//! EHCI Register Definitions using tock-registers
-//!
-//! This module defines EHCI (USB 2.0) Enhanced Host Controller Interface registers
-//! using type-safe tock-registers.
-//!
-//! # References
-//! - EHCI Specification 1.0
-
 use tock_registers::register_bitfields;
 use tock_registers::registers::{ReadOnly, ReadWrite};
 
 /// PCI Debug Port capability ID (EHCI 1.0 C.1, Table C-1).
 pub const DEBUG_PORT_CAP_ID: u8 = 0x0a;
-
-// ============================================================================
-// Capability Register Bitfield Definitions
-// ============================================================================
 
 register_bitfields! [
     u32,
@@ -72,10 +60,6 @@ register_bitfields! [
         EECP OFFSET(8) NUMBITS(8) []
     ]
 ];
-
-// ============================================================================
-// Operational Register Bitfield Definitions
-// ============================================================================
 
 register_bitfields! [
     u32,
@@ -218,10 +202,6 @@ register_bitfields! [
     ]
 ];
 
-// ============================================================================
-// EHCI Capability Registers Memory Map
-// ============================================================================
-
 /// EHCI Capability Registers (read-only, minimum 0x10 bytes)
 #[repr(C)]
 pub struct EhciCapRegs {
@@ -265,10 +245,6 @@ pub struct EhciPortRegs {
     pub portsc: ReadWrite<u32, PORTSC::Register>,
 }
 
-// ============================================================================
-// EHCI Extended Capabilities
-// ============================================================================
-
 /// USBLEGSUP (Legacy Support) Capability ID
 pub const USBLEGSUP_CAP_ID: u8 = 0x01;
 
@@ -279,10 +255,6 @@ pub mod usblegsup {
     /// HC OS Owned Semaphore
     pub const HC_OS_OWNED: u32 = 1 << 24;
 }
-
-// ============================================================================
-// Queue Head (QH) Constants
-// ============================================================================
 
 /// QH Link pointer constants
 pub mod qh_link {
@@ -348,10 +320,6 @@ pub mod qh_ep_caps {
     pub const MULT_SHIFT: u32 = 30;
 }
 
-// ============================================================================
-// Queue Element Transfer Descriptor (qTD) Constants
-// ============================================================================
-
 /// qTD Token constants
 pub mod qtd_token {
     /// Status: Ping State / ERR
@@ -397,10 +365,6 @@ tock_registers::register_bitfields![u32, pub QTD_TOKEN [BYTES OFFSET(16) NUMBITS
 
 /// qTD/QH terminate bit
 pub const QTD_TERMINATE: u32 = 1;
-
-// ============================================================================
-// Port Status Change Bits (for clearing with RWC)
-// ============================================================================
 
 /// Mask for all write-clear status change bits in PORTSC
 pub const PORTSC_WC_BITS: u32 = (1 << 1) | (1 << 3) | (1 << 5); // CSC | PEC | OCC

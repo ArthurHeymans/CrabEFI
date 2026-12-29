@@ -1,30 +1,9 @@
-//! Capsule Update Test Application
-//!
-//! Verifies that CrabEFI's capsule update infrastructure is correctly
-//! set up by checking:
-//!
-//! 1. ESRT (EFI System Resource Table) is present in configuration tables
-//! 2. OsIndicationsSupported variable has the correct capsule bits set
-//! 3. QueryCapsuleCapabilities() runtime service works
-//! 4. UpdateCapsule() with null/invalid args returns correct errors
-//!
-//! Built with `CRABEFI_CAPSULE_ON_DISK_ONLY` set, it checks a payload with
-//! the `capsule-on-disk-only` feature over two boots instead: no in-memory
-//! delivery is advertised, `UpdateCapsule()` fails after ExitBootServices,
-//! and a stale `CapsuleUpdateData` left by the first boot is gone in the
-//! second.
-
 #![no_std]
 #![no_main]
 
 use core::panic::PanicInfo;
 use r_efi::efi::{self, Char16, Guid, Handle, Status, SystemTable};
 
-// ============================================================================
-// GUIDs
-// ============================================================================
-
-/// EFI System Resource Table GUID
 const EFI_SYSTEM_RESOURCE_TABLE_GUID: Guid = Guid::from_fields(
     0xB122A263,
     0x3661,
@@ -34,7 +13,6 @@ const EFI_SYSTEM_RESOURCE_TABLE_GUID: Guid = Guid::from_fields(
     &[0x78, 0xF8, 0xB0, 0xD6, 0x21, 0x80],
 );
 
-/// EFI Global Variable GUID
 const EFI_GLOBAL_VARIABLE_GUID: Guid = Guid::from_fields(
     0x8BE4DF61,
     0x93CA,
@@ -44,7 +22,6 @@ const EFI_GLOBAL_VARIABLE_GUID: Guid = Guid::from_fields(
     &[0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C],
 );
 
-/// FMP Capsule GUID (used to build a test capsule header for QueryCapsuleCapabilities)
 const EFI_FMP_CAPSULE_GUID: Guid = Guid::from_fields(
     0x6DCBD5ED,
     0xE82D,
@@ -54,12 +31,7 @@ const EFI_FMP_CAPSULE_GUID: Guid = Guid::from_fields(
     &[0x71, 0x94, 0x19, 0x9A, 0xD9, 0x2A],
 );
 
-/// The payload under test accepts capsules only from the ESP.
 const DISK_ONLY: bool = option_env!("CRABEFI_CAPSULE_ON_DISK_ONLY").is_some();
-
-// ============================================================================
-// Test Framework
-// ============================================================================
 
 struct TestCtx {
     con_out: *mut efi::protocols::simple_text_output::Protocol,
@@ -77,7 +49,6 @@ impl TestCtx {
     }
 
     fn print_str(&self, s: &str) {
-        // Print ASCII string as UCS-2, character by character
         let mut buf = [0u16; 2];
         for c in s.chars() {
             if c == '\n' {
@@ -110,7 +81,7 @@ impl TestCtx {
 
     fn print_hex32(&self, val: u32) {
         let hex = "0123456789ABCDEF".as_bytes();
-        let mut buf = [0u16; 11]; // "0x" + 8 hex digits + null
+        let mut buf = [0u16; 11];
         buf[0] = '0' as u16;
         buf[1] = 'x' as u16;
         for i in 0..8 {
@@ -123,7 +94,7 @@ impl TestCtx {
 
     fn print_hex64(&self, val: u64) {
         let hex = "0123456789ABCDEF".as_bytes();
-        let mut buf = [0u16; 19]; // "0x" + 16 hex digits + null
+        let mut buf = [0u16; 19];
         buf[0] = '0' as u16;
         buf[1] = 'x' as u16;
         for i in 0..16 {
@@ -134,10 +105,6 @@ impl TestCtx {
         self.print(&buf);
     }
 }
-
-// ============================================================================
-// Entry Point
-// ============================================================================
 
 /// # Safety
 /// The firmware must pass a valid writable UEFI System Table for the duration
@@ -216,7 +183,6 @@ fn print_decimal(ctx: &TestCtx, val: usize) {
         n /= 10;
         i += 1;
     }
-    // Reverse
     for j in (0..i).rev() {
         let mut c = [0u16; 2];
         c[0] = buf[j] as u16;
@@ -224,10 +190,6 @@ fn print_decimal(ctx: &TestCtx, val: usize) {
         ctx.print(&c);
     }
 }
-
-// ============================================================================
-// Test: ESRT Present
-// ============================================================================
 
 fn test_esrt_present(ctx: &mut TestCtx) {
     ctx.print_str("Test: ESRT configuration table\n");
@@ -247,7 +209,6 @@ fn test_esrt_present(ctx: &mut TestCtx) {
         if guid_eq(&entry.vendor_guid, &EFI_SYSTEM_RESOURCE_TABLE_GUID) {
             found = true;
 
-            // Validate ESRT contents
             let esrt = entry.vendor_table as *const EsrtHeader;
             if esrt.is_null() {
                 ctx.fail("esrt_valid: ESRT pointer is null");
@@ -264,7 +225,6 @@ fn test_esrt_present(ctx: &mut TestCtx) {
             if header.fw_resource_count >= 1 {
                 ctx.pass("esrt_has_entries");
 
-                // Read first entry
                 let entry_ptr = unsafe { (esrt as *const u8).add(16) } as *const EsrtEntry;
                 let entry = unsafe { &*entry_ptr };
 
@@ -299,16 +259,12 @@ fn test_esrt_present(ctx: &mut TestCtx) {
     if found {
         ctx.pass("esrt_present");
     } else {
-        // ESRT won't be present if coreboot doesn't publish LB_TAG_EFI_FW_INFO.
-        // This is expected on stock QEMU Q35 ROMs without the Kconfig enabled.
-        // Mark as info, not failure.
         ctx.print_str("  ESRT not found (LB_TAG_EFI_FW_INFO not in coreboot tables)\n");
         ctx.print_str("  This is expected on QEMU without CONFIG_SOC_INTEL_CSE_CAPSULE=y\n");
         ctx.pass("esrt_absent_expected");
     }
 }
 
-/// ESRT header (matches the C struct layout)
 #[repr(C)]
 struct EsrtHeader {
     fw_resource_count: u32,
@@ -316,7 +272,6 @@ struct EsrtHeader {
     fw_resource_version: u64,
 }
 
-/// ESRT entry
 #[repr(C)]
 struct EsrtEntry {
     fw_class: [u8; 16],
@@ -327,10 +282,6 @@ struct EsrtEntry {
     last_attempt_version: u32,
     last_attempt_status: u32,
 }
-
-// ============================================================================
-// Test: advertised capsule services and OsIndicationsSupported
-// ============================================================================
 
 fn test_runtime_properties(ctx: &mut TestCtx) {
     // SAFETY: EFI supplies a live system table and configuration tables for this boot.
@@ -367,7 +318,6 @@ fn test_os_indications_supported(ctx: &mut TestCtx) {
         return;
     }
 
-    // Variable name: "OsIndicationsSupported" in UCS-2
     let name: &[u16] = &[
         'O' as u16, 's' as u16, 'I' as u16, 'n' as u16, 'd' as u16, 'i' as u16, 'c' as u16,
         'a' as u16, 't' as u16, 'i' as u16, 'o' as u16, 'n' as u16, 's' as u16, 'S' as u16,
@@ -408,24 +358,18 @@ fn test_os_indications_supported(ctx: &mut TestCtx) {
     ctx.print_hex64(value);
     ctx.print_str("\n");
 
-    // Check FMP capsule bit (bit 3)
     if value & 0x08 != 0 {
         ctx.pass("os_ind_fmp_capsule_bit");
     } else {
         ctx.fail("os_ind_fmp_capsule_bit: FMP capsule bit not set");
     }
 
-    // Check file capsule delivery bit (bit 2)
     if value & 0x04 != 0 {
         ctx.pass("os_ind_file_capsule_bit");
     } else {
         ctx.fail("os_ind_file_capsule_bit: file capsule delivery bit not set");
     }
 }
-
-// ============================================================================
-// Test: QueryCapsuleCapabilities
-// ============================================================================
 
 fn test_query_capsule_capabilities(ctx: &mut TestCtx) {
     ctx.print_str("\nTest: QueryCapsuleCapabilities\n");
@@ -524,7 +468,6 @@ fn test_query_capsule_capabilities(ctx: &mut TestCtx) {
     }
 }
 
-/// Capsule header (must match UEFI spec layout for QueryCapsuleCapabilities)
 #[repr(C)]
 struct CapsuleHeader {
     capsule_guid: Guid,
@@ -532,10 +475,6 @@ struct CapsuleHeader {
     flags: u32,
     capsule_image_size: u32,
 }
-
-// ============================================================================
-// Test: UpdateCapsule validation
-// ============================================================================
 
 fn test_update_capsule_validation(ctx: &mut TestCtx) {
     ctx.print_str("\nTest: UpdateCapsule input validation\n");
@@ -587,10 +526,6 @@ fn test_update_capsule_validation(ctx: &mut TestCtx) {
     }
 }
 
-// ============================================================================
-// Capsule-on-disk only: two boots
-// ============================================================================
-
 #[cfg(target_arch = "x86_64")]
 mod disk_only {
     use super::{print_summary, CapsuleHeader, TestCtx, EFI_FMP_CAPSULE_GUID};
@@ -600,7 +535,6 @@ mod disk_only {
         | efi::VARIABLE_BOOTSERVICE_ACCESS
         | efi::VARIABLE_RUNTIME_ACCESS;
 
-    /// `EFI_CAPSULE_VENDOR_GUID`
     const CAPSULE_VENDOR_GUID: Guid = Guid::from_fields(
         0x711c703f,
         0xc285,
@@ -618,7 +552,6 @@ mod disk_only {
         &[0x21, 0x86, 0x4e, 0x0f, 0xa7, 0x5c],
     );
     const CAPSULE_UPDATE_DATA: [u16; 18] = ucs2("CapsuleUpdateData");
-    /// Holds the first boot's failure count.
     const MARKER_NAME: [u16; 20] = ucs2("CapsuleDiskOnlyTest");
 
     #[repr(C, align(8))]
@@ -650,7 +583,6 @@ mod disk_only {
         out
     }
 
-    /// Finish the run in the second boot, if the first boot left its marker.
     pub fn second_boot(ctx: &mut TestCtx) {
         let rt = unsafe { (*ctx.system_table).runtime_services };
         let mut failed = [0u8; 4];
@@ -670,12 +602,9 @@ mod disk_only {
         finish(ctx)
     }
 
-    /// Leave a stale `CapsuleUpdateData`, check the capsule services after
-    /// ExitBootServices and warm reset into the second boot.
     pub fn first_boot(ctx: &mut TestCtx, image: Handle) -> ! {
         let system_table = ctx.system_table;
         let rt = unsafe { (*system_table).runtime_services };
-        // Misaligned, so coreboot rejects it without reading memory.
         let mut stale = 0xdead_beef_u64.to_le_bytes();
         if set(
             rt,
@@ -700,7 +629,6 @@ mod disk_only {
             finish(ctx)
         }
 
-        // ConOut is gone after ExitBootServices: report on COM1.
         let capsule = core::ptr::addr_of_mut!(CAPSULE);
         let sg = core::ptr::addr_of_mut!(SCATTER_GATHER);
         unsafe { *sg = [core::mem::size_of::<Capsule>() as u64, capsule as u64, 0, 0] };
@@ -738,7 +666,6 @@ mod disk_only {
     fn exit_boot_services(system_table: *mut efi::SystemTable, image: Handle) -> bool {
         let bs = unsafe { (*system_table).boot_services };
         let map = core::ptr::addr_of_mut!(MEMORY_MAP);
-        // A stale map key fails the first attempt; the second gets a fresh one.
         for _ in 0..2 {
             let mut size = core::mem::size_of::<[u64; 8192]>();
             let mut key = 0usize;
@@ -825,10 +752,6 @@ mod disk_only {
         }
     }
 }
-
-// ============================================================================
-// Helpers
-// ============================================================================
 
 fn guid_eq(a: &Guid, b: &Guid) -> bool {
     a.as_bytes() == b.as_bytes()

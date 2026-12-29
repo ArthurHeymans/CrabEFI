@@ -1,15 +1,3 @@
-//! FAT filesystem driver
-//!
-//! This module provides read support for FAT12/16/32 filesystems and, for
-//! FAT32, file and directory mutation (see [`mutate`]).
-//! Used to access files on the EFI System Partition.
-//!
-//! [`FatFilesystem`] is a temporary device view. [`FatGeometry`] describes the
-//! validated layout; [`FatVolumeState`] retains live allocator and recovery state
-//! across device borrows. Lookup and mutation share decoded directory records
-//! and logical slot traversal. [`FatFile`] holds a record snapshot, not a cursor
-//! or access mode; handle ownership belongs to the filesystem's caller.
-
 use alloc::vec::Vec;
 
 use crabefi_drivers::drivers::block::{BlockDevice, BlockRange};
@@ -19,92 +7,58 @@ use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligne
 mod mutate;
 pub use mutate::{FatFile, FatFileId, FatWriteError};
 
-/// Standard sector size (512 bytes) - used for FAT calculations
 pub const SECTOR_SIZE: usize = 512;
 
-/// Maximum block size we support (4KB - handles CD-ROMs with 2048-byte blocks)
 const MAX_BLOCK_SIZE: usize = 4096;
 
 /// Largest directory FAT allows: 65536 records of 32 bytes. The limit also
 /// ends the walk of a directory whose cluster chain loops.
 const MAX_DIRECTORY_SIZE: usize = 65536 * 32;
 
-/// FAT Boot Parameter Block (BPB) - common fields
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
 pub(super) struct BiosParameterBlock {
-    /// Jump instruction (3 bytes)
     jmp: [u8; 3],
-    /// OEM name (8 bytes)
     oem_name: [u8; 8],
-    /// Bytes per sector
     pub(super) bytes_per_sector: u16,
-    /// Sectors per cluster
     sectors_per_cluster: u8,
-    /// Reserved sectors (before first FAT)
     reserved_sectors: u16,
-    /// Number of FATs
     num_fats: u8,
-    /// Root entry count (0 for FAT32)
     root_entry_count: u16,
-    /// Total sectors (16-bit, 0 if over 65535)
     pub(super) total_sectors_16: u16,
-    /// Media type
     media_type: u8,
-    /// Sectors per FAT (FAT12/16, 0 for FAT32)
     sectors_per_fat_16: u16,
-    /// Sectors per track
     sectors_per_track: u16,
-    /// Number of heads
     num_heads: u16,
-    /// Hidden sectors
     hidden_sectors: u32,
-    /// Total sectors (32-bit)
     pub(super) total_sectors_32: u32,
 }
 
-/// FAT32 Extended Boot Record
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
 struct Fat32Ebr {
-    /// Sectors per FAT (32-bit)
     sectors_per_fat_32: u32,
-    /// Extended flags
     ext_flags: u16,
-    /// Filesystem version
     fs_version: u16,
-    /// Root directory cluster
     root_cluster: u32,
-    /// FSInfo sector
     fs_info: u16,
-    /// Backup boot sector
     backup_boot_sector: u16,
-    /// Reserved
     reserved: [u8; 12],
-    /// Volume ID and label
     volume: VolumeRecord,
 }
 
-/// Volume ID and label. Follows the BPB on FAT12/16 and [`Fat32Ebr`] on FAT32.
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
 struct VolumeRecord {
-    /// Drive number
     drive_number: u8,
-    /// Reserved
     reserved: u8,
-    /// Extended boot signature
     boot_sig: u8,
-    /// Volume serial number
     serial: u32,
-    /// Volume label
     label: [u8; 11],
-    /// Filesystem type string
     fs_type: [u8; 8],
 }
 
 impl VolumeRecord {
-    /// Serial number and label, if the volume has them.
     fn serial_and_label(&self) -> (Option<u32>, [u8; 11]) {
         if self.boot_sig == 0x29 {
             (Some(self.serial), self.label)
@@ -114,40 +68,25 @@ impl VolumeRecord {
     }
 }
 
-/// FAT directory entry
 #[repr(C, packed)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned, Clone, Copy, Debug)]
 pub struct DirectoryEntry {
-    /// Short name (8 characters)
     name: [u8; 8],
-    /// Extension (3 characters)
     ext: [u8; 3],
-    /// Attributes
     attr: u8,
-    /// Reserved for Windows NT
     nt_reserved: u8,
-    /// Creation time tenths
     creation_time_tenths: u8,
-    /// Creation time
     creation_time: u16,
-    /// Creation date
     creation_date: u16,
-    /// Last access date
     last_access_date: u16,
-    /// First cluster high (FAT32)
     first_cluster_hi: u16,
-    /// Last modification time
     modification_time: u16,
-    /// Last modification date
     modification_date: u16,
-    /// First cluster low
     first_cluster_lo: u16,
-    /// File size
     file_size: u32,
 }
 
 impl DirectoryEntry {
-    /// Build a record from its 8.3 name (name and extension, space padded).
     fn new(short_name: [u8; 11], attr: u8, first_cluster: u32, file_size: u32) -> Self {
         let mut entry = Self::new_zeroed();
         entry.name.copy_from_slice(&short_name[..8]);
@@ -163,7 +102,6 @@ impl DirectoryEntry {
         self.first_cluster_lo = cluster as u16;
     }
 
-    /// Raw 8.3 name: 8 name bytes followed by 3 extension bytes.
     fn short_name_bytes(&self) -> [u8; 11] {
         let mut short = [0; 11];
         short[..8].copy_from_slice(&self.name);
@@ -171,51 +109,41 @@ impl DirectoryEntry {
         short
     }
 
-    /// Get the first cluster number
     pub fn first_cluster(&self) -> u32 {
         ((self.first_cluster_hi as u32) << 16) | (self.first_cluster_lo as u32)
     }
 
-    /// Check if this is a directory
     pub fn is_directory(&self) -> bool {
         (self.attr & ATTR_DIRECTORY) != 0
     }
 
-    /// Check if this is a file
     pub fn is_file(&self) -> bool {
         !self.is_directory() && !self.is_volume_id() && !self.is_lfn()
     }
 
-    /// Check if this is a volume ID
     pub fn is_volume_id(&self) -> bool {
         (self.attr & ATTR_VOLUME_ID) != 0
     }
 
-    /// Check if this is a long filename entry
     pub fn is_lfn(&self) -> bool {
         (self.attr & ATTR_LFN) == ATTR_LFN
     }
 
-    /// Check if this is a free entry
     pub fn is_free(&self) -> bool {
         self.name[0] == 0x00 || self.name[0] == 0xE5
     }
 
-    /// Check if this is the end of directory marker
     pub fn is_end(&self) -> bool {
         self.name[0] == 0x00
     }
 
-    /// Get the short name as a string
     pub fn short_name(&self) -> heapless::String<12> {
         let mut s = heapless::String::new();
 
-        // Add name part
         self.name.iter().take_while(|&&c| c != 0x20).for_each(|&c| {
             let _ = s.push(c as char);
         });
 
-        // Check if there's an extension
         if self.ext[0] != 0x20 {
             let _ = s.push('.');
             self.ext.iter().take_while(|&&c| c != 0x20).for_each(|&c| {
@@ -226,7 +154,6 @@ impl DirectoryEntry {
         s
     }
 
-    /// Check if this entry matches a short name (case-insensitive)
     pub fn matches_name(&self, name: &str) -> bool {
         let entry_name = self.short_name();
         entry_name.len() == name.len()
@@ -236,18 +163,15 @@ impl DirectoryEntry {
                 .all(|(a, b)| a.eq_ignore_ascii_case(&b))
     }
 
-    /// On-media FAT attributes (including read-only, hidden and archive).
     pub fn attributes(&self) -> u8 {
         self.attr
     }
 
-    /// Get the file size in bytes
     pub fn file_size(&self) -> u32 {
         self.file_size
     }
 }
 
-/// Directory entry attributes
 const ATTR_READ_ONLY: u8 = 0x01;
 const ATTR_HIDDEN: u8 = 0x02;
 const ATTR_SYSTEM: u8 = 0x04;
@@ -255,11 +179,8 @@ const ATTR_VOLUME_ID: u8 = 0x08;
 const ATTR_DIRECTORY: u8 = 0x10;
 const ATTR_LFN: u8 = ATTR_READ_ONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_VOLUME_ID;
 
-/// Maximum length of a long filename we support (255 chars as per VFAT spec)
 const MAX_LFN_LENGTH: usize = 255;
 
-/// A decoded directory record and the logical run that owns its long name.
-/// Shared by lookup, enumeration and mutation; offsets are partition-relative.
 #[derive(Clone, Copy)]
 struct DirectoryRecord {
     entry: DirectoryEntry,
@@ -281,41 +202,26 @@ impl DirectoryRecord {
     }
 }
 
-/// Long File Name (LFN) entry structure
-///
-/// LFN entries store up to 13 UTF-16 characters each and precede the 8.3 entry.
-/// They are stored in reverse order (last part first).
 #[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C, packed)]
 struct LfnEntry {
-    /// Sequence number (0x40 | n for last, n for others)
     seq: u8,
-    /// Characters 1-5 (UTF-16LE)
     name1: [u8; 10],
-    /// Attributes (always 0x0F)
     attr: u8,
-    /// Type (always 0x00)
     entry_type: u8,
-    /// Checksum of 8.3 name
     checksum: u8,
-    /// Characters 6-11 (UTF-16LE)
     name2: [u8; 12],
-    /// First cluster (always 0)
     first_cluster: u16,
-    /// Characters 12-13 (UTF-16LE)
     name3: [u8; 4],
 }
 
 impl LfnEntry {
-    /// Checksum binding long-name records to their short directory entry.
     fn short_name_checksum(short: &[u8; 11]) -> u8 {
         short
             .iter()
             .fold(0u8, |sum, byte| sum.rotate_right(1).wrapping_add(*byte))
     }
 
-    /// Build a record holding up to 13 UTF-16 units. `last` marks the record
-    /// stored first on disk (the one carrying the end of the name).
     fn new(sequence: u8, last: bool, checksum: u8, units: &[u16; 13]) -> Self {
         let mut entry = Self::new_zeroed();
         entry.seq = sequence | if last { 0x40 } else { 0 };
@@ -333,18 +239,14 @@ impl LfnEntry {
         entry
     }
 
-    /// Check if this is the last (first encountered) LFN entry
     fn is_last(&self) -> bool {
         (self.seq & 0x40) != 0
     }
 
-    /// Get the sequence number (1-based, without the last flag)
     fn sequence_number(&self) -> u8 {
         self.seq & 0x1F
     }
 
-    /// Extract the 13 UTF-16 characters from this entry into a buffer
-    /// Returns the number of valid characters (may be less than 13 if null-terminated)
     fn extract_chars(&self, out: &mut [u16; 13]) -> usize {
         self.name1
             .as_chunks::<2>()
@@ -360,15 +262,10 @@ impl LfnEntry {
     }
 }
 
-/// Buffer for accumulating Long File Name characters
 struct LfnBuffer {
-    /// UTF-16 characters (stored in correct order after reconstruction)
     chars: [u16; MAX_LFN_LENGTH],
-    /// Number of valid characters
     len: usize,
-    /// Whether we're currently collecting an LFN
     active: bool,
-    /// Expected next sequence number
     expected_seq: u8,
     checksum: u8,
 }
@@ -384,14 +281,12 @@ impl LfnBuffer {
         }
     }
 
-    /// Reset the buffer
     fn reset(&mut self) {
         self.len = 0;
         self.active = false;
         self.expected_seq = 0;
     }
 
-    /// Process an LFN entry
     fn process_lfn(&mut self, entry: &LfnEntry) {
         let seq = entry.sequence_number();
         if seq == 0 || seq as usize > MAX_LFN_LENGTH.div_ceil(13) {
@@ -400,24 +295,20 @@ impl LfnBuffer {
         }
 
         if entry.is_last() {
-            // Start of a new LFN sequence (entries are in reverse order)
             self.reset();
             self.active = true;
             self.expected_seq = seq;
             self.checksum = entry.checksum;
         } else if !self.active || seq + 1 != self.expected_seq || entry.checksum != self.checksum {
-            // Sequence broken, reset
             self.reset();
             return;
         }
 
         self.expected_seq = seq;
 
-        // Extract characters from this entry
         let mut chars = [0u16; 13];
         let char_count = entry.extract_chars(&mut chars);
 
-        // Calculate position in final string (seq is 1-based)
         let start_pos = (seq as usize - 1) * 13;
         let end_pos = start_pos + char_count;
 
@@ -436,27 +327,21 @@ impl LfnBuffer {
             && self.checksum == LfnEntry::short_name_checksum(&entry.short_name_bytes())
     }
 
-    /// Check if the accumulated LFN matches a name (case-insensitive)
     fn matches(&self, name: &str) -> bool {
         if !self.active || self.len == 0 {
             return false;
         }
 
-        // Compare UTF-16 LFN with UTF-8 name (case-insensitive)
         let mut lfn_idx = 0;
         for ch in name.chars() {
             if lfn_idx >= self.len {
                 return false;
             }
 
-            // Only BMP LFNs are supported: do not alias supplementary
-            // characters to the low 16 bits of an unrelated name.
             if ch.len_utf16() != 1 {
                 return false;
             }
             let lfn_ch = self.chars[lfn_idx];
-            // Simple ASCII case-insensitive comparison
-            // For full Unicode support, we'd need more complex normalization
             let matches = if lfn_ch < 128 && ch.is_ascii() {
                 (lfn_ch as u8 as char).eq_ignore_ascii_case(&ch)
             } else {
@@ -469,12 +354,10 @@ impl LfnBuffer {
             lfn_idx += 1;
         }
 
-        // Check that we consumed the entire LFN
         lfn_idx == self.len
     }
 }
 
-/// FAT filesystem type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FatType {
     Fat12,
@@ -482,42 +365,24 @@ pub enum FatType {
     Fat32,
 }
 
-/// FAT filesystem error
 #[derive(Debug)]
 pub enum FatError {
-    /// Invalid BPB
     InvalidBpb,
-    /// Read error
     ReadError,
-    /// Not a FAT filesystem
     NotFat,
-    /// File not found
     NotFound,
-    /// Not a file
     NotAFile,
-    /// Not a directory
     NotADirectory,
-    /// End of file
     EndOfFile,
-    /// Invalid cluster
     InvalidCluster,
-    /// Buffer too small
     BufferTooSmall,
-    /// Device block size exceeds the internal read buffer
     UnsupportedBlockSize,
-    /// Mutation is only implemented for FAT32
     ReadOnly,
-    /// Block-device write failed
     WriteError,
-    /// Entry already exists
     AlreadyExists,
-    /// Directory is not empty
     DirectoryNotEmpty,
-    /// Invalid filename
     InvalidName,
-    /// No free clusters or directory slots
     NoSpace,
-    /// The heap could not hold the result
     OutOfMemory,
 }
 
@@ -547,8 +412,6 @@ impl core::fmt::Display for FatError {
     }
 }
 
-/// Validated FAT filesystem geometry that can be reused across operations.
-///
 /// This describes on-media layout only. Host properties such as the device
 /// block size are deliberately excluded so that a controller quirk cannot
 /// masquerade as a media change (or hide one).
@@ -573,11 +436,6 @@ pub struct FatGeometry {
     volume_label: [u8; 11],
 }
 
-/// Mutable volume state retained across temporary device borrows.
-///
-/// Chain generations invalidate cursors after mutation. A failed recovery
-/// disables further access; an unclean fresh mount remains read-only until
-/// repaired externally.
 #[derive(Clone, Copy)]
 pub struct FatVolumeState {
     alloc_hint: u32,
@@ -594,8 +452,6 @@ impl FatVolumeState {
         self.failed
     }
 
-    // Only fresh mount constructors initialize state, then check on-media
-    // status. Cached reborrows must receive state from that same mount.
     const fn new() -> Self {
         Self {
             alloc_hint: 2,
@@ -609,7 +465,6 @@ impl FatVolumeState {
     }
 }
 
-/// Cached location in a file's cluster chain.
 #[derive(Clone, Copy)]
 pub struct FileClusterHint {
     file_cluster: u32,
@@ -618,7 +473,6 @@ pub struct FileClusterHint {
 }
 
 impl FileClusterHint {
-    /// Start a cluster-chain lookup at the beginning of a file.
     pub const fn new(first_cluster: u32) -> Self {
         Self {
             file_cluster: 0,
@@ -628,7 +482,6 @@ impl FileClusterHint {
     }
 }
 
-/// FAT32 advisory free-space information (always the first 512 bytes).
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 struct Fat32FsInfo {
@@ -649,41 +502,23 @@ impl Fat32FsInfo {
     }
 }
 
-/// FAT filesystem instance
 pub struct FatFilesystem<'a> {
-    /// Block device
     device: &'a mut dyn BlockDevice,
-    /// First sector of partition
     partition_start: u64,
-    /// FAT type
     fat_type: FatType,
-    /// Bytes per sector (from FAT BPB)
     bytes_per_sector: u16,
-    /// Device block size (for buffer allocation)
     device_block_size: u32,
-    /// Sectors per cluster
     sectors_per_cluster: u8,
-    /// First FAT sector (relative to partition start)
     fat_start: u32,
-    /// Number of FAT copies
     num_fats: u8,
-    /// Sectors occupied by one FAT copy
     sectors_per_fat: u32,
-    /// First data sector (relative to partition start)
     data_start: u32,
-    /// Root directory first cluster (FAT32) or sector count (FAT12/16)
     root_cluster: u32,
-    /// Root directory sector start (FAT12/16 only)
     root_dir_start: u32,
-    /// Root directory sector count (FAT12/16 only)
     root_dir_sectors: u32,
-    /// Total data clusters
     data_clusters: u32,
-    /// Cached FAT block for faster chain traversal
     fat_block_cache: [u8; MAX_BLOCK_SIZE],
-    /// Block number currently in cache (u64::MAX = invalid)
     fat_block_cached: u64,
-    /// Validated physical partition range, independent of the BPB extent.
     range: BlockRange,
     total_sectors: u32,
     active_fat: u8,
@@ -699,7 +534,6 @@ impl<'a> FatFilesystem<'a> {
         self.sectors_per_cluster as usize * self.bytes_per_sector as usize
     }
 
-    /// Fresh mounts must not clear evidence of interrupted/failed mutation.
     fn check_mount_status(&mut self) -> Result<(), FatError> {
         if self.fat_type == FatType::Fat32 {
             let mut status = U32::ZERO;
@@ -737,7 +571,6 @@ impl<'a> FatFilesystem<'a> {
             + (cluster - 2) as u64 * self.cluster_size() as u64)
     }
 
-    /// Partition byte offset of a cluster's entry in FAT copy `copy`.
     fn fat32_entry_offset(&self, copy: u32, cluster: u32) -> Result<u64, FatError> {
         if copy >= self.num_fats as u32
             || cluster >= self.data_clusters + 2
@@ -752,7 +585,6 @@ impl<'a> FatFilesystem<'a> {
         )
     }
 
-    /// Create a new FAT filesystem instance
     pub fn new(device: &'a mut dyn BlockDevice, partition_start: u64) -> Result<Self, FatError> {
         let blocks = device
             .info()
@@ -762,8 +594,6 @@ impl<'a> FatFilesystem<'a> {
         Self::new_partition(device, partition_start, blocks)
     }
 
-    /// Mount inside an independently known partition extent. Writable callers
-    /// should use this rather than trusting the BPB to bound a whole disk.
     pub fn new_partition(
         device: &'a mut dyn BlockDevice,
         partition_start: u64,
@@ -771,8 +601,6 @@ impl<'a> FatFilesystem<'a> {
     ) -> Result<Self, FatError> {
         let range =
             BlockRange::new(device, partition_start, blocks).map_err(|_| FatError::InvalidBpb)?;
-        // Use device's actual block size for reading. The FAT read buffer holds
-        // one device block, so a larger block cannot be read correctly.
         let info = device.info();
         let block_size = info.block_size as usize;
         if !(512..=MAX_BLOCK_SIZE).contains(&block_size) || !block_size.is_power_of_two() {
@@ -781,24 +609,19 @@ impl<'a> FatFilesystem<'a> {
         }
         let mut buffer = [0u8; MAX_BLOCK_SIZE];
 
-        // Read the boot sector
         device
             .read_block(partition_start, &mut buffer[..block_size])
             .map_err(|_| FatError::ReadError)?;
 
-        // Parse BPB using zerocopy
         let bpb = BiosParameterBlock::read_from_prefix(&buffer)
             .map_err(|_| FatError::InvalidBpb)?
             .0;
 
-        // With zerocopy's Unaligned derive, we can safely access packed fields
         let bpb_bytes_per_sector = bpb.bytes_per_sector;
         let bpb_sectors_per_cluster = bpb.sectors_per_cluster;
         let bpb_num_fats = bpb.num_fats;
         let bpb_reserved_sectors = bpb.reserved_sectors;
 
-        // Validate BPB with strict checks
-        // bytes_per_sector must be 512, 1024, 2048, or 4096
         let valid_sector_sizes = [512u16, 1024, 2048, 4096];
         if !valid_sector_sizes.contains(&bpb_bytes_per_sector) {
             log::debug!(
@@ -808,7 +631,6 @@ impl<'a> FatFilesystem<'a> {
             return Err(FatError::InvalidBpb);
         }
 
-        // sectors_per_cluster must be a power of 2 between 1 and 128
         if bpb_sectors_per_cluster == 0
             || bpb_sectors_per_cluster > 128
             || !bpb_sectors_per_cluster.is_power_of_two()
@@ -820,47 +642,39 @@ impl<'a> FatFilesystem<'a> {
             return Err(FatError::InvalidBpb);
         }
 
-        // num_fats must be 1 or 2
         if bpb_num_fats == 0 || bpb_num_fats > 2 {
             log::debug!("Invalid num_fats: {} (expected 1 or 2)", bpb_num_fats);
             return Err(FatError::InvalidBpb);
         }
 
-        // reserved_sectors must be at least 1 (boot sector)
         if bpb_reserved_sectors == 0 {
             log::debug!("Invalid reserved_sectors: 0 (expected >= 1)");
             return Err(FatError::InvalidBpb);
         }
 
-        // Calculate key values
         let bytes_per_sector = bpb.bytes_per_sector;
         let sectors_per_cluster = bpb.sectors_per_cluster;
         let reserved_sectors = bpb.reserved_sectors as u32;
         let num_fats = bpb.num_fats as u32;
         let root_entry_count = bpb.root_entry_count as u32;
 
-        // Root directory sectors (FAT12/16)
         let root_dir_sectors = (root_entry_count * 32).div_ceil(bytes_per_sector as u32);
 
-        // Sectors per FAT
         let sectors_per_fat = if bpb.sectors_per_fat_16 != 0 {
             bpb.sectors_per_fat_16 as u32
         } else {
-            // FAT32: read extended BPB using zerocopy
             let ebr = Fat32Ebr::read_from_prefix(&buffer[36..])
                 .map_err(|_| FatError::InvalidBpb)?
                 .0;
             ebr.sectors_per_fat_32
         };
 
-        // Total sectors
         let total_sectors = if bpb.total_sectors_16 != 0 {
             bpb.total_sectors_16 as u32
         } else {
             bpb.total_sectors_32
         };
 
-        // Calculate first data sector
         let fat_start = reserved_sectors;
         let root_dir_start = num_fats
             .checked_mul(sectors_per_fat)
@@ -877,13 +691,11 @@ impl<'a> FatFilesystem<'a> {
             return Err(FatError::InvalidBpb);
         }
 
-        // Calculate total data clusters (with underflow protection for malformed BPBs)
         let data_sectors = total_sectors
             .checked_sub(data_start)
             .ok_or(FatError::InvalidBpb)?;
         let data_clusters = data_sectors / sectors_per_cluster as u32;
 
-        // Determine FAT type
         let fat_type = if data_clusters < 4085 {
             FatType::Fat12
         } else if data_clusters < 65525 {
@@ -892,9 +704,7 @@ impl<'a> FatFilesystem<'a> {
             FatType::Fat32
         };
 
-        // Root cluster (FAT32 only)
         let root_cluster = if fat_type == FatType::Fat32 {
-            // Already parsed ebr above, but re-read for clarity
             let ebr = Fat32Ebr::read_from_prefix(&buffer[36..])
                 .map_err(|_| FatError::InvalidBpb)?
                 .0;
@@ -980,7 +790,7 @@ impl<'a> FatFilesystem<'a> {
             root_dir_sectors,
             data_clusters,
             fat_block_cache: [0u8; MAX_BLOCK_SIZE],
-            fat_block_cached: u64::MAX, // Invalid, forces first read
+            fat_block_cached: u64::MAX,
             range,
             total_sectors,
             active_fat,
@@ -994,17 +804,8 @@ impl<'a> FatFilesystem<'a> {
         Ok(filesystem)
     }
 
-    /// Reopen a previously validated filesystem without rereading its BPB.
-    ///
     /// The host block size is always taken from the live device, never from
     /// the cache, so a controller quirk cannot silently change the access path.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FatError::UnsupportedBlockSize`] when the live device reports
-    /// a block size the internal read buffer cannot hold. [`Self::new`]
-    /// enforces the same bound, so this only fails if the device changed
-    /// between mounting and this call.
     pub fn from_geometry(
         device: &'a mut dyn BlockDevice,
         partition_start: u64,
@@ -1026,11 +827,6 @@ impl<'a> FatFilesystem<'a> {
         Ok(filesystem)
     }
 
-    /// Reborrow a mounted volume while preserving allocator and mutation state.
-    ///
-    /// Pass the state returned by [`Self::volume_state`] from the same mount,
-    /// and retain its updated value after every operation, including failures.
-    /// This is not a fresh mount; it deliberately preserves live dirty status.
     pub fn from_geometry_in_partition(
         device: &'a mut dyn BlockDevice,
         partition_start: u64,
@@ -1082,7 +878,6 @@ impl<'a> FatFilesystem<'a> {
         self.state
     }
 
-    /// Unclean/error-marked volumes must be repaired externally before writing.
     pub fn is_read_only(&self) -> bool {
         self.device.info().read_only
             || self.fat_type != FatType::Fat32
@@ -1094,7 +889,6 @@ impl<'a> FatFilesystem<'a> {
         self.total_sectors as u64 * self.bytes_per_sector as u64
     }
 
-    /// Count free clusters from the authoritative FAT, never from FSInfo hints.
     pub fn free_space(&mut self) -> Result<u64, FatError> {
         if self.state.failed {
             return Err(FatError::InvalidCluster);
@@ -1158,7 +952,6 @@ impl<'a> FatFilesystem<'a> {
         Ok(free as u64 * self.cluster_size() as u64)
     }
 
-    /// Return the validated geometry needed to reopen this filesystem.
     pub const fn geometry(&self) -> FatGeometry {
         FatGeometry {
             fat_type: self.fat_type,
@@ -1181,12 +974,10 @@ impl<'a> FatFilesystem<'a> {
         }
     }
 
-    /// Return the FAT volume serial number if present in the EBR.
     pub const fn volume_serial(&self) -> Option<u32> {
         self.volume_serial
     }
 
-    /// Return the trimmed ASCII volume label if non-empty and not `"NO NAME"`.
     pub fn volume_label(&self) -> Option<&str> {
         let s = core::str::from_utf8(&self.volume_label).ok()?.trim_end();
         if s.is_empty() || s.eq_ignore_ascii_case("NO NAME") {
@@ -1196,43 +987,30 @@ impl<'a> FatFilesystem<'a> {
         }
     }
 
-    /// Get the device block and byte offset for a cluster
-    ///
-    /// # Returns
-    /// Returns `None` if the cluster number is invalid (< 2 or beyond data region)
-    /// Otherwise returns `Some((device_block, offset_in_block))`
     fn cluster_to_device_block(&self, cluster: u32) -> Option<(u64, usize)> {
         // Clusters 0 and 1 are reserved in FAT
         if cluster < 2 {
             return None;
         }
-        // Check cluster is within valid range
         if cluster - 2 >= self.data_clusters {
             return None;
         }
-        // Calculate FAT sector with overflow check
         let cluster_offset = (cluster - 2).checked_mul(self.sectors_per_cluster as u32)?;
         let fat_sector = self.data_start.checked_add(cluster_offset)?;
-        // Translate to device block and offset
         let (device_block, offset) = self.fat_sector_to_device_block(fat_sector as u64);
         Some((self.partition_start.checked_add(device_block)?, offset))
     }
 
-    /// Read the next cluster from the FAT (with single-block caching)
     fn next_cluster(&mut self, cluster: u32) -> Result<Option<u32>, FatError> {
-        // Validate cluster number is in valid range (clusters 0 and 1 are reserved)
         if self.state.failed || cluster < 2 || cluster - 2 >= self.data_clusters {
             return Err(FatError::InvalidCluster);
         }
 
-        // Use device block size for buffer to avoid overflow
         let device_block_size = self.device_block_size as usize;
         let bytes_per_sector = self.bytes_per_sector as u64;
 
-        // Calculate byte offset of FAT entry from partition start
         let entry_byte_offset = match self.fat_type {
             FatType::Fat12 => {
-                // offset = cluster * 1.5
                 let fat_byte_offset = (cluster as u64 * 3) / 2;
                 (self.fat_start as u64 * bytes_per_sector) + fat_byte_offset
             }
@@ -1248,11 +1026,9 @@ impl<'a> FatFilesystem<'a> {
             }
         };
 
-        // Translate byte offset to device block
         let device_block = entry_byte_offset / device_block_size as u64;
         let offset_in_block = (entry_byte_offset % device_block_size as u64) as usize;
 
-        // Check if we need to read this block (cache miss)
         let abs_block = self.partition_start + device_block;
         if self.fat_block_cached != abs_block {
             self.device
@@ -1267,9 +1043,7 @@ impl<'a> FatFilesystem<'a> {
                     self.fat_block_cache[offset_in_block] as u16
                         | ((self.fat_block_cache[offset_in_block + 1] as u16) << 8)
                 } else {
-                    // Entry spans device blocks - need to read next block
                     let low = self.fat_block_cache[offset_in_block] as u16;
-                    // Read next block (invalidates cache for current block)
                     self.device
                         .read_block(
                             self.partition_start + device_block + 1,
@@ -1301,7 +1075,6 @@ impl<'a> FatFilesystem<'a> {
                         self.fat_block_cache[offset_in_block + 1],
                     ])
                 } else {
-                    // Entry spans device blocks - need to read next block
                     let low = self.fat_block_cache[offset_in_block];
                     self.device
                         .read_block(
@@ -1330,7 +1103,6 @@ impl<'a> FatFilesystem<'a> {
                         self.fat_block_cache[offset_in_block + 3],
                     ])
                 } else {
-                    // Entry spans device blocks - read bytes from current and next block
                     let bytes_in_current = device_block_size - offset_in_block;
                     let mut entry_bytes = [0u8; 4];
                     entry_bytes[..bytes_in_current].copy_from_slice(
@@ -1364,7 +1136,6 @@ impl<'a> FatFilesystem<'a> {
         Ok(next)
     }
 
-    /// Read a cluster into a buffer
     fn read_cluster(&mut self, cluster: u32, buffer: &mut [u8]) -> Result<(), FatError> {
         let cluster_size = self.sectors_per_cluster as usize * self.bytes_per_sector as usize;
         if buffer.len() < cluster_size {
@@ -1377,10 +1148,7 @@ impl<'a> FatFilesystem<'a> {
 
         let device_block_size = self.device_block_size as usize;
 
-        // Clusters smaller than a device block, or not block-aligned, are copied
-        // block by block so the bytes preceding the cluster are skipped.
         if cluster_size <= device_block_size || start_offset != 0 {
-            // Cluster fits within one or more device blocks
             let mut temp_buffer = [0u8; MAX_BLOCK_SIZE];
             let mut bytes_copied = 0usize;
             let mut current_block = start_device_block;
@@ -1398,10 +1166,9 @@ impl<'a> FatFilesystem<'a> {
 
                 bytes_copied += bytes_to_copy;
                 current_block += 1;
-                current_offset = 0; // Subsequent blocks start at offset 0
+                current_offset = 0;
             }
         } else {
-            // Cluster spans multiple device blocks (cluster_size > device_block_size)
             // Read all blocks in a single call for performance — avoids per-block
             // USB BOT overhead (CBW + data + CSW per 512-byte sector).
             let device_blocks_per_cluster = cluster_size.div_ceil(device_block_size);
@@ -1417,8 +1184,6 @@ impl<'a> FatFilesystem<'a> {
         Ok(())
     }
 
-    /// Read a contiguous run of clusters directly into a buffer
-    ///
     /// Given a starting cluster and a count of physically-contiguous clusters,
     /// issues a single multi-block read to the device. This amortizes USB BOT
     /// overhead (CBW + CSW) across many clusters instead of paying it per-cluster.
@@ -1442,7 +1207,6 @@ impl<'a> FatFilesystem<'a> {
             .ok_or(FatError::InvalidCluster)?;
 
         if start_offset != 0 {
-            // Cluster not aligned to device block — fall back to per-cluster reads
             for i in 0..count {
                 let offset = i as usize * cluster_size;
                 self.read_cluster(
@@ -1453,12 +1217,6 @@ impl<'a> FatFilesystem<'a> {
             return Ok(());
         }
 
-        // Read the device-block-aligned portion in a single multi-block read.
-        // When cluster_size < device_block_size, the total bytes may not fill
-        // a whole number of device blocks. We can only pass a buffer that is
-        // at least `device_blocks * device_block_size` bytes to read_blocks,
-        // so read the aligned prefix in bulk and the trailing clusters one by
-        // one (read_cluster handles sub-block reads via a temp buffer).
         let aligned_bytes = (total_bytes / device_block_size) * device_block_size;
         let aligned_device_blocks = (aligned_bytes / device_block_size) as u32;
 
@@ -1472,7 +1230,6 @@ impl<'a> FatFilesystem<'a> {
                 .map_err(|_| FatError::ReadError)?;
         }
 
-        // Read remaining clusters that don't fill a complete device block
         if aligned_bytes < total_bytes {
             let first_tail_cluster = (aligned_bytes / cluster_size) as u32;
             for i in first_tail_cluster..count {
@@ -1487,7 +1244,6 @@ impl<'a> FatFilesystem<'a> {
         Ok(())
     }
 
-    /// Find a file by path
     pub fn find_file(&mut self, path: &str) -> Result<DirectoryEntry, FatError> {
         let path = path.trim_start_matches('/').trim_start_matches('\\');
         log::debug!("FAT: looking for path '{}'", path);
@@ -1495,7 +1251,7 @@ impl<'a> FatFilesystem<'a> {
         let mut current_dir_cluster = if self.fat_type == FatType::Fat32 {
             self.root_cluster
         } else {
-            0 // Special case for FAT12/16 root directory
+            0
         };
 
         let mut parts = path.split(['/', '\\']).filter(|s| !s.is_empty()).peekable();
@@ -1515,14 +1271,6 @@ impl<'a> FatFilesystem<'a> {
         Err(FatError::NotFound)
     }
 
-    /// Translate a FAT sector offset to a device block and byte offset within that block
-    ///
-    /// When the device block size differs from FAT's bytes_per_sector,
-    /// we need to translate FAT sector numbers to device block numbers and
-    /// calculate the byte offset within the device block.
-    ///
-    /// # Returns
-    /// (device_block, offset_in_block) tuple
     fn fat_sector_to_device_block(&self, fat_sector: u64) -> (u64, usize) {
         let bytes_per_sector = self.bytes_per_sector as u64;
         let device_block_size = self.device_block_size as u64;
@@ -1530,7 +1278,6 @@ impl<'a> FatFilesystem<'a> {
         if bytes_per_sector == device_block_size {
             (fat_sector, 0)
         } else {
-            // Convert FAT sector to byte offset, then to device block and offset
             let byte_offset = fat_sector * bytes_per_sector;
             let device_block = byte_offset / device_block_size;
             let offset_in_block = (byte_offset % device_block_size) as usize;
@@ -1538,9 +1285,6 @@ impl<'a> FatFilesystem<'a> {
         }
     }
 
-    /// Visit directory records in logical order, including fragmented chains.
-    /// Reads and mutations share this traversal and its partition-relative offsets.
-    /// `Continue` carries the directory's last cluster.
     fn for_each_slot<T>(
         &mut self,
         directory: u32,
@@ -1574,14 +1318,6 @@ impl<'a> FatFilesystem<'a> {
         Err(FatError::InvalidCluster)
     }
 
-    /// Iterate over all directory entries in a directory, calling `visitor` for each
-    /// non-free, non-LFN, non-volume-label entry.
-    ///
-    /// The visitor receives `(&DirectoryRecord, &LfnBuffer)` and returns
-    /// `ControlFlow::Continue(())` to keep iterating or `ControlFlow::Break(value)`
-    /// to stop early with a result.
-    ///
-    /// Handles both FAT12/16 fixed root directories and cluster-chain directories.
     fn for_each_dir_record<T>(
         &mut self,
         cluster: u32,
@@ -1595,7 +1331,6 @@ impl<'a> FatFilesystem<'a> {
         let mut lfn_start = 0;
 
         if cluster == 0 && self.fat_type != FatType::Fat32 {
-            // FAT12/16 root directory (fixed location)
             let root_dir_bytes = self.root_dir_sectors as usize * self.bytes_per_sector as usize;
             let device_block_size = self.device_block_size as usize;
             let root_dir_byte_start = self.root_dir_start as usize * self.bytes_per_sector as usize;
@@ -1667,8 +1402,6 @@ impl<'a> FatFilesystem<'a> {
                 }
             }
         } else {
-            // Reads and mutations use the same logical record iterator. It
-            // bounds chain traversal and needs only one small scratch chunk.
             use core::ops::ControlFlow;
             let result = self.for_each_slot(cluster, |position, entry| {
                 if entry.is_end() {
@@ -1704,10 +1437,6 @@ impl<'a> FatFilesystem<'a> {
         Ok(core::ops::ControlFlow::Continue(()))
     }
 
-    /// Resolve a directory path to its starting cluster number.
-    ///
-    /// Returns 0 for FAT12/16 root directories, `root_cluster` for FAT32 root,
-    /// or the first cluster of the named directory.
     fn resolve_dir_cluster(&mut self, dir_path: &str) -> Result<u32, FatError> {
         if dir_path.is_empty() || dir_path == "\\" || dir_path == "/" {
             if self.fat_type == FatType::Fat32 {
@@ -1724,7 +1453,6 @@ impl<'a> FatFilesystem<'a> {
         }
     }
 
-    /// Find an entry in a directory
     fn find_in_directory(&mut self, cluster: u32, name: &str) -> Result<DirectoryEntry, FatError> {
         self.find_record_in_directory(cluster, name)
             .map(|record| record.entry)
@@ -1750,7 +1478,6 @@ impl<'a> FatFilesystem<'a> {
         }
     }
 
-    /// Read a file into a buffer
     pub fn read_file(
         &mut self,
         entry: &DirectoryEntry,
@@ -1761,7 +1488,6 @@ impl<'a> FatFilesystem<'a> {
         self.read_file_with_hint(entry, offset, buffer, &mut hint)
     }
 
-    /// Read a file while reusing a previously resolved cluster-chain location.
     pub fn read_file_with_hint(
         &mut self,
         entry: &DirectoryEntry,
@@ -1795,7 +1521,6 @@ impl<'a> FatFilesystem<'a> {
             (0, entry.first_cluster())
         };
 
-        // Skip to starting cluster
         while cluster_index < skip_clusters {
             match self.next_cluster(cluster)? {
                 Some(next) => {
@@ -1810,10 +1535,9 @@ impl<'a> FatFilesystem<'a> {
         hint.disk_cluster = cluster;
         hint.generation = self.state.generation;
 
-        let mut cluster_buffer = [0u8; 65536]; // Max cluster size (128 sectors * 512 bytes)
+        let mut cluster_buffer = [0u8; 65536];
         let mut bytes_read = 0;
 
-        // Read first (potentially partial) cluster
         if cluster_offset > 0 || bytes_to_read < cluster_size as usize {
             self.read_cluster(cluster, &mut cluster_buffer[..cluster_size as usize])?;
 
@@ -1837,18 +1561,12 @@ impl<'a> FatFilesystem<'a> {
             }
         }
 
-        // Read full clusters — coalesce contiguous runs for performance.
-        // Instead of reading one cluster at a time (each requiring a separate USB
-        // BOT transaction), detect runs of physically-contiguous clusters and read
-        // them in a single multi-block device call.
         while bytes_read + cluster_size as usize <= bytes_to_read {
             let run_start = cluster;
             let mut run_len: u32 = 1;
 
-            // Follow cluster chain, counting contiguous clusters
             let mut current = cluster;
             loop {
-                // Check if we have enough remaining data for another cluster in this run
                 if bytes_read + (run_len as usize + 1) * cluster_size as usize > bytes_to_read {
                     break;
                 }
@@ -1861,7 +1579,6 @@ impl<'a> FatFilesystem<'a> {
                 }
             }
 
-            // Read entire contiguous run in one call
             let run_bytes = run_len as usize * cluster_size as usize;
             self.read_contiguous_clusters(
                 run_start,
@@ -1870,7 +1587,6 @@ impl<'a> FatFilesystem<'a> {
             )?;
             bytes_read += run_bytes;
 
-            // Advance to the next cluster after the run
             match self.next_cluster(current)? {
                 Some(next) => {
                     cluster = next;
@@ -1882,7 +1598,6 @@ impl<'a> FatFilesystem<'a> {
             }
         }
 
-        // Read last partial cluster
         if bytes_read < bytes_to_read {
             self.read_cluster(cluster, &mut cluster_buffer[..cluster_size as usize])?;
             let remaining = bytes_to_read - bytes_read;
@@ -1896,7 +1611,6 @@ impl<'a> FatFilesystem<'a> {
         Ok(bytes_read)
     }
 
-    /// Read entire file into a buffer (convenience method)
     pub fn read_file_all(&mut self, path: &str, buffer: &mut [u8]) -> Result<usize, FatError> {
         let entry = self.find_file(path)?;
 
@@ -1907,13 +1621,11 @@ impl<'a> FatFilesystem<'a> {
         self.read_file(&entry, 0, buffer)
     }
 
-    /// Get file size
     pub fn file_size(&mut self, path: &str) -> Result<u32, FatError> {
         let entry = self.find_file(path)?;
         Ok(entry.file_size)
     }
 
-    /// Unlike `chain_end`, this walks no further than the size of the file.
     fn check_file_chain(&mut self, file: &DirectoryEntry) -> Result<(), FatError> {
         let mut cluster = file.first_cluster();
         if cluster == 0 && file.file_size() == 0 {
@@ -1930,28 +1642,14 @@ impl<'a> FatFilesystem<'a> {
         }
     }
 
-    /// Get root directory cluster
     pub fn root_cluster(&self) -> u32 {
         self.root_cluster
     }
 
-    /// Get the FAT type (12, 16, or 32)
     pub fn fat_type(&self) -> FatType {
         self.fat_type
     }
 
-    /// List filenames in a directory that match a suffix filter
-    ///
-    /// Enumerates all entries in the specified directory and returns the names
-    /// of files (not subdirectories) whose names end with the given suffix.
-    /// Uses Long File Names when available, falling back to 8.3 short names.
-    ///
-    /// # Arguments
-    /// * `dir_path` - Path to the directory (e.g., "loader\\entries")
-    /// * `suffix` - File name suffix filter (e.g., ".conf"), case-insensitive
-    ///
-    /// # Returns
-    /// A vector of matching filenames (just the name, not the full path)
     pub fn list_directory_files(
         &mut self,
         dir_path: &str,
@@ -1964,7 +1662,6 @@ impl<'a> FatFilesystem<'a> {
         .inspect_err(|error| log_dir_listing_error(dir_path, error))
     }
 
-    /// The first `limit` files in a directory, with their directory entries.
     pub fn list_directory_entries(
         &mut self,
         dir_path: &str,
@@ -1992,16 +1689,12 @@ impl<'a> FatFilesystem<'a> {
         Ok(files)
     }
 
-    /// Whether [`delete_path`](Self::delete_path) can delete `file`: the volume
-    /// and the file take writes, and the cluster chain ends where the size
-    /// says. A longer chain may loop.
     pub fn is_deletable(&mut self, file: &DirectoryEntry) -> bool {
         !self.is_read_only()
             && file.attributes() & ATTR_READ_ONLY == 0
             && self.check_file_chain(file).is_ok()
     }
 
-    /// Extract the display name from a directory entry, preferring LFN over short name
     fn entry_display_name<const N: usize>(
         entry: &DirectoryEntry,
         lfn: &LfnBuffer,
@@ -2009,22 +1702,19 @@ impl<'a> FatFilesystem<'a> {
         let mut name = heapless::String::<N>::new();
 
         if lfn.belongs_to(entry) {
-            // Use LFN - convert UTF-16 to UTF-8
             for &ch in lfn.chars.iter().take(lfn.len) {
                 if ch == 0 {
                     break;
                 }
-                // Simple BMP-only conversion (sufficient for filenames)
                 if let Some(c) = char::from_u32(ch as u32)
                     && name.push(c).is_err()
                 {
-                    break; // Name too long
+                    break;
                 }
             }
         }
 
         if name.is_empty() {
-            // Fall back to short name
             let short = entry.short_name();
             let _ = name.push_str(&short);
         }
@@ -2032,16 +1722,6 @@ impl<'a> FatFilesystem<'a> {
         name
     }
 
-    /// List subdirectory names in a directory
-    ///
-    /// Enumerates all entries in the specified directory and returns the names
-    /// of subdirectories (not files). Uses Long File Names when available.
-    ///
-    /// # Arguments
-    /// * `dir_path` - Path to the directory (e.g., "EFI")
-    ///
-    /// # Returns
-    /// A vector of subdirectory names
     pub fn list_subdirectories(
         &mut self,
         dir_path: &str,
@@ -2053,7 +1733,6 @@ impl<'a> FatFilesystem<'a> {
         .inspect_err(|error| log_dir_listing_error(dir_path, error))
     }
 
-    /// Display names of every record in a directory that `keep` accepts.
     fn collect_dir_names(
         &mut self,
         dir_cluster: u32,
@@ -2079,18 +1758,6 @@ impl<'a> FatFilesystem<'a> {
         }
     }
 
-    /// Get a directory entry at a specific position (for directory enumeration)
-    ///
-    /// Returns both the entry and its display name (preferring LFN over 8.3).
-    ///
-    /// # Arguments
-    /// * `cluster` - First cluster of directory (0 for FAT12/16 root directory)
-    /// * `position` - Entry index (skipping deleted/LFN/volume entries)
-    ///
-    /// # Returns
-    /// * `Ok(Some((entry, name)))` - The entry and display name at the given position
-    /// * `Ok(None)` - End of directory reached
-    /// * `Err(e)` - Read error
     pub fn get_directory_entry_at_position(
         &mut self,
         cluster: u32,
@@ -2122,7 +1789,6 @@ fn log_dir_listing_error(dir_path: &str, error: &FatError) {
     }
 }
 
-/// Check if a filename ends with a given suffix (ASCII case-insensitive).
 fn suffix_matches(name: &str, suffix: &str) -> bool {
     let Some(start) = name.len().checked_sub(suffix.len()) else {
         return false;

@@ -1,6 +1,3 @@
-//! Coreboot table parser
-//!
-//! Parses the coreboot tables to extract system information.
 //! Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
 
 use crate::framebuffer::FramebufferInfo;
@@ -11,14 +8,8 @@ use zerocopy::{
     little_endian::{U16, U32, U64},
 };
 
-/// Maximum number of memory regions we can store
 const MAX_MEMORY_REGIONS: usize = 64;
 
-/// Coreboot table tags
-///
-/// Complete transcription of the tag list in coreboot's `coreboot_tables.h`;
-/// parsers match on a subset, so unused tags are expected here rather than
-/// deleted one by one as parser coverage grows.
 #[expect(
     dead_code,
     reason = "retained for protocol/hardware completeness or other features"
@@ -60,28 +51,20 @@ pub mod tags {
     pub const CB_TAG_DEVICETREE: u32 = 0x004a;
 }
 
-/// CBMEM IDs (used with CB_TAG_CBMEM_ENTRY)
 pub(crate) mod cbmem_ids {
-    /// SMBIOS tables CBMEM ID (ASCII "SMBT")
     pub const CBMEM_ID_SMBIOS: u32 = 0x534d4254;
     #[cfg(feature = "memory-boot")]
-    pub const CBMEM_ID_EFI_IMAGE: u32 = 0x43454649; // "CEFI"
-    /// TPM log in coreboot-specific format (ASCII "TCPA")
+    pub const CBMEM_ID_EFI_IMAGE: u32 = 0x43454649;
     pub const CBMEM_ID_TPM_CB_LOG: u32 = 0x54435041;
-    /// TPM log per TPM 1.2 specification (ASCII "TDPA")
     pub const CBMEM_ID_TCPA_TCG_LOG: u32 = 0x54445041;
-    /// TPM log per TPM 2.0 specification (ASCII "TPM2")
     pub const CBMEM_ID_TPM2_TCG_LOG: u32 = 0x54504d32;
-    /// Events of this boot in the event log format (ASCII "ELGB")
     pub const CBMEM_ID_ELOG_BOOT: u32 = 0x454c4742;
 }
 
-/// LB_TAG for TPM CB log (only the coreboot-specific format is exported via CB tables)
 pub mod tpm_tags {
     pub const CB_TAG_TPM_CB_LOG: u32 = 0x0036;
 }
 
-/// Coreboot header structure
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct CbHeader {
@@ -93,7 +76,6 @@ struct CbHeader {
     table_entries: u32,
 }
 
-/// Coreboot record header
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbRecord {
@@ -101,7 +83,6 @@ struct CbRecord {
     size: u32,
 }
 
-/// Coreboot memory range
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbMemoryRange {
@@ -110,8 +91,6 @@ struct CbMemoryRange {
     mem_type: u32,
 }
 
-/// Coreboot serial port info
-///
 /// Matches coreboot's `struct lb_serial` from coreboot_tables.h:
 /// - tag, size: record header (8 bytes)
 /// - type: 1 (I/O port mapped) or LB_SERIAL_TYPE_MEMORY_MAPPED (2)
@@ -133,7 +112,6 @@ struct CbSerial {
     input_hertz: u32,
 }
 
-/// Coreboot framebuffer info
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbFramebuffer {
@@ -154,7 +132,6 @@ struct CbFramebuffer {
     reserved_mask_size: u8,
 }
 
-/// Forward pointer to another coreboot table
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbForward {
@@ -163,7 +140,6 @@ struct CbForward {
     forward: u64,
 }
 
-/// ACPI RSDP pointer
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbAcpiRsdp {
@@ -172,7 +148,6 @@ struct CbAcpiRsdp {
     rsdp_pointer: u64,
 }
 
-/// Constant TSC rate (coreboot's `struct lb_tsc_info`)
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbTscInfo {
@@ -181,7 +156,6 @@ struct CbTscInfo {
     freq_khz: u32,
 }
 
-/// coreboot `struct lb_payload_mm_interface_info`
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbPayloadMmInterfaceInfo {
@@ -193,7 +167,6 @@ struct CbPayloadMmInterfaceInfo {
     pad: u8,
 }
 
-/// coreboot `struct lb_payload_mm_smram_region` / `struct lb_payload_mm_shared_mem`
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbPayloadMmRange {
@@ -203,7 +176,6 @@ struct CbPayloadMmRange {
     physical_size: u64,
 }
 
-/// Devicetree (FDT) pointer
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbDevicetree {
@@ -213,7 +185,6 @@ struct CbDevicetree {
     fdt_size: u32,
 }
 
-/// CBMEM reference (used for console, timestamps, etc.)
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbCbmemRef {
@@ -222,9 +193,6 @@ struct CbCbmemRef {
     cbmem_addr: u64,
 }
 
-/// CBMEM entry record (used for SMBIOS, etc.)
-///
-/// This record provides pointers to CBMEM regions by ID.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
@@ -236,96 +204,63 @@ struct CbCbmemEntry {
     id: u32,
 }
 
-/// SMMSTORE v2 record
-///
-/// This record contains information for accessing UEFI variable storage
-/// via the coreboot SMMSTORE v2 interface.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbSmmstorev2 {
     tag: u32,
     size: u32,
-    /// Number of writable blocks in SMM
     num_blocks: u32,
-    /// Size of a block in bytes (default: 64 KiB)
     block_size: u32,
     /// 32-bit MMIO address, zero if it needs 64 bits. Newer coreboot appends
     /// the address as 64 bits, see [`wide_address`].
     mmap_addr_deprecated: u32,
-    /// Physical address of the communication buffer
     com_buffer: u32,
-    /// Size of the communication buffer in bytes
     com_buffer_size: u32,
-    /// The command byte to write to the APM I/O port
     apm_cmd: u8,
-    /// Reserved/unused bytes
     unused: [u8; 3],
 }
 
-/// The address of a record that coreboot extended with a 64-bit one. `tail` is
-/// what follows the original record; without it only the `low` field exists.
 fn wide_address(tail: &[u8], low: u32) -> u64 {
     U64::read_from_prefix(tail).map_or(u64::from(low), |(address, _)| address.get())
 }
 
-/// Memory map window for translating between SPI flash and host address space
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Debug, Clone, Copy)]
 pub struct FlashMmapWindow {
-    /// Base address in SPI flash address space
     pub flash_base: u32,
-    /// Base address in host/CPU address space
     pub host_base: u32,
-    /// Size of the window in bytes
     pub size: u32,
 }
 
-/// SPI flash information record
-///
-/// Contains information about the system's SPI flash chip.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbSpiFlash {
     tag: u32,
     size: u32,
-    /// Total flash size in bytes
     flash_size: u32,
-    /// Sector (erase block) size in bytes
     sector_size: u32,
-    /// Erase command opcode
     erase_cmd: u8,
     /// Flags (bit 0: in 4-byte address mode)
     flags: u8,
-    /// Reserved
     reserved: u16,
-    /// Number of memory map windows
     mmap_count: u32,
     // Followed by mmap_count FlashMmapWindow entries
 }
 
-/// Boot media parameters record
-///
-/// Contains information about the boot media layout including FMAP location.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct CbBootMediaParams {
     tag: u32,
     size: u32,
-    /// Offset of FMAP in boot media (relative to start)
     fmap_offset: u64,
-    /// Offset of CBFS in boot media
     cbfs_offset: u64,
-    /// Size of CBFS region
     cbfs_size: u64,
-    /// Total size of boot media
     boot_media_size: u64,
 }
 
-/// EFI firmware info record from coreboot tables
-///
 /// Matches coreboot's `struct lb_efi_fw_info`:
 ///   tag, size, guid[16], version, lowest_supported_version, fw_size
 #[repr(C, packed)]
@@ -339,8 +274,6 @@ struct CbEfiFwInfo {
     fw_size: u32,
 }
 
-/// Capsule region record from coreboot tables
-///
 /// Matches coreboot's `struct lb_range` used for LB_TAG_CAPSULE:
 ///   tag, size, range_start, range_size
 #[repr(C, packed)]
@@ -352,10 +285,8 @@ struct CbCapsule {
     range_size: u32,
 }
 
-/// Coreboot serial type: Memory mapped
 pub const LB_SERIAL_TYPE_MEMORY_MAPPED: u32 = 2;
 
-/// Serial port information
 #[derive(Debug, Clone)]
 pub struct SerialInfo {
     pub serial_type: u32,
@@ -366,89 +297,53 @@ pub struct SerialInfo {
 }
 
 impl SerialInfo {
-    /// Returns true if the serial port is MMIO-mapped (vs I/O port mapped)
     pub fn mmio(&self) -> bool {
         self.serial_type == LB_SERIAL_TYPE_MEMORY_MAPPED
     }
 }
 
-/// SMMSTORE v2 information
-///
-/// This provides information for accessing UEFI variable storage
-/// through coreboot's SMMSTORE v2 interface.
-// The SMMSTORE driver is not written yet; the struct is parsed for handoff
-// completeness so only the allow below goes stale when it lands.
 #[expect(
     dead_code,
     reason = "retained for protocol/hardware completeness or other features"
 )]
 #[derive(Debug, Clone, Copy)]
 pub struct Smmstorev2Info {
-    /// Number of writable blocks in SMM
     pub num_blocks: u32,
-    /// Size of each block in bytes (typically 64 KiB)
     pub block_size: u32,
-    /// MMIO address for read-only access to the store
     pub mmap_addr: u64,
-    /// Physical address of the SMM communication buffer
     pub com_buffer: u32,
-    /// Size of the communication buffer in bytes
     pub com_buffer_size: u32,
-    /// APM command byte for SMM communication
     pub apm_cmd: u8,
 }
 
-/// Maximum number of flash memory map windows
 pub const MAX_FLASH_MMAP_WINDOWS: usize = 4;
 
-/// SPI flash information
-///
-/// Contains information about the system's SPI flash from coreboot tables.
-// Consumed incrementally as the SPI backends grow; parsed fields stay.
 #[cfg_attr(
     not(feature = "firmware"),
     expect(dead_code, reason = "only used when the firmware feature is enabled")
 )]
 #[derive(Debug, Clone)]
 pub struct SpiFlashInfo {
-    /// Total flash size in bytes
     pub flash_size: u32,
-    /// Sector (erase block) size in bytes
     pub sector_size: u32,
-    /// Erase command opcode
     pub erase_cmd: u8,
-    /// Memory map windows for address translation
     pub mmap_windows: heapless::Vec<FlashMmapWindow, MAX_FLASH_MMAP_WINDOWS>,
 }
 
-/// Boot media parameters
-///
-/// Contains information about the boot media layout from coreboot tables.
-// CBFS fields are parsed for handoff completeness; only the FMAP and CBFS
-// offsets are consumed so far.
 #[expect(
     dead_code,
     reason = "retained for protocol/hardware completeness or other features"
 )]
 #[derive(Debug, Clone, Copy)]
 pub struct BootMediaInfo {
-    /// Offset of FMAP in boot media (relative to start of flash)
     pub fmap_offset: u64,
-    /// Offset of CBFS in boot media
     pub cbfs_offset: u64,
-    /// Size of CBFS region
     pub cbfs_size: u64,
-    /// Total size of boot media
     pub boot_media_size: u64,
 }
 
-/// Maximum number of capsules we track from coreboot tables
 pub const MAX_CAPSULES: usize = 32;
 
-/// EFI firmware information from coreboot's LB_TAG_EFI_FW_INFO
-///
-/// Contains the firmware identity and version information used for
-/// ESRT (EFI System Resource Table) and capsule update validation.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
 #[cfg_attr(
     not(feature = "firmware"),
@@ -456,20 +351,12 @@ pub const MAX_CAPSULES: usize = 32;
 )]
 #[derive(Debug, Clone, Copy)]
 pub struct EfiFwInfo {
-    /// Firmware class GUID (identifies the firmware component for updates)
     pub guid: [u8; 16],
-    /// Current firmware version (higher = more recent)
     pub version: u32,
-    /// Lowest supported version (for rollback prevention)
     pub lowest_supported_version: u32,
-    /// Size of the firmware image in bytes
     pub fw_size: u32,
 }
 
-/// A capsule region from coreboot's LB_TAG_CAPSULE
-///
-/// Points to a coalesced capsule in memory that coreboot prepared from
-/// CapsuleUpdateData* EFI variables after a warm reboot.
 /// Reference: coreboot/src/commonlib/include/commonlib/coreboot_tables.h
 #[cfg_attr(
     not(feature = "firmware"),
@@ -477,14 +364,10 @@ pub struct EfiFwInfo {
 )]
 #[derive(Debug, Clone, Copy)]
 pub struct CapsuleRegion {
-    /// Physical base address of the capsule data
     pub base: u64,
-    /// Size of the capsule data in bytes
     pub size: u32,
 }
 
-/// coreboot payload MM interface: SMI command, SMRAM area for the MM image and
-/// the shared page (start of the payload MM area) where it registers its entry.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PayloadMmInfo {
     pub apm_cmd: Option<u8>,
@@ -493,68 +376,32 @@ pub struct PayloadMmInfo {
     pub shared_mem: Option<(u64, u64)>,
 }
 
-/// Information extracted from coreboot tables
 pub struct CorebootInfo {
-    /// Memory map
     pub memory_map: Vec<MemoryRegion, MAX_MEMORY_REGIONS>,
-    /// Serial port configuration
     pub serial: Option<SerialInfo>,
-    /// Framebuffer information
     pub framebuffer: Option<FramebufferInfo>,
-    /// Physical address of the framebuffer record and its owning table header.
-    /// This is stored so we can invalidate the record at ExitBootServices
-    /// (and recompute the table checksums) to prevent a race condition between
-    /// Linux's simplefb (coreboot) and efifb (EFI GOP).
     pub framebuffer_record: Option<FramebufferRecord>,
-    /// ACPI RSDP pointer
     pub acpi_rsdp: Option<u64>,
-    /// Coreboot version string
     pub version: Option<&'static str>,
-    /// CBMEM console address
     pub cbmem_console: Option<u64>,
-    /// Timestamp table address (from CB_TAG_TIMESTAMPS)
     pub timestamps: Option<u64>,
-    /// Constant TSC frequency in kHz (from CB_TAG_TSC_INFO)
     pub tsc_freq_khz: Option<u32>,
-    /// coreboot-mediated payload MM interface (CB_TAG_PAYLOAD_MM_*)
     pub payload_mm: PayloadMmInfo,
-    /// SMBIOS tables address (from CBMEM entry)
     pub smbios: Option<u64>,
-    /// The CEFI handoff allocation from LinuxBoot.
     #[cfg(feature = "memory-boot")]
     pub efi_image: EfiImageRecord,
-    /// SMMSTORE v2 information for UEFI variable storage
     pub smmstorev2: Option<Smmstorev2Info>,
-    /// coreboot published an SMMSTORE v2 record, whether or not it parsed:
-    /// its SMI handler then writes the store.
     pub smmstorev2_offered: bool,
-    /// SPI flash information
     pub spi_flash: Option<SpiFlashInfo>,
-    /// Boot media parameters (includes FMAP location)
     pub boot_media: Option<BootMediaInfo>,
-    /// Raw CFR data slice from coreboot tables (parsed later after heap init).
-    /// The coreboot tables persist in firmware memory for the entire boot,
-    /// so this 'static reference is sound.
     pub cfr_raw: Option<&'static [u8]>,
-    /// Flattened device tree (FDT) pointer and size
     pub devicetree: Option<(u64, u32)>,
-    /// EFI firmware info (GUID, version, LSV) for ESRT and capsule updates
     pub efi_fw_info: Option<EfiFwInfo>,
-    /// Capsule regions from coreboot (coalesced capsules ready for processing)
     pub capsules: heapless::Vec<CapsuleRegion, MAX_CAPSULES>,
-    /// TPM event log from CBMEM (address, size, format).
-    ///
-    /// Coreboot supports three log formats, each with its own CBMEM ID:
-    /// - `CBMEM_ID_TPM_CB_LOG` (0x54435041): coreboot-specific format
-    /// - `CBMEM_ID_TCPA_TCG_LOG` (0x54445041): TCG 1.2 SHA1-only format
-    /// - `CBMEM_ID_TPM2_TCG_LOG` (0x54504d32): TCG 2.0 crypto-agile format
     pub tpm_log: Option<TpmLogInfo>,
-    /// Events of this boot from CBMEM (address, size), ELOG format
     pub boot_events: Option<(u64, u32)>,
 }
 
-/// CEFI CBMEM records seen in the tables. Two records make the handoff
-/// ambiguous, so a second one invalidates the first.
 #[cfg(feature = "memory-boot")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EfiImageRecord {
@@ -563,27 +410,20 @@ pub enum EfiImageRecord {
     Duplicate,
 }
 
-/// Location of the coreboot framebuffer record and the `CbHeader` that owns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FramebufferRecord {
-    /// Physical address of the owning `CbHeader` (after any `CB_TAG_FORWARD`).
     pub header_addr: u64,
-    /// Physical address of the `CB_TAG_FRAMEBUFFER` record inside that table.
     pub record_addr: u64,
 }
 
-/// Information about a TPM event log found in CBMEM.
 #[cfg_attr(
     not(feature = "firmware"),
     expect(dead_code, reason = "only used when the firmware feature is enabled")
 )]
 #[derive(Debug, Clone, Copy)]
 pub struct TpmLogInfo {
-    /// Physical address of the log data.
     pub address: u64,
-    /// Size of the log data in bytes.
     pub size: u32,
-    /// Which CBMEM ID was matched (determines the format).
     pub cbmem_id: u32,
 }
 
@@ -623,16 +463,12 @@ impl CorebootInfo {
 /// read far past it.
 const MAX_TABLE_BYTES: u32 = 64 * 1024;
 
-/// Deepest `CB_TAG_FORWARD` chain followed. Real firmware forwards at
-/// most once (low stub table to the high table).
 const MAX_FORWARD_DEPTH: usize = 4;
 
 /// RFC 1071 one's-complement checksum, byte-identical to coreboot's
 /// `ipchksum` on the little-endian targets supported here.
 fn ip_checksum(data: &[u8]) -> u16 {
     let (words, remainder) = data.as_chunks::<2>();
-    // A u64 accumulator cannot overflow for any slice that fits in memory
-    // (coreboot accumulates in a 64-bit `wide_sum` as well).
     let mut sum = words
         .iter()
         .map(|word| u64::from(u16::from_le_bytes(*word)))
@@ -644,14 +480,8 @@ fn ip_checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-/// Validate a candidate coreboot header: signature, bounded sizes, and
-/// both checksums coreboot stamps into the header. The signature alone
-/// proves nothing — the memory scans in this module will find the bytes
-/// `LBIO` in unrelated data eventually.
-///
 /// coreboot always writes `header_bytes == sizeof(struct lb_header)` and
 /// checksums exactly that struct, so any other header size is rejected.
-///
 /// # Safety
 ///
 /// `header` must be readable for `available` bytes. Neither a signature nor
@@ -692,9 +522,6 @@ unsafe fn validate_header(header: *const CbHeader, available: usize) -> bool {
     }
 }
 
-/// React to unusable coreboot tables: fabricate the QEMU memory map when
-/// the `fallback-memory-map` feature is enabled, otherwise leave the info
-/// empty so startup fails visibly instead of booting on invented RAM.
 fn fallback_or_empty(info: &mut CorebootInfo, reason: &str) {
     #[cfg(feature = "fallback-memory-map")]
     {
@@ -708,17 +535,12 @@ fn fallback_or_empty(info: &mut CorebootInfo, reason: &str) {
     }
 }
 
-/// Parse coreboot tables starting at the given pointer
-///
 /// # Safety
 ///
 /// The pointer must point to valid coreboot tables.
 pub unsafe fn parse(ptr: *const u8) -> CorebootInfo {
     let mut info = CorebootInfo::new();
 
-    // Prefer the table pointer supplied through the payload entry ABI. Some
-    // chainloaders do not preserve that argument, so fall back to scanning the
-    // standard coreboot table locations when it does not identify a table.
     let header = if ptr.is_null() {
         log::warn!("Coreboot table pointer is null, scanning memory...");
         unsafe { scan_for_header() }
@@ -749,7 +571,6 @@ pub unsafe fn parse(ptr: *const u8) -> CorebootInfo {
         iterate_table_records(header, &mut info, 0);
     }
 
-    // If we still have no memory map, fall back (or fail visibly).
     if info.memory_map.is_empty() {
         fallback_or_empty(&mut info, "no memory map found in coreboot tables");
     }
@@ -757,8 +578,6 @@ pub unsafe fn parse(ptr: *const u8) -> CorebootInfo {
     info
 }
 
-/// Create a fallback memory map for when coreboot tables aren't available
-/// This is mainly useful for QEMU testing
 #[cfg(feature = "fallback-memory-map")]
 fn create_fallback_memory_map(info: &mut CorebootInfo) {
     log::info!("Creating fallback memory map for QEMU");
@@ -769,24 +588,20 @@ fn create_fallback_memory_map(info: &mut CorebootInfo) {
     // 0x00100000 - 0x07FFFFFF: Extended memory (up to ~128 MB for safety) - usable
     // We reserve the first 2MB for our code and page tables
 
-    // Low memory (below 640KB), but reserve first 4KB
     let _ = info.memory_map.push(MemoryRegion {
         start: 0x1000,
-        size: 0x9F000, // 636 KB
+        size: 0x9F000,
         region_type: MemoryType::Ram,
     });
 
-    // Extended memory: start at 2MB to avoid our payload, go up to 128MB
-    // (QEMU typically has at least 128MB, we asked for 512MB)
     let _ = info.memory_map.push(MemoryRegion {
-        start: 0x200000,   // 2 MB
-        size: 0x1E00_0000, // 480 MB (up to ~512MB total, leaving room for MMIO)
+        start: 0x200000,
+        size: 0x1E00_0000,
         region_type: MemoryType::Ram,
     });
 
-    // Add serial port info for QEMU (COM1)
     info.serial = Some(SerialInfo {
-        serial_type: 1, // IO port
+        serial_type: 1,
         baseaddr: 0x3f8,
         baud: 115200,
         regwidth: 1,
@@ -800,8 +615,6 @@ fn create_fallback_memory_map(info: &mut CorebootInfo) {
     );
 }
 
-/// Validate the exact table pointer supplied by the entry ABI or a forward record.
-///
 /// # Safety
 ///
 /// Unlike a scan candidate, this pointer must address a firmware-provided
@@ -821,7 +634,6 @@ unsafe fn find_header(ptr: *const u8) -> Option<*const CbHeader> {
     }
 }
 
-/// Scan memory for coreboot header signature "LBIO"
 unsafe fn scan_for_header() -> Option<*const CbHeader> {
     // Coreboot tables can be found at several locations:
     // 1. Low memory (0x00000 - 0x01000)
@@ -831,20 +643,17 @@ unsafe fn scan_for_header() -> Option<*const CbHeader> {
 
     // Safety: scanning known firmware memory regions for coreboot table signatures.
     unsafe {
-        // First, try low memory
         // Use without_provenance instead of null to avoid UB with ptr::add on null
         if let Some(header) = scan_for_header_at(core::ptr::without_provenance::<u8>(0), 0x1000) {
             log::debug!("Found coreboot tables in low memory");
             return Some(header);
         }
 
-        // Try EBDA area (usually around 0x9F000)
         if let Some(header) = scan_for_header_at(0x9F000 as *const u8, 0x1000) {
             log::debug!("Found coreboot tables in EBDA area");
             return Some(header);
         }
 
-        // Try BIOS area
         if let Some(header) = scan_for_header_at(0xF0000 as *const u8, 0x10000) {
             log::debug!("Found coreboot tables in BIOS area");
             return Some(header);
@@ -854,10 +663,6 @@ unsafe fn scan_for_header() -> Option<*const CbHeader> {
     None
 }
 
-/// Scan a memory region for the first valid coreboot header.
-///
-/// The bytes `LBIO` turn up in unrelated data, so a candidate that fails
-/// [`validate_header`] does not end the scan.
 unsafe fn scan_for_header_at(base: *const u8, size: usize) -> Option<*const CbHeader> {
     // coreboot aligns the header to 16 bytes; only slots whose whole
     // header lies inside the region are candidates.
@@ -880,16 +685,6 @@ unsafe fn scan_for_header_at(base: *const u8, size: usize) -> Option<*const CbHe
     })
 }
 
-/// Parse a single coreboot record from a byte slice
-///
-/// # Arguments
-/// * `record_bytes` - Byte slice containing the full record (header + data)
-/// * `info` - CorebootInfo to populate
-///
-/// This function is safe because it uses zerocopy to validate all struct parsing.
-/// The `parse_forward` case still requires unsafe internally to follow the pointer.
-/// `depth` is the current `CB_TAG_FORWARD` nesting, bounded by
-/// [`MAX_FORWARD_DEPTH`].
 fn parse_record(
     table_header: *const CbHeader,
     record_bytes: &[u8],
@@ -912,7 +707,6 @@ fn parse_record(
             parse_framebuffer(table_header, record_bytes, info);
         }
         tags::CB_TAG_FORWARD => {
-            // This one still needs unsafe to follow the pointer
             unsafe { parse_forward(record_bytes, info, depth) };
         }
         tags::CB_TAG_ACPI_RSDP => {
@@ -972,11 +766,6 @@ fn parse_record(
             parse_capsule(record_bytes, info);
         }
         tags::CB_TAG_VERSION => {
-            // Version string follows the 8-byte record header
-            // Note: We need 'static lifetime since coreboot tables persist
-            // for the entire boot process. This is inherently unsafe as we're
-            // extending the lifetime, but is correct because the tables are in
-            // firmware memory.
             if record_bytes.len() > 8 {
                 let len = record_bytes.len() - 8;
                 // Safety: The coreboot tables are in firmware memory that persists
@@ -995,11 +784,7 @@ fn parse_record(
     }
 }
 
-/// Parse memory map from coreboot table
-///
-/// This function is safe - it uses zerocopy to iterate through memory ranges.
 fn parse_memory(record_bytes: &[u8], info: &mut CorebootInfo) {
-    // Skip the 8-byte record header to get to the memory range array
     if record_bytes.len() <= 8 {
         return;
     }
@@ -1035,9 +820,6 @@ fn parse_memory(record_bytes: &[u8], info: &mut CorebootInfo) {
     }
 }
 
-/// Parse serial port information
-///
-/// This function is safe - it uses zerocopy to parse the serial struct.
 fn parse_serial(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((serial, tail)) = CbSerial::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse serial record");
@@ -1066,9 +848,6 @@ fn parse_serial(record_bytes: &[u8], info: &mut CorebootInfo) {
     );
 }
 
-/// Parse framebuffer information
-///
-/// This function is safe - it uses zerocopy to parse the framebuffer struct.
 fn parse_framebuffer(table_header: *const CbHeader, record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((fb, _)) = CbFramebuffer::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse framebuffer record");
@@ -1101,12 +880,6 @@ fn parse_framebuffer(table_header: *const CbHeader, record_bytes: &[u8], info: &
         blue_mask_size,
     });
 
-    // Store the record and its owning table header so we can invalidate the
-    // tag at ExitBootServices and recompute the table checksums. This prevents
-    // Linux from trying to use both simplefb (coreboot) and efifb (EFI GOP)
-    // while keeping the coreboot table valid for cbmem and Linux's
-    // coreboot_table driver.
-    //
     // SAFETY: Coreboot tables are placed in reserved memory (LB_MEM_TABLE type) that
     // persists throughout the boot process. The addresses remain valid and stable until
     // the OS takes over, at which point we've already invalidated the record.
@@ -1125,9 +898,6 @@ fn parse_framebuffer(table_header: *const CbHeader, record_bytes: &[u8], info: &
     );
 }
 
-/// Iterate over coreboot table records from a validated header and dispatch each
-/// to [`parse_record`].
-///
 /// # Safety
 /// `header` must point to a `CbHeader` accepted by [`validate_header`].
 unsafe fn iterate_table_records(header: *const CbHeader, info: &mut CorebootInfo, depth: usize) {
@@ -1148,7 +918,6 @@ unsafe fn iterate_table_records(header: *const CbHeader, info: &mut CorebootInfo
 
             let record_ptr = table_start.add(offset as usize);
 
-            // Read record header to get size
             let record_header_bytes = core::slice::from_raw_parts(record_ptr, 8);
             let Ok((record_header, _)) = CbRecord::read_from_prefix(record_header_bytes) else {
                 log::warn!("Failed to parse record header");
@@ -1179,12 +948,8 @@ unsafe fn iterate_table_records(header: *const CbHeader, info: &mut CorebootInfo
     }
 }
 
-/// Replace a coreboot table record's tag with `CB_TAG_UNUSED` and recompute
-/// the owning table's `table_checksum` and `header_checksum`.
-///
 /// Without updating both checksums in `CbHeader`, userspace `cbmem`
 /// (`lbtable_scan`) rejects the entire coreboot table as corrupt.
-///
 /// # Safety
 ///
 /// `record` must point to a writable, identity-mapped `CbHeader` and record
@@ -1274,8 +1039,6 @@ pub(crate) unsafe fn invalidate_record_tag(record: FramebufferRecord, expected_t
     true
 }
 
-/// Parse forward pointer and follow it
-///
 /// # Safety
 /// This function must follow a memory pointer from the coreboot tables,
 /// which requires trusting that the pointer is valid.
@@ -1284,7 +1047,6 @@ unsafe fn parse_forward(record_bytes: &[u8], info: &mut CorebootInfo, depth: usi
         log::warn!("Refusing to follow coreboot forward pointer beyond depth {MAX_FORWARD_DEPTH}");
         return;
     }
-    // Safely parse the forward record using zerocopy
     let Ok((forward, _)) = CbForward::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse forward record");
         return;
@@ -1312,9 +1074,6 @@ unsafe fn parse_forward(record_bytes: &[u8], info: &mut CorebootInfo, depth: usi
     }
 }
 
-/// Parse ACPI RSDP pointer
-///
-/// This function is safe - it uses zerocopy to parse the ACPI RSDP struct.
 fn parse_acpi_rsdp(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((rsdp, _)) = CbAcpiRsdp::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse ACPI RSDP record");
@@ -1326,7 +1085,6 @@ fn parse_acpi_rsdp(record_bytes: &[u8], info: &mut CorebootInfo) {
     log::debug!("ACPI RSDP: {:#x}", rsdp_pointer);
 }
 
-/// Parse the constant TSC frequency
 fn parse_tsc_info(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((tsc, _)) = CbTscInfo::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse TSC info record");
@@ -1338,7 +1096,6 @@ fn parse_tsc_info(record_bytes: &[u8], info: &mut CorebootInfo) {
     }
 }
 
-/// Parse devicetree (FDT) pointer
 fn parse_devicetree(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((dt, _)) = CbDevicetree::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse devicetree record");
@@ -1350,10 +1107,6 @@ fn parse_devicetree(record_bytes: &[u8], info: &mut CorebootInfo) {
     log::debug!("Devicetree: {:#x} ({} bytes)", fdt_pointer, fdt_size);
 }
 
-/// Parse EFI firmware info record (LB_TAG_EFI_FW_INFO)
-///
-/// Contains firmware GUID, version, and lowest supported version used for
-/// ESRT and capsule update validation.
 fn parse_efi_fw_info(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((fw_info, _)) = CbEfiFwInfo::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse EFI firmware info record");
@@ -1379,10 +1132,6 @@ fn parse_efi_fw_info(record_bytes: &[u8], info: &mut CorebootInfo) {
     );
 }
 
-/// Parse capsule region record (LB_TAG_CAPSULE)
-///
-/// Each record describes a coalesced capsule in memory that coreboot
-/// prepared from CapsuleUpdateData* EFI variables.
 fn parse_capsule(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((capsule, _)) = CbCapsule::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse capsule record");
@@ -1409,9 +1158,6 @@ fn parse_capsule(record_bytes: &[u8], info: &mut CorebootInfo) {
     log::info!("Capsule region: base={:#x}, size={} bytes", base, size);
 }
 
-/// Parse CBMEM console reference
-///
-/// This function is safe - it uses zerocopy to parse the CBMEM ref struct.
 fn parse_cbmem_console(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((cbmem_ref, _)) = CbCbmemRef::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse CBMEM console record");
@@ -1423,10 +1169,6 @@ fn parse_cbmem_console(record_bytes: &[u8], info: &mut CorebootInfo) {
     log::debug!("CBMEM console: {:#x}", cbmem_addr);
 }
 
-/// Parse timestamp table reference.
-///
-/// The CB_TAG_TIMESTAMPS record is an `lb_cbmem_ref` that points to the
-/// coreboot timestamp table in CBMEM.
 fn parse_timestamps(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((cbmem_ref, _)) = CbCbmemRef::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse timestamps record");
@@ -1438,12 +1180,6 @@ fn parse_timestamps(record_bytes: &[u8], info: &mut CorebootInfo) {
     log::debug!("Timestamp table: {:#x}", cbmem_addr);
 }
 
-/// Parse the legacy coreboot-specific TPM log reference.
-///
-/// The `LB_TAG_TPM_CB_LOG` record is a plain CBMEM reference without an entry
-/// size. The coreboot-specific log starts with max/used entry counts, so derive
-/// the occupied size from that header. This format is not appended to directly;
-/// detecting it lets the payload make an explicit fresh-log decision.
 fn parse_tpm_cb_log_ref(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((cbmem_ref, _)) = CbCbmemRef::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse TPM CB log reference");
@@ -1529,7 +1265,6 @@ fn compute_cbmem_tpm_log_used_size(address: u64, allocation_size: u32, id: u32) 
     tpm_log_used_size(log, id)
 }
 
-/// Bytes used in a coreboot TPM log: its header and the entries it counts.
 fn tpm_log_used_size(log: &[u8], id: u32) -> Option<u32> {
     let (header, tail) = TpmLogHeader::ref_from_prefix(log).ok()?;
     let (spec_id, entries) = tail.split_at_checked(header.event_data_size.get() as usize)?;
@@ -1538,7 +1273,6 @@ fn tpm_log_used_size(log: &[u8], id: u32) -> Option<u32> {
         cbmem_ids::CBMEM_ID_TCPA_TCG_LOG => (tail, *b"CBT1"),
         cbmem_ids::CBMEM_ID_TPM2_TCG_LOG => {
             let (count, tail) = U32::ref_from_prefix(tail).ok()?;
-            // An algorithm ID and digest size each.
             let (_, tail) =
                 <[[U16; 2]]>::ref_from_prefix_with_elems(tail, count.get() as usize).ok()?;
             (tail, *b"CBT2")
@@ -1562,12 +1296,6 @@ fn tpm_log_used_size(log: &[u8], id: u32) -> Option<u32> {
         .checked_add(used)
 }
 
-/// Parse CBMEM entry record
-///
-/// CBMEM entries provide pointers to various firmware data regions by ID.
-/// We specifically look for SMBIOS tables (CBMEM_ID_SMBIOS).
-///
-/// This function is safe - it uses zerocopy to parse the CBMEM entry struct.
 fn parse_cbmem_entry(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((entry, _)) = CbCbmemEntry::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse CBMEM entry record");
@@ -1635,8 +1363,6 @@ fn parse_cbmem_entry(record_bytes: &[u8], info: &mut CorebootInfo) {
                 used_size,
                 entry_size,
             );
-            // Prefer TCG 2.0 > TCG 1.2 > coreboot-specific.
-            // Only overwrite if no log found yet or if the new one is higher priority.
             let should_replace = match info.tpm_log {
                 None => true,
                 Some(ref existing) => matches!(
@@ -1657,7 +1383,6 @@ fn parse_cbmem_entry(record_bytes: &[u8], info: &mut CorebootInfo) {
             }
         }
         _ => {
-            // Log other CBMEM entries at trace level for debugging
             log::trace!(
                 "CBMEM entry: id={:#x}, address={:#x}, size={}",
                 id,
@@ -1668,12 +1393,6 @@ fn parse_cbmem_entry(record_bytes: &[u8], info: &mut CorebootInfo) {
     }
 }
 
-/// Parse SMMSTORE v2 record
-///
-/// SMMSTORE v2 provides information for accessing UEFI variable storage
-/// through coreboot's SMM-based interface.
-///
-/// This function is safe - it uses zerocopy to parse the SMMSTORE v2 struct.
 fn parse_smmstorev2(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((smmstore, tail)) = CbSmmstorev2::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse SMMSTORE v2 record");
@@ -1713,16 +1432,12 @@ fn parse_smmstorev2(record_bytes: &[u8], info: &mut CorebootInfo) {
     );
 }
 
-/// Parse SPI flash information
-///
-/// This function is safe - it uses zerocopy to parse the SPI flash struct.
 fn parse_spi_flash(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((spi_flash, _)) = CbSpiFlash::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse SPI flash record");
         return;
     };
 
-    // Copy packed fields to local variables
     let flash_size = spi_flash.flash_size;
     let sector_size = spi_flash.sector_size;
     let erase_cmd = spi_flash.erase_cmd;
@@ -1735,7 +1450,6 @@ fn parse_spi_flash(record_bytes: &[u8], info: &mut CorebootInfo) {
         mmap_count
     );
 
-    // Parse memory map windows
     let mut mmap_windows = heapless::Vec::new();
 
     if mmap_count > 0 && record_bytes.len() > core::mem::size_of::<CbSpiFlash>() {
@@ -1747,7 +1461,6 @@ fn parse_spi_flash(record_bytes: &[u8], info: &mut CorebootInfo) {
                 break;
             };
 
-            // Copy packed fields
             let flash_base = window.flash_base;
             let host_base = window.host_base;
             let win_size = window.size;
@@ -1777,11 +1490,6 @@ fn parse_spi_flash(record_bytes: &[u8], info: &mut CorebootInfo) {
     });
 }
 
-/// Save raw CFR data for deferred parsing (after heap init).
-///
-/// CFR parsing requires heap allocation (alloc::String, alloc::Vec), but
-/// table parsing runs before the heap is initialized. We save the raw data
-/// pointer here and parse it later in lib::init().
 fn save_cfr_raw(record_bytes: &[u8], info: &mut CorebootInfo) {
     // Safety: coreboot tables persist in firmware memory for the entire boot.
     let static_bytes: &'static [u8] =
@@ -1789,16 +1497,12 @@ fn save_cfr_raw(record_bytes: &[u8], info: &mut CorebootInfo) {
     info.cfr_raw = Some(static_bytes);
 }
 
-/// Parse boot media parameters
-///
-/// This function is safe - it uses zerocopy to parse the boot media params struct.
 fn parse_boot_media_params(record_bytes: &[u8], info: &mut CorebootInfo) {
     let Ok((params, _)) = CbBootMediaParams::read_from_prefix(record_bytes) else {
         log::warn!("Failed to parse boot media params record");
         return;
     };
 
-    // Copy packed fields to local variables
     let fmap_offset = params.fmap_offset;
     let cbfs_offset = params.cbfs_offset;
     let cbfs_size = params.cbfs_size;

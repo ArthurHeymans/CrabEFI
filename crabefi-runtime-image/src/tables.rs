@@ -1,5 +1,3 @@
-//! Image-owned Runtime Services, System Table, and configuration survivors.
-
 use core::ffi::c_void;
 
 use crabefi_efi_types::crc32;
@@ -46,7 +44,6 @@ pub struct EsrtTable {
     pub entry: EsrtEntry,
 }
 
-/// Image-private record kept alongside each published configuration entry.
 #[derive(Clone, Copy)]
 pub struct ConfigurationMetadata {
     pub guid: [u8; 16],
@@ -145,7 +142,6 @@ impl ImageTables {
                     | efi::RT_SUPPORTED_QUERY_VARIABLE_INFO,
             },
             memory_attributes: efi::MemoryAttributesTable {
-                // Keep producing the v1 table: its reserved word is `flags` in v2.
                 version: 1,
                 number_of_entries: 0,
                 descriptor_size: core::mem::size_of::<efi::MemoryDescriptor>() as u32,
@@ -378,9 +374,6 @@ impl ImageTables {
         self.recompute_system_crc();
     }
 
-    /// Calculate the Runtime Services CRC as if deferred relocation slots had
-    /// their final virtual values, without changing those slots while physical
-    /// execution is still in progress.
     pub fn recompute_runtime_crc_with(&mut self, mut transform: impl FnMut(u64, u8) -> u8) {
         self.runtime.hdr.crc32 = 0;
         let runtime = core::ptr::addr_of!(self.runtime).cast::<u8>();
@@ -481,8 +474,6 @@ fn exact_runtime_descriptor(
                 physical_start,
                 virtual_start,
                 number_of_pages: byte_len / 4096,
-                // EFI_MEMORY_ATTRIBUTES_TABLE entries may carry only the
-                // permission bits, never cacheability or EFI_MEMORY_RUNTIME.
                 attribute: 0,
             }))
         })?

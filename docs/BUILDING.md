@@ -246,30 +246,6 @@ let touchpad = Peripheral::I2c(I2cPeripheral {
     bus: I2cBus::new(i2c_controller),
     address: 0x15,
     interrupt: Some(Interrupt::Level { line: InputLine::new(gpio_pin), active_low: true }),
-});
-let mut config = crabefi::PlatformConfig::new(/* ... */);
-config.peripherals.push(touchpad);
-```
-
-`crabefi::peripheral::i2c_supported(ids)` tells whether the build has a
-matching driver, so a platform can leave unused controllers alone. Devices are
-stopped at ExitBootServices.
-
-### Platform peripherals
-
-A platform hands CrabEFI the devices on buses it owns. It keeps the
-controller, clocks, pads and power; CrabEFI picks a driver by the device's
-identifiers, in order of preference. Bus and interrupt line are any
-embedded-hal `I2c` and `InputPin`:
-
-```rust,ignore
-use crabefi::peripheral::{I2cBus, I2cPeripheral, InputLine, Interrupt, Peripheral};
-
-let touchpad = Peripheral::I2c(I2cPeripheral {
-    ids: vec!["ELAN0000".into()],
-    bus: I2cBus::new(i2c_controller),
-    address: 0x15,
-    interrupt: Some(Interrupt::Level { line: InputLine::new(gpio_pin), active_low: true }),
     hid_descriptor_register: None,
 });
 let mut config = crabefi::PlatformConfig::new(/* ... */);
@@ -430,7 +406,7 @@ under `target/fwui-reports/` on success and failure.
 The checked-in Q35 ROM currently supplies no framebuffer, so this tests the
 interactive serial/text menu (also with `--ui`'s text fallback), not graphical
 rendering. Runtime requests use retained-memory warm-reset staging, not
-power-loss-safe runtime flash writes. See [capabilities](capabilities.md).
+power-loss-safe runtime flash writes.
 
 ### Secure Boot key hierarchy and image verification
 

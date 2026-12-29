@@ -1,15 +1,9 @@
-//! SCSI Pass Through Protocol test module
-//!
-//! Tests the EFI_EXT_SCSI_PASS_THRU_PROTOCOL implementation.
-
 use core::ffi::c_void;
 use r_efi::efi::{Event, Guid, Handle, Status};
 use r_efi::protocols::device_path::Protocol as DevicePathProtocol;
 
 use crate::{console, efi_helpers};
 
-/// Extended SCSI Pass Thru Protocol GUID
-/// {143B7632-B81B-4CB7-ABD3-B625A5B9BFFE}
 pub const EXT_SCSI_PASS_THRU_GUID: Guid = Guid::from_fields(
     0x143b7632,
     0xb81b,
@@ -19,10 +13,8 @@ pub const EXT_SCSI_PASS_THRU_GUID: Guid = Guid::from_fields(
     &[0xb6, 0x25, 0xa5, 0xb9, 0xbf, 0xfe],
 );
 
-/// Maximum target ID bytes
 pub const TARGET_MAX_BYTES: usize = 16;
 
-/// SCSI Pass Thru Mode
 #[repr(C)]
 pub struct ExtScsiPassThruMode {
     pub adapter_id: u32,
@@ -30,7 +22,6 @@ pub struct ExtScsiPassThruMode {
     pub io_align: u32,
 }
 
-/// SCSI Request Packet
 #[repr(C)]
 pub struct ExtScsiPassThruScsiRequestPacket {
     pub timeout: u64,
@@ -47,7 +38,6 @@ pub struct ExtScsiPassThruScsiRequestPacket {
     pub sense_data_length: u8,
 }
 
-/// SCSI Pass Thru Protocol
 #[repr(C)]
 pub struct ExtScsiPassThruProtocol {
     pub mode: *mut ExtScsiPassThruMode,
@@ -82,7 +72,6 @@ pub struct ExtScsiPassThruProtocol {
         extern "efiapi" fn(this: *mut ExtScsiPassThruProtocol, target: *mut *mut u8) -> Status,
 }
 
-/// The device path node of a disk leads back to its target and LUN.
 fn check_device_path(
     protocol: *mut ExtScsiPassThruProtocol,
     target: *mut u8,
@@ -108,9 +97,7 @@ fn check_device_path(
     Ok(())
 }
 
-/// Test SCSI Pass Through Protocol
 pub fn test_scsi_pass_thru() -> Result<bool, Status> {
-    // Find all handles with SCSI Pass Through Protocol
     let mut handles: [Handle; 16] = [core::ptr::null_mut(); 16];
     let count = efi_helpers::locate_handle_buffer(&EXT_SCSI_PASS_THRU_GUID, &mut handles)?;
 
@@ -135,7 +122,6 @@ pub fn test_scsi_pass_thru() -> Result<bool, Status> {
         console().print_dec(i as u64);
         console().print(": ");
 
-        // Open the protocol
         let protocol: *mut ExtScsiPassThruProtocol =
             efi_helpers::open_protocol(handle, &EXT_SCSI_PASS_THRU_GUID);
 
@@ -144,7 +130,6 @@ pub fn test_scsi_pass_thru() -> Result<bool, Status> {
             return Err(Status::DEVICE_ERROR);
         }
 
-        // Check mode info
         unsafe {
             let mode = (*protocol).mode;
             if !mode.is_null() {
@@ -154,7 +139,6 @@ pub fn test_scsi_pass_thru() -> Result<bool, Status> {
             }
         }
 
-        // Enumerate targets
         let mut target: [u8; TARGET_MAX_BYTES] = [0xFF; TARGET_MAX_BYTES];
         let mut target_ptr: *mut u8 = target.as_mut_ptr();
         let mut lun: u64 = 0;

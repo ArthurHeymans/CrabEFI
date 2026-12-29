@@ -1,10 +1,3 @@
-//! Cryptographic Operations for Secure Boot
-//!
-//! This module implements cryptographic operations required for UEFI Secure Boot:
-//! - SHA-256 hashing
-//! - PKCS#7/CMS signature verification over the shared `crabefi-pkcs7` views
-//! - Full certificate chain building and validation
-
 use super::AuthError;
 use super::time;
 use alloc::vec;
@@ -18,35 +11,18 @@ use crabefi_pkcs7::rsa::RsaPublicKey;
 use crabefi_pkcs7::x509::{BasicConstraints, Certificate, KeyUsage};
 use sha2::{Digest, Sha256};
 
-/// 8192-bit RSA arithmetic width.
 const RSA_LIMBS: usize = 128;
-/// Largest accepted RSA modulus.
 const MAX_RSA_MODULUS_BITS: usize = RSA_LIMBS * 64;
-/// Largest accepted RSA public exponent (2^33 - 1).
 const MAX_RSA_EXPONENT: u64 = (1 << 33) - 1;
 
-// ============================================================================
-// Certificate Chain Building Configuration
-// ============================================================================
-
-/// Maximum certificate chain depth for normal operations.
-/// Prevents infinite loops and excessive resource consumption.
 const DEFAULT_MAX_CHAIN_DEPTH: usize = 5;
 
-/// Configuration for certificate chain building and validation
 #[derive(Debug, Clone)]
 pub struct ChainBuildingConfig {
-    /// Maximum chain depth allowed (default: 5)
     pub max_depth: usize,
-    /// Current time as Unix timestamp, when the platform can provide one
     pub current_time: Option<i64>,
-    /// Whether to require CA certificates to have basicConstraints
     pub require_basic_constraints: bool,
-    /// Whether to require CA certificates to have keyCertSign keyUsage
     pub require_key_usage: bool,
-    /// Whether to check certificate validity periods (notBefore/notAfter)
-    /// Set to false for Secure Boot image verification, matching edk2/u-boot behavior
-    /// which do not enforce certificate expiry for firmware signing certificates.
     pub check_validity_period: bool,
 }
 
@@ -62,47 +38,33 @@ impl Default for ChainBuildingConfig {
     }
 }
 
-/// A built certificate chain
 #[derive(Debug, Clone)]
 pub struct CertificateChain {
-    /// Certificates in the chain, from end-entity to root
-    /// Index 0 is the end-entity (signer) certificate
-    /// Last index is the trust anchor (root CA)
     pub certificates: Vec<Vec<u8>>,
 }
 
 impl CertificateChain {
-    /// Get the end-entity (signer) certificate
     pub fn end_entity(&self) -> Option<&[u8]> {
         self.certificates.first().map(|v| v.as_slice())
     }
 
-    /// Get the trust anchor (root CA) certificate
     pub fn trust_anchor(&self) -> Option<&[u8]> {
         self.certificates.last().map(|v| v.as_slice())
     }
 
-    /// Get the chain length
     pub fn len(&self) -> usize {
         self.certificates.len()
     }
 
-    /// Check if the chain is empty
     pub fn is_empty(&self) -> bool {
         self.certificates.is_empty()
     }
 }
 
-// ============================================================================
-// SHA-256 Hashing
-// ============================================================================
-
-/// Compute SHA-256 hash of data
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     sha256_parts(&[data])
 }
 
-/// SHA-256 over the concatenation of `parts`.
 pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     for part in parts {
@@ -111,16 +73,6 @@ pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-// ============================================================================
-// PKCS#7/CMS Signature Verification
-// ============================================================================
-
-/// Verify a PKCS#7 detached signature; see
-/// [`verify_pkcs7_signature_chain`] for the full contract.
-///
-/// * `Ok(true)` - Signature is valid and chains to the trusted certificate
-/// * `Ok(false)` - Signature does not chain to this certificate
-/// * `Err(...)` - Parse or verification error
 pub fn verify_pkcs7_signature(
     pkcs7_data: &[u8],
     signed_data: &[u8],
@@ -133,32 +85,6 @@ pub fn verify_pkcs7_signature(
     )
 }
 
-/// Verify a PKCS#7 detached signature and return the validated chain.
-///
-/// For UEFI Secure Boot, we verify that:
-/// 1. The PKCS#7 structure is valid
-/// 2. The signature in SignerInfo is cryptographically valid
-/// 3. The messageDigest attribute matches the hash of the signed data
-/// 4. One of the signer certificates chains to the trusted certificate (from db)
-///
-/// Callers that must apply policy to every certificate in the chain —
-/// notably dbx revocation, which is not limited to the trust anchor —
-/// need the chain itself; that is what distinguishes this from
-/// [`verify_pkcs7_signature`].
-///
-/// # Arguments
-///
-/// * `pkcs7_data` - The PKCS#7 SignedData structure (DER encoded)
-/// * `signed_data` - The data that was signed (the Authenticode hash or authenticated variable data)
-/// * `trusted_cert` - A trusted X.509 certificate (DER encoded) from db
-/// * `require_detached` - Reject attached eContent when the caller supplies the authenticated payload
-///
-/// # Returns
-///
-/// * `Ok(Some(chain))` - Signature is valid; `chain` runs signer-first to
-///   the trusted certificate
-/// * `Ok(None)` - Signature does not chain to this certificate
-/// * `Err(...)` - Parse or verification error
 pub fn verify_pkcs7_signature_chain(
     pkcs7_data: &[u8],
     signed_data: &[u8],
@@ -168,8 +94,6 @@ pub fn verify_pkcs7_signature_chain(
     verify_pkcs7_signature_chain_parts(pkcs7_data, &[signed_data], trusted_cert, require_detached)
 }
 
-/// [`verify_pkcs7_signature_chain`] for detached content that is the
-/// concatenation of `signed_parts`.
 pub fn verify_pkcs7_signature_chain_parts(
     pkcs7_data: &[u8],
     signed_parts: &[&[u8]],
@@ -200,10 +124,8 @@ pub fn verify_pkcs7_signature_chain_parts(
             AuthError::InvalidHeader
         })?;
 
-    // Validate the trusted certificate from db can be parsed
     parse_cert_view(trusted_cert)?;
 
-    // Only plain X.509 certificates (SEQUENCE) take part in chain building.
     let embedded_certs: Vec<&[u8]> = pkcs7
         .certificates()
         .filter(|certificate| certificate.tag == tag::SEQUENCE)
@@ -214,8 +136,6 @@ pub fn verify_pkcs7_signature_chain_parts(
         embedded_certs.len()
     );
 
-    // Compute the content digest for messageDigest verification.
-    //
     // Per RFC 5652 Section 5.4, the messageDigest attribute value must match
     // the digest of the encapContentInfo eContent value.
     //
@@ -224,9 +144,6 @@ pub fn verify_pkcs7_signature_chain_parts(
     // tag and length. For Authenticode (SEQUENCE), this is the inner content
     // of the SpcIndirectDataContent. For standard CMS (OCTET STRING), this is
     // the raw content bytes.
-    //
-    // - For attached content (e.g., Authenticode): hash the captured input
-    // - For detached signatures (e.g., authenticated variables): hash the external data
     let computed_hash = match pkcs7.encapsulated_content.content {
         Some(_) if require_detached => return Err(AuthError::InvalidHeader),
         Some(econtent) => sha256(econtent.value),
@@ -239,8 +156,6 @@ pub fn verify_pkcs7_signature_chain_parts(
     }
 
     for (signer_info, message_digest) in &signers {
-        // CRITICAL: Verify the messageDigest matches the hash of the actual data
-        // This prevents signature replay attacks
         if let Some(md) = message_digest {
             if !constant_time_eq(md, &computed_hash) {
                 log::warn!("messageDigest does not match computed hash - possible tampering");
@@ -249,45 +164,35 @@ pub fn verify_pkcs7_signature_chain_parts(
                     &md[..core::cmp::min(8, md.len())],
                     &computed_hash[..8]
                 );
-                continue; // Try next signer
+                continue;
             }
             log::debug!("messageDigest matches computed hash");
         }
 
-        // Find the signing certificate in the embedded certs
         let Some(signer_der) = find_signer_certificate(signer_info.identifier, &embedded_certs)
         else {
             continue;
         };
         let signer_cert = parse_cert_view(signer_der)?;
-        // A signer with a key this verifier does not support may sit next to
-        // one it does.
         let Ok(signer_rsa_key) = rsa_public_key(&signer_cert) else {
             continue;
         };
 
-        // The signature covers the signed attributes when present, otherwise
-        // the content digest directly.
         let data_to_verify = signer_info
             .signed_attributes
             .map_or(computed_hash, |attributes| attributes.digest());
 
-        // CRITICAL: Verify the RSA signature cryptographically
         if !verify_rsa_signature(&signer_rsa_key, signer_info.signature, &data_to_verify) {
             log::debug!("RSA signature verification failed");
             continue;
         }
         log::debug!("RSA signature verification succeeded");
 
-        // Build and verify the certificate chain using the full chain building algorithm
-        // Disable validity period checking: UEFI Secure Boot does not enforce
-        // certificate expiry for image verification, matching edk2 and u-boot behavior.
         let config = ChainBuildingConfig {
             check_validity_period: false,
             ..ChainBuildingConfig::default()
         };
 
-        // Try to build a chain from the signer certificate to the trusted certificate
         match build_and_verify_chain(signer_der, trusted_cert, &embedded_certs, &config) {
             Ok(chain) => {
                 log::info!(
@@ -298,7 +203,6 @@ pub fn verify_pkcs7_signature_chain_parts(
             }
             Err(e) => {
                 log::debug!("Chain building failed: {:?}", e);
-                // Continue trying other signers
             }
         }
     }
@@ -307,7 +211,6 @@ pub fn verify_pkcs7_signature_chain_parts(
     Ok(None)
 }
 
-/// Find the certificate that corresponds to a SignerInfo
 fn find_signer_certificate<'a>(
     identifier: SignerIdentifier<'_>,
     embedded_certs: &[&'a [u8]],
@@ -327,11 +230,6 @@ fn find_signer_certificate<'a>(
     })
 }
 
-/// Subject Key Identifier of a certificate.
-///
-/// Conformant extensions wrap the identifier in an inner OCTET STRING (which
-/// is unwrapped). Selection is not trust (RSA + chain must still verify), so
-/// a bare byte string is accepted as-is.
 fn subject_key_identifier<'a>(cert: &Certificate<'a>) -> Option<&'a [u8]> {
     cert.subject_key_identifier().unwrap_or_else(|_| {
         cert.extensions
@@ -340,27 +238,6 @@ fn subject_key_identifier<'a>(cert: &Certificate<'a>) -> Option<&'a [u8]> {
     })
 }
 
-// ============================================================================
-// Full Certificate Chain Building
-// ============================================================================
-
-/// Build and verify a complete certificate chain from end-entity to trust anchor
-///
-/// This function implements full certificate chain building that supports
-/// arbitrary chain depths (up to the configured maximum), and proper path
-/// validation.
-///
-/// # Arguments
-///
-/// * `end_entity_der` - The end-entity (signer) certificate in DER format
-/// * `trust_anchor_der` - The trusted root certificate in DER format  
-/// * `intermediates` - Pool of intermediate certificates to use for chain building
-/// * `config` - Chain building configuration
-///
-/// # Returns
-///
-/// On success, returns the validated certificate chain.
-/// On failure, returns an appropriate AuthError.
 pub fn build_and_verify_chain(
     end_entity_der: &[u8],
     trust_anchor_der: &[u8],
@@ -373,15 +250,9 @@ pub fn build_and_verify_chain(
         intermediates.len()
     );
 
-    // Parse the end-entity and trust anchor certificates
     let end_entity = parse_cert_view(end_entity_der)?;
     let trust_anchor = parse_cert_view(trust_anchor_der)?;
 
-    // Quick check: is the end-entity the trust anchor? The db is a flat
-    // allow-list, so identity is trusted as-is. Identity is the whole
-    // TBSCertificate: a forged certificate carrying the anchor's subject and
-    // serial differs in its key, while the signature around it has several
-    // valid encodings that a dbx anchor must still match.
     if end_entity.tbs == trust_anchor.tbs {
         if config.check_validity_period
             && let Err(e) = validate_certificate_time(end_entity_der, config.current_time)
@@ -394,7 +265,6 @@ pub fn build_and_verify_chain(
         });
     }
 
-    // Quick check: is the end-entity directly issued by the trust anchor?
     if end_entity.issuer == trust_anchor.subject
         && verify_single_cert(end_entity_der, trust_anchor_der, config)?
     {
@@ -403,10 +273,8 @@ pub fn build_and_verify_chain(
         });
     }
 
-    // Need to build a chain through intermediates
     let mut chain = vec![end_entity_der.to_vec()];
 
-    // Use recursive chain building with cycle detection (DER-encoded subjects)
     let mut visited: Vec<Vec<u8>> = vec![end_entity.subject.to_vec()];
 
     match build_chain_recursive(
@@ -417,11 +285,10 @@ pub fn build_and_verify_chain(
         intermediates,
         &mut chain,
         &mut visited,
-        1, // Current depth (end-entity is depth 0)
+        1,
         config,
     ) {
         Ok(()) => {
-            // Chain building succeeded
             log::info!(
                 "Successfully built certificate chain with {} certificates",
                 chain.len()
@@ -437,9 +304,6 @@ pub fn build_and_verify_chain(
     }
 }
 
-/// Recursively build the certificate chain
-// Chain state threads through each recursion level; grouping it would hide
-// which state each level reads versus mutates.
 #[expect(
     clippy::too_many_arguments,
     reason = "existing signature; bundle into a struct if touched further"
@@ -455,7 +319,6 @@ fn build_chain_recursive(
     depth: usize,
     config: &ChainBuildingConfig,
 ) -> Result<(), AuthError> {
-    // Check maximum depth
     if depth >= config.max_depth {
         log::warn!(
             "Certificate chain depth {} exceeds maximum {}",
@@ -465,40 +328,32 @@ fn build_chain_recursive(
         return Err(AuthError::ChainTooDeep);
     }
 
-    // Check if current cert is issued by trust anchor
-    if current_cert.issuer == trust_anchor.subject {
-        // Verify this link
-        if verify_chain_link(current_cert_der, trust_anchor_der, chain.len() - 1, config)? {
-            chain.push(trust_anchor_der.to_vec());
-            return Ok(());
-        }
+    if current_cert.issuer == trust_anchor.subject
+        && verify_chain_link(current_cert_der, trust_anchor_der, chain.len() - 1, config)?
+    {
+        chain.push(trust_anchor_der.to_vec());
+        return Ok(());
     }
 
-    // Search for an intermediate that issued the current certificate
     for intermediate_der in intermediates {
         if let Ok(intermediate) = parse_cert_view(intermediate_der) {
-            // Check if this intermediate issued the current certificate
             if current_cert.issuer != intermediate.subject {
                 continue;
             }
 
-            // Check for cycles (prevent infinite loops) using DER-encoded subjects
             let intermediate_subject_der = intermediate.subject.to_vec();
             if visited.contains(&intermediate_subject_der) {
                 log::debug!("Cycle detected in certificate chain");
                 continue;
             }
 
-            // Verify the chain link
             if !verify_chain_link(current_cert_der, intermediate_der, chain.len() - 1, config)? {
                 continue;
             }
 
-            // Add intermediate to chain and continue building
             chain.push(intermediate_der.to_vec());
             visited.push(intermediate_subject_der);
 
-            // Recursively continue building the chain
             match build_chain_recursive(
                 &intermediate,
                 intermediate_der,
@@ -512,7 +367,6 @@ fn build_chain_recursive(
             ) {
                 Ok(()) => return Ok(()),
                 Err(_) => {
-                    // This path didn't work, backtrack
                     chain.pop();
                     visited.pop();
                     continue;
@@ -521,12 +375,9 @@ fn build_chain_recursive(
         }
     }
 
-    // No valid path found
     Err(AuthError::ChainBuildingFailed)
 }
 
-/// Verify a single link in the certificate chain. `intermediates` CA
-/// certificates, `cert` included, lie between the issuer and the end entity.
 fn verify_chain_link(
     cert_der: &[u8],
     issuer_der: &[u8],
@@ -536,12 +387,10 @@ fn verify_chain_link(
     let cert = parse_cert_view(cert_der)?;
     let issuer = parse_cert_view(issuer_der)?;
 
-    // Check issuer/subject match
     if cert.issuer != issuer.subject {
         return Ok(false);
     }
 
-    // Validate certificate time (skipped for Secure Boot image verification)
     if config.check_validity_period
         && let Err(e) = validate_certificate_time(cert_der, config.current_time)
     {
@@ -554,7 +403,6 @@ fn verify_chain_link(
         return Ok(false);
     }
 
-    // Validate issuer can act as CA (if required)
     if config.require_basic_constraints
         && let Err(e) = validate_basic_constraints_for_ca(issuer_der, intermediates)
     {
@@ -569,7 +417,6 @@ fn verify_chain_link(
         return Ok(false);
     }
 
-    // An issuer with an unsupported key does not verify; another candidate may.
     let Ok(issuer_rsa_key) = rsa_public_key(&issuer) else {
         return Ok(false);
     };
@@ -581,13 +428,6 @@ fn verify_chain_link(
     ))
 }
 
-/// Verify a certificate issued directly by a trust anchor.
-///
-/// Per the UEFI specification, certificates in the db are explicit trust
-/// anchors for image verification, so CA-only extensions (basicConstraints,
-/// keyUsage) are NOT enforced on the anchor: tools like `sbctl` generate
-/// plain end-entity certificates without CA:TRUE. edk2 and u-boot behave
-/// the same way — the db is a flat allow-list, not a CA trust store.
 fn verify_single_cert(
     cert_der: &[u8],
     trust_anchor_der: &[u8],
@@ -599,7 +439,6 @@ fn verify_single_cert(
         return Ok(false);
     }
 
-    // The db entry is an explicit trust anchor — its extensions are irrelevant.
     let relaxed_config = ChainBuildingConfig {
         max_depth: config.max_depth,
         current_time: config.current_time,
@@ -611,11 +450,6 @@ fn verify_single_cert(
     verify_chain_link(cert_der, trust_anchor_der, 0, &relaxed_config)
 }
 
-/// Validate a certificate's validity period (notBefore/notAfter)
-///
-/// Checks that `current_time` (Unix seconds) is within the certificate's
-/// validity period. This prevents use of expired or not-yet-valid
-/// certificates. Without a current time the check fails closed.
 fn validate_certificate_time(cert_der: &[u8], current_time: Option<i64>) -> Result<(), AuthError> {
     let validity = parse_cert_view(cert_der)?
         .validity()
@@ -626,7 +460,6 @@ fn validate_certificate_time(cert_der: &[u8], current_time: Option<i64>) -> Resu
         return Err(AuthError::TimeUnavailable);
     };
 
-    // Check if current time is before notBefore
     if current_time < validity.not_before {
         log::warn!(
             "Certificate not yet valid: notBefore={}, current={}",
@@ -636,7 +469,6 @@ fn validate_certificate_time(cert_der: &[u8], current_time: Option<i64>) -> Resu
         return Err(AuthError::CertificateNotYetValid);
     }
 
-    // Check if current time is after notAfter
     if current_time > validity.not_after {
         log::warn!(
             "Certificate expired: notAfter={}, current={}",
@@ -650,19 +482,10 @@ fn validate_certificate_time(cert_der: &[u8], current_time: Option<i64>) -> Resu
     Ok(())
 }
 
-// ============================================================================
-// Certificate Extension Validation (basicConstraints, keyUsage)
-// ============================================================================
-
-/// Validate that a certificate can be used as a CA (issuer)
-///
 /// Per RFC 5280 Section 4.2.1.9:
 /// - If basicConstraints is present, cA must be TRUE
 /// - For PKIX-compliant CAs, basicConstraints MUST be present with cA=TRUE
 /// - pathLenConstraint limits the CA certificates below this one
-///
-/// Returns Ok(()) if the certificate can be used as a CA with `intermediates`
-/// CA certificates between it and the end entity.
 pub fn validate_basic_constraints_for_ca(
     cert_der: &[u8],
     intermediates: usize,
@@ -681,8 +504,6 @@ pub fn validate_basic_constraints_for_ca(
             }
         }
         Ok(None) => {
-            // No basicConstraints extension - this is an end-entity certificate
-            // It cannot be used as a CA to sign other certificates
             log::warn!("Certificate missing basicConstraints extension - cannot be used as CA");
             Err(AuthError::CertificateNotCA)
         }
@@ -690,13 +511,9 @@ pub fn validate_basic_constraints_for_ca(
     }
 }
 
-/// Validate that a certificate has appropriate keyUsage for signing other certificates
-///
 /// Per RFC 5280 Section 4.2.1.3:
 /// - The keyCertSign bit MUST be asserted when the certificate is used to verify
 ///   a signature on a certificate
-///
-/// Returns Ok(()) if the certificate can be used to sign other certificates.
 pub fn validate_key_usage_for_ca(cert_der: &[u8]) -> Result<(), AuthError> {
     match extract_key_usage(cert_der) {
         Ok(Some(ku)) => {
@@ -712,10 +529,7 @@ pub fn validate_key_usage_for_ca(cert_der: &[u8]) -> Result<(), AuthError> {
             }
         }
         Ok(None) => {
-            // No keyUsage extension
             // Per RFC 5280, if the extension is absent, all key usages are allowed
-            // However, for security, we should warn but allow for compatibility
-            // with older certificates that may not have keyUsage
             log::debug!("Certificate has no keyUsage extension - allowing for compatibility");
             Ok(())
         }
@@ -723,12 +537,6 @@ pub fn validate_key_usage_for_ca(cert_der: &[u8]) -> Result<(), AuthError> {
     }
 }
 
-/// Validate that a certificate has appropriate keyUsage for code signing
-///
-/// For Authenticode verification, the signing certificate should have
-/// digitalSignature set (bit 0).
-///
-/// Returns Ok(()) if the certificate can be used for code signing.
 pub fn validate_key_usage_for_code_signing(cert_der: &[u8]) -> Result<(), AuthError> {
     match extract_key_usage(cert_der) {
         Ok(Some(ku)) => {
@@ -744,7 +552,6 @@ pub fn validate_key_usage_for_code_signing(cert_der: &[u8]) -> Result<(), AuthEr
             }
         }
         Ok(None) => {
-            // No keyUsage extension - allow for compatibility
             log::debug!("Certificate has no keyUsage extension - allowing for compatibility");
             Ok(())
         }
@@ -752,17 +559,14 @@ pub fn validate_key_usage_for_code_signing(cert_der: &[u8]) -> Result<(), AuthEr
     }
 }
 
-/// Extract the basicConstraints extension from a certificate
 fn extract_basic_constraints(cert_der: &[u8]) -> Result<Option<BasicConstraints>, AuthError> {
     Ok(parse_cert_view(cert_der)?.basic_constraints()?)
 }
 
-/// Extract the keyUsage extension from a certificate
 fn extract_key_usage(cert_der: &[u8]) -> Result<Option<KeyUsage>, AuthError> {
     Ok(parse_cert_view(cert_der)?.key_usage()?)
 }
 
-/// Parse a DER-encoded X.509 certificate with a decodable validity window
 pub(super) fn parse_cert_view(cert_der: &[u8]) -> Result<Certificate<'_>, AuthError> {
     Certificate::parse(cert_der)
         .and_then(|cert| cert.validity().map(|_| cert))
@@ -772,10 +576,6 @@ pub(super) fn parse_cert_view(cert_der: &[u8]) -> Result<Certificate<'_>, AuthEr
         })
 }
 
-/// Extract the RSA public key from a parsed certificate's SPKI
-///
-/// Keys must be well formed, at most 8192 bits, with a public exponent of at
-/// most 2^33 - 1.
 fn rsa_public_key<'a>(cert: &Certificate<'a>) -> Result<RsaPublicKey<'a>, AuthError> {
     let key = cert.rsa_public_key().map_err(|e| {
         log::debug!("Failed to extract RSA public key from SPKI: {:?}", e);
@@ -793,15 +593,11 @@ fn rsa_public_key<'a>(cert: &Certificate<'a>) -> Result<RsaPublicKey<'a>, AuthEr
     Ok(key)
 }
 
-/// Validate that DER data is a parseable X.509 certificate
-///
-/// Used by external modules (e.g. key_files) to validate certificate data.
 pub fn validate_x509_certificate(cert_der: &[u8]) -> Result<(), AuthError> {
     parse_cert_view(cert_der)?;
     Ok(())
 }
 
-/// Verify an RSA PKCS#1 v1.5 signature against a pre-computed SHA-256 hash
 fn verify_rsa_signature(
     public_key: &RsaPublicKey<'_>,
     signature: &[u8],
@@ -820,17 +616,13 @@ mod fixture_tests {
     const CMS_ATTRS: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/cms_attrs.der");
     const CMS_NOATTR: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/cms_noattr.der");
     const CMS_KEYID: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/cms_keyid.der");
-    /// Self-signed under a different key, but with CA's exact subject and
-    /// serial: must never be accepted when CA is the trust anchor.
     const FORGED_CA: &[u8] = include_bytes!("../../../../crabefi-pkcs7/testdata/forged_ca.der");
-    // From testdata/gen_ecdsa.sh.
     const ECDSA: &[u8] = include_bytes!("testdata/ecdsa-p384.der");
     const CMS_ECDSA_RSA: &[u8] = include_bytes!("testdata/cms-ecdsa-rsa.der");
     const DB_CA: &[u8] = include_bytes!("testdata/authenticode-db-ca.der");
     const DB_CA_CROSS: &[u8] = include_bytes!("testdata/db-ca-cross.der");
     const DB_SIGNER: &[u8] = include_bytes!("testdata/authenticode-db-signer.der");
     const PK: &[u8] = include_bytes!("testdata/pk.der");
-    // From testdata/gen_constraints.sh; each names the one that issued it.
     const LIMITED_0: &[u8] = include_bytes!("testdata/constraint-path0.der");
     const LIMITED_1: &[u8] = include_bytes!("testdata/constraint-path1.der");
     const SUB_CA: &[u8] = include_bytes!("testdata/constraint-sub.der");
@@ -851,8 +643,6 @@ mod fixture_tests {
 
     #[test]
     fn pkcs7_chain_surfaces_signer_and_anchor() {
-        // The Authenticode path applies dbx revocation to every returned
-        // certificate, so the signer (not just the anchor) must be present.
         let chain = verify_pkcs7_signature_chain(CMS_ATTRS, DATA, CA, true)
             .unwrap()
             .expect("fixture signature must chain to the CA");
@@ -875,8 +665,6 @@ mod fixture_tests {
 
     #[test]
     fn an_ecdsa_issuer_candidate_does_not_stop_chain_building() {
-        // ECDSA carries db-ca's subject, so it is tried as the signer's issuer
-        // before the cross certificate that chains to PK.
         assert_eq!(
             parse_cert_view(ECDSA).unwrap().subject,
             parse_cert_view(DB_CA).unwrap().subject
@@ -890,7 +678,6 @@ mod fixture_tests {
             chain.certificates,
             [DB_SIGNER.to_vec(), DB_CA_CROSS.to_vec(), PK.to_vec()]
         );
-        // An ECDSA trust anchor verifies nothing, but is no error either.
         assert_eq!(
             verify_pkcs7_signature_chain(CMS_ECDSA_RSA, DATA, ECDSA, true).map(|c| c.is_some()),
             Ok(false)
@@ -909,7 +696,6 @@ mod fixture_tests {
         assert!(verify(PK, &[SUB_CA, LIMITED_1]));
         assert!(!verify(PK, &[SUB_CA, LIMITED_0]));
         assert!(!verify(PK, &[SUB_CA_UNKNOWN, LIMITED_1]));
-        // The limit also holds for an enrolled CA.
         assert!(verify(LIMITED_1, &[SUB_CA]));
         assert!(!verify(LIMITED_0, &[SUB_CA]));
     }
@@ -941,15 +727,12 @@ mod fixture_tests {
         };
         assert!(build_and_verify_chain(LEAF, CA, &[], &config).is_err());
         assert!(build_and_verify_chain(CA, CA, &[], &config).is_err());
-        // The fixtures are valid from September 2026, with the leaf expiring
-        // in December 2028. Use explicit dates, not the test machine's clock.
-        config.current_time = Some(1_798_761_600); // 2027-01-01 UTC
+        config.current_time = Some(1_798_761_600);
         let chain = build_and_verify_chain(LEAF, CA, &[], &config).unwrap();
         assert_eq!(chain.len(), 2);
         assert_eq!(chain.end_entity(), Some(LEAF));
         assert_eq!(chain.trust_anchor(), Some(CA));
         for now in [1_735_689_600, 1_861_920_000] {
-            // 2025 / 2029-01-01 UTC
             config.current_time = Some(now);
             assert!(build_and_verify_chain(LEAF, CA, &[], &config).is_err());
         }
@@ -965,15 +748,12 @@ mod fixture_tests {
             forged.rsa_public_key().unwrap().modulus,
             ca.rsa_public_key().unwrap().modulus
         );
-        // Secure Boot image verification skips validity periods, so trust
-        // must come from the anchor identity alone.
         let config = ChainBuildingConfig {
             check_validity_period: false,
             ..ChainBuildingConfig::default()
         };
         assert!(build_and_verify_chain(FORGED_CA, CA, &[], &config).is_err());
         assert!(build_and_verify_chain(FORGED_CA, CA, &[FORGED_CA], &config).is_err());
-        // The genuine anchor is trusted by identity alone.
         let chain = build_and_verify_chain(CA, CA, &[], &config).unwrap();
         assert_eq!(chain.len(), 1);
     }

@@ -1,4 +1,3 @@
-//! Exercise DiskIO through the installed EFI ABI and a platform disk.
 #![cfg(all(target_arch = "x86_64", target_os = "linux"))]
 
 use core::ffi::c_void;
@@ -41,12 +40,10 @@ struct Revision1Media {
 const BLOCK: usize = 512;
 const BLOCKS: u64 = 200;
 
-/// Byte stored at a disk offset; varies within a block so offset mistakes show.
 fn pattern(byte: u64) -> u8 {
     (byte as u8).wrapping_mul(31) ^ (byte >> 9) as u8
 }
 
-/// Expected disk contents for the byte range `offset..offset + len`.
 fn expected(offset: u64, len: usize) -> Vec<u8> {
     (offset..offset + len as u64).map(pattern).collect()
 }
@@ -55,9 +52,7 @@ fn expected(offset: u64, len: usize) -> Vec<u8> {
 struct Provider {
     protocol: block_io::Protocol,
     response: Status,
-    /// Transfers starting at or after this LBA fail with DEVICE_ERROR.
     fail_from: u64,
-    /// (lba, size, buffer address) of every ReadBlocks call.
     reads: Vec<(u64, usize, usize)>,
 }
 
@@ -75,7 +70,6 @@ unsafe extern "efiapi" fn read(
     if !buffer.addr().is_multiple_of(BLOCK) || size == 0 || !size.is_multiple_of(BLOCK) {
         return Status::INVALID_PARAMETER;
     }
-    // A driver may change its transfer buffer even if it reports an error.
     let start = lba * BLOCK as u64;
     for (index, byte) in (start..start + size as u64).enumerate() {
         unsafe { buffer.cast::<u8>().add(index).write(pattern(byte)) };
@@ -96,7 +90,6 @@ unsafe extern "efiapi" fn unused_flush(_: *mut block_io::Protocol) -> Status {
 #[test]
 fn routes_reads_and_propagates_live_media_status() {
     const SIZE: usize = 1024 * 1024;
-    // Read/write, private, anonymous, below 2 GiB.
     let ram = unsafe { mmap(ptr::null_mut(), SIZE, 3, 0x62, -1, 0) };
     assert_ne!(ram as isize, -1);
     allocator::init_from_platform(&[MemoryRegion {
@@ -106,8 +99,6 @@ fn routes_reads_and_propagates_live_media_status() {
     }]);
     tables::init_caches().unwrap();
 
-    // Both objects are reached only through these raw roots once installed,
-    // so test-side updates and provider callbacks share one provenance.
     let media = Box::into_raw(Box::new(Revision1Media {
         media_id: 1,
         removable_media: false,
@@ -161,7 +152,6 @@ fn routes_reads_and_propagates_live_media_status() {
         core::slice::from_raw_parts(base.add(range.start), range.len()).to_vec()
     };
 
-    // A read-only provider must see neither the partial-block read nor a write.
     for len in [0, 7] {
         assert_eq!(
             unsafe { ((*disk).write_disk)(disk, 1, 13, len, base.cast()) },
@@ -170,12 +160,10 @@ fn routes_reads_and_propagates_live_media_status() {
     }
     assert!(take_reads().is_empty());
 
-    // Aligned whole blocks go straight into the caller's buffer.
     assert_eq!(read_disk(0, BLOCK, base), Status::SUCCESS);
     assert_eq!(take_reads(), [(0, BLOCK, base.addr())]);
     assert_eq!(out_bytes(0..BLOCK), expected(0, BLOCK));
 
-    // A misaligned destination bounces through an IoAlign-aligned buffer.
     let unaligned = unsafe { base.add(1) };
     assert_eq!(read_disk(512, BLOCK, unaligned), Status::SUCCESS);
     let reads = take_reads();
@@ -183,7 +171,6 @@ fn routes_reads_and_propagates_live_media_status() {
     assert_eq!(lba_sizes(reads), [(1, BLOCK)]);
     assert_eq!(out_bytes(1..1 + BLOCK), expected(512, BLOCK));
 
-    // Head and tail bounce one block each; the aligned middle is direct.
     let dest = unsafe { base.add(100) };
     assert_eq!(read_disk(100, 2000, dest), Status::SUCCESS);
     let reads = take_reads();
@@ -191,7 +178,6 @@ fn routes_reads_and_propagates_live_media_status() {
     assert_eq!(lba_sizes(reads), [(0, BLOCK), (1, 3 * BLOCK), (4, BLOCK)]);
     assert_eq!(out_bytes(100..2100), expected(100, 2000));
 
-    // A large misaligned middle bounces in bounded chunks.
     let mut large = vec![0u8; 130 * BLOCK + 1];
     let large_dest = unsafe { large.as_mut_ptr().add(1) };
     assert_eq!(read_disk(512, 130 * BLOCK, large_dest), Status::SUCCESS);
@@ -201,9 +187,7 @@ fn routes_reads_and_propagates_live_media_status() {
         [(1, 128 * BLOCK), (129, 2 * BLOCK)]
     );
 
-    // A failing later chunk stops the read after the completed prefix.
     large.fill(0);
-    // Writing through the Vec retires the earlier raw pointer; derive a new one.
     let large_dest = unsafe { large.as_mut_ptr().add(1) };
     unsafe { (*provider).fail_from = 129 };
     assert_eq!(
@@ -216,14 +200,11 @@ fn routes_reads_and_propagates_live_media_status() {
         lba_sizes(take_reads()),
         [(1, 128 * BLOCK), (129, 2 * BLOCK)]
     );
-    // A failing middle skips the tail.
     unsafe { (*provider).fail_from = 1 };
     assert_eq!(read_disk(100, 2000, dest), Status::DEVICE_ERROR);
     assert_eq!(lba_sizes(take_reads()), [(0, BLOCK), (1, 3 * BLOCK)]);
     unsafe { (*provider).fail_from = u64::MAX };
 
-    // Known out-of-range requests and stale media IDs do no I/O; an empty
-    // read succeeds without touching the device.
     let end = BLOCKS * BLOCK as u64;
     assert_eq!(read_disk(end - 1, 1, base), Status::SUCCESS);
     assert_eq!(out_bytes(0..1), expected(end - 1, 1));
@@ -234,7 +215,6 @@ fn routes_reads_and_propagates_live_media_status() {
     assert_eq!(read_disk(0, 0, ptr::null_mut()), Status::SUCCESS);
     assert!(take_reads().is_empty());
 
-    // With removable media, the driver's current status wins over cached LastBlock.
     unsafe { (*media).removable_media = true };
     unsafe { *base = 0x5a };
     for status in [
@@ -252,15 +232,12 @@ fn routes_reads_and_propagates_live_media_status() {
     }
     assert_eq!(lba_sizes(take_reads()), [(BLOCKS, BLOCK); 3]);
 
-    // An empty read reports media the provider already knows is absent.
     unsafe { (*media).media_present = false };
     assert_eq!(read_disk(0, 0, ptr::null_mut()), Status::NO_MEDIA);
     assert!(take_reads().is_empty());
 
-    // Use the same process-local EFI allocator and handle database.
     partition_writes_preserve_neighbors();
 
-    // No further EFI calls use the process-local globals in this test binary.
     assert_eq!(unsafe { munmap(ram, SIZE) }, 0);
 }
 
@@ -310,7 +287,6 @@ fn partition_writes_preserve_neighbors() {
         }
     }
 
-    // Four partition blocks with a guard block on either side.
     const PARTITION_START: u64 = 1;
     let size = BLOCK;
     let mut expected = expected(0, 6 * BLOCK);
@@ -362,7 +338,6 @@ fn partition_writes_preserve_neighbors() {
         );
         assert_eq!(((*bio).flush_blocks)(bio), Status::SUCCESS);
 
-        // Like USB DATA PROTECT, the failed command itself reveals the change.
         assert!(!(*(*raw).media).read_only);
         access.set(Access::RejectNextWrite);
         assert_eq!(
