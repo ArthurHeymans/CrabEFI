@@ -1,12 +1,9 @@
-//! xHCI command submission and event-ring processing.
-
 use super::{XhciError, raw_completion_code, raw_trb_type};
 use crate::barrier;
 use crate::time::Timeout;
 use xhci::ring::trb::{self, event};
 
 impl super::XhciController {
-    /// Wait for and process a command completion event
     pub(super) fn wait_command_completion(
         &mut self,
     ) -> Result<event::CommandCompletion, XhciError> {
@@ -227,7 +224,7 @@ impl TransferCompletion {
                 }
                 residual
             }
-            _ => return None, // Not part of the current transfer.
+            _ => return None,
         };
         Some(match code {
             Ok(Success | ShortPacket) => Ok(result),

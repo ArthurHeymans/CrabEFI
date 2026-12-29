@@ -1,6 +1,4 @@
 //! Google security chip (Cr50, Ti50) TPM 2.0 on I2C, ACPI `GOOG0005`.
-//!
-//! The TIS FIFO protocol with the chip's I2C specifics, as in coreboot's and
 //! Linux's drivers:
 //! - a register read is an address write, a wait for ready, then a data read
 //! - every transfer ends with the chip signalling ready on its interrupt line,
@@ -32,25 +30,19 @@ const STS_EXPECT: u8 = 1 << 3;
 
 const MAX_BURST: usize = 63;
 const HEADER_SIZE: usize = 10;
-/// Cr50, Ti50 (DT) and Ti50 (OT).
 const DID_VIDS: [u32; 3] = [0x0028_1ae0, 0x504a_6666, 0x5066_6666];
 
-/// Delay standing in for the ready signal without an interrupt line.
 const NO_IRQ_DELAY_MS: u64 = 20;
 const IRQ_TIMEOUT_MS: u64 = 750;
-/// `TIMEOUT_A` of the TCG PC Client Platform TPM Profile.
 const LOCALITY_TIMEOUT_MS: u64 = 750;
 const LONG_TIMEOUT_MS: u64 = 2_000;
 const COMMAND_TIMEOUT_MS: u64 = 120_000;
 
-/// ACPI identifiers of Google security chips on I2C.
 pub(crate) const IDS: &[&str] = &["GOOG0005"];
 
-/// A Google security chip TPM on I2C.
 pub struct GscI2c<I> {
     bus: I,
     address: u8,
-    /// Ready signal; `None` after the line failed to signal.
     interrupt: Option<Interrupt>,
 }
 
@@ -58,8 +50,6 @@ pub struct GscI2c<I> {
 // context, so the bus and interrupt handles never cross threads.
 unsafe impl<I> Send for GscI2c<I> {}
 
-/// Run `attempt` until it yields a value, at least once, then until
-/// `timeout_ms` passed, pausing `pause_ms` between attempts.
 fn poll<T>(timeout_ms: u64, pause_ms: u64, mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
     let timeout = Timeout::from_ms(timeout_ms);
     loop {
@@ -74,14 +64,12 @@ fn poll<T>(timeout_ms: u64, pause_ms: u64, mut attempt: impl FnMut() -> Option<T
 }
 
 impl<I: I2c> GscI2c<I> {
-    /// Identify the chip and claim locality 0.
     pub fn open(bus: I, address: u8, interrupt: Option<Interrupt>) -> Result<Self, TcgError> {
         let mut tpm = Self {
             bus,
             address,
             interrupt,
         };
-        // The chip may still be processing a reset; give it a second.
         let did_vid = poll(1_000, 10, || {
             let mut did_vid = [0; 4];
             tpm.read(DID_VID, &mut did_vid).ok()?;
@@ -96,7 +84,6 @@ impl<I: I2c> GscI2c<I> {
         Ok(tpm)
     }
 
-    /// Drain a stale ready signal before a transfer.
     fn clear_ready(&mut self) {
         if let Some(Interrupt::Latched(latch)) = &mut self.interrupt {
             latch.take();
@@ -111,7 +98,6 @@ impl<I: I2c> GscI2c<I> {
         if poll(IRQ_TIMEOUT_MS, 0, || interrupt.is_pending().then_some(())).is_some() {
             return Ok(());
         }
-        // A line that never signals would cost a timeout per transfer.
         log::warn!("GSC TPM: no ready interrupt, using fixed delays");
         self.interrupt = None;
         Ok(())
@@ -150,7 +136,6 @@ impl<I: I2c> GscI2c<I> {
             return Ok(());
         }
         self.write(ACCESS, &[ACCESS_REQUEST_USE])?;
-        // The chip can take the request before it grants it.
         poll(LOCALITY_TIMEOUT_MS, 2, || {
             self.read(ACCESS, &mut access).ok()?;
             (access[0] & ACTIVE == ACTIVE).then_some(())
@@ -161,7 +146,6 @@ impl<I: I2c> GscI2c<I> {
         })
     }
 
-    /// Low status byte, or 0 if unreadable.
     fn status(&mut self) -> u8 {
         let mut status = [0; 4];
         self.read(STS, &mut status).map_or(0, |()| status[0])
@@ -171,7 +155,6 @@ impl<I: I2c> GscI2c<I> {
         let _ = self.write(STS, &[STS_COMMAND_READY, 0, 0, 0]);
     }
 
-    /// Wait until the status matches `mask` with a usable burst count.
     fn wait_burst(&mut self, mask: u8) -> Result<(usize, u8), TcgError> {
         poll(LONG_TIMEOUT_MS, 2, || {
             let mut status = [0; 4];
@@ -204,11 +187,8 @@ impl<I: I2c> GscI2c<I> {
                 STS_VALID | STS_EXPECT
             };
             let (burst, _) = self.wait_burst(mask)?;
-            // The register address takes one byte of the burst.
             let chunk = (burst - 1).min(command.len() - sent);
             if chunk == 0 {
-                // A one-byte burst leaves no room after the register address.
-                // Reject it rather than looping forever without sending data.
                 return Err(TcgError::InternalError);
             }
             self.write(DATA_FIFO, &command[sent..sent + chunk])?;
@@ -226,7 +206,6 @@ impl<I: I2c> GscI2c<I> {
     fn receive(&mut self, response: &mut [u8]) -> Result<usize, TcgError> {
         const AVAILABLE: u8 = STS_VALID | STS_DATA_AVAIL;
         let (burst, _) = self.wait_burst(AVAILABLE)?;
-        // The chip requires reading the whole burst.
         let first = burst.min(response.len());
         if first < HEADER_SIZE {
             return Err(TcgError::InternalError);
@@ -273,13 +252,11 @@ impl<I: I2c> TpmTransport for GscI2c<I> {
             })?;
             self.receive(response)
         });
-        // Return the chip to ready, also aborting a failed transaction.
         self.command_ready();
         result
     }
 }
 
-/// Bind a described Google security chip as the TPM for measured boot.
 pub(crate) fn bind(device: I2cPeripheral) {
     match GscI2c::<I2cBus>::open(device.bus, device.address, device.interrupt)
         .and_then(super::Tpm2::new)

@@ -1,5 +1,3 @@
-//! SATA link debounce with a final stability check after delayed polling.
-
 use core::future::Future;
 
 pub(super) async fn debounce<F: Future<Output = ()>>(
@@ -11,8 +9,6 @@ pub(super) async fn debounce<F: Future<Output = ()>>(
         sleep_ms(5).await;
         let det = read_det();
         let expired = is_expired();
-        // A sibling task may have consumed the deadline while this link
-        // trained. Give an established link one final stability interval.
         if expired && det != 3 {
             return false;
         }
@@ -22,7 +18,6 @@ pub(super) async fn debounce<F: Future<Output = ()>>(
                 return det == 3;
             }
         }
-        // Do not retry an unstable link indefinitely after the deadline.
         if expired {
             return false;
         }
@@ -41,8 +36,6 @@ mod tests {
             || read_det(now.get()),
             || now.get() >= 2000,
             |ms| {
-                // The first stability wait is delayed by a synchronous
-                // command in another controller's initialization task.
                 let elapsed = if now.get() == 5 && ms == 100 {
                     3000
                 } else {

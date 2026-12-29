@@ -1,5 +1,3 @@
-//! Shared `femu` hardware/driver validation harness and suite registry.
-
 mod acpi;
 pub(crate) mod elf;
 mod entry64;
@@ -22,10 +20,8 @@ use self::elf::LoadedElf;
 use self::esp::EspCache;
 use self::runner::{SelectedProfile, SerialWatcher};
 
-/// Default instruction budget per `femu` profile.
 pub(crate) const DEFAULT_MAX_INSTRUCTIONS: u64 = 120_000_000;
 
-/// Options passed from `verify femu` into [`run_femu_suites`].
 pub(crate) struct RunOptions<'a> {
     pub(crate) root: &'a Path,
     pub(crate) suites: &'a [String],
@@ -36,62 +32,45 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) jobs: Option<usize>,
 }
 
-/// A named collection of `femu` validation profiles for a subsystem.
 pub(crate) struct Suite {
     pub(crate) name: &'static str,
     pub(crate) description: &'static str,
-    /// The CrabEFI build the profiles need.
     pub(crate) build: Build,
-    /// EFI application the profiles boot, raw or on an ESP per
-    /// [`Profile::needs_esp`]; `None` uses `image-exit-test` on an ESP.
     pub(crate) efi_app: Option<&'static str>,
     pub(crate) profiles: &'static [Profile],
 }
 
-/// The CrabEFI build a suite runs against. Only `Default` suites run without
-/// `--suite`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Build {
-    /// `target/x86_64-unknown-none/release/crabefi` as `./crabefi build` makes it.
     Default,
-    /// The default payload, with an application that needs a special build.
     Opal,
-    /// Built with `--features net-boot`.
     NetBoot,
-    /// Built with `--features ui`: pointer drivers and the graphical menu.
     Ui,
-    /// Built with `--features memory-boot`; carries the memory-boot note.
     MemoryBoot,
 }
 
-/// Stop condition governing when a profile has reached its target state.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Milestone {
-    /// Stop once CrabEFI reaches the boot menu (`"Showing boot menu"` or `"No bootable"`).
     BootMenu,
-    /// Stop once any `pass` or `fail` serial marker appears.
     SerialMarkers {
         pass: &'static [&'static str],
         fail: &'static [&'static str],
     },
-    /// Stop once `isa-debug-exit` (`0xf4`) is written, requiring an exact code match.
     #[expect(
         dead_code,
         reason = "no current FEMU profile stops on debug exit alone"
     )]
-    DebugExit { expected: u32 },
-    /// Boot an EFI app through `ExitBootServices`, stopping on exact `isa-debug-exit`
-    /// or pass/fail serial markers, then run the post-handoff DMA/quiesce audit.
+    DebugExit {
+        expected: u32,
+    },
     ExitBootServices {
         pass_marker: &'static str,
         fail_marker: &'static str,
         expected_debug_exit: Option<u32>,
     },
-    /// Driven by [`BuiltProfile::step_hook`] for interactive or multi-phase profiles.
     Scripted,
 }
 
-/// Declarative expectations checked by the runner after a profile stops.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Expect {
     pub(crate) required_markers: &'static [&'static str],
@@ -129,7 +108,6 @@ impl Expect {
     }
 }
 
-/// Static descriptor for a single `femu` validation profile.
 pub(crate) struct Profile {
     pub(crate) name: &'static str,
     pub(crate) milestone: Milestone,
@@ -138,40 +116,33 @@ pub(crate) struct Profile {
     pub(crate) build: fn(Clock, &[u8]) -> BuiltProfile,
 }
 
-/// Optional bounded settling window run immediately after [`Milestone::BootMenu`].
 pub(crate) struct MilestoneSettle {
     pub(crate) max_instructions: u64,
     pub(crate) ready: Box<dyn Fn() -> bool>,
 }
 
-/// Context passed to [`BuiltProfile::step_hook`] during [`Milestone::Scripted`] runs.
 pub(crate) struct StepContext<'a> {
     pub(crate) insns: u64,
     pub(crate) now_ns: u64,
     pub(crate) serial: &'a SerialWatcher,
 }
 
-/// Action returned by [`BuiltProfile::step_hook`].
 pub(crate) enum StepAction {
     Continue,
     Done,
     Fail(String),
 }
 
-/// Suite-specific telemetry and assertion errors returned after execution.
 #[derive(Default)]
 pub(crate) struct ProfileOutcome {
     pub(crate) metrics: Vec<(&'static str, String)>,
     pub(crate) errors: Vec<String>,
 }
 
-/// Per-poll callback driving [`Milestone::Scripted`] profiles.
 pub(crate) type StepHook = Box<dyn FnMut(&StepContext<'_>) -> StepAction>;
 
-/// Post-run verification hook returning suite-specific telemetry and errors.
 pub(crate) type ProfileCheck = Box<dyn FnOnce(&mut TestBoard) -> ProfileOutcome>;
 
-/// Non-`Send` per-worker board and hooks constructed by [`Profile::build`].
 pub(crate) struct BuiltProfile {
     pub(crate) board: TestBoard,
     pub(crate) coreboot: Option<CorebootConfig>,
@@ -180,7 +151,6 @@ pub(crate) struct BuiltProfile {
     pub(crate) milestone_settle: Option<MilestoneSettle>,
     pub(crate) check: Option<ProfileCheck>,
     pub(crate) init_error: Option<String>,
-    /// Text of the one kind of violation the profile provokes on purpose.
     pub(crate) expected_violation: Option<&'static str>,
 }
 
@@ -206,8 +176,6 @@ impl BuiltProfile {
     }
 }
 
-/// Shared adapter letting a suite keep an `Rc<RefCell<T>>` handle to a PIO peripheral
-/// mounted on [`TestBoard`].
 pub(crate) struct SharedIo<T>(pub(crate) Rc<RefCell<T>>);
 
 impl<T: Device> Device for SharedIo<T> {
@@ -246,8 +214,6 @@ impl<T: IoPeripheral + 'static> IoPeripheral for SharedIo<T> {
     }
 }
 
-/// Shared adapter letting a suite keep an `Rc<RefCell<T>>` handle to an MMIO peripheral
-/// mounted on [`TestBoard`].
 pub(crate) struct SharedMmio<T>(pub(crate) Rc<RefCell<T>>);
 
 impl<T: Device> Device for SharedMmio<T> {
@@ -286,7 +252,6 @@ impl<T: MmioPeripheral + 'static> MmioPeripheral for SharedMmio<T> {
     }
 }
 
-/// Registered validation suites.
 pub(crate) const SUITES: &[Suite] = &[
     suites::usb::SUITE,
     suites::serial::SUITE,
@@ -303,7 +268,6 @@ pub(crate) const SUITES: &[Suite] = &[
     suites::memory_boot::SUITE,
 ];
 
-/// Entry point for `./crabefi verify femu`.
 pub(crate) fn run_femu_suites(opts: RunOptions<'_>) -> Result<()> {
     let selected = select_profiles(opts.suites, opts.profile, opts.list)?;
 
@@ -358,7 +322,6 @@ fn select_profiles(
     }
 
     let active_suites: Vec<&Suite> = if requested_suites.is_empty() {
-        // Opt-in suites still show in `--list`.
         SUITES
             .iter()
             .filter(|s| list_all || s.build == Build::Default)

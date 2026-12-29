@@ -1,22 +1,13 @@
-//! Per-protocol context storage without a fixed instance limit.
-
 use crate::cell::Local;
 use crate::efi::utils::allocate_protocol_value_with_log;
 
 #[repr(C)]
 struct Instance<Proto, Ctx> {
-    // EFI receives a pointer to this first field.
     protocol: Proto,
     ctx: Ctx,
     next: *mut Self,
 }
 
-/// Firmware-lifetime instances of one protocol type.
-///
-/// The linked list lets callbacks validate an untrusted `this` pointer by
-/// address before dereferencing it. Published instances stay live throughout
-/// boot; an instance whose publication fails must be passed to [`remove`]
-/// so retries cannot leak pool allocations.
 pub struct Registry<Proto, Ctx> {
     head: Local<*mut Instance<Proto, Ctx>>,
 }
@@ -55,7 +46,6 @@ impl<Proto, Ctx: Copy> Registry<Proto, Ctx> {
     pub fn get(&self, protocol: *mut Proto) -> Option<Ctx> {
         let mut cursor = *self.head.borrow();
         while !cursor.is_null() {
-            // Compare addresses first: `protocol` may not point to valid memory.
             if cursor.cast::<Proto>() == protocol {
                 // SAFETY: the registered allocation stays live throughout boot,
                 // and its context is initialized before registration.
@@ -68,8 +58,6 @@ impl<Proto, Ctx: Copy> Registry<Proto, Ctx> {
         None
     }
 
-    /// Replace the context of a registered instance, found by address as in
-    /// [`Self::get`].
     pub fn set(&self, protocol: *mut Proto, value: Ctx) {
         let mut cursor = *self.head.borrow();
         while !cursor.is_null() {
@@ -84,7 +72,6 @@ impl<Proto, Ctx: Copy> Registry<Proto, Ctx> {
         }
     }
 
-    /// Visit every registered instance without unlinking any entries.
     pub fn for_each(&self, mut f: impl FnMut(&Proto, &mut Ctx)) {
         let mut cursor = *self.head.borrow();
         while !cursor.is_null() {
@@ -97,18 +84,10 @@ impl<Proto, Ctx: Copy> Registry<Proto, Ctx> {
         }
     }
 
-    /// Unregister `protocol` and return its allocation to the pool.
-    ///
-    /// Call this when publishing an instance fails (for example a rejected
-    /// `InstallProtocol`) so repeated attempts cannot exhaust the
-    /// firmware's boot-time heap. Returns whether a registered instance
-    /// was removed.
     pub fn remove(&self, protocol: *mut Proto) -> bool {
         self.remove_with(protocol, |_, _| {})
     }
 
-    /// Unlink an unpublished instance and release allocations it owns before
-    /// returning the instance itself to the pool.
     pub fn remove_with(&self, protocol: *mut Proto, release: impl FnOnce(&Proto, Ctx)) -> bool {
         let mut head = self.head.borrow_mut();
         let mut prev: *mut Instance<Proto, Ctx> = core::ptr::null_mut();
@@ -154,8 +133,6 @@ mod tests {
             ctx: (i + 100) as u32,
             next: core::ptr::null_mut(),
         });
-        // The registry keeps raw pointers, so derive every access from one
-        // base pointer instead of fresh `&mut` borrows that invalidate them.
         let count = instances.len();
         let base = instances.as_mut_ptr();
         for i in 0..count {

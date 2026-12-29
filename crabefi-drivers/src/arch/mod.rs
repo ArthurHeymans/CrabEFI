@@ -1,5 +1,3 @@
-//! Architecture-specific hardware primitives (cache maintenance, port I/O, counters).
-
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod x86;
 #[cfg(target_arch = "x86_64")]
@@ -38,7 +36,6 @@ pub enum DmaSyncError {
     InvalidRange,
 }
 
-/// Compatibility cache synchronization before existing DMA submission paths.
 #[inline]
 pub fn flush_cache_range(addr: u64, size: usize) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -49,7 +46,6 @@ pub fn flush_cache_range(addr: u64, size: usize) {
     riscv64::cache::flush_cache_range(addr, size);
 }
 
-/// Compatibility cache synchronization after existing DMA completion paths.
 #[inline]
 pub fn invalidate_cache_range(addr: u64, size: usize) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]

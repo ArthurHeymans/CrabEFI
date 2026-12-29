@@ -1,12 +1,5 @@
-//! Assembly entry point for CrabEFI
-//!
-//! This module contains the 32-bit to 64-bit transition code using global_asm!.
-//! Coreboot calls payloads in 32-bit protected mode.
-
 use core::arch::global_asm;
 
-// Assembly entry point - Intel syntax
-// Note: The GDT is defined in assembly below (gdt64/gdt64_ptr)
 global_asm!(
     r#"
 .section .entry32, "ax"

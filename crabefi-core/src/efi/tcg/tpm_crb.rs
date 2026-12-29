@@ -1,6 +1,4 @@
 //! TPM 2.0 Command Response Buffer (CRB) interface driver.
-//!
-//! The CRB interface of the TCG PC Client Platform TPM Profile (PTP) keeps
 //! the locality 0 registers in one MMIO page. Its control area, at offset
 //! 0x40 and the address the ACPI `TPM2` table names, points at the command
 //! and response buffers: QEMU's `tpm-crb` has them in the register page, a
@@ -15,7 +13,6 @@ use super::types::TcgError;
 use crate::drivers::mmio::MmioRegion;
 use crate::platform::CrbStart;
 
-// Locality registers.
 const LOC_STATE: u64 = 0x00;
 const LOC_CTRL: u64 = 0x08;
 const LOC_STATE_ASSIGNED: u32 = 1 << 1;
@@ -23,7 +20,6 @@ const LOC_STATE_ACTIVE_MASK: u32 = 0x7 << 2;
 const LOC_STATE_REG_VALID: u32 = 1 << 7;
 const LOC_CTRL_REQUEST_ACCESS: u32 = 1;
 
-// Control area registers.
 const CONTROL_AREA: u64 = 0x40;
 const CTRL_REQ: u64 = 0x40;
 const CTRL_STS: u64 = 0x44;
@@ -34,7 +30,6 @@ const CTRL_CMD_LADDR: u64 = 0x5c;
 const CTRL_CMD_HADDR: u64 = 0x60;
 const CTRL_RSP_SIZE: u64 = 0x64;
 const CTRL_RSP_ADDR: u64 = 0x68;
-/// Bytes of the register page the driver touches, up to `CTRL_RSP_ADDR`.
 const REGISTERS_SIZE: usize = CTRL_RSP_ADDR as usize + 8;
 const CTRL_REQ_CMD_READY: u32 = 1 << 0;
 const CTRL_REQ_GO_IDLE: u32 = 1 << 1;
@@ -44,13 +39,11 @@ const CTRL_CANCEL_INVOKE: u32 = 1;
 
 const HEADER_SIZE: usize = 10;
 
-// PTP timeouts; commands get the 90 s EDK2 and the TIS driver allow.
 const TIMEOUT_A_US: u64 = 750_000;
 const TIMEOUT_B_US: u64 = 2_000_000;
 const TIMEOUT_C_US: u64 = 750_000;
 const TIMEOUT_MAX_US: u64 = 90_000_000;
 
-/// The CRB registers of locality 0.
 struct CrbRegisters(MmioRegion);
 
 impl CrbRegisters {
@@ -62,7 +55,6 @@ impl CrbRegisters {
         self.0.write32(offset, value);
     }
 
-    /// Wait until `done` holds for the register at `offset`.
     fn wait(&self, offset: u64, timeout_us: u64, done: impl Fn(u32) -> bool) -> Result<(), u32> {
         let start_us = crate::logger::get_us_since_boot();
         loop {
@@ -101,7 +93,6 @@ impl CrbRegisters {
     }
 }
 
-/// The CRB registers of locality 0 and the buffers they describe.
 pub struct CrbMmio {
     regs: CrbRegisters,
     start: CrbStart,
@@ -109,13 +100,10 @@ pub struct CrbMmio {
     command_size: u32,
     response: MmioRegion,
     response_size: u32,
-    /// Whether the TPM has completed a command through this transport.
     answered: bool,
 }
 
 impl CrbMmio {
-    /// Open the CRB interface whose control area is at `control_area`.
-    ///
     /// # Safety
     ///
     /// `control_area` must be the control area of a CRB TPM, its register
@@ -125,7 +113,6 @@ impl CrbMmio {
         let base = control_area
             .checked_sub(CONTROL_AREA)
             .ok_or(TcgError::InternalError)?;
-        // Every CRB register is a 32-bit access.
         if !base.is_multiple_of(4) {
             log::info!(
                 "No usable TPM CRB: control area {:#x} is misaligned",
@@ -141,7 +128,6 @@ impl CrbMmio {
         let regs = CrbRegisters(regs);
         if start == CrbStart::Crb {
             regs.request_locality()?;
-            // An idle TPM (Intel PTT) may not retain the buffer registers.
             regs.command_ready()?;
         }
 
@@ -178,9 +164,6 @@ impl CrbMmio {
             && response_size < command_size
             && holds_response_of(&response, response_size)
         {
-            // AMD's fTPM reports each response length in CTRL_RSP_SIZE; a
-            // driver that ran before (coreboot's) can leave its last one
-            // there. The command buffer, the same size, keeps its size.
             log::info!(
                 "TPM CRB: response size {:#x} is the last response's length, using {:#x}",
                 response_size,
@@ -209,7 +192,6 @@ impl CrbMmio {
         })
     }
 
-    /// Run one command; its response is left in the response buffer.
     fn execute(&mut self, cmd: &[u8]) -> Result<(), TcgError> {
         if self.start == CrbStart::Crb {
             self.regs.command_ready()?;
@@ -218,18 +200,13 @@ impl CrbMmio {
             log::error!("TPM CRB: previous command still running");
             return Err(TcgError::InternalError);
         }
-        // `send_command` checked that `cmd` fits the command buffer.
         self.command.write_bytes(0, cmd);
         if self.start == CrbStart::Acpi {
-            // AMD's fTPM reports the response length here; its own driver
-            // restores the buffer size around every command.
             self.regs.write(CTRL_RSP_SIZE, self.response_size);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         self.regs.write(CTRL_START, CTRL_START_INVOKE);
 
-        // ACPI start may need the TPM's ACPI _DSM besides the doorbell (it is
-        // enough for AMD's fTPM): one that never answers costs TIMEOUT_B, not
         // TIMEOUT_MAX, before the log-only fallback.
         let timeout_us = if self.start == CrbStart::Acpi && !self.answered {
             TIMEOUT_B_US
@@ -271,7 +248,6 @@ impl CrbMmio {
     }
 }
 
-/// Whether `response` starts with a TPM response of `size` bytes.
 fn holds_response_of(response: &MmioRegion, size: u32) -> bool {
     let mut header = [0u8; 6];
     response.read_bytes(0, &mut header);
@@ -294,7 +270,6 @@ impl TpmTransport for CrbMmio {
             .and_then(|()| self.read_response(response));
         match self.start {
             CrbStart::Crb => self.regs.write(CTRL_REQ, CTRL_REQ_GO_IDLE),
-            // The OS reads the response buffer size from here.
             CrbStart::Acpi => self.regs.write(CTRL_RSP_SIZE, self.response_size),
         }
         log::debug!(
@@ -306,13 +281,9 @@ impl TpmTransport for CrbMmio {
     }
 }
 
-/// TPM 2.0 behind the CRB interface.
 pub type TpmCrb = super::Tpm2<CrbMmio>;
 
 impl TpmCrb {
-    /// Open the CRB at `control_area`, start the TPM and read its
-    /// capabilities.
-    ///
     /// # Safety
     ///
     /// See [`CrbMmio::open`].

@@ -1,14 +1,5 @@
-//! RISC-V S-mode trap handler.
-//!
-//! This module provides [`install_trap_vectors()`], which installs a minimal
-//! S-mode trap entry that saves/restores registers and calls
-//! [`super::riscv_trap_handler`].
-
 use core::arch::global_asm;
 
-// Minimal S-mode trap entry. Uses the current `sp` (no stack switch via
-// sscratch) — this is safe because S-mode traps during CrabEFI execution
-// always have a valid stack.
 global_asm!(
     r#"
     .section .text
@@ -57,10 +48,6 @@ _crabefi_lib_trap_entry:
 "#
 );
 
-/// Install the library-mode S-mode trap vectors.
-///
-/// Sets `stvec` to [`_crabefi_lib_trap_entry`] which dispatches to
-/// [`super::riscv_trap_handler`]. Called from [`crate::init_platform_impl`].
 pub fn install_trap_vectors() {
     unsafe {
         core::arch::asm!(

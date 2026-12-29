@@ -1,20 +1,13 @@
-//! Multi-boot Secure Boot test: authenticated variables, key hierarchy and
-//! image verification on file-backed persistent SMMSTORE. Each stage is a
-//! separate QEMU process, so persistence is checked across cold boots.
 use super::*;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_STAGES: usize = 3;
 
-/// Erase SMMSTORE and seed `SecureBootEnable=1` without keys: the state the
-/// setup UI leaves after "clear keys" and "enable Secure Boot". A blank store
-/// would instead auto-enroll the built-in default keys and leave Setup Mode.
 fn seed_setup_mode(flash: &Path) -> Result<()> {
     const FV_HEADER: usize = 72;
     const VS_HEADER: usize = 28;
     const AUTH_RECORD_HEADER: usize = 60;
-    // gEfiSystemNvDataFvGuid and gEfiAuthenticatedVariableGuid, little-endian.
     const NV_DATA_FV_GUID: [u8; 16] = [
         0x8d, 0x2b, 0xf1, 0xff, 0x96, 0x76, 0x8b, 0x4c, 0xa9, 0x85, 0x27, 0x47, 0x07, 0x5b, 0x4f,
         0x50,
@@ -80,8 +73,6 @@ fn seed_setup_mode(flash: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Boot once with persistent flash and return the serial log when QEMU exits,
-/// or right after `kill_at` appears on serial, killing QEMU like a power cut.
 fn boot(
     config: &QemuConfig,
     flash: &Path,
@@ -102,7 +93,6 @@ fn boot(
         "none",
         "-no-reboot",
     ]);
-    // Payload MM runs: like AMD ROM Armor 3, only SMM may write the flash.
     if std::env::var_os("CRABEFI_PAYLOAD_MM").is_some() {
         cmd.args(["-global", "driver=cfi.pflash01,property=secure,value=on"]);
     }
@@ -146,7 +136,6 @@ fn boot(
     Ok(fs::read_to_string(&serial).unwrap_or_default())
 }
 
-/// Select the plan stage of the next boot through `\\sbtest\\stage.txt`.
 fn set_stage(disk: &Path, stage: usize) -> Result<()> {
     let file = tempfile::NamedTempFile::new()?;
     fs::write(file.path(), stage.to_string())?;
@@ -161,8 +150,6 @@ fn set_stage(disk: &Path, stage: usize) -> Result<()> {
     Ok(())
 }
 
-/// Kill QEMU after `writes` completed NV writes, then check on the next boot
-/// that the keys are unchanged and the written variable is old or new.
 fn power_loss_trial(
     config: &QemuConfig,
     flash: &Path,
@@ -195,7 +182,6 @@ fn power_loss_trial(
     Ok(ok)
 }
 
-/// `SBSTATE <label> ...` digest line printed by the app.
 fn state(logs: &[String], label: &str) -> Option<String> {
     let prefix = format!("SBSTATE {label} ");
     logs.iter()
@@ -270,15 +256,12 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
         }
     }
 
-    // Opt-in: CrabEFI does not claim power-fail-safe SMMSTORE updates yet.
     let trials = std::env::var("CRABEFI_SB_POWER_LOSS_TRIALS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
     let baseline = fs::read(flash.path())?;
     for trial in 1..=trials {
-        // Each cut starts from the post-stage-3 flash. 2 KiB records fill the
-        // 64 KiB store within ~30 writes, so this crosses a compaction.
         fs::write(flash.path(), &baseline)?;
         let writes = 1 + (trial - 1) * 3;
         if power_loss_trial(config, flash.path(), disk, &report, writes)? {

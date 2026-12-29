@@ -149,6 +149,3 @@ A local Windows installer PE image (Windows 10.0.26100.6584) reached userspace
 and completed `wpeinit` under CrabEFI with KVM and TCG. That is local boot-path
 evidence, not installed-Windows qualification or a pass of the optional CI
 COM1-based marker check. The installer image lacks a usable COM1 device.
-
-See [platform compatibility](COMPATIBILITY.md) and [capability contracts](capabilities.md)
-for unsupported hardware and runtime persistence limits.

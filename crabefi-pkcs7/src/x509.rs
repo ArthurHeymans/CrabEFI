@@ -1,26 +1,15 @@
-//! Borrowed X.509 certificate views.
-
 use crate::der::{DecodeError, Reader, Result, Tlv, tag};
 use crate::oid;
 use crate::rsa::RsaPublicKey;
 use crate::time::DateTime;
 
-/// Structurally validated X.509 certificate.
-///
-/// Names are the complete DER `Name` encodings and compare byte-for-byte.
-/// Validity, key and extension contents are decoded on demand so each caller
-/// chooses which of them its policy depends on.
 #[derive(Clone, Copy, Debug)]
 pub struct Certificate<'a> {
-    /// Complete certificate encoding.
     pub encoded: &'a [u8],
-    /// Complete `TBSCertificate` encoding covered by `signature`.
     pub tbs: &'a [u8],
-    /// Serial number magnitude (see [`Tlv::unsigned_integer`]).
     pub serial: &'a [u8],
     pub issuer: &'a [u8],
     pub subject: &'a [u8],
-    /// Outer `signatureAlgorithm` element.
     pub signature_algorithm: Tlv<'a>,
     pub signature: &'a [u8],
     pub extensions: Extensions<'a>,
@@ -29,7 +18,6 @@ pub struct Certificate<'a> {
 }
 
 impl<'a> Certificate<'a> {
-    /// Parse a certificate that spans all of `der`.
     pub fn parse(der: &'a [u8]) -> Result<Self> {
         let mut fields = Tlv::parse(der)?.contents(tag::SEQUENCE)?;
         let tbs = fields.read_tag(tag::SEQUENCE)?;
@@ -71,7 +59,6 @@ impl<'a> Certificate<'a> {
         })
     }
 
-    /// Decode the validity window.
     pub fn validity(&self) -> Result<Validity> {
         let mut times = Reader::new(self.validity);
         let not_before = DateTime::parse(times.read()?)?.unix_timestamp();
@@ -83,33 +70,24 @@ impl<'a> Certificate<'a> {
         })
     }
 
-    /// Decode the subject public key as a PKCS#1 `RSAPublicKey`.
     pub fn rsa_public_key(&self) -> Result<RsaPublicKey<'a>> {
         RsaPublicKey::parse(self.public_key)
     }
 
-    /// Decode the basicConstraints extension, if present.
     pub fn basic_constraints(&self) -> Result<Option<BasicConstraints>> {
         self.decode_extension(oid::BASIC_CONSTRAINTS, BasicConstraints::parse)
     }
 
-    /// Decode the keyUsage extension, if present.
     pub fn key_usage(&self) -> Result<Option<KeyUsage>> {
         self.decode_extension(oid::KEY_USAGE, KeyUsage::parse)
     }
 
-    /// Decode the subjectKeyIdentifier extension, if present.
     pub fn subject_key_identifier(&self) -> Result<Option<&'a [u8]>> {
         self.decode_extension(oid::SUBJECT_KEY_IDENTIFIER, |value| {
             Tlv::parse(value)?.octet_string()
         })
     }
 
-    /// Whether an extension that must be understood (RFC 5280, 4.2) is not.
-    ///
-    /// The verifiers use basicConstraints and keyUsage. The other known ones
-    /// do not restrict a chain here, nor in EDK2: no caller asks for a name,
-    /// a policy or a purpose, and there are no revocation lists.
     pub fn has_unknown_critical_extension(&self) -> bool {
         const KNOWN: [&[u8]; 6] = [
             oid::BASIC_CONSTRAINTS,
@@ -136,14 +114,12 @@ impl<'a> Certificate<'a> {
     }
 }
 
-/// Validity window in Unix seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Validity {
     pub not_before: i64,
     pub not_after: i64,
 }
 
-/// `AlgorithmIdentifier ::= SEQUENCE { algorithm OID, parameters ANY OPTIONAL }`
 #[derive(Clone, Copy, Debug)]
 pub struct AlgorithmIdentifier<'a> {
     pub oid: &'a [u8],
@@ -159,7 +135,6 @@ impl<'a> AlgorithmIdentifier<'a> {
         Ok(Self { oid, parameters })
     }
 
-    /// Whether this is `oid` with absent or NULL parameters.
     pub fn is(&self, oid: &[u8]) -> bool {
         self.oid == oid
             && self
@@ -168,7 +143,6 @@ impl<'a> AlgorithmIdentifier<'a> {
     }
 }
 
-/// Structurally validated `Extensions ::= SEQUENCE OF Extension`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Extensions<'a>(&'a [u8]);
 
@@ -184,18 +158,15 @@ impl<'a> Extensions<'a> {
         Reader::new(self.0).map_while(|extension| Extension::parse(extension.ok()?).ok())
     }
 
-    /// First extension with `oid`.
     pub fn find(&self, oid: &[u8]) -> Option<Extension<'a>> {
         self.iter().find(|extension| extension.oid == oid)
     }
 }
 
-/// One certificate or CRL extension.
 #[derive(Clone, Copy, Debug)]
 pub struct Extension<'a> {
     pub oid: &'a [u8],
     pub critical: bool,
-    /// Content of the `extnValue` OCTET STRING.
     pub value: &'a [u8],
 }
 
@@ -218,7 +189,6 @@ impl<'a> Extension<'a> {
     }
 }
 
-/// basicConstraints extension value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BasicConstraints {
     pub ca: bool,
@@ -226,10 +196,6 @@ pub struct BasicConstraints {
 }
 
 impl BasicConstraints {
-    /// Whether this is a CA that may have `intermediates` CA certificates
-    /// between itself and the end entity (RFC 5280, 4.2.1.9).
-    /// Count self-issued ones too: the RFC does not, but the stricter rule
-    /// only affects a CA that renews its own key below itself.
     pub fn permits_intermediates(&self, intermediates: usize) -> bool {
         self.ca
             && self
@@ -256,8 +222,6 @@ impl BasicConstraints {
     }
 }
 
-/// keyUsage extension value: the first two BIT STRING octets, big-endian,
-/// so RFC 5280 bit 0 (digitalSignature) is the most significant bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyUsage(pub u16);
 
@@ -304,7 +268,6 @@ mod tests {
                 .is(oid::SHA256_WITH_RSA_ENCRYPTION)
         );
 
-        // Fixtures were generated 2026-09-09 with an 825-day lifetime.
         let validity = leaf.validity().unwrap();
         assert!(validity.not_before > 1_750_000_000);
         assert!(validity.not_after > validity.not_before);

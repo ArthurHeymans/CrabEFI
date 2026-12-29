@@ -33,7 +33,6 @@ pub(super) const CAPSULE_UPDATE_NAME: &[u16] = &[
     b'a' as u16,
 ];
 
-/// The retained capsule staging reservation (`CapsuleUpdateData`).
 #[cfg(feature = "mm")]
 pub fn is_capsule_staging_variable(guid: &[u8; 16], name: &[u16]) -> bool {
     guid == CAPSULE_UPDATE_GUID.as_bytes() && name == CAPSULE_UPDATE_NAME
@@ -91,8 +90,6 @@ fn stage_capsule(
     if !scatter_gather_list.is_multiple_of(8) {
         return Err(efi::Status::INVALID_PARAMETER);
     }
-    // The list is physical and is only linked, never dereferenced, here:
-    // see DeferredRegion::stage_capsule.
     lease
         .state_mut()
         .deferred_region()
@@ -100,9 +97,6 @@ fn stage_capsule(
         .stage_capsule(scatter_gather_list)
 }
 
-/// Capsule staging requires retained storage and boot-time confirmation that
-/// the platform can apply capsules and persist their results. ESRT contents are
-/// discovery data and never control the runtime service.
 fn capsule_delivery_available(runtime: &state::RuntimeState) -> bool {
     runtime
         .retained
@@ -152,8 +146,6 @@ fn capsule_capabilities(
     {
         return Err(efi::Status::UNSUPPORTED);
     }
-    // Match `update_capsule`'s structural header checks so a capsule cannot
-    // pass the capability query and then fail the update itself.
     if header.header_size < core::mem::size_of::<efi::CapsuleHeader>() as u32
         || header.capsule_image_size < header.header_size
     {

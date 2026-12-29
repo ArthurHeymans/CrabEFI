@@ -1,8 +1,3 @@
-//! Linux Boot Parameters (Zero Page)
-//!
-//! This module defines the structures required for booting Linux directly,
-//! including the "zero page" (boot_params), setup header, and E820 memory map.
-//!
 //! Reference: https://www.kernel.org/doc/html/latest/arch/x86/boot.html
 
 use core::mem;
@@ -10,38 +5,23 @@ use core::mem;
 use crabefi_memmap::{MemoryDescriptor, MemoryType as EfiMemoryType};
 use crabefi_memmap::{MemoryRegion, RegionType as MemoryType};
 
-/// E820 memory map entry (20 bytes)
-///
-/// This is the standard format used by BIOS INT 15h, AX=E820h
-/// and expected by the Linux kernel.
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C, packed)]
 pub struct E820Entry {
-    /// Base address of the memory region
     pub addr: u64,
-    /// Size of the memory region in bytes
     pub size: u64,
-    /// Type of memory region
     pub entry_type: u32,
 }
 
 impl E820Entry {
-    /// Usable RAM
     pub const RAM_TYPE: u32 = 1;
-    /// Reserved memory (unusable)
     pub const RESERVED_TYPE: u32 = 2;
-    /// ACPI reclaimable memory
     pub const ACPI_RECLAIMABLE_TYPE: u32 = 3;
-    /// ACPI NVS (Non-Volatile Storage)
     pub const ACPI_NVS_TYPE: u32 = 4;
-    /// Bad memory
     pub const BAD_TYPE: u32 = 5;
-    /// Vendor reserved (coreboot specific)
     pub const VENDOR_RESERVED_TYPE: u32 = 6;
-    /// Coreboot table (coreboot specific)
     pub const COREBOOT_TABLE_TYPE: u32 = 16;
 
-    /// Create a new E820 entry
     pub const fn new(addr: u64, size: u64, entry_type: u32) -> Self {
         Self {
             addr,
@@ -60,8 +40,6 @@ impl From<&MemoryRegion> for E820Entry {
             }
             MemoryType::AcpiReclaimable => E820Entry::ACPI_RECLAIMABLE_TYPE,
             MemoryType::AcpiNvs => E820Entry::ACPI_NVS_TYPE,
-            // The region type is non-exhaustive. Never report a future kind
-            // as usable RAM.
             _ => E820Entry::RESERVED_TYPE,
         };
 
@@ -90,95 +68,53 @@ impl From<&MemoryDescriptor> for E820Entry {
     }
 }
 
-/// Failure while converting the EFI memory map to the Linux E820 format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum E820MapError {
-    /// The coalesced map does not fit in the 128-entry boot protocol table.
     TooManyEntries,
 }
 
 /// Linux setup header (at offset 0x1f1 in boot sector, 119 bytes)
-///
-/// This structure is read from the beginning of the bzImage and contains
-/// important parameters for booting the kernel.
 #[derive(Clone, Copy, Debug)]
 #[repr(C, packed)]
 pub struct SetupHeader {
-    /// Number of setup sectors (0 means 4)
     pub setup_sects: u8,
-    /// Root flags (obsolete)
     pub root_flags: u16,
     /// Size of protected-mode code in 16-byte paragraphs
     pub syssize: u32,
-    /// RAM size (obsolete)
     pub ram_size: u16,
-    /// Video mode
     pub vid_mode: u16,
-    /// Root device (obsolete)
     pub root_dev: u16,
-    /// Boot flag - must be 0xAA55
     pub boot_flag: u16,
-    /// x86 jump instruction
     pub jump: u16,
-    /// Magic signature "HdrS"
     pub header: [u8; 4],
-    /// Boot protocol version
     pub version: u16,
-    /// Real-mode switch
     pub realmode_swtch: u32,
-    /// Start of setup.S loaded low (obsolete)
     pub start_sys_seg: u16,
-    /// Pointer to kernel version string
     pub kernel_version: u16,
-    /// Type of loader (0xff = unknown)
     pub type_of_loader: u8,
-    /// Boot loader flags
     pub loadflags: u8,
-    /// Move to high memory size (obsolete)
     pub setup_move_size: u16,
-    /// 32-bit entry point (protected mode code)
     pub code32_start: u32,
-    /// Initrd load address
     pub ramdisk_image: u32,
-    /// Initrd size
     pub ramdisk_size: u32,
-    /// Bootsect helper (obsolete)
     pub bootsect_kludge: u32,
-    /// End of heap setup
     pub heap_end_ptr: u16,
-    /// Extended loader version
     pub ext_loader_ver: u8,
-    /// Extended loader type
     pub ext_loader_type: u8,
-    /// Command line pointer
     pub cmd_line_ptr: u32,
-    /// Maximum initrd address
     pub initrd_addr_max: u32,
-    /// Kernel alignment requirement
     pub kernel_alignment: u32,
-    /// Is kernel relocatable?
     pub relocatable_kernel: u8,
-    /// Minimum alignment (power of 2)
     pub min_alignment: u8,
-    /// Extended load flags
     pub xloadflags: u16,
-    /// Maximum command line size
     pub cmdline_size: u32,
-    /// Hardware subarchitecture
     pub hardware_subarch: u32,
-    /// Hardware subarchitecture data
     pub hardware_subarch_data: u64,
-    /// Compressed payload offset
     pub payload_offset: u32,
-    /// Compressed payload length
     pub payload_length: u32,
-    /// Pointer to linked list of setup_data
     pub setup_data: u64,
-    /// Preferred load address
     pub pref_address: u64,
-    /// Memory required for kernel initialization
     pub init_size: u32,
-    /// Offset of EFI handover entry point
     pub handover_offset: u32,
 }
 
@@ -190,56 +126,42 @@ impl Default for SetupHeader {
 }
 
 impl SetupHeader {
-    /// Expected boot flag value
     pub const BOOT_FLAG_MAGIC: u16 = 0xAA55;
 
-    /// Expected header signature
     pub const HEADER_MAGIC: [u8; 4] = *b"HdrS";
 
-    /// Minimum boot protocol version we support
     pub const MIN_VERSION: u16 = 0x0205;
 
-    /// XLoadFlags bit: 64-bit entry point present
     pub const XLF_KERNEL_64: u16 = 1 << 0;
 
-    /// XLoadFlags bit: EFI handover protocol supported
     pub const XLF_EFI_HANDOVER_64: u16 = 1 << 3;
 
-    /// LoadFlags bit: loaded high (at 0x100000)
     pub const LOADED_HIGH: u8 = 1 << 0;
 
-    /// LoadFlags bit: keep segments for bootsector (unused)
     pub const KEEP_SEGMENTS: u8 = 1 << 6;
 
-    /// LoadFlags bit: can use heap
     pub const CAN_USE_HEAP: u8 = 1 << 7;
 
-    /// Check if the header has valid magic numbers
     pub fn is_valid(&self) -> bool {
         self.boot_flag == Self::BOOT_FLAG_MAGIC && self.header == Self::HEADER_MAGIC
     }
 
-    /// Check if the kernel is relocatable
     pub fn is_relocatable(&self) -> bool {
         self.relocatable_kernel != 0
     }
 
-    /// Check if we support this boot protocol version
     pub fn is_version_supported(&self) -> bool {
         self.version >= Self::MIN_VERSION
     }
 
-    /// Check if 64-bit entry point is available
     pub fn has_64bit_entry(&self) -> bool {
         self.xloadflags & Self::XLF_KERNEL_64 != 0
     }
 
-    /// Check if EFI handover is supported
     pub fn supports_efi_handover(&self) -> bool {
         self.xloadflags & Self::XLF_EFI_HANDOVER_64 != 0 && self.handover_offset != 0
     }
 
-    /// Get the number of setup sectors (0 means 4)
     pub fn num_setup_sects(&self) -> u32 {
         match self.setup_sects {
             0 => 4,
@@ -247,31 +169,23 @@ impl SetupHeader {
         }
     }
 
-    /// Get the size of the setup code in bytes
     pub fn setup_size(&self) -> u32 {
         (self.num_setup_sects() + 1) * 512
     }
 
-    /// Get the 64-bit entry point offset
     pub fn entry64_offset(&self) -> u64 {
         // The 64-bit entry point is at code32_start + 0x200
         0x200
     }
 }
 
-/// Offset of the setup header in the boot sector
 pub const HEADER_OFFSET: usize = 0x1f1;
 
-/// Size of the setup header
 pub const HEADER_SIZE: usize = mem::size_of::<SetupHeader>();
 
-/// End offset of the setup header
 pub const HEADER_END: usize = HEADER_OFFSET + HEADER_SIZE;
 
 /// Screen information structure (0x40 bytes)
-///
-/// This provides video/framebuffer information to the Linux kernel.
-/// For EFI framebuffers, we set orig_video_isVGA = VIDEO_TYPE_EFI.
 #[derive(Clone, Copy)]
 #[repr(C, packed)]
 #[expect(
@@ -325,13 +239,10 @@ impl Default for ScreenInfo {
 }
 
 impl ScreenInfo {
-    /// VIDEO_TYPE_EFI - EFI/UEFI framebuffer
     pub const VIDEO_TYPE_EFI: u8 = 0x70;
 
-    /// VIDEO_CAPABILITY_64BIT_BASE - `ext_lfb_base` holds upper 32 bits of framebuffer base
     pub const VIDEO_CAPABILITY_64BIT_BASE: u32 = 1 << 1;
 
-    /// Create a zeroed ScreenInfo
     pub const fn new() -> Self {
         // Safety: ScreenInfo is all integer types, zero is valid
         unsafe { core::mem::zeroed() }
@@ -363,9 +274,6 @@ struct EfiInfo([u8; 0x20]);
 struct EddInfo([u8; 0x52]);
 
 /// Boot parameters structure (zero page) - 4096 bytes
-///
-/// This is the main structure passed to the Linux kernel at boot time.
-/// It must be placed at a known location and a pointer passed in RSI.
 #[derive(Clone, Copy)]
 #[repr(C, packed)]
 pub struct BootParams {
@@ -417,17 +325,10 @@ impl Default for BootParams {
 }
 
 impl BootParams {
-    /// Create new boot params with default values
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set the E820 memory map from platform memory regions, as crabios does,
-    /// which has no EFI memory map. Returns the number of entries.
-    ///
-    /// # Errors
-    /// Returns [`E820MapError::TooManyEntries`] when `regions` exceeds the
-    /// Linux boot protocol's 128-entry limit.
     pub fn set_memory_map(&mut self, regions: &[MemoryRegion]) -> Result<usize, E820MapError> {
         let table = self
             .e820_table
@@ -440,20 +341,6 @@ impl BootParams {
         Ok(regions.len())
     }
 
-    /// Set the E820 memory map from the effective EFI memory map.
-    ///
-    /// Adjacent descriptors that map to the same E820 type are coalesced so
-    /// allocator splits do not unnecessarily consume the 128-entry table.
-    ///
-    /// # Arguments
-    /// * `descriptors` - Complete, address-sorted EFI memory map
-    ///
-    /// # Returns
-    /// The number of E820 entries written.
-    ///
-    /// # Errors
-    /// Returns [`E820MapError::TooManyEntries`] when the coalesced map exceeds
-    /// the Linux boot protocol's 128-entry limit.
     pub fn set_efi_memory_map(
         &mut self,
         descriptors: &[MemoryDescriptor],
@@ -486,12 +373,10 @@ impl BootParams {
         Ok(count)
     }
 
-    /// Get the number of E820 entries
     pub fn num_e820_entries(&self) -> usize {
         self.e820_entries as usize
     }
 
-    /// Get an E820 entry by index
     pub fn e820_entry(&self, idx: usize) -> Option<E820Entry> {
         if idx < self.num_e820_entries() {
             Some(self.e820_table[idx])
@@ -500,37 +385,27 @@ impl BootParams {
         }
     }
 
-    /// Set the ACPI RSDP address
     pub fn set_acpi_rsdp(&mut self, addr: u64) {
         self.acpi_rsdp_addr = addr;
     }
 
-    /// Set the command line pointer
     pub fn set_cmdline(&mut self, addr: u32) {
         self.hdr.cmd_line_ptr = addr;
     }
 
-    /// Set the initrd address and size
     pub fn set_initrd(&mut self, addr: u32, size: u32) {
         self.hdr.ramdisk_image = addr;
         self.hdr.ramdisk_size = size;
     }
 
-    /// Set the kernel load address (code32_start)
     pub fn set_kernel_addr(&mut self, addr: u32) {
         self.hdr.code32_start = addr;
     }
 
-    /// Mark the loader as unknown (0xff)
     pub fn set_loader_type(&mut self) {
         self.hdr.type_of_loader = 0xff;
     }
 
-    /// Set framebuffer information for Linux console
-    ///
-    /// # Arguments
-    ///
-    /// * `fb` - Framebuffer configuration
     pub fn set_framebuffer(&mut self, fb: &crabefi_ui::FramebufferConfig) {
         let line_length = u64::from(fb.stride) * u64::from(fb.bits_per_pixel / 8);
         let (Ok(width), Ok(height), Ok(line_length)) = (
@@ -547,7 +422,6 @@ impl BootParams {
         self.screen_info.lfb_depth = fb.bits_per_pixel as u16;
         self.screen_info.lfb_linelength = line_length;
 
-        // Set framebuffer address (split into lower and upper 32 bits)
         self.screen_info.lfb_base = fb.physical_address as u32;
         let ext_lfb_base = (fb.physical_address >> 32) as u32;
         self.screen_info.ext_lfb_base = ext_lfb_base;
@@ -561,7 +435,6 @@ impl BootParams {
         // VESA VIDEO_TYPE_VLFB, which uses 64 KiB units).
         self.screen_info.lfb_size = u32::from(line_length) * u32::from(height);
 
-        // Set color mask information
         self.screen_info.red_size = fb.red_mask_size;
         self.screen_info.red_pos = fb.red_mask_pos;
         self.screen_info.green_size = fb.green_mask_size;
@@ -569,7 +442,6 @@ impl BootParams {
         self.screen_info.blue_size = fb.blue_mask_size;
         self.screen_info.blue_pos = fb.blue_mask_pos;
 
-        // Reserved/alpha - assume 8 bits if 32bpp, 0 otherwise
         if fb.bits_per_pixel == 32 {
             self.screen_info.rsvd_size = 8;
             self.screen_info.rsvd_pos = 24;
@@ -585,18 +457,15 @@ impl BootParams {
         );
     }
 
-    /// Get a pointer to this structure for passing to the kernel
     pub fn as_ptr(&self) -> *const Self {
         self as *const Self
     }
 
-    /// Get a mutable pointer to this structure
     pub fn as_mut_ptr(&mut self) -> *mut Self {
         self as *mut Self
     }
 }
 
-// Ensure correct sizes at compile time
 const _: () = assert!(mem::size_of::<ScreenInfo>() == 0x40);
 const _: () = assert!(mem::size_of::<SetupHeader>() == 119);
 const _: () = assert!(mem::size_of::<E820Entry>() == 20);

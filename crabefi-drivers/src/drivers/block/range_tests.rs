@@ -49,7 +49,6 @@ impl BlockDevice for RamDisk {
         let len = count as usize * self.info.block_size as usize;
         self.writes += 1;
         if self.fail_write == Some(self.writes) {
-            // A failed call can alter bytes without completing the transfer.
             self.data[start] = input[0];
             return Err(BlockError::DeviceError);
         }

@@ -1,11 +1,3 @@
-//! Power loss at every flash operation of a variable write.
-//!
-//! A NOR-like medium in memory loses power at a chosen operation: before it,
-//! halfway through, one byte short, or right after. The firmware then boots
-//! again from whatever reached the medium. Every variable must read back as
-//! either its old or its new value, unrelated variables must be untouched,
-//! and the store must accept and keep the next write.
-
 use super::*;
 use crate::efi::varstore::storage::StorageError;
 use alloc::boxed::Box;
@@ -14,8 +6,7 @@ use alloc::vec;
 use std::sync::Mutex;
 
 const SIZE: usize = 16 * 1024;
-const ATTRIBUTES: u32 = 0x7; // NV | BS | RT
-/// Plus TIME_BASED_AUTHENTICATED_WRITE_ACCESS.
+const ATTRIBUTES: u32 = 0x7;
 const AUTHENTICATED: u32 = ATTRIBUTES | 0x20;
 
 fn attributes(year: u16) -> u32 {
@@ -37,12 +28,10 @@ struct Media {
     erases: usize,
     cut: Option<(usize, Cut)>,
     powered: bool,
-    /// A byte that fails every read covering it.
     unreadable: Option<usize>,
 }
 
 impl Media {
-    /// Apply one program or erase, or the part of it that lands before the cut.
     fn mutate(&mut self, offset: u32, len: usize, change: impl Fn(usize, u8) -> u8) -> bool {
         if !self.powered {
             return false;
@@ -103,7 +92,6 @@ impl StorageBackend for Disk {
         Ok(())
     }
     fn program(&mut self, offset: u32, data: &[u8]) -> Result<(), StorageError> {
-        // NOR flash only clears bits.
         let ok = self
             .0
             .lock()
@@ -119,7 +107,6 @@ impl StorageBackend for Disk {
     }
 }
 
-/// Boot from `bytes`, losing power at `cut` if given.
 fn boot(bytes: Vec<u8>, cut: Option<(usize, Cut)>) -> Arc<Mutex<Media>> {
     try_boot(bytes, cut).unwrap()
 }
@@ -137,7 +124,6 @@ fn try_boot(bytes: Vec<u8>, cut: Option<(usize, Cut)>) -> Result<Arc<Mutex<Media
     detach_backend();
     validate_backend(disk).unwrap();
     *STORE.borrow_mut() = Some(VarStore::open(Storage::Platform(disk))?);
-    // Count only the operations of the write under test.
     let mut state = media.lock().unwrap();
     state.operations = 0;
     state.erases = 0;
@@ -158,8 +144,6 @@ fn guid(n: u8) -> r_efi::efi::Guid {
     r_efi::efi::Guid::from_fields(u32::from(n), 0, 0, 0, 0, &[0; 6])
 }
 
-/// A variable's visible state: GUID tag, data, and the year of its
-/// authenticated timestamp (zero for none).
 type Var = (u8, Vec<u8>, u16);
 
 fn plain(n: u8, value: &[u8]) -> Var {
@@ -193,22 +177,16 @@ fn delete(n: u8, year: u16) -> Result<(), VarStoreError> {
     write_variable_deletion_internal(&guid(n), &name("Var"), attributes(year), timestamp(year))
 }
 
-/// The visible state of every variable, as the next boot imports them.
 fn visible() -> Vec<Var> {
     let records = with_store(VarStore::records).unwrap();
     let mut values: Vec<_> = live_records(&records)
         .into_iter()
         .map(|record| {
-            // Everything but the data and timestamp is fixed by the tests.
             assert_eq!(record.guid, edk2::guid_to_bytes(&guid(record.guid[0])));
             assert!(edk2::name_matches(&record.name, &name("Var")));
-            // Unauthenticated records carry an all-zero timestamp.
             let stamp = record.timestamp.unwrap_or_default();
             let year = stamp.year;
             assert_eq!(record.attributes, attributes(year));
-            // The whole timestamp survives, and the replay-floor lookup that
-            // authenticated writes use accepts the recovered store and agrees
-            // with the live record.
             assert_eq!(stamp, timestamp(year).unwrap_or_default());
             assert_eq!(
                 try_get_variable_timestamp(&guid(record.guid[0]), &name("Var"))
@@ -222,15 +200,11 @@ fn visible() -> Vec<Var> {
     values
 }
 
-/// Run `operation` once per flash operation and cut point, losing power
-/// there, and check the store after the next boot.
 fn every_power_loss(
     history: &[Var],
     operation: impl Fn() -> Result<(), VarStoreError>,
     after: &[Var],
 ) {
-    // The persistence layer keeps firmware-global state; every test touching
-    // it holds the crate's firmware state lock.
     let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -271,7 +245,6 @@ fn every_power_loss(
             let torn = bytes(&rebooted);
 
             let fresh = boot(torn, None);
-            // The store stays usable and the next write survives a reboot.
             set(9, b"next").unwrap();
             boot(bytes(&fresh), None);
             let mut expected = seen.clone();
@@ -283,8 +256,6 @@ fn every_power_loss(
     detach_backend();
 }
 
-/// The timestamp is the replay floor of an authenticated variable: it must
-/// never be lost or move backwards across a power loss.
 #[test]
 fn authenticated_update_keeps_a_replay_floor() {
     every_power_loss(
@@ -294,7 +265,6 @@ fn authenticated_update_keeps_a_replay_floor() {
     );
 }
 
-/// An authenticated deletion leaves an empty record carrying the floor.
 #[test]
 fn authenticated_deletion_keeps_a_replay_floor() {
     every_power_loss(
@@ -304,16 +274,12 @@ fn authenticated_deletion_keeps_a_replay_floor() {
     );
 }
 
-/// A store too full for its spare copy is rewritten in place. That erases the
-/// only copy, so a read failure while taking its inventory must stop it instead
-/// of dropping every later record.
 #[test]
 fn a_rewrite_refuses_an_incomplete_inventory() {
     let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let media = boot(vec![0xff; SIZE], None);
-    // Ten records leave too little room for another, but one is an old value.
     for n in (1..=9).chain([9]) {
         set(n, &[n; 1500]).unwrap();
     }
@@ -321,7 +287,6 @@ fn a_rewrite_refuses_an_incomplete_inventory() {
     let before = visible();
 
     let media = boot(full.clone(), None);
-    // The last record's data cannot be read.
     media.lock().unwrap().unreadable = Some(SIZE * 7 / 8);
     assert_eq!(set(11, &[11; 1500]), Err(VarStoreError::StorageFailure));
     assert_eq!(
@@ -334,8 +299,6 @@ fn a_rewrite_refuses_an_incomplete_inventory() {
     detach_backend();
 }
 
-/// A damaged record must not hide those after it, nor a later write that
-/// reports success.
 #[test]
 fn a_damaged_record_hides_only_itself() {
     let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK
@@ -346,8 +309,8 @@ fn a_damaged_record_hides_only_itself() {
     let header = edk2::AUTH_VAR_HEADER_SIZE;
     let damage: [(usize, &dyn Fn(&mut Media, usize)); 3] = [
         (4, &no_attributes),
-        (header, &unreadable),                         // Name
-        (header + 2 * name("Var").len(), &unreadable), // Data
+        (header, &unreadable),
+        (header + 2 * name("Var").len(), &unreadable),
     ];
     for (offset, damage) in damage {
         let media = boot(vec![0xff; SIZE], None);
@@ -357,7 +320,6 @@ fn a_damaged_record_hides_only_itself() {
         set(2, &[2; 64]).unwrap();
         set(3, &[3; 64]).unwrap();
         damage(&mut media.lock().unwrap(), second + offset);
-        // The next boot finds where to write from the damaged store.
         let media = boot(bytes(&media), None);
         damage(&mut media.lock().unwrap(), second + offset);
 
@@ -375,8 +337,6 @@ fn a_damaged_record_hides_only_itself() {
     detach_backend();
 }
 
-/// A second backend whose contents are not a store must not leave the first
-/// one open.
 #[test]
 fn a_failed_open_leaves_no_store() {
     let _state = crate::efi::boot_services::IMAGE_EXECUTION_TEST_LOCK

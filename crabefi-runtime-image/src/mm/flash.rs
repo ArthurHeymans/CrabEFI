@@ -1,12 +1,3 @@
-//! Flash access from SMM.
-//!
-//! Preferred: the flash services coreboot publishes in the payload MM shared
-//! page (the variable store region, plus the whole flash in boots that allow
-//! firmware updates), which work on any platform coreboot's SMM can write,
-//! e.g. AMD ROM Armor 3 through the PSP. Fallback: QEMU's
-//! `cfi.pflash01` command set; with `secure=on` QEMU accepts flash writes
-//! only from SMM.
-
 use crate::mmio::{read8, write8};
 
 const CFI_READ_ARRAY: u8 = 0xff;
@@ -16,7 +7,6 @@ const CFI_ERASE_CONFIRM: u8 = 0xd0;
 
 pub const ERASE_BLOCK: u64 = 4096;
 
-/// coreboot `struct payload_mm_flash_services`.
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct ServicesTable {
@@ -29,18 +19,16 @@ struct ServicesTable {
     read: u64,
     write: u64,
     erase: u64,
-    // Revision 2
     flash_size: u64,
     flash_read: u64,
     flash_write: u64,
     flash_erase: u64,
 }
 
-/// Size of the revision 1 table.
 const SERVICES_V1_SIZE: usize = 48;
 
 const SERVICES_OFFSET: u64 = 3072;
-const SERVICES_MAGIC: u64 = 0x5346_4d4d_444c_505f; // "_PLDMMFS"
+const SERVICES_MAGIC: u64 = 0x5346_4d4d_444c_505f;
 
 type ReadFn = unsafe extern "sysv64" fn(u64, *mut u8, u64) -> u32;
 type WriteFn = unsafe extern "sysv64" fn(u64, *const u8, u64) -> u32;
@@ -66,11 +54,8 @@ impl Fns {
     }
 }
 
-/// coreboot's flash services: the variable store region, and the whole flash
-/// when this boot may update firmware.
 #[derive(Clone, Copy)]
 struct Services {
-    /// Flash offset of the region the store functions address.
     region: u64,
     region_size: u64,
     store: Fns,
@@ -103,8 +88,6 @@ impl Flash {
         }
     }
 
-    /// Use coreboot's flash services when its shared page offers them for the
-    /// region at flash offset `region` (the variable store).
     pub fn with_coreboot_services(mut self, shared_page: u64, region: u64) -> Self {
         // SAFETY: the shared page is MM-mapped SMRAM coreboot filled before calling us.
         let mut table = unsafe {
@@ -141,14 +124,11 @@ impl Flash {
         self.services.is_some()
     }
 
-    /// Whether coreboot lets MM write firmware outside the store in this boot.
     pub fn firmware_writable(&self) -> bool {
         self.services
             .is_some_and(|services| services.flash.is_some())
     }
 
-    /// The service functions and offset for `offset..offset+len`: the store
-    /// functions (region-relative) inside the store, else the whole-flash ones.
     fn service_range(&self, offset: u64, len: u64) -> Option<(Fns, u64)> {
         let services = self.services?;
         let end = offset.checked_add(len)?;
@@ -176,7 +156,6 @@ impl Flash {
             .is_some_and(|end| end <= self.limit())
     }
 
-    /// Address of `offset` in the memory-mapped flash window.
     fn address(&self, offset: u64) -> u64 {
         self.base + offset
     }
@@ -200,7 +179,6 @@ impl Flash {
         true
     }
 
-    /// Erase whole blocks.
     pub fn erase(&self, offset: u64, len: u64) -> bool {
         if !self.in_range(offset, len)
             || !offset.is_multiple_of(ERASE_BLOCK)
@@ -232,7 +210,6 @@ impl Flash {
         })
     }
 
-    /// Program bytes into erased flash and verify them exactly.
     pub fn program(&self, offset: u64, data: &[u8]) -> bool {
         if self.services.is_some() {
             return self.service_write(offset, data)
@@ -254,7 +231,6 @@ impl Flash {
             || unsafe { (services.write)(relative, data.as_ptr(), data.len() as u64) } == 0
     }
 
-    /// Read back through the same path that wrote and compare byte by byte.
     fn verify(&self, offset: u64, data: &[u8], ok: fn(u8, u8) -> bool) -> bool {
         let mut buffer = [0u8; 64];
         data.chunks(buffer.len())

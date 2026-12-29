@@ -1,26 +1,3 @@
-//! PCI/PCIe Enumeration, Configuration, and Driver Binding
-//!
-//! This module provides PCI device enumeration, configuration space access,
-//! and a driver model for automatic device binding.
-//!
-//! # Architecture
-//!
-//! - **access**: PCI config space access abstraction (`PciAccess` trait)
-//!   with I/O CAM and PCIe ECAM implementations
-//! - **driver**: table of PCI drivers, bound during enumeration
-//!
-//! # PCI Access
-//!
-//! The access method is selected at runtime:
-//! - If an ECAM base is available (from ACPI MCFG or platform config) → ECAM
-//! - Otherwise → legacy I/O ports 0xCF8/0xCFC
-//!
-//! # Driver Model
-//!
-//! Each PCI driver registers match criteria (class/subclass) and lifecycle
-//! methods (probe/init/shutdown). During `init_and_bind_drivers()`, discovered
-//! devices are matched against drivers automatically.
-
 pub mod access;
 pub(crate) mod access_rules;
 pub(crate) mod capability;
@@ -35,16 +12,10 @@ use crate::cell::Local;
 use crate::dma::DmaDomain;
 use crate::platform::PciEcamRegion;
 
-/// PCI bus subsystem state
 struct PciState {
-    /// Enumerated PCI device list, on the heap: one server socket alone
-    /// exposes well over a hundred functions across its root complexes.
     devices: alloc::vec::Vec<PciDevice>,
-    /// Validated PCIe ECAM allocations (from platform, ACPI MCFG, or FDT).
     ecam_regions: heapless::Vec<PciEcamRegion, { crate::platform::MAX_ECAM_REGIONS }>,
-    /// Whether firmware explicitly supplied ECAM configuration.
     ecam_configured: bool,
-    /// Config space access method (legacy I/O CAM or PCIe ECAM)
     access: AnyPciAccess,
 }
 
@@ -62,7 +33,6 @@ impl PciState {
     }
 }
 
-/// The PCI subsystem.
 static PCI: Local<PciState> = Local::new(PciState::new());
 pub use pci_types::{
     BaseClass, CommandRegister, ConfigRegionAccess, DeviceId, DeviceRevision, HeaderType,
@@ -70,7 +40,6 @@ pub use pci_types::{
     device_type::{DeviceType, UsbType},
 };
 
-/// PCI class codes for storage controllers
 pub const CLASS_STORAGE: u8 = 0x01;
 pub const SUBCLASS_SCSI: u8 = 0x00;
 pub const SUBCLASS_IDE: u8 = 0x01;
@@ -82,7 +51,6 @@ pub const SUBCLASS_SATA: u8 = 0x06; // AHCI
 pub const SUBCLASS_SAS: u8 = 0x07;
 pub const SUBCLASS_NVME: u8 = 0x08; // NVMe
 
-/// PCI class codes for other device types
 pub const CLASS_NETWORK: u8 = 0x02;
 pub const CLASS_DISPLAY: u8 = 0x03;
 pub const CLASS_MULTIMEDIA: u8 = 0x04;
@@ -91,14 +59,8 @@ pub const CLASS_BRIDGE: u8 = 0x06;
 pub const CLASS_SYSTEM: u8 = 0x08;
 pub const CLASS_SERIAL: u8 = 0x0C;
 
-/// System peripheral subclasses
-pub const SUBCLASS_SDHCI: u8 = 0x05; // SD Host Controller
+pub const SUBCLASS_SDHCI: u8 = 0x05;
 
-// ============================================================================
-// Global PCI Access
-// ============================================================================
-
-/// Helper: run a closure with the global PCI access method
 fn with_access<F, R>(f: F) -> R
 where
     F: FnOnce(&AnyPciAccess) -> R,
@@ -106,11 +68,6 @@ where
     f(&PCI.borrow().access)
 }
 
-// ============================================================================
-// PCI Address and Device Types
-// ============================================================================
-
-/// PCI BAR type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BarType {
     #[default]
@@ -120,7 +77,6 @@ pub enum BarType {
     Io,
 }
 
-/// PCI Base Address Register
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PciBar {
     pub bar_type: BarType,
@@ -130,8 +86,6 @@ pub struct PciBar {
 }
 
 impl PciBar {
-    /// Check whether this is a non-zero memory BAR reachable in the CPU's flat
-    /// address space.
     pub fn is_addressable_memory(&self) -> bool {
         let is_mem =
             matches!(self.bar_type, BarType::Memory32 | BarType::Memory64) && self.address != 0;
@@ -188,7 +142,6 @@ tock_registers::register_bitfields![u16,
     ]
 ];
 
-/// PCI device information
 #[derive(Debug, Clone)]
 pub struct PciDevice {
     pub address: PciAddress,
@@ -207,7 +160,6 @@ pub struct PciDevice {
 }
 
 impl PciDevice {
-    /// Create a new PCI device with default values
     fn new(address: PciAddress) -> Self {
         Self {
             address,
@@ -226,12 +178,10 @@ impl PciDevice {
         }
     }
 
-    /// Return the standard PCI class/subclass classification.
     pub fn device_type(&self) -> DeviceType {
         (self.class_code, self.subclass).into()
     }
 
-    /// Get the MMIO base address for the device (typically BAR0)
     pub fn mmio_base(&self) -> Option<u64> {
         for bar in &self.bars {
             if matches!(bar.bar_type, BarType::Memory32 | BarType::Memory64) {
@@ -241,9 +191,6 @@ impl PciDevice {
         None
     }
 
-    /// Get the I/O base address for the device
-    ///
-    /// This is used by controllers like UHCI that use I/O ports instead of MMIO.
     pub fn io_base(&self) -> Option<NonZeroU16> {
         self.bars
             .iter()
@@ -251,15 +198,10 @@ impl PciDevice {
             .and_then(PciBar::io_port)
     }
 
-    /// Check if this is a USB host controller
     pub fn is_usb_controller(&self) -> bool {
         self.device_type() == DeviceType::UsbController
     }
 }
-
-// ============================================================================
-// PCI Enumeration (using PciAccess trait)
-// ============================================================================
 
 tock_registers::register_bitfields![u32,
     BAR [
@@ -269,7 +211,6 @@ tock_registers::register_bitfields![u32,
     ]
 ];
 
-/// Probe a single BAR and return its type, address, and size
 fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBar {
     let bar_offset = (0x10 + bar_index * 4) as u16;
     let original = access.read32(addr, bar_offset);
@@ -328,18 +269,10 @@ fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBa
     }
 }
 
-/// Maximum total time to wait for a PCIe function returning CRS (vendor ID `0x0001`).
-///
-/// PCIe Base Specification §6.6.1 requires software to allow at least 1 s after
-/// Conventional Reset before concluding a function is unresponsive.
 const CRS_TIMEOUT_MS: u64 = 1_000;
-/// Initial backoff delay before re-reading a CRS function (milliseconds).
 const CRS_INITIAL_BACKOFF_MS: u64 = 1;
-/// Maximum single backoff step while polling a CRS function (milliseconds).
 const CRS_MAX_BACKOFF_MS: u64 = 100;
 
-/// Read a function's Vendor/Device ID, polling with bounded exponential backoff
-/// on PCIe Configuration Request Retry Status (vendor ID `0x0001`).
 fn read_valid_device_id(access: &impl PciAccess, addr: PciAddress) -> Option<(VendorId, DeviceId)> {
     let header = PciHeader::new(addr);
     let read_id = || {
@@ -373,7 +306,6 @@ fn read_valid_device_id(access: &impl PciAccess, addr: PciAddress) -> Option<(Ve
     }
 }
 
-/// Scan a single device/function and add to device list if valid
 fn scan_device(
     access: &AnyPciAccess,
     segment: u16,
@@ -392,7 +324,7 @@ fn scan_device(
     dev.header_type = header.header_type(access);
     dev.multi_function = header.has_multiple_functions(access);
 
-    // Read interrupt info (offset 0x3C)
+    // Interrupt line/pin (offset 0x3C)
     let irq_data = access.read32(addr, 0x3C);
     dev.interrupt_line = (irq_data & 0xFF) as u8;
     dev.interrupt_pin = ((irq_data >> 8) & 0xFF) as u8;
@@ -405,7 +337,6 @@ fn scan_device(
                 let bar = probe_bar(access, addr, bar_index);
                 dev.bars[bar_index] = bar;
 
-                // 64-bit BARs consume two slots
                 if bar.bar_type == BarType::Memory64 {
                     bar_index += 2;
                 } else {
@@ -432,12 +363,10 @@ fn enabled_command(dev: &PciDevice, original: CommandRegister) -> CommandRegiste
     command
 }
 
-/// Read the device's typed PCI command register without changing decode state.
 pub fn command_register(address: PciAddress) -> CommandRegister {
     with_access(|access| PciHeader::new(address).command(access))
 }
 
-/// Enable only assigned decode types and bus mastering for a DMA driver.
 pub fn enable_device(dev: &PciDevice) {
     with_access(|access| {
         if let Err(error) = enable_device_with_access(access, dev) {
@@ -502,7 +431,6 @@ pub fn enable_memory_without_bus_master(address: PciAddress) -> Result<(), Confi
     )
 }
 
-/// Toggle the PCI Bus Master Enable bit for a single PCI function.
 #[cfg(any(feature = "net", feature = "virtio"))]
 pub fn set_bus_master(address: PciAddress, enable: bool) -> Result<(), ConfigAccessError> {
     let bit = CommandRegister::BUS_MASTER_ENABLE;
@@ -514,7 +442,6 @@ pub fn set_bus_master(address: PciAddress, enable: bool) -> Result<(), ConfigAcc
     }
 }
 
-/// Stop a polled device from asserting legacy INTx interrupts.
 #[cfg(feature = "virtio")]
 pub fn disable_intx(address: PciAddress) -> Result<(), ConfigAccessError> {
     update_command(
@@ -524,17 +451,14 @@ pub fn disable_intx(address: PciAddress) -> Result<(), ConfigAccessError> {
     )
 }
 
-/// Read a 16-bit PCI configuration-space register.
 pub fn read_config16(addr: PciAddress, offset: u16) -> u16 {
     with_access(|access| access.read16(addr, offset))
 }
 
-/// Write a 16-bit PCI configuration-space register.
 pub fn write_config16(addr: PciAddress, offset: u16, value: u16) {
     with_access(|access| access.write16(addr, offset, value));
 }
 
-/// Return the explicitly described DMA domain for a PCI device.
 pub fn dma_domain(address: PciAddress) -> Option<DmaDomain> {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
@@ -552,15 +476,6 @@ pub fn dma_domain(address: PciAddress) -> Option<DmaDomain> {
     }
 }
 
-// ============================================================================
-// Initialization
-// ============================================================================
-
-/// Initialize PCI subsystem: select access method and enumerate devices
-///
-/// This only enumerates devices. Call `bind_drivers()` separately to
-/// initialize device drivers (needed because SPI detection happens between
-/// enumeration and driver binding).
 pub fn init() {
     log::info!("Initializing PCI subsystem...");
     let (regions, ecam_configured) = {
@@ -708,13 +623,6 @@ fn enumerate_region(
     Ok(())
 }
 
-/// Bind drivers to the enumerated PCI devices selected by `filter`
-///
-/// This iterates the selected PCI devices and uses the driver registry
-/// to find and initialize appropriate drivers.
-///
-/// Called from `init_storage()` after SPI controller detection, because
-/// SPI needs PCI enumeration but storage drivers need SPI to be done first.
 pub fn bind_drivers(filter: impl Fn(&PciDevice) -> bool) {
     log::info!("Binding PCI drivers to devices...");
 
@@ -727,9 +635,6 @@ pub fn bind_drivers(filter: impl Fn(&PciDevice) -> bool) {
     log::info!("PCI driver binding complete: {} devices bound", bound_count);
 }
 
-/// Shutdown all PCI drivers
-///
-/// Called during ExitBootServices to cleanly quiesce hardware.
 pub fn shutdown_drivers() {
     driver::shutdown_all();
 }
@@ -959,7 +864,6 @@ pub fn with_devices<R>(f: impl FnOnce(&[PciDevice]) -> R) -> R {
     f(&PCI.borrow().devices)
 }
 
-/// Print information about all PCI devices
 pub fn print_devices() {
     let pci = PCI.borrow();
     let devices = &pci.devices;
@@ -1042,11 +946,6 @@ pub fn set_ecam_regions(regions: &[crate::platform::PciEcamRegion]) -> Result<()
     Ok(())
 }
 
-// ============================================================================
-// Bounded conventional capability walking
-// ============================================================================
-
-/// Find a conventional PCI capability using the header's initial pointer.
 pub fn find_capability(
     addr: PciAddress,
     capability_id: u8,
@@ -1086,16 +985,10 @@ pub fn find_capability_from(
     })
 }
 
-// ============================================================================
-// Public PCI Configuration Space Access (via trait)
-// ============================================================================
-
-/// Read a checked 32-bit value from PCI configuration space.
 pub fn try_read_config_u32(addr: PciAddress, offset: u16) -> Result<u32, ConfigAccessError> {
     with_access(|access| access.try_read32(addr, offset))
 }
 
-/// Write a checked 32-bit value to PCI configuration space.
 pub fn try_write_config_u32(
     addr: PciAddress,
     offset: u16,
@@ -1104,12 +997,10 @@ pub fn try_write_config_u32(
     with_access(|access| access.try_write32(addr, offset, value))
 }
 
-/// Read a checked 16-bit value from PCI configuration space.
 pub fn try_read_config_u16(addr: PciAddress, offset: u16) -> Result<u16, ConfigAccessError> {
     with_access(|access| access.try_read16(addr, offset))
 }
 
-/// Write a checked 16-bit value to PCI configuration space.
 pub fn try_write_config_u16(
     addr: PciAddress,
     offset: u16,
@@ -1118,12 +1009,10 @@ pub fn try_write_config_u16(
     with_access(|access| access.try_write16(addr, offset, value))
 }
 
-/// Read a checked 8-bit value from PCI configuration space.
 pub fn try_read_config_u8(addr: PciAddress, offset: u16) -> Result<u8, ConfigAccessError> {
     with_access(|access| access.try_read8(addr, offset))
 }
 
-/// Write a checked 8-bit value to PCI configuration space.
 pub fn try_write_config_u8(
     addr: PciAddress,
     offset: u16,
@@ -1132,12 +1021,10 @@ pub fn try_write_config_u8(
     with_access(|access| access.try_write8(addr, offset, value))
 }
 
-/// Read a 32-bit value, returning all ones after logging an invalid access.
 pub fn read_config_u32(addr: PciAddress, offset: u16) -> u32 {
     with_access(|access| access.read32(addr, offset))
 }
 
-/// Write a 16-bit value, ignoring an invalid access.
 pub fn write_config_u16(addr: PciAddress, offset: u16, value: u16) {
     with_access(|access| access.write16(addr, offset, value))
 }

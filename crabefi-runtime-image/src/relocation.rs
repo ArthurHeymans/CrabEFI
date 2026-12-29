@@ -1,9 +1,6 @@
-//! Plan the physical writes for SetVirtualAddressMap before changing image state.
-
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-/// Only writable, non-executable sections marked for relocation may be patched.
 #[derive(Clone, Copy)]
 #[cfg_attr(verus_only, verus_verify)]
 pub enum SectionKind {
@@ -23,7 +20,6 @@ pub struct SectionRecord {
     pub kind: SectionKind,
 }
 
-/// The import boundary accepts only Absolute64 relocations.
 #[derive(Clone, Copy)]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct Absolute64 {
@@ -33,7 +29,6 @@ pub struct Absolute64 {
     pub target_section: u8,
 }
 
-/// Addresses that must remain physical until after the transition lock is released.
 #[cfg_attr(verus_only, verus_verify)]
 pub struct Transition<'a> {
     pub table_start: u64,
@@ -162,7 +157,6 @@ verus! {
     }
 }
 
-// A slot must have a single final value, both for the CRC and for the write.
 #[cfg_attr(verus_only, verus_spec(result => ensures result == distinct(slots@)))]
 fn unique_destinations(slots: &[SlotPatch]) -> bool {
     let mut j = 0;
@@ -195,8 +189,6 @@ fn unique_destinations(slots: &[SlotPatch]) -> bool {
 
 #[cfg(verus_only)]
 verus! {
-    // `order` is a ghost map from manifest indices to slots. Every filled
-    // slot has exactly one source, on the right side of the phase boundary.
     pub open spec fn placed(sections: Seq<SectionRecord>, bases: Seq<u64>, records: Seq<Absolute64>,
         tr: &Transition, slots: Seq<SlotPatch>, order: Seq<int>, front: int, back: int) -> bool {
         &&& forall|i: int| 0 <= i < order.len() ==> {
@@ -209,8 +201,6 @@ verus! {
     }
 }
 
-/// Project a byte of the Runtime Services table for CRC calculation without
-/// installing a virtual function pointer while the image still runs physically.
 #[cfg_attr(verus_only, verus_spec(byte =>
     ensures
         if exists|i: int| 0 <= i < tail.len() && #[trigger] tail@[i].address <= address < tail@[i].address + 8 {
@@ -237,9 +227,6 @@ pub fn projected_byte(tail: &[SlotPatch], address: u64, original: u8) -> u8 {
     original
 }
 
-/// Fill the immediate prefix from the front and the deferred suffix from
-/// the back. Distinct slots make the order within each phase immaterial.
-/// Return the split point, or discard the scratch buffer on failure.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures
         result.is_some() == (old(slots).len() == records.len() && tr.table_start <= tr.table_end

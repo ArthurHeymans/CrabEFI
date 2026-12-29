@@ -1,5 +1,3 @@
-//! xHCI controller init and port power.
-
 use super::speed::{LinkSpeed, Usb3Protocol};
 use super::{IdentityMapper, TrbRing, XHCI_MMIO_SIZE, XhciError};
 use crate::barrier;
@@ -96,8 +94,6 @@ impl super::XhciController {
         protocols
     }
 
-    /// Handle one extended capability and return its header, or `None` if it
-    /// does not fit the MMIO region.
     fn read_extended_capability(
         mmio: &MmioRegion,
         offset: u64,
@@ -246,7 +242,6 @@ impl super::XhciController {
         let _ = pci::try_write_config_u32(pci_addr, USB_INTEL_XUSB2PR, 0);
     }
 
-    /// Create a new xHCI controller from a PCI device
     pub async fn new(pci_dev: &PciDevice) -> Result<Self, XhciError> {
         let mmio_base = pci_dev.mmio_base().ok_or(XhciError::NotReady)?;
         // SAFETY: mmio_base is a PCI BAR address for this xHCI controller,
@@ -258,7 +253,6 @@ impl super::XhciController {
             })?
         };
 
-        // Enable the device (bus master + memory space)
         pci::enable_device(pci_dev);
 
         let registers = unsafe {
@@ -322,9 +316,9 @@ impl super::XhciController {
                 scratchpad_array: None,
                 scratchpad_bufs: alloc::vec::Vec::new(),
                 num_scratchpad_bufs,
-                cmd_ring: TrbRing::empty(), // Will be initialized in init()
+                cmd_ring: TrbRing::empty(),
                 erst: None,
-                event_ring: TrbRing::empty(), // Will be initialized in init()
+                event_ring: TrbRing::empty(),
                 control_buffer: None,
                 slots,
                 pending_parents,
@@ -416,7 +410,6 @@ impl super::XhciController {
         let _ = self.registers.doorbell.read_volatile_at(slot as usize);
     }
 
-    /// Initialize the controller
     pub(super) async fn init(&mut self) -> Result<(), XhciError> {
         if !exec::wait_for(100, || {
             !self
@@ -492,17 +485,12 @@ impl super::XhciController {
             config.set_max_device_slots_enabled(self.slots.len().saturating_sub(1) as u8);
         });
 
-        // Allocate and set up DCBAA (Device Context Base Address Array)
-        // DCBAA[0] is reserved for scratchpad buffer array pointer
-        // DCBAA[1..max_slots] are for device context pointers
-        // One DCBAA entry per slot ID, entry 0 being the scratchpad array.
+        // DCBAA[0] holds the scratchpad array pointer; DCBAA[1..max_slots] hold device contexts.
         let dcbaa_bytes = (self.slots.len() * 8).max(4096);
         let dcbaa = self.alloc_control_dma(dcbaa_bytes)?;
         let dcbaa_dma = dcbaa.dma_address();
 
-        // Allocate scratchpad buffers if needed
-        // This is CRITICAL - many controllers (especially Intel) will fail with HSE
-        // (Host System Error) if scratchpad buffers aren't allocated when required.
+        // Many controllers (especially Intel) raise HSE if scratchpads aren't allocated when requested.
         if self.num_scratchpad_bufs > 0 {
             log::debug!(
                 "xHCI: Allocating {} scratchpad buffers (page_size={})",
@@ -510,13 +498,10 @@ impl super::XhciController {
                 self.page_size
             );
 
-            // Allocate the scratchpad buffer array (array of u64 pointers)
             let sp_array_bytes = (usize::from(self.num_scratchpad_bufs) * 8).max(4096);
             let sp_array = self.alloc_control_dma(sp_array_bytes)?;
             let sp_array_dma = sp_array.dma_address();
 
-            // Allocate the actual scratchpad buffers (page-aligned, page-sized)
-            // Each buffer must be page-aligned according to the controller's page size
             let page_size = self.page_size;
             for i in 0..self.num_scratchpad_bufs as usize {
                 // EFI only guarantees 4 KiB CPU alignment, and a translated DMA
@@ -547,13 +532,11 @@ impl super::XhciController {
                 buf.sync_for_device(dma::DmaDirection::Bidirectional)?;
                 self.scratchpad_bufs.push(buf);
 
-                // Store device-visible pointer in scratchpad array
                 sp_array.cells::<u64>()[i].set(buf_dma_addr);
             }
             sp_array.sync_for_device(dma::DmaDirection::ToDevice)?;
             self.scratchpad_array = Some(sp_array);
 
-            // Store scratchpad array DMA pointer in DCBAA[0]
             dcbaa.cells::<u64>()[0].set(sp_array_dma);
 
             log::debug!(
@@ -573,14 +556,12 @@ impl super::XhciController {
         dcbaap.set(dcbaa_dma);
         self.registers.operational.dcbaap.write_volatile(dcbaap);
 
-        // Allocate command ring (256 TRBs)
         let cmd_ring_dma = self.alloc_control_dma(4096)?;
         self.cmd_ring = TrbRing::new(cmd_ring_dma, 256)?;
 
         // Publish initialized command ring before programming CRCR.
         barrier::mmio_write();
 
-        // Set command ring pointer
         self.registers.operational.crcr.update_volatile(|crcr| {
             crcr.set_0_command_stop().set_0_command_abort();
             crcr.set_command_ring_pointer(self.cmd_ring.dma_base);
@@ -591,19 +572,16 @@ impl super::XhciController {
             }
         });
 
-        // Allocate event ring (256 TRBs) - no link TRB for event rings
         let event_ring_alloc = self.alloc_control_dma(4096)?;
         self.event_ring = TrbRing::new_event_ring(event_ring_alloc, 256)?;
         let event_ring_dma = self.event_ring.dma_base;
 
-        // Allocate Event Ring Segment Table (ERST)
         let erst = self.alloc_control_dma(4096)?;
         let erst_dma = erst.dma_address();
 
-        // Set up ERST entry (xHCI spec 6.5)
-        // Structure: u64 base address, u32 size, u32 reserved
-        erst.cells::<u64>()[0].set(event_ring_dma); // Ring Segment Base Address (64-bit)
-        erst.cells::<u32>()[2].set(256); // Ring Segment Size (32-bit, number of TRBs)
+        // ERST entry (xHCI spec 6.5): u64 base address, u32 size, u32 reserved.
+        erst.cells::<u64>()[0].set(event_ring_dma);
+        erst.cells::<u32>()[2].set(256);
         erst.sync_for_device(dma::DmaDirection::ToDevice)?;
         self.erst = Some(erst);
 
@@ -658,7 +636,6 @@ impl super::XhciController {
             return Err(XhciError::Timeout);
         }
 
-        // Power on all ports - many real hardware controllers require explicit port power
         self.power_on_ports().await;
 
         log::info!("xHCI controller initialized");

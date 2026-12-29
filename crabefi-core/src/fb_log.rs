@@ -1,23 +1,13 @@
-//! Framebuffer logging support
-//!
-//! This module provides logging output to the framebuffer. It is disabled by
-//! default as it is very slow. Enable with the `fb-log` feature flag.
-
 use crate::cell::LocalCell;
 use crate::framebuffer_console::{CHAR_HEIGHT, CHAR_WIDTH, Color, render_glyph};
 use crate::platform::FramebufferConfig;
 use core::fmt::Write;
 use log::Level;
 
-/// Framebuffer used for log output, if enabled.
 static LOGGER_FRAMEBUFFER: LocalCell<Option<FramebufferConfig>> = LocalCell::new(None);
-/// Logger cursor position (row, col).
 static LOGGER_CURSOR: LocalCell<(u32, u32)> = LocalCell::new((0, 0));
-/// Nesting depth of active graphical UI surfaces suspending framebuffer logs.
 static SUSPEND_DEPTH: LocalCell<u32> = LocalCell::new(0);
 
-/// Guard that suppresses framebuffer logging while a graphical UI owns the
-/// display, restoring logging when dropped.
 pub struct SuspendGuard(());
 
 impl Drop for SuspendGuard {
@@ -26,16 +16,11 @@ impl Drop for SuspendGuard {
     }
 }
 
-/// Suspend framebuffer logging until the returned guard is dropped.
 pub fn suspend() -> SuspendGuard {
     SUSPEND_DEPTH.set(SUSPEND_DEPTH.get().saturating_add(1));
     SuspendGuard(())
 }
 
-/// Set the framebuffer for logging output
-///
-/// Call this after parsing coreboot tables to enable framebuffer logging.
-/// Clears the screen to remove any stale content from bootloader.
 pub fn set_framebuffer(fb: FramebufferConfig) {
     unsafe {
         fb.clear(0, 0, 0);
@@ -44,7 +29,6 @@ pub fn set_framebuffer(fb: FramebufferConfig) {
     LOGGER_CURSOR.set((0, 0));
 }
 
-/// Log a message to the framebuffer
 pub fn log_to_framebuffer(level: Level, ts: u64, args: &core::fmt::Arguments) {
     if SUSPEND_DEPTH.get() > 0 {
         return;
@@ -53,32 +37,27 @@ pub fn log_to_framebuffer(level: Level, ts: u64, args: &core::fmt::Arguments) {
         return;
     };
 
-    // Level strings for framebuffer (no ANSI)
     let (level_str_fb, level_color) = match level {
-        Level::Error => ("ERROR", Color::new(255, 64, 64)), // Red
-        Level::Warn => ("WARN ", Color::new(255, 255, 0)),  // Yellow
-        Level::Info => ("INFO ", Color::new(64, 255, 64)),  // Green
-        Level::Debug => ("DEBUG", Color::new(128, 128, 255)), // Blue
-        Level::Trace => ("TRACE", Color::new(192, 64, 192)), // Purple
+        Level::Error => ("ERROR", Color::new(255, 64, 64)),
+        Level::Warn => ("WARN ", Color::new(255, 255, 0)),
+        Level::Info => ("INFO ", Color::new(64, 255, 64)),
+        Level::Debug => ("DEBUG", Color::new(128, 128, 255)),
+        Level::Trace => ("TRACE", Color::new(192, 64, 192)),
     };
 
     let (mut row, mut col) = LOGGER_CURSOR.get();
     let cols = fb_info.width / CHAR_WIDTH;
     let rows = fb_info.height / CHAR_HEIGHT;
 
-    // Format the message with timestamp
     let mut buf = FormattingBuffer::new();
     let _ = write!(buf, "{:>8} [{}] {}", ts, level_str_fb, args);
 
-    // Draw each character
-    let fg = Color::new(192, 192, 192); // Light gray for message
-    let bg = Color::new(0, 0, 0); // Black background
+    let fg = Color::new(192, 192, 192);
+    let bg = Color::new(0, 0, 0);
 
-    // Clear the current line first (remove stale content)
     clear_line(&fb_info, row, cols, bg);
 
-    // Draw timestamp (first 9 chars: "XXXXXXXX ")
-    let timestamp_color = Color::new(128, 128, 128); // Gray for timestamp
+    let timestamp_color = Color::new(128, 128, 128);
     for (i, c) in buf.as_str().chars().take(9).enumerate() {
         if col < cols {
             draw_char_at(&fb_info, c, col + i as u32, row, timestamp_color, bg);
@@ -86,25 +65,20 @@ pub fn log_to_framebuffer(level: Level, ts: u64, args: &core::fmt::Arguments) {
     }
     col += 9;
 
-    // Draw level with color (skip the space after timestamp)
     for (i, c) in level_str_fb.chars().enumerate() {
         if col < cols {
             draw_char_at(&fb_info, c, col + 1 + i as u32, row, level_color, bg);
         }
     }
-    col += 7; // "[LEVEL]"
+    col += 7;
 
-    // Draw the rest of the message (skip "XXXXXXXX [LEVEL]" = 17 chars)
     for c in buf.as_str().chars().skip(17) {
-        // Skip "[LEVEL]" prefix
         if c == '\n' || col >= cols {
             col = 0;
             row += 1;
             if row >= rows {
-                // Wrap around to top
                 row = 0;
             }
-            // Clear the new line before writing
             clear_line(&fb_info, row, cols, bg);
             if c == '\n' {
                 continue;
@@ -114,18 +88,15 @@ pub fn log_to_framebuffer(level: Level, ts: u64, args: &core::fmt::Arguments) {
         col += 1;
     }
 
-    // Move to next line
     col = 0;
     row += 1;
     if row >= rows {
-        row = 0; // Wrap around
+        row = 0;
     }
 
-    // Update cursor
     LOGGER_CURSOR.set((row, col));
 }
 
-/// Clear a line on the framebuffer
 fn clear_line(fb: &FramebufferConfig, row: u32, cols: u32, bg: Color) {
     let y_start = row * CHAR_HEIGHT;
     for y in y_start..(y_start + CHAR_HEIGHT) {
@@ -137,12 +108,10 @@ fn clear_line(fb: &FramebufferConfig, row: u32, cols: u32, bg: Color) {
     }
 }
 
-/// Draw a character at a specific character-grid position on the framebuffer
 fn draw_char_at(fb: &FramebufferConfig, c: char, col: u32, row: u32, fg: Color, bg: Color) {
     render_glyph(fb, c, col * CHAR_WIDTH, row * CHAR_HEIGHT, fg, bg);
 }
 
-/// Small formatting buffer for log messages
 struct FormattingBuffer {
     buf: [u8; 512],
     len: usize,

@@ -1,15 +1,3 @@
-//! UEFI Simple Network Protocol (`EFI_SIMPLE_NETWORK_PROTOCOL`)
-//!
-//! Exposes registered polled [`NetDevice`](crate::drivers::net::NetDevice)
-//! controllers to UEFI consumers such as iPXE (`snp.efi`) and GRUB (`efinet`).
-//!
-//! # Lifecycle
-//!
-//! Each NIC handle is published in the [`snp::STOPPED`] state after a cheap
-//! MAC address read during PCI discovery (with PCI bus mastering disabled).
-//! Hardware DMA rings are only allocated and enabled when a consumer calls
-//! `Start()` followed by `Initialize()`.
-
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr;
@@ -28,26 +16,18 @@ use crate::efi::protocols::device_path;
 use crate::efi::protocols::instance::Registry;
 use crate::efi::utils::allocate_protocol_value_with_log;
 
-/// Re-exported `EFI_SIMPLE_NETWORK_PROTOCOL_GUID`.
 pub const SIMPLE_NETWORK_PROTOCOL_GUID: Guid = snp::PROTOCOL_GUID;
 
 /// RFC 3232 interface type for Ethernet.
 const IF_TYPE_ETHERNET: u8 = 0x01;
 
-/// Maximum number of completed TX buffer pointers queued for `SNP.GetStatus`.
 const MAX_RECYCLED_TX: usize = 64;
 
-/// Heap-allocated per-NIC state backing one published SNP instance.
-///
-/// `mode` lives inside this stable allocation so `Protocol::mode` remains valid
-/// for the lifetime of boot services.
 struct SnpState {
     controller_index: usize,
     handle: r_efi::efi::Handle,
     mode: snp::Mode,
     stats: snp::Statistics,
-    /// Caller buffer pointers copied into driver-owned DMA buffers and ready
-    /// to be returned via `SNP.GetStatus(tx_buf)`.
     recycled_tx: heapless::Deque<usize, MAX_RECYCLED_TX>,
 }
 
@@ -92,9 +72,6 @@ fn zero_stats() -> snp::Statistics {
 
 fn initial_mode(mac: MacAddress) -> snp::Mode {
     let efi_mac = to_efi_mac(mac);
-    // Only advertise filters that the driver genuinely implements. Selective
-    // multicast (`RECEIVE_MULTICAST`) is omitted because `max_mcast_filter_count`
-    // is 0; consumers like iPXE and GRUB fall back to `PROMISCUOUS_MULTICAST`.
     let supported_filters = snp::RECEIVE_UNICAST
         | snp::RECEIVE_BROADCAST
         | snp::RECEIVE_PROMISCUOUS
@@ -135,8 +112,7 @@ fn net_error_to_status(err: NetError) -> Status {
     }
 }
 
-/// Convert a multicast IPv4 (RFC 1112) or IPv6 (RFC 2464) address to its
-/// Ethernet multicast MAC address.
+// RFC 1112 (IPv4) / RFC 2464 (IPv6)
 fn mcast_ip_to_mac_impl(ipv6: bool, ip: &IpAddress) -> EfiMacAddress {
     let mut mac = [0u8; 32];
     if ipv6 {
@@ -161,7 +137,6 @@ fn mcast_ip_to_mac_impl(ipv6: bool, ip: &IpAddress) -> EfiMacAddress {
     EfiMacAddress { addr: mac }
 }
 
-/// Populate a 14-byte Ethernet header in `buf[..14]` when `header_size == 14`.
 fn write_ethernet_header(
     buf: &mut [u8],
     dest: &[u8; 6],
@@ -178,7 +153,6 @@ fn write_ethernet_header(
 }
 
 impl SnpState {
-    /// Call the driver of this interface.
     fn device<R>(
         &self,
         f: impl FnOnce(&mut dyn NetDevice) -> Result<R, NetError>,
@@ -189,7 +163,6 @@ impl SnpState {
     }
 }
 
-/// Run `f` with a scoped mutable reference to the validated `SnpState` for `this`.
 fn with_state(
     this: *mut snp::Protocol,
     f: impl FnOnce(&mut SnpState) -> Result<(), Status>,
@@ -206,7 +179,6 @@ fn with_state(
     }
 }
 
-/// Run `f` if the interface is initialized, as most calls require.
 fn with_initialized(
     this: *mut snp::Protocol,
     f: impl FnOnce(&mut SnpState) -> Result<(), Status>,
@@ -222,7 +194,6 @@ extern "efiapi" fn wait_for_packet_notify(event: Event, context: *mut c_void) {
     if context.is_null() {
         return;
     }
-    // Snapshot state before polling/signaling so no borrow spans `signal_event_internal`.
     let (controller_index, initialized) = {
         // SAFETY: `context` is the stable `SnpState` pointer registered for this event
         // and closed before `SnpState` is ever freed.
@@ -237,10 +208,6 @@ extern "efiapi" fn wait_for_packet_notify(event: Event, context: *mut c_void) {
         boot_services::signal_event_internal(event);
     }
 }
-
-// ============================================================================
-// EFI_SIMPLE_NETWORK_PROTOCOL Callbacks
-// ============================================================================
 
 unsafe extern "efiapi" fn snp_start(this: *mut snp::Protocol) -> Status {
     with_state(this, |state| match state.mode.state {
@@ -260,13 +227,10 @@ unsafe extern "efiapi" fn snp_stop(this: *mut snp::Protocol) -> Status {
             state.mode.state = snp::STOPPED;
             Ok(())
         }
-        // UEFI Spec: callers must call Shutdown() before Stop().
         _ => Err(Status::DEVICE_ERROR),
     })
 }
 
-/// Apply the receive filters to a device that was just started, and return
-/// whether its link is up. Stops the device if it refuses the filters.
 fn bring_up(dev: &mut dyn NetDevice, filters: ReceiveFilters) -> Result<bool, NetError> {
     if let Err(e) = dev.set_receive_filters(filters) {
         let _ = dev.stop();
@@ -352,14 +316,12 @@ unsafe extern "efiapi" fn snp_receive_filters(
         if (enable & !supported) != 0 || (disable & !supported) != 0 {
             return Err(Status::INVALID_PARAMETER);
         }
-        // `max_mcast_filter_count == 0`, so any non-empty filter list is invalid.
         if mcast_filter_cnt > state.mode.max_mcast_filter_count as usize
             || (mcast_filter_cnt > 0 && mcast_filter.is_null())
         {
             return Err(Status::INVALID_PARAMETER);
         }
 
-        // Disable requested bits first, then enable requested bits.
         let next_setting = (state.mode.receive_filter_setting & !disable) | enable;
         let filters = ReceiveFilters::from_bits_truncate(next_setting);
         state.device(|dev| dev.set_receive_filters(filters))?;
@@ -412,7 +374,6 @@ unsafe extern "efiapi" fn snp_statistics(
         }
         if provided < needed {
             if provided > 0 {
-                // UEFI Spec: copy as much of the statistics table as fits.
                 // SAFETY: `statistics_table` holds at least `provided` bytes.
                 unsafe {
                     ptr::copy_nonoverlapping(
@@ -528,7 +489,6 @@ unsafe extern "efiapi" fn snp_transmit(
             return Err(Status::INVALID_PARAMETER);
         }
 
-        // Snapshot header inputs BEFORE mutating `buffer` in case any pointer aliases it.
         let header_to_write = if header_size == ETHERNET_HEADER_LEN {
             if dest_addr.is_null() || protocol.is_null() {
                 return Err(Status::INVALID_PARAMETER);
@@ -622,13 +582,6 @@ unsafe extern "efiapi" fn snp_receive(
     })
 }
 
-// ============================================================================
-// Protocol Installation
-// ============================================================================
-
-/// Allocate and register a new `EFI_SIMPLE_NETWORK_PROTOCOL` instance for
-/// `controller_index`. Requires a valid `WaitForPacket` event and cleans up
-/// the event and state on any allocation failure.
 fn create_protocol(
     controller_index: usize,
     handle: r_efi::efi::Handle,
@@ -683,7 +636,6 @@ fn create_protocol(
 
     let proto_ptr = INSTANCES.allocate("SimpleNetworkProtocol", state_ptr, protocol);
     if proto_ptr.is_null() {
-        // Close event BEFORE freeing `state_ptr` so its notify context never dangles.
         boot_services::close_event_internal(wait_event);
         let _ = allocator::free_pool(state_ptr.cast::<u8>());
     }
@@ -699,8 +651,6 @@ fn discard_unpublished(proto: *mut snp::Protocol) {
     });
 }
 
-/// Return the EFI handle on which `EFI_SIMPLE_NETWORK_PROTOCOL` was published
-/// for `controller_index`, if any.
 pub fn handle_for_controller(controller_index: usize) -> Option<r_efi::efi::Handle> {
     let mut found = None;
     INSTANCES.for_each(|_, state_ptr| {
@@ -715,8 +665,6 @@ pub fn handle_for_controller(controller_index: usize) -> Option<r_efi::efi::Hand
     found
 }
 
-/// Install `EFI_SIMPLE_NETWORK_PROTOCOL` and `EFI_DEVICE_PATH_PROTOCOL` handles
-/// for every registered network controller.
 pub fn init() {
     let count = net::device_count();
     if count == 0 {

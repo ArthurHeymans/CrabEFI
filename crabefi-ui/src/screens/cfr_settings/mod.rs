@@ -1,8 +1,3 @@
-//! Graphical Firmware page ("Ledger"): sections | options | help pane.
-//!
-//! The settings model owns drafts, dependency evaluation and persistence; this
-//! module owns layout, focus and pointer handling.
-
 mod geometry;
 #[cfg(test)]
 mod graphical_tests;
@@ -28,13 +23,10 @@ type CfrInfo<'a> = dyn SettingsModel + 'a;
 
 pub(super) struct GraphicalState {
     pub(super) focus: Focus,
-    /// Item index of the current section's FormHeader.
     pub(super) section: usize,
     pub(super) selected: usize,
     pub(super) hovered: Option<usize>,
-    /// FormHeader item index of the section row under the pointer.
     pub(super) hovered_section: Option<usize>,
-    /// First visible row of the Sections list.
     pub(super) section_offset: usize,
     pub(super) scroll_offset: usize,
     pub(super) status_message: Option<(&'static str, bool)>,

@@ -1,32 +1,22 @@
-//! Bounded PCI configuration-space access through legacy CAM or ECAM.
-
 use super::PciAddress;
 use super::access_rules::{ecam_offset, valid_config_access};
 use crate::drivers::mmio::MmioRegion;
 use crate::platform::{EcamReadWidth, MAX_ECAM_REGIONS, PciEcamRegion};
 use pci_types::ConfigRegionAccess;
 
-/// Checked PCI configuration access failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigAccessError {
-    /// Offset, width, alignment, segment, or bus is unsupported by the backend.
     OutOfRange,
-    /// No PCI configuration backend is available.
     Unavailable,
 }
 
-/// PCI configuration-space access with release-effective bounds checks.
 pub trait PciAccess: ConfigRegionAccess {
-    /// Name of this access method (for logging).
     fn name(&self) -> &'static str;
 
-    /// Maximum config-space byte offset supported by this backend.
     fn max_offset(&self) -> u16;
 
-    /// Whether this backend can reach the supplied address.
     fn contains_address(&self, addr: PciAddress) -> bool;
 
-    /// Read a checked 32-bit configuration register.
     fn try_read32(&self, addr: PciAddress, offset: u16) -> Result<u32, ConfigAccessError> {
         if !self.contains_address(addr) || !valid_config_access(self.max_offset(), offset, 4) {
             return Err(ConfigAccessError::OutOfRange);
@@ -35,7 +25,6 @@ pub trait PciAccess: ConfigRegionAccess {
         Ok(unsafe { self.read(addr, offset) })
     }
 
-    /// Write a checked 32-bit configuration register.
     fn try_write32(
         &self,
         addr: PciAddress,
@@ -50,7 +39,6 @@ pub trait PciAccess: ConfigRegionAccess {
         Ok(())
     }
 
-    /// Read a 32-bit value, returning PCI's all-ones error value on invalid access.
     fn read32(&self, addr: PciAddress, offset: u16) -> u32 {
         self.try_read32(addr, offset).unwrap_or_else(|error| {
             log::warn!(
@@ -64,7 +52,6 @@ pub trait PciAccess: ConfigRegionAccess {
         })
     }
 
-    /// Write a 32-bit value, ignoring invalid accesses.
     fn write32(&self, addr: PciAddress, offset: u16, value: u32) {
         if let Err(error) = self.try_write32(addr, offset, value) {
             log::warn!(
@@ -77,12 +64,10 @@ pub trait PciAccess: ConfigRegionAccess {
         }
     }
 
-    /// Read a checked 16-bit value.
     fn try_read16(&self, addr: PciAddress, offset: u16) -> Result<u16, ConfigAccessError> {
         read_lanes(self, addr, offset, 2).map(|value| value as u16)
     }
 
-    /// Write a checked 16-bit value.
     fn try_write16(
         &self,
         addr: PciAddress,
@@ -98,22 +83,18 @@ pub trait PciAccess: ConfigRegionAccess {
         Err(ConfigAccessError::OutOfRange)
     }
 
-    /// Read a 16-bit value, returning all ones on invalid access.
     fn read16(&self, addr: PciAddress, offset: u16) -> u16 {
         self.try_read16(addr, offset).unwrap_or(u16::MAX)
     }
 
-    /// Write a 16-bit value, ignoring invalid access.
     fn write16(&self, addr: PciAddress, offset: u16, value: u16) {
         let _ = self.try_write16(addr, offset, value);
     }
 
-    /// Read a checked 8-bit value.
     fn try_read8(&self, addr: PciAddress, offset: u16) -> Result<u8, ConfigAccessError> {
         read_lanes(self, addr, offset, 1).map(|value| value as u8)
     }
 
-    /// Write a checked 8-bit value.
     fn try_write8(
         &self,
         addr: PciAddress,
@@ -128,19 +109,15 @@ pub trait PciAccess: ConfigRegionAccess {
         Err(ConfigAccessError::OutOfRange)
     }
 
-    /// Read an 8-bit value, returning all ones on invalid access.
     fn read8(&self, addr: PciAddress, offset: u16) -> u8 {
         self.try_read8(addr, offset).unwrap_or(u8::MAX)
     }
 
-    /// Write an 8-bit value, ignoring invalid access.
     fn write8(&self, addr: PciAddress, offset: u16, value: u8) {
         let _ = self.try_write8(addr, offset, value);
     }
 }
 
-/// Read the dword around a one or two byte value, shifted so that the value is
-/// in its low bits.
 fn read_lanes<A: PciAccess + ?Sized>(
     access: &A,
     addr: PciAddress,
@@ -294,13 +271,11 @@ impl PciAccess for IoCamAccess {
     }
 }
 
-/// One or more validated PCIe ECAM allocations.
 pub struct EcamAccess {
     regions: heapless::Vec<PciEcamRegion, MAX_ECAM_REGIONS>,
 }
 
 impl EcamAccess {
-    /// Build an ECAM backend from validated, non-overlapping allocations.
     pub fn new(regions: &[PciEcamRegion]) -> Option<Self> {
         let mut stored = heapless::Vec::new();
         for &region in regions {
@@ -332,7 +307,6 @@ impl EcamAccess {
         Some(Self { regions: stored })
     }
 
-    /// Return represented regions in segment and ascending bus order.
     pub fn regions(&self) -> &[PciEcamRegion] {
         self.regions.as_slice()
     }
@@ -438,17 +412,13 @@ impl PciAccess for EcamAccess {
     }
 }
 
-/// Runtime-selected PCI configuration backend.
 #[expect(
     clippy::large_enum_variant,
     reason = "single PCI access handle held per controller"
 )]
 pub enum AnyPciAccess {
-    /// PCI is not described on this platform.
     Unavailable,
-    /// Legacy x86 CF8/CFC access.
     IoCam(IoCamAccess),
-    /// One or more PCIe ECAM allocations.
     Ecam(EcamAccess),
 }
 
@@ -550,7 +520,6 @@ impl PciAccess for AnyPciAccess {
     }
 }
 
-/// Select ECAM when validly described, otherwise an explicitly permitted legacy CAM.
 pub fn create_access(regions: &[PciEcamRegion], allow_legacy_cam: bool) -> AnyPciAccess {
     if let Some(ecam) = EcamAccess::new(regions) {
         log::info!("PCI: using {} ECAM allocation(s)", ecam.regions().len());

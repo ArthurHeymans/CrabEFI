@@ -1,17 +1,3 @@
-//! EDK2-compatible UEFI Firmware Volume variable store format
-//!
-//! This module implements the on-disk format used by UEFI firmware (EDK2/TianoCore)
-//! for storing UEFI variables, matching what coreboot's `get_uint_option()` reads.
-//!
-//! # On-disk layout
-//!
-//! ```text
-//! +--------------------------------------------+ offset 0x0000
-//! |  EFI_FIRMWARE_VOLUME_HEADER  (72 bytes)    |
-//! +--------------------------------------------+ offset 0x0048
-//! |  VARIABLE_STORE_HEADER       (28 bytes)    |
-//! +--------------------------------------------+ offset 0x0064
-//! |  Variable Record #1 (header + name + data) |
 //! |  (padded to 4-byte alignment)              |
 //! +--------------------------------------------+
 //! |  Variable Record #2                        |
@@ -51,7 +37,6 @@ pub fn timestamp_from_wire(raw: EfiTime) -> VariableTimestamp {
     }
 }
 
-/// The timestamp of a record header.
 pub fn timestamp_to_wire(ts: VariableTimestamp) -> EfiTime {
     EfiTime {
         year: ts.year,
@@ -68,35 +53,19 @@ pub fn timestamp_to_wire(ts: VariableTimestamp) -> EfiTime {
     }
 }
 
-// ============================================================================
-// Variable record reading
-// ============================================================================
-
-/// A parsed variable from the FV store
 pub struct FvVariable {
-    /// EFI_GUID as raw 16-byte LE (mixed-endian)
     pub guid: [u8; 16],
-    /// Variable name (UTF-16LE, with null terminator)
     pub name: Vec<u16>,
-    /// Variable attributes
     pub attributes: u32,
-    /// Variable data
     pub data: Vec<u8>,
-    /// Timestamp from an authenticated-format record header, when present.
     pub timestamp: Option<VariableTimestamp>,
 }
 
-/// Characters of a name in a record.
 pub fn name_from_bytes(bytes: &[u8]) -> Vec<u16> {
     let units = bytes.as_chunks().0.iter().copied();
     units.map(u16::from_le_bytes).collect()
 }
 
-/// Every value in a store with the older headers, which have no timestamps, as
-/// far as it can be read, and whether that is all of them.
-///
-/// `read_fn` reads bytes from the storage region at the given offset.
-/// `data_size` is the size of the variable data area.
 pub fn walk_unauthenticated<F>(read_fn: &mut F, data_size: u32) -> (Vec<FvVariable>, bool)
 where
     F: FnMut(u32, &mut [u8]) -> bool,
@@ -120,7 +89,6 @@ where
         if header.start_id.get() != VARIABLE_DATA || header.state == 0xff {
             return (variables, complete && (blank || header.state == 0xff));
         }
-        // Every size comes from the untrusted flash image.
         let (name_size, data_size) = (header.name_size.get(), header.data_size.get());
         let data_offset = name_offset.saturating_add(name_size);
         let Some(next) = data_offset
@@ -154,15 +122,12 @@ where
     }
 }
 
-/// Convert an `r_efi::efi::Guid` to the 16-byte mixed-endian representation
-/// used in EDK2 on-disk format.
 pub fn guid_to_bytes(guid: &r_efi::efi::Guid) -> [u8; 16] {
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(guid.as_bytes());
     bytes
 }
 
-/// Compare variable names case-sensitively with an optional UTF-16 NUL terminator.
 pub fn name_matches(on_disk: &[u16], name: &[u16]) -> bool {
     crabefi_efi_types::secure_boot::name_matches(on_disk, name)
 }

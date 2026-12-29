@@ -1,5 +1,3 @@
-//! The variable store region as MM reaches it.
-
 use crabefi_efi_types::varstore::log::{self, Media, NewRecord, Overflow, VariableLog};
 use crabefi_runtime_abi::VariableTimestamp;
 use crabefi_runtime_abi::mm::MIN_STORE_SIZE;
@@ -10,14 +8,11 @@ use crate::auth::efi_time_from_timestamp;
 pub type Store = VariableLog<StoreFlash>;
 pub type Error = log::Error<FlashError>;
 
-/// Largest region this writer compacts (the SMMSTORE region on QEMU and Jaguar).
 const MAX_STORE_SIZE: u64 = 256 * 1024;
 
-/// Flash did not read, or did not hold what was written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FlashError;
 
-/// The store region of the flash.
 pub struct StoreFlash {
     flash: Flash,
     region: u64,
@@ -53,8 +48,6 @@ impl Media for StoreFlash {
     }
 }
 
-/// Open the store. MM is the only authority for the variables, so it refuses a
-/// store that may lack some.
 pub fn open(flash: Flash, region: u64, size: u64) -> Result<Store, Error> {
     if !(MIN_STORE_SIZE..=MAX_STORE_SIZE).contains(&size) || !size.is_multiple_of(ERASE_BLOCK) {
         return Err(Error::Invalid);
@@ -65,8 +58,6 @@ pub fn open(flash: Flash, region: u64, size: u64) -> Result<Store, Error> {
     Ok(store)
 }
 
-/// Commit a value. The OS may lose power at any time, so MM never fills the
-/// store so far that it could not be compacted safely.
 pub fn write(
     store: &mut Store,
     guid: &[u8; 16],

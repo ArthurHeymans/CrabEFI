@@ -1,8 +1,3 @@
-//! On-demand USB and the external boot policy, across cold boots that share
-//! one variable store. The NVMe disk holds this app as the removable-media
-//! default and an unloadable \EFI\POLICY\BROKEN.EFI; the USB disk holds it as
-//! the default and as \EFI\POLICY\USB.EFI.
-//! Driven by `./crabefi test --app boot-policy-test` on x86-64 QEMU.
 #![no_std]
 #![no_main]
 #![expect(
@@ -45,7 +40,6 @@ const SHIM_LOCK: Guid = Guid::from_fields(
     &[0x3d, 0xd8, 0x10, 0xdd, 0x8b, 0x23],
 );
 const TEST: Guid = Guid::from_fields(0x0b9d1c3e, 0x5a2f, 0x4e61, 0x9c, 0x4d, &[1, 2, 3, 4, 5, 6]);
-/// Installed only for USB mass storage.
 const EXT_SCSI_PASS_THRU: Guid = Guid::from_fields(
     0x143b7632,
     0xb81b,
@@ -58,7 +52,6 @@ const BS: u32 = 2;
 const NV_BS: u32 = 3;
 const NV_BS_RT: u32 = 7;
 
-/// Its `EFI_FILE_INFO` is larger than 256 bytes.
 const LONG_NAME: &str = concat!(
     "\\EFI\\POLICY\\",
     "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL",
@@ -66,7 +59,6 @@ const LONG_NAME: &str = concat!(
     ".EFI"
 );
 
-/// Encode a variable name or path as NUL-terminated UTF-16.
 fn name(text: &str) -> [u16; 128] {
     let mut out = [0; 128];
     for (dest, ch) in out.iter_mut().zip(text.encode_utf16()) {
@@ -110,9 +102,6 @@ fn set(rt: *mut RuntimeServices, guid: &Guid, key: &str, attrs: u32, data: &[u8]
     );
 }
 
-/// OptionalData of Boot0001, which the image must get as its LoadOptions:
-/// a UTF-16 command line longer than 256 bytes, as `efibootmgr --unicode`
-/// writes for a Linux EFI stub.
 const OPTIONAL_DATA: [u8; 2 * CMDLINE.len()] = {
     let mut out = [0; 2 * CMDLINE.len()];
     let mut i = 0;
@@ -126,13 +115,10 @@ const CMDLINE: &[u8] = b"root=UUID=0b9d1c3e-5a2f-4e61-9c4d-010203040506 \
 rd.luks.uuid=luks-7f2b9a41-3c6d-4e8f-a1b2-c3d4e5f60718 rw quiet splash \
 initrd=\\EFI\\Linux\\initramfs.img\0";
 
-/// Write an active Boot#### option with a file-only device path.
 fn set_boot_option(rt: *mut RuntimeServices, key: &str, path: &str) {
     set_boot_option_with(rt, key, path, &[]);
 }
 
-/// Write an active Boot#### option with a file-only device path and
-/// `optional` as its OptionalData.
 fn set_boot_option_with(rt: *mut RuntimeServices, key: &str, path: &str, optional: &[u8]) {
     let mut option = [0u8; 1024];
     option[..4].copy_from_slice(&1u32.to_le_bytes()); // LOAD_OPTION_ACTIVE
@@ -178,7 +164,6 @@ enum Media {
     Other,
 }
 
-/// Classify the disk this image was loaded from by its messaging node.
 fn boot_media(bs: &BootServices, image: Handle) -> Media {
     let mut interface = ptr::null_mut();
     let mut guid = loaded_image::PROTOCOL_GUID;
@@ -214,7 +199,6 @@ fn boot_media(bs: &BootServices, image: Handle) -> Media {
     Media::Other
 }
 
-/// This image's LoadedImage.LoadOptions.
 fn load_options(bs: &BootServices, image: Handle) -> &'static [u8] {
     let mut interface = ptr::null_mut();
     let mut guid = loaded_image::PROTOCOL_GUID;
@@ -233,7 +217,6 @@ fn load_options(bs: &BootServices, image: Handle) -> &'static [u8] {
     }
 }
 
-/// Whether any USB mass-storage pass-through handle exists.
 fn usb_storage_initialized(bs: &BootServices) -> bool {
     let mut count = 0;
     let mut handles = ptr::null_mut();
@@ -253,7 +236,6 @@ fn usb_storage_initialized(bs: &BootServices) -> bool {
     status == Status::SUCCESS && count != 0
 }
 
-/// The device path on a handle, without its end node.
 fn path_of(bs: &BootServices, handle: Handle) -> &'static [u8] {
     let mut interface = ptr::null_mut();
     let mut guid = device_path::PROTOCOL_GUID;
@@ -264,8 +246,6 @@ fn path_of(bs: &BootServices, handle: Handle) -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(path, path_length(path)) }
 }
 
-/// Length of a device path up to its end node.
-///
 /// # Safety
 /// `path` must be a complete device path.
 unsafe fn path_length(path: *const u8) -> usize {
@@ -286,18 +266,11 @@ fn loaded_image(bs: &BootServices, image: Handle) -> &'static loaded_image::Prot
     unsafe { &*interface.cast() }
 }
 
-/// Load this app again by its own full path, and by the short form: from the
-/// partition node on, recorded before the partition was resized. The other disk
-/// holds the same file, so the device must match too.
-///
-/// The test disks have the same partition GUID, and the first one published wins:
-/// the boot disk, unless `held` keeps the other one's handle from before.
 fn loads_from_own_disk(bs: &BootServices, image: Handle, held: bool) -> bool {
     let own = loaded_image(bs, image);
     let device = path_of(bs, own.device_handle);
     const HARD_DRIVE: usize = 42;
     const SIZE_FIELD: usize = 16;
-    // The file nodes and the end node.
     let file = unsafe {
         let start = own.file_path.cast::<u8>().cast_const();
         core::slice::from_raw_parts(start, path_length(start) + 4)
@@ -325,8 +298,6 @@ fn loads_from_own_disk(bs: &BootServices, image: Handle, held: bool) -> bool {
     loads(device, false) && (held || loads(&device[device.len() - HARD_DRIVE..], true))
 }
 
-/// Load a file that only the image's own disk has, by its full path. The device
-/// handle alone does not show which disk the bytes came from.
 fn loads_unique_file(bs: &BootServices, image: Handle, file: &str) -> bool {
     let mut interface = ptr::null_mut();
     let mut guid = device_path_from_text::PROTOCOL_GUID;
@@ -368,7 +339,6 @@ fn own_volume(bs: &BootServices, image: Handle) -> *mut simple_file_system::Prot
     interface.cast()
 }
 
-/// Open the file the first attempt leaves behind.
 fn open_left_file(volume: *mut simple_file_system::Protocol, mode: u64) -> *mut file::Protocol {
     let mut root = ptr::null_mut();
     let mut left = ptr::null_mut();
@@ -380,7 +350,6 @@ fn open_left_file(volume: *mut simple_file_system::Protocol, mode: u64) -> *mut 
     left
 }
 
-/// Exit with a written file still open, and note the volume's address.
 fn leave_file_open(bs: &BootServices, rt: *mut RuntimeServices, image: Handle) {
     let volume = own_volume(bs, image);
     let mode = file::MODE_READ | file::MODE_WRITE | file::MODE_CREATE;
@@ -394,8 +363,6 @@ fn leave_file_open(bs: &BootServices, rt: *mut RuntimeServices, image: Handle) {
 
 const LEFT: &[u8] = b"left";
 
-/// The firmware finished the file, left the volume writable, and refuses the
-/// volume's old address.
 fn left_file_was_finished(bs: &BootServices, rt: *mut RuntimeServices, image: Handle) -> bool {
     let old = get(rt, &TEST, "BootPolicyTestVolume").map_or(0, u64::from_le_bytes);
     let old = old as *mut simple_file_system::Protocol;
@@ -411,8 +378,6 @@ fn left_file_was_finished(bs: &BootServices, rt: *mut RuntimeServices, image: Ha
     refused && status == Status::SUCCESS && data[..size] == *LEFT
 }
 
-/// Keep the boot partition in use after this image exits, as a resident driver
-/// does. The partition stands in for the driver's own handle.
 fn hold_boot_partition(bs: &BootServices, image: Handle) {
     let device = loaded_image(bs, image).device_handle;
     let mut interface = ptr::null_mut();
@@ -430,7 +395,6 @@ fn hold_boot_partition(bs: &BootServices, image: Handle) {
     check(status == Status::SUCCESS, "OpenProtocol BY_DRIVER");
 }
 
-/// Whether every handle with a device path has its own.
 fn paths_are_unique(bs: &BootServices) -> bool {
     let mut count = 0;
     let mut handles = ptr::null_mut();
@@ -457,8 +421,6 @@ fn paths_are_unique(bs: &BootServices) -> bool {
     unique
 }
 
-/// How many volumes hold `name`, each opened through its own file system.
-/// All roots stay open at once: volumes must not share state.
 fn volumes_with(bs: &BootServices, name: &str) -> usize {
     let mut count = 0;
     let mut handles = ptr::null_mut();
@@ -511,7 +473,6 @@ fn volumes_with(bs: &BootServices, name: &str) -> usize {
     found
 }
 
-/// Report an assertion failure to the host and terminate the guest.
 fn check(ok: bool, message: &str) {
     if !ok {
         serial("BPOL TEST FAILED: ");
@@ -543,7 +504,6 @@ fn exit_boot_services(image: Handle, bs: &BootServices) {
     check(status == Status::SUCCESS, "ExitBootServices");
 }
 
-/// Reset through firmware; the host runs every boot with -no-reboot.
 fn reset(rt: *mut RuntimeServices) -> ! {
     unsafe { ((*rt).reset_system)(efi::RESET_COLD, Status::SUCCESS, 0, ptr::null_mut()) };
     check(false, "ResetSystem returned");
@@ -558,7 +518,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
     let usb = usb_storage_initialized(bs);
     let phase = get(rt, &TEST, "BootPolicyTestPhase").map_or(0, |data| data[0]);
     match phase {
-        // Fresh store: the removable-media default path started us.
         0 => {
             check(
                 media == Media::Nvme,
@@ -569,7 +528,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                 load_options(bs, image).is_empty(),
                 "the fallback path passed load options",
             );
-            // Info level shows the firmware's USB and policy decisions.
             set(rt, &SETTINGS, "CrabEFILogLevel", NV_BS_RT, &[3]);
             set_boot_option_with(rt, "Boot0001", "\\EFI\\BOOT\\BOOTX64.EFI", &OPTIONAL_DATA);
             set_boot_order(rt, &[1]);
@@ -585,7 +543,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                 load_options(bs, image) == OPTIONAL_DATA.as_slice(),
                 "Boot0001 OptionalData is not the image's LoadOptions",
             );
-            // BROKEN.EFI is on NVMe but does not load; USB.EFI is on USB only.
             set_boot_option(rt, "Boot0002", "\\EFI\\POLICY\\BROKEN.EFI");
             set_boot_option(rt, "Boot0003", "\\EFI\\POLICY\\USB.EFI");
             set_boot_order(rt, &[2, 3]);
@@ -604,18 +561,14 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
             serial("BPOL USB FALLBACK PASSED\r\n");
             reset(rt);
         }
-        // Deny: Boot0003 is refused and the menu only offers NVMe.
         3 => {
             check(media == Media::Nvme, "Deny policy booted external media");
             set(rt, &SETTINGS, "CrabEFIExternalBoot", NV_BS, &[1]);
-            // A pending MokManager request needs USB before automatic boot.
             set(rt, &SHIM_LOCK, "MokSB", NV_BS_RT, &[0]);
             set(rt, &TEST, "BootPolicyTestPhase", NV_BS_RT, &[4]);
             serial("BPOL DENY PASSED\r\n");
             reset(rt);
         }
-        // MenuOnly: USB is up for MokManager, Boot0003 on USB is refused and
-        // the menu times out into NVMe.
         4 => {
             check(
                 media == Media::Nvme,
@@ -626,8 +579,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                 volumes_with(bs, "\\EFI\\POLICY\\USB.EFI") == 0,
                 "MenuOnly showed the USB volume to an internal image",
             );
-            // Each boot is a new QEMU process, so the deferred journal of
-            // runtime writes does not survive: move on before ExitBootServices.
             set(rt, &TEST, "BootPolicyTestPhase", NV_BS_RT, &[5]);
             exit_boot_services(image, bs);
             check(
@@ -638,8 +589,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                 try_set(rt, &SETTINGS, "CrabEFIExternalBoot", 0, &[]) != Status::SUCCESS,
                 "OS deleted the policy",
             );
-            // An append keeps the stored NV+BS attributes; it must fail too,
-            // or it would leave a malformed policy for the next boot.
             check(
                 try_set(
                     rt,
@@ -663,7 +612,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
             serial("BPOL MENU ONLY PASSED\r\n");
             reset(rt);
         }
-        // The runtime writes above did not change the policy.
         5 => {
             check(
                 media == Media::Nvme,
@@ -673,13 +621,11 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
                 get(rt, &SETTINGS, "CrabEFIExternalBoot").is_some_and(|data| data[0] == 1),
                 "the policy changed at runtime",
             );
-            // Boot-time code wrote something CrabEFI cannot read.
             set(rt, &SETTINGS, "CrabEFIExternalBoot", NV_BS, &[9]);
             set(rt, &TEST, "BootPolicyTestPhase", NV_BS_RT, &[6]);
             serial("BPOL RUNTIME WRITES PASSED\r\n");
             reset(rt);
         }
-        // A malformed policy denies external boot.
         6 => {
             check(
                 media == Media::Nvme,
@@ -691,8 +637,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
             serial("BPOL MALFORMED PASSED\r\n");
             reset(rt);
         }
-        // Boot0001 starts from NVMe, fails, is retried on USB, fails, and
-        // starts from NVMe again.
         7 => {
             let attempt = get(rt, &TEST, "BootPolicyTestAttempt").map_or(0, |data| data[0]);
             let expected = if attempt == 1 {

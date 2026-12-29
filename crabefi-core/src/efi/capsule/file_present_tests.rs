@@ -1,6 +1,3 @@
-//! Capsule files on a real FAT32 ESP. ab-update-test covers what the firmware
-//! makes of them.
-
 use core::cell::Cell;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -23,24 +20,19 @@ use crate::platform::{CapsuleDelivery, CapsuleFileTrigger};
 use crate::platform::{FirmwareInfo, FirmwareSlots, FmapRegion, StorageError};
 
 const RELEASE_6: &[u8] = include_bytes!("testdata/release-6.cap");
-/// The same signed payload in another envelope.
 const RELEASE_6B: &[u8] = include_bytes!("testdata/release-6b.cap");
-/// Release 6 with its one item listed twice.
 const REPEATED: &[u8] = include_bytes!("testdata/repeated.cap");
 const SIGNER: &[u8] = include_bytes!("testdata/signer.der");
 
 const SECTOR: usize = 512;
 const ESP_START: usize = 2048;
-/// `mkfs.fat -R`: the sectors before the FAT.
 const RESERVED: usize = 32;
 const FILE: &str = "EFI\\UpdateCapsule\\fw.cap";
 
 std::thread_local! {
-    /// Writes to any medium until the power fails.
     static WRITES_LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
-/// Count one write. `false` once the power is gone: nothing changes any more.
 fn powered() -> bool {
     let left = WRITES_LEFT.get();
     WRITES_LEFT.set(left.saturating_sub(1));
@@ -82,7 +74,6 @@ impl BlockDevice for Disk {
     }
 }
 
-/// A GPT disk with `esps` ESPs from sfdisk. mkfs.fat formats the first.
 fn disk(esps: usize) -> Disk {
     let file = tempfile();
     file.1.set_len(40 << 20).unwrap();
@@ -152,7 +143,6 @@ impl Disk {
         esp.flush().unwrap();
     }
 
-    /// Change the size in the directory entry of `path`.
     fn claim_size(&mut self, path: &str, size: u32) {
         let entry = self.esp().find_file(path).unwrap();
         let record = self.image.windows(32).position(|w| w == entry.as_bytes());
@@ -161,7 +151,6 @@ impl Disk {
         self.image[end - size.as_bytes().len()..end].copy_from_slice(size.as_bytes());
     }
 
-    /// Link the first cluster of `path` to itself.
     fn loop_chain(&mut self, path: &str) {
         let first = self.esp().find_file(path).unwrap().first_cluster();
         let link = U32::new(first);
@@ -170,7 +159,6 @@ impl Disk {
     }
 }
 
-/// Run `f` with `disks` as the disks of the platform.
 fn with_disks<R>(disks: &mut [Disk], external_boot: ExternalBoot, f: impl FnOnce() -> R) -> R {
     let mut disks: Vec<&mut dyn BlockDevice> = disks.iter_mut().map(|disk| disk as _).collect();
     struct Registered;
@@ -199,7 +187,6 @@ fn find(disks: &mut [Disk], external_boot: ExternalBoot) -> Option<Vec<CapsuleFi
     })
 }
 
-/// Whether the firmware would delete the first file.
 fn deletable(disks: &mut [Disk]) -> bool {
     let files = find(disks, ExternalBoot::Allow).unwrap();
     with_disks(disks, ExternalBoot::Allow, || {
@@ -241,7 +228,6 @@ fn too_many_files_esps_or_bytes_are_not_read() {
 
     assert_eq!(count(&mut [disk(MAX_ESPS + 1)]), None);
 
-    // A file that is empty or too large does not keep the others from use.
     let mut disks = [disk(1)];
     disks[0].put(FILE, RELEASE_6);
     let others = [1, 2, 3].map(|number| format!("{CAPSULE_FILE_DIRECTORY}\\{number}"));
@@ -264,7 +250,6 @@ fn a_looping_file_or_directory_does_not_keep_the_boot_busy() {
     disks[0].loop_chain(FILE);
     assert!(!deletable(&mut disks), "a delete would follow the loop");
 
-    // Deleted names fill the first cluster, so the directory has no end.
     let mut disks = [disk(1)];
     let names = [1, 2, 3, 4, 5, 6]
         .map(|number| format!("{CAPSULE_FILE_DIRECTORY}\\a long name to fill it {number}"));
@@ -277,24 +262,19 @@ fn a_looping_file_or_directory_does_not_keep_the_boot_busy() {
     }
     esp.flush().unwrap();
     disks[0].loop_chain(CAPSULE_FILE_DIRECTORY);
-    // The walk ends at the largest directory FAT allows, 4096 of its clusters.
     assert_eq!(count(&mut disks), Some(0));
-    // With more of them it ends at the limit for all reads.
     let mut disks = [0; 3].map(|_| disks[0].copy());
     assert_eq!(count(&mut disks), None);
-    // The partition tables come on top.
     let reads = disks.iter().map(|disk| disk.reads).sum::<u32>();
     assert!((MAX_READS..MAX_READS + 1024).contains(&reads), "{reads}");
 }
 
-/// FAT forbids `\` in a name, but nothing stops a crafted ESP.
 #[test]
 #[cfg_attr(miri, ignore = "runs mkfs.fat")]
 fn a_name_cannot_lead_out_of_the_capsule_directory() {
     let mut disks = [disk(1)];
     disks[0].put("EFI\\outside.cap", RELEASE_6);
     disks[0].put("EFI\\UpdateCapsule\\..+outside.cap", SIGNER);
-    // The start of the long name, in one piece in its directory entry.
     let units =
         |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
     let (from, to) = (units("..+ou"), units("..\\ou"));
@@ -304,7 +284,6 @@ fn a_name_cannot_lead_out_of_the_capsule_directory() {
     assert!(!deletable(&mut disks), "a delete would follow the name");
 }
 
-/// The inactive slot. QEMU cannot cut the power at a chosen write to it.
 struct Flash {
     info: FirmwareInfo,
     has_slots: bool,
@@ -399,7 +378,6 @@ impl CapsuleBackend for Flash {
     }
 }
 
-/// As a worn-out SD card does.
 #[test]
 #[cfg_attr(miri, ignore = "runs mkfs.fat")]
 fn nothing_installs_from_a_medium_that_drops_writes() {
@@ -436,7 +414,6 @@ fn a_lost_flash_write_fails_the_update() {
     }
 }
 
-/// Without slots the write would destroy the running firmware.
 #[test]
 #[cfg_attr(miri, ignore = "runs mkfs.fat")]
 fn without_slots_a_file_waits_and_a_check_writes_nothing() {
@@ -449,7 +426,6 @@ fn without_slots_a_file_waits_and_a_check_writes_nothing() {
     assert_eq!(flash.inactive, [0xff; SLOT_SIZE]);
 }
 
-/// Release 6 hangs, so release 5 runs again after the trial.
 #[test]
 #[cfg_attr(miri, ignore = "runs mkfs.fat")]
 fn a_power_cut_at_any_write_never_repeats_an_install() {
@@ -462,21 +438,18 @@ fn a_power_cut_at_any_write_never_repeats_an_install() {
         WRITES_LEFT.set(cut);
         flash.boot(&mut disks);
         let complete = WRITES_LEFT.replace(usize::MAX) > 0;
-        // The first may still install, the second follows the rollback.
         flash.boot(&mut disks);
         flash.boot(&mut disks);
         assert!(flash.activations <= 1, "cut after {cut} writes");
         if complete {
             assert_eq!(flash.activations, 1);
             assert_eq!(count(&mut disks), Some(0));
-            // Both files, the erase, the image and the activation.
             assert!(cut >= 5, "only {cut} writes");
             break;
         }
     }
 }
 
-/// `--guid` of testdata/gen.sh in EFI byte order.
 const RELEASE_GUID: [u8; 16] = *r_efi::efi::Guid::from_fields(
     0x0011_2233,
     0x4455,

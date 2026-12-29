@@ -1,24 +1,9 @@
-//! Capsule Result Variable Generation
-//!
-//! After capsule application, the firmware records the result in EFI variables
-//! so the OS can query what happened.
-//!
-//! # Variable Format
-//!
-//! Result variables are named `Capsule####` (where #### is a hex index) under
-//! the `EFI_CAPSULE_REPORT_GUID` namespace.
-//!
-//! # References
-//!
-//! - UEFI Specification 2.10, Section 8.5.5 — Capsule Result Variable
-
 use crabefi_efi_types::varstore::log::Overflow;
 use crabefi_runtime_abi::capsule::ESRT_LAST_ATTEMPT_VARIABLE_NAME;
 use r_efi::efi::Guid;
 use zerocopy::little_endian::U32;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-/// On-wire `EFI_CAPSULE_RESULT_VARIABLE_HEADER` layout (44 bytes).
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 struct RawCapsuleResultVariableHeader {
@@ -29,7 +14,6 @@ struct RawCapsuleResultVariableHeader {
     capsule_status: U32,
 }
 
-/// On-wire ESRT last-attempt persistence record (12 bytes).
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 struct RawLastAttemptRecord {
@@ -38,45 +22,31 @@ struct RawLastAttemptRecord {
     status: U32,
 }
 
-/// EFI Capsule Report GUID (vendor GUID for Capsule#### variables).
 pub const EFI_CAPSULE_REPORT_GUID: Guid =
     Guid::from_bytes(&crabefi_runtime_abi::capsule::CAPSULE_REPORT_VARIABLE_GUID);
 
 const LAST_ATTEMPT_RECORD_VERSION: u32 = 1;
 
-/// Capsule application result status codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum CapsuleResultStatus {
-    /// Capsule was applied successfully.
     Success = 0,
-    /// Generic error.
     Error = 1,
-    /// Authentication / signature verification failed.
     ErrorAuthFailed = 2,
-    /// Invalid capsule image.
     ErrorInvalidImage = 3,
-    /// Capsule type not supported.
     ErrorUnsupported = 4,
-    /// Flash write operation failed.
     ErrorFlashWriteFailed = 5,
-    /// Firmware version is below the lowest supported version.
     ErrorVersionTooLow = 6,
 }
 
-/// Result of a capsule application attempt.
 #[derive(Debug, Clone)]
 pub struct CapsuleResult {
-    /// Overall status.
     pub status: CapsuleResultStatus,
-    /// Firmware version that was attempted (from the capsule).
     pub capsule_version: u32,
-    /// Whether this attempt targeted the firmware resource advertised by ESRT.
     pub(crate) updates_esrt: bool,
 }
 
 impl CapsuleResult {
-    /// Create a success result.
     pub fn success(version: u32) -> Self {
         Self {
             status: CapsuleResultStatus::Success,
@@ -85,7 +55,6 @@ impl CapsuleResult {
         }
     }
 
-    /// Create a failure result for the ESRT firmware resource.
     pub fn failure(status: CapsuleResultStatus, version: u32) -> Self {
         Self {
             status,
@@ -94,7 +63,6 @@ impl CapsuleResult {
         }
     }
 
-    /// Create a capsule report that must not change firmware-resource state.
     #[cfg(feature = "capsule-update")]
     pub(crate) fn report_only(status: CapsuleResultStatus) -> Self {
         Self {
@@ -105,24 +73,13 @@ impl CapsuleResult {
     }
 }
 
-/// Record a capsule result as an EFI variable.
-///
-/// Creates or updates a `Capsule####` variable in the capsule report
-/// namespace. The variable contains a serialized result header.
-///
-/// # Arguments
-///
-/// - `index`: The capsule index (0, 1, 2, ...).
-/// - `result`: The capsule application result.
 pub fn record_capsule_result(index: usize, result: &CapsuleResult) {
     use crate::efi::runtime_image::client::variables;
 
-    // Build variable name: "Capsule####" in UTF-16
     let name_str = alloc::format!("Capsule{:04X}", index);
     let mut name_u16: alloc::vec::Vec<u16> = name_str.encode_utf16().collect();
-    name_u16.push(0); // null terminator
+    name_u16.push(0);
 
-    // Build the result variable data (EFI_CAPSULE_RESULT_VARIABLE_HEADER).
     let header = RawCapsuleResultVariableHeader {
         variable_total_size: U32::new(core::mem::size_of::<RawCapsuleResultVariableHeader>() as u32),
         reserved: U32::new(0),
@@ -131,8 +88,7 @@ pub fn record_capsule_result(index: usize, result: &CapsuleResult) {
         capsule_status: U32::new(result.status as u32),
     };
 
-    // Attributes: NV + BS + RT
-    let attributes = 0x07u32; // NV | BS | RT
+    let attributes = 0x07u32;
 
     let status = variables::set(
         &EFI_CAPSULE_REPORT_GUID,
@@ -168,14 +124,13 @@ pub fn record_capsule_result(index: usize, result: &CapsuleResult) {
     }
 }
 
-/// Record a failed or rolled back update in the ESRT last-attempt state.
 #[cfg(feature = "capsule-update")]
 pub(crate) fn record_last_attempt(version: u32, status: CapsuleResultStatus) {
     let attempt = encode_last_attempt(&CapsuleResult::failure(status, version));
     if let Err(error) = crate::efi::varstore::persistence::persist_firmware_variable(
         &EFI_CAPSULE_REPORT_GUID,
         ESRT_LAST_ATTEMPT_VARIABLE_NAME,
-        0x07, // NV | BS | RT
+        0x07,
         &attempt,
         Overflow::Allow,
     ) {

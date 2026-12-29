@@ -8,8 +8,6 @@ use crate::settings::{
 };
 use alloc::vec::Vec;
 
-// ─── Sections ───────────────────────────────────────────────────────────
-
 pub(super) fn visible_sections(cfr: &CfrInfo<'_>, items: &[MenuItem]) -> Vec<usize> {
     items
         .iter()
@@ -34,7 +32,6 @@ pub(super) fn section_of(items: &[MenuItem], index: usize) -> usize {
         .find(|i| matches!(items[*i], MenuItem::FormHeader { .. }))
         .unwrap_or(0)
 }
-/// Visible rows of a section (options, subform headings and comments).
 pub(super) fn section_rows(cfr: &CfrInfo<'_>, items: &[MenuItem], header: usize) -> Vec<usize> {
     let start = if matches!(items.get(header), Some(MenuItem::FormHeader { .. })) {
         header + 1
@@ -72,7 +69,6 @@ pub(super) fn first_selectable(items: &[MenuItem], rows: &[usize]) -> Option<usi
     rows.iter().copied().find(|i| is_selectable(&items[*i]))
 }
 
-/// Home/End/Page movement over the selectable rows of one section.
 pub(super) fn graphical_page_selection(
     items: &[MenuItem],
     rows: &[usize],
@@ -127,8 +123,6 @@ pub(super) fn keep_graphical_selection_visible(
     );
 }
 
-// ─── Actions ────────────────────────────────────────────────────────────
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FwAction {
     Edit,
@@ -167,7 +161,6 @@ pub(super) fn strip_actions(items: &[MenuItem], state: &GraphicalState) -> Vec<F
     }
 }
 
-/// Focus order: the selected option's actions, then the page-wide strip.
 pub(super) fn actions(
     cfr: &CfrInfo<'_>,
     items: &[MenuItem],

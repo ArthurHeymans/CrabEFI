@@ -1,20 +1,12 @@
-//! Payload MM gate test: runs as a boot option, i.e. after CrabEFI ended MM's
-//! firmware phase, and checks that ring 0 cannot use firmware-only MM
-//! commands, write the flash directly or load a second MM image.
-//!
-//! Prints `MMGATE PASS|FAIL <check>` lines and `MMGATE DONE` on COM1.
-
 #![no_std]
 #![no_main]
-// It plays a hostile ring-0 OS and links only r-efi on purpose, so it pokes
-// the MM buffer and flash directly instead of using firmware accessors.
 #![expect(clippy::disallowed_methods)]
 
 use core::panic::PanicInfo;
 use core::ptr::{read_volatile, write_volatile};
 use r_efi::efi::{self, Handle, Status, SystemTable};
 
-const COMM_MAGIC: u64 = 0x0056_4d4d_4241_5243; // "CRABMMV\0"
+const COMM_MAGIC: u64 = 0x0056_4d4d_4241_5243;
 const COMM_VERSION: u32 = 2;
 const STATUS_PENDING: u64 = u64::MAX;
 const NAME_OFFSET: u64 = 0x100;
@@ -74,7 +66,6 @@ fn result(pass: bool, name: &str) {
     serial("\r\n");
 }
 
-/// Find the MM request buffer: a RuntimeServicesData page starting with its magic.
 unsafe fn find_comm(system_table: *mut SystemTable) -> Option<u64> {
     let bs = (*system_table).boot_services;
     let mut map = [0u8; 16384];
@@ -141,7 +132,6 @@ fn request(command: u32) -> Request {
     }
 }
 
-/// Flash offset and size of an FMAP area in the memory-mapped flash below 4 GiB.
 unsafe fn fmap_area(flash_base: u64, flash_size: u64, wanted: &[u8]) -> Option<(u64, u64)> {
     let mut offset = 0;
     while offset + 8 <= flash_size {
@@ -175,7 +165,6 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
         return Status::SUCCESS;
     };
     unsafe {
-        // Positive control: MM answers, and says which flash path it uses.
         result(mm_call(comm, request(CMD_PING), &[], &[]) == 0, "ping");
         let services = read_volatile(core::ptr::addr_of!((*(comm as *const Request)).attributes));
         serial(if services & 1 != 0 {
@@ -184,7 +173,6 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
             "MMGATE INFO flash path: MM drives the flash itself\r\n"
         });
 
-        // Firmware-only commands after READY_TO_BOOT.
         let mut write = request(CMD_FIRMWARE_WRITE);
         write.offset = 0;
         write.data_size = 1;
@@ -215,7 +203,6 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
             "setup-authorize-denied",
         );
 
-        // Direct flash write to the variable store from ring 0.
         let (flash_size, flash_base) = (8u64 << 20, (1u64 << 32) - (8u64 << 20));
         match fmap_area(flash_base, flash_size, b"SMMSTORE") {
             Some((store, _)) => {
@@ -229,7 +216,6 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
             None => result(false, "ring0-flash-write-blocked (no SMMSTORE in FMAP)"),
         }
 
-        // A second payload MM load must be refused by coreboot.
         let mut eax: u32 = (1 << 8) | 0xe8;
         let context = [0u8; 64];
         core::arch::asm!(

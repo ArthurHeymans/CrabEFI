@@ -1,16 +1,3 @@
-//! Intel 700-series (X710 / XL710 / XXV710 / X722) polled 10/25/40GbE driver.
-//!
-//! Architecture follows Linux `drivers/net/ethernet/intel/i40e/`:
-//! - Lazy probe (PCI memory decode only, no bus mastering, no DMA allocations).
-//! - On [`NetDevice::start`]: runs PF reset with bus mastering still disabled,
-//!   masks legacy INTx and MSI/MSI-X, enables PCI bus mastering, brings up the
-//!   Admin Queue (`aq.rs`), discovers the PF's default VSI and TC0 queue set
-//!   handle, sets up a minimal paged-mode HMC (`hmc.rs`), allocates 64 TX and
-//!   64 RX descriptors, and enables queue 0.
-//! - On [`NetDevice::stop`] and OS handoff: disables RX/TX queues, verifies
-//!   `QENA_STAT == 0`, tears down HMC + AQ, issues PF reset, clears PCI bus
-//!   mastering, and retains DMA pages if hardware quiescence cannot be verified.
-
 mod aq;
 mod hmc;
 mod regs;
@@ -176,10 +163,8 @@ fn lookup_device(device_id: u16) -> Option<&'static DeviceEntry> {
         .find(|entry| entry.device_id == device_id)
 }
 
-/// Cache `is_link_up()` for 500 ms so tight SNP `GetStatus` loops don't hammer the AQ.
 const LINK_CACHE_MS: u64 = 500;
 
-/// Active DMA and firmware state allocated only while the NIC is started.
 struct ActiveState {
     aq: RefCell<AdminQueue>,
     hmc: LanHmc,
@@ -193,11 +178,9 @@ struct ActiveState {
     rx_bufs: DmaBuffer,
     rx_cur: usize,
     rx_drop_until_eof: bool,
-    /// `(cached_link_up, next_refresh_tsc)`
     link_cache: Cell<(bool, u64)>,
 }
 
-/// Polled Intel 700-series (X710 / XL710 / XXV710 / X722) NIC driver.
 pub struct I40eNic {
     pci_addr: PciAddress,
     name: &'static str,
@@ -210,33 +193,19 @@ pub struct I40eNic {
     active: Option<Box<ActiveState>>,
 }
 
-/// PCI probe predicate called during PCI driver binding.
 pub fn probe_pci(dev: &PciDevice) -> bool {
     dev.vendor_id == INTEL_VENDOR_ID && lookup_device(dev.device_id).is_some()
 }
 
-/// Why an Intel 700-series NIC was not bound.
 #[derive(Debug)]
 pub enum I40eInitError {
-    UnknownDevice {
-        device_id: u16,
-    },
-    InvalidBar0 {
-        bar_type: BarType,
-        address: u64,
-    },
-    Bar0TooSmall {
-        size: u64,
-        minimum: usize,
-    },
+    UnknownDevice { device_id: u16 },
+    InvalidBar0 { bar_type: BarType, address: u64 },
+    Bar0TooSmall { size: u64, minimum: usize },
     NoDmaDomain,
-    /// The NIC sits in a DMA domain without cache coherency.
     NonCoherentDma,
     PciConfig(pci::ConfigAccessError),
-    UnusableBar0 {
-        address: u64,
-        size: usize,
-    },
+    UnusableBar0 { address: u64, size: usize },
     InvalidMac(MacAddress),
 }
 
@@ -261,7 +230,6 @@ impl core::fmt::Display for I40eInitError {
     }
 }
 
-/// Initialize an Intel 700-series NIC in a stopped/lazy state.
 pub(crate) async fn init_controller(
     dev: &PciDevice,
 ) -> Result<Box<dyn NetDevice + Send>, I40eInitError> {
@@ -607,8 +575,6 @@ impl I40eNic {
         mmio.write32(regs::PFINT_DYN_CTL0, regs::PFINT_DYN_CTL0_INTENA);
     }
 
-    /// Discard any leading errored or multi-descriptor fragment RX slots; return
-    /// `Some((idx, len))` if a valid complete frame is sitting at `rx_cur`.
     fn peek_deliverable_rx(mmio: MmioRegion, st: &mut ActiveState) -> Option<(usize, usize)> {
         for _ in 0..NUM_RX_DESC {
             let idx = st.rx_cur;
@@ -941,7 +907,7 @@ impl NetDevice for I40eNic {
             return Err(NetError::NotStarted);
         };
 
-        // Reap any completed TX descriptors before checking ring capacity.
+        // Reap completed TX descriptors before checking ring capacity.
         while st.tx_in_flight > 0 {
             let desc = st.tx_ring.cells::<TxDesc>()[st.tx_head].get();
             if (desc.cmd_type_offset_bsz & TXD_DTYPE_MASK) != TXD_DTYPE_DESC_DONE {

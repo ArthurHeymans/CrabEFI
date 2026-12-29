@@ -42,8 +42,6 @@ fn full_existing_logs_are_rejected() {
     ));
 }
 
-/// A log whose Spec ID event declares `size` for SHA-256 digests. Like any
-/// Spec ID event it is wrapped in a legacy event.
 fn log_declaring_sha256_size(size: u16) -> Vec<u8> {
     let mut spec_id = SpecIdEvent::sha256_only();
     spec_id.digest_sizes[0].1 = size;
@@ -56,8 +54,6 @@ fn log_declaring_sha256_size(size: u16) -> Vec<u8> {
     log.log_data().to_vec()
 }
 
-/// The OS skips digests by the declared sizes, so events added to such a log
-/// would be unreadable.
 #[test]
 fn logs_declaring_a_wrong_digest_size_are_not_continued() {
     let banks = [TPM_ALG_SHA256];
@@ -93,7 +89,6 @@ fn a_sha1_event_that_does_not_fit_leaves_the_log_unchanged() {
     assert_eq!(log.log_data().len(), log.capacity());
 }
 
-/// Counts the extends that reach the TPM.
 struct CountingTpm(Arc<AtomicUsize>);
 
 impl Tpm2Device for CountingTpm {
@@ -115,7 +110,6 @@ impl Tpm2Device for CountingTpm {
 fn a_missing_digest_blocks_the_extend_but_a_full_log_does_not() {
     let extends = Arc::new(AtomicUsize::new(0));
     let tpm = Box::leak(Box::new(CountingTpm(extends.clone())));
-    // Room for one event with both digests.
     init_state_with_platform_tpm(buffer(256), None, tpm).unwrap();
     let mut guard = TCG2_STATE.lock();
     let state = guard.as_mut().unwrap();
@@ -134,7 +128,6 @@ fn a_missing_digest_blocks_the_extend_but_a_full_log_does_not() {
     assert!(logged_both > logged);
     assert_eq!(extends.load(Ordering::Relaxed), 1);
 
-    // The second one does not fit, but still reaches the TPM.
     assert_eq!(
         extend_and_maybe_log(state, 0, EV_SEPARATOR, &both, b"", true),
         Err(TcgError::LogFull)

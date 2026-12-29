@@ -1,5 +1,3 @@
-//! Early serial and framebuffer logging, before EFI or the heap is available.
-
 use crate::{memory, tables};
 
 pub(crate) fn init_serial(cb_info: &tables::CorebootInfo) {
@@ -20,7 +18,6 @@ pub(crate) fn start(
     framebuffer: Option<crabefi::FramebufferConfig>,
     coreboot_table_ptr: u64,
 ) {
-    // Initialize logging (idempotent — init_platform() will call it again).
     crabefi::logger::init();
     #[cfg(feature = "efi")]
     apply_early_log_level(cb_info);
@@ -38,16 +35,9 @@ pub(crate) fn start(
     log::info!("CrabEFI v{} starting...", env!("CARGO_PKG_VERSION"));
     log::info!("Coreboot table pointer: {:#x}", coreboot_table_ptr);
 
-    // Log parsed coreboot tables
     log_coreboot_info(cb_info);
 }
 
-/// Apply CrabEFI's persisted log level before normal platform initialization.
-///
-/// Keep this path read-only and silent: at this point the heap, SPI drivers, and
-/// full EFI variable services are not initialized yet. Coreboot-specific code is
-/// limited to discovering the memory-mapped SMMSTORE region; parsing the EDK2
-/// variable-store format is handled by the generic CrabEFI logger helper.
 #[cfg(feature = "efi")]
 fn apply_early_log_level(cb_info: &tables::CorebootInfo) {
     let Some(smmstore) = cb_info.smmstorev2 else {
@@ -120,7 +110,6 @@ fn log_coreboot_info(cb_info: &tables::CorebootInfo) {
         log::info!("  Devicetree: {:#x} ({} bytes)", fdt_addr, fdt_size);
     }
 
-    // Print memory map summary
     let total_ram: u64 = cb_info
         .memory_map
         .iter()

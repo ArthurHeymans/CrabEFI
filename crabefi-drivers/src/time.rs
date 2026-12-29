@@ -1,34 +1,19 @@
-//! Time and delay functions
-//!
-//! This module provides timing primitives using a high-resolution monotonic counter:
-//! - **x86_64**: TSC (Time Stamp Counter) calibrated against the ACPI PM timer
-//! - **aarch64**: ARM Generic Timer (`CNTPCT_EL0` / `CNTFRQ_EL0`)
-
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use crate::arch::x86::io;
 use crate::cell::LocalCell;
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
-/// Timing calibration state.
-///
 /// On x86, the TSC is calibrated against the ACPI PM timer.
 /// On aarch64, the ARM Generic Timer frequency register is read directly.
 #[derive(Clone, Copy)]
 struct TimingState {
-    /// Counter frequency in Hz (set during calibration)
     counter_freq_hz: u64,
     platform: Option<&'static dyn crate::platform::Timer>,
-    /// Initial counter value at boot (for relative timestamps in log output)
     boot_counter: u64,
-    /// Whether `counter_freq_hz` was set by calibration or the platform rather
-    /// than being the pre-calibration placeholder.
     calibrated: bool,
 }
 
-/// Calibration data. A plain `Copy` cell so the log path can read it from any
-/// context without a borrow.
-///
 /// The placeholder frequency keeps early log timestamps and delays sane until
 /// the architecture calibration runs; it is not a valid final value on any
 /// architecture.
@@ -39,7 +24,6 @@ static TIMING: LocalCell<TimingState> = LocalCell::new(TimingState {
     calibrated: false,
 });
 
-/// Record the calibrated counter frequency.
 pub fn set_counter_frequency(freq_hz: u64) {
     if freq_hz == 0 {
         return;
@@ -51,23 +35,14 @@ pub fn set_counter_frequency(freq_hz: u64) {
     });
 }
 
-/// Counter value recorded at boot, for relative timestamps.
 pub fn boot_counter() -> u64 {
     TIMING.get().boot_counter
 }
 
-/// Record the boot counter value.
 pub fn set_boot_counter(counter: u64) {
     TIMING.update(|t| t.boot_counter = counter);
 }
 
-// ============================================================================
-// Architecture-agnostic counter interface
-// ============================================================================
-
-/// Read the monotonic counter value
-///
-/// Returns a raw counter value whose frequency is reported by `counter_frequency()`.
 #[inline]
 pub fn read_counter() -> u64 {
     TIMING
@@ -76,7 +51,6 @@ pub fn read_counter() -> u64 {
         .map_or_else(native_counter, |timer| timer.current_ticks())
 }
 
-/// Read the CPU counter directly, including in platform timer implementations.
 #[inline]
 pub fn native_counter() -> u64 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -93,18 +67,12 @@ pub fn native_counter() -> u64 {
     }
 }
 
-/// Get the counter frequency in Hz
 pub fn counter_frequency() -> u64 {
     TIMING.get().counter_freq_hz
 }
 
-// Compatibility names must refer to the same clock on every architecture.
 pub use counter_frequency as tsc_frequency;
 pub use read_counter as rdtsc;
-
-// ============================================================================
-// x86_64: ACPI PM Timer calibration
-// ============================================================================
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86_calibration {
@@ -114,13 +82,11 @@ mod x86_calibration {
     /// ACPI PM timer frequency: 3.579545 MHz
     const PM_TIMER_FREQ: u64 = 3_579_545;
 
-    /// PM timer I/O port (set during calibration)
     static PM_TIMER_PORT: AtomicU16 = AtomicU16::new(0);
 
     /// PM timer is 32-bit (vs 24-bit)
     static PM_TIMER_32BIT: AtomicBool = AtomicBool::new(false);
 
-    /// Read the ACPI PM timer value
     #[inline]
     fn read_pm_timer() -> u32 {
         let port = PM_TIMER_PORT.load(Ordering::Relaxed);
@@ -130,7 +96,6 @@ mod x86_calibration {
         unsafe { io::inl(port) }
     }
 
-    /// ACPI FADT (Fixed ACPI Description Table)
     #[repr(C, packed)]
     #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
     struct AcpiFadt {
@@ -187,8 +152,7 @@ mod x86_calibration {
         (port != 0).then_some((port, fadt.flags & (1 << 8) != 0))
     }
 
-    /// Wait for `ticks` of the PM timer. `None` if it stopped, or if nothing
-    /// answers at its port.
+    /// `None` if the PM timer stopped or nothing answers at its port.
     fn wait_pm_ticks(ticks: u32, mask: u32) -> Option<()> {
         /// Both a tick and a port read take in the order of 0.3 us.
         const MAX_READS_PER_TICK: u32 = 10_000;
@@ -207,7 +171,6 @@ mod x86_calibration {
         Some(())
     }
 
-    /// Calibrate TSC using ACPI PM timer
     fn calibrate_tsc_with_pm_timer() -> Option<u64> {
         let port = PM_TIMER_PORT.load(Ordering::Relaxed);
         if port == 0 {
@@ -237,7 +200,6 @@ mod x86_calibration {
         u64::try_from(hz).ok().filter(|&hz| hz != 0)
     }
 
-    /// Initialize x86 timing (calibrate TSC via ACPI PM timer)
     pub fn init(acpi_rsdp: Option<u64>) {
         log::debug!("Initializing timing subsystem (x86 TSC)...");
 
@@ -264,13 +226,8 @@ mod x86_calibration {
     }
 }
 
-// ============================================================================
-// aarch64: ARM Generic Timer
-// ============================================================================
-
 #[cfg(target_arch = "aarch64")]
 mod aarch64_timer {
-    /// Initialize aarch64 timing from the Generic Timer frequency register
     pub fn init(_acpi_rsdp: Option<u64>) {
         let freq = crate::arch::aarch64::read_counter_freq();
 
@@ -291,18 +248,8 @@ mod aarch64_timer {
     }
 }
 
-// ============================================================================
-// Public API (arch-agnostic)
-// ============================================================================
-
-// ============================================================================
-// riscv64: RISC-V rdtime counter
-// ============================================================================
-
 #[cfg(target_arch = "riscv64")]
 mod riscv64_timer {
-    /// Initialize riscv64 timing.
-    ///
     /// The timer frequency comes from the FDT (`/cpus/timebase-frequency`) and
     /// must be recorded with [`super::set_counter_frequency`] before this runs.
     /// If it was not, fall back to 10 MHz, the QEMU virt default.
@@ -323,11 +270,6 @@ mod riscv64_timer {
     }
 }
 
-/// Initialize timing subsystem
-///
-/// # Arguments
-///
-/// * `acpi_rsdp` - Optional ACPI RSDP physical address from coreboot
 pub fn init(acpi_rsdp: Option<u64>) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     x86_calibration::init(acpi_rsdp);
@@ -337,7 +279,6 @@ pub fn init(acpi_rsdp: Option<u64>) {
     riscv64_timer::init(acpi_rsdp);
 }
 
-/// Install the counter and its calibration together.
 pub fn init_from_platform(timer: &'static dyn crate::platform::Timer) {
     let freq = timer.ticks_per_second();
     if freq == 0 {
@@ -360,7 +301,6 @@ pub(crate) fn ticks(duration: u64, hz: u64, units_per_second: u64) -> u64 {
         .min(i64::MAX as u128) as u64
 }
 
-/// Spin-wait for approximately `us` microseconds
 #[inline]
 pub fn delay_us(us: u64) {
     if let Some(timer) = TIMING.get().platform {
@@ -380,13 +320,11 @@ pub fn delay_us(us: u64) {
     }
 }
 
-/// Spin-wait for approximately `ms` milliseconds
 #[inline]
 pub fn delay_ms(ms: u64) {
     delay_us(ms.saturating_mul(1000));
 }
 
-/// [`delay_us`] as an embedded-hal delay, for drivers written against it.
 pub struct Delay;
 
 impl embedded_hal::delay::DelayNs for Delay {
@@ -395,27 +333,12 @@ impl embedded_hal::delay::DelayNs for Delay {
     }
 }
 
-/// A deadline-based timeout for polling loops
-///
-/// # Example
-///
-/// ```ignore
-/// let timeout = Timeout::from_ms(1000);  // 1 second timeout
-/// while !timeout.is_expired() {
-///     if check_condition() {
-///         return Ok(());
-///     }
-///     core::hint::spin_loop();
-/// }
-/// return Err(TimeoutError);
-/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timeout {
     deadline: u64,
 }
 
 impl Timeout {
-    /// Create a timeout that expires after `us` microseconds
     #[inline]
     pub fn from_us(us: u64) -> Self {
         Self::after(us, 1_000_000)
@@ -433,31 +356,21 @@ impl Timeout {
         }
     }
 
-    /// Create a timeout that expires after `ms` milliseconds
     #[inline]
     pub fn from_ms(ms: u64) -> Self {
         Self::after(ms, 1000)
     }
 
-    /// Reconstruct a `Timeout` from a raw deadline value previously
-    /// obtained via [`raw_deadline()`](Self::raw_deadline).
-    ///
-    /// This is useful for storing a deadline in a state machine that
-    /// cannot hold a `Timeout` directly (e.g. inside an enum stored
-    /// in a `Mutex`).
     #[inline]
     pub fn from_raw(deadline: u64) -> Self {
         Self { deadline }
     }
 
-    /// Return the raw counter deadline for later reconstruction via
-    /// [`from_raw()`](Self::from_raw).
     #[inline]
     pub fn raw_deadline(&self) -> u64 {
         self.deadline
     }
 
-    /// Check if the timeout has expired
     #[inline]
     pub fn is_expired(&self) -> bool {
         let now = read_counter();
@@ -466,10 +379,6 @@ impl Timeout {
     }
 }
 
-/// Wait for a condition to become true, with timeout
-///
-/// Spins until `condition()` returns `true` or the timeout expires.
-/// Returns `true` if the condition was met, `false` if timeout expired.
 #[inline]
 pub fn wait_for<F>(timeout_ms: u64, condition: F) -> bool
 where

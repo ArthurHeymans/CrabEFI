@@ -1,5 +1,3 @@
-//! A disk in memory for tests.
-
 use alloc::vec::Vec;
 
 use crabefi_drivers::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};

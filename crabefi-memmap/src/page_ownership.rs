@@ -1,35 +1,18 @@
-//! Page-allocation ownership primitives.
-//!
-//! Addresses and sizes here are counted in *pages*, never in bytes. Byte values
-//! are converted at the boundary ([`PageAddr::from_bytes`], [`PageRange::from_bytes`])
-//! and the conversion is where overflow and misalignment are rejected, so the
-//! interior arithmetic needs no `checked_mul`/`checked_add` and no `/ PAGE_SIZE`.
-//!
-//! Verus checks the executable functions annotated with `verus_spec` directly.
-//! Normal Rust builds and standalone tests do not depend on the verifier.
-
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
-/// Page size (4KB)
 #[cfg_attr(verus_only, verus_verify)]
 pub const PAGE_SIZE: u64 = 4096;
 
-/// Largest page index whose byte address still fits in a `u64`.
 #[cfg_attr(verus_only, verus_verify)]
 const MAX_PAGE_INDEX: u64 = u64::MAX / PAGE_SIZE;
 
-/// A page-aligned physical address, stored as a page index.
-///
-/// Constructing one proves the address is page-aligned and that its byte form
-/// fits in a `u64`, so [`PageAddr::bytes`] is infallible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct PageAddr(u64);
 
 #[cfg_attr(verus_only, verus_verify)]
 impl PageAddr {
-    /// Convert a byte address, rejecting anything not page-aligned.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures
             r.is_some() == (address % PAGE_SIZE == 0),
@@ -43,7 +26,6 @@ impl PageAddr {
         }
     }
 
-    /// Byte address of the start of this page.
     #[cfg_attr(verus_only, verus_spec(r => ensures r == self@ * PAGE_SIZE))]
     pub const fn bytes(self) -> u64 {
         #[cfg(verus_only)]
@@ -51,7 +33,6 @@ impl PageAddr {
         self.0 * PAGE_SIZE
     }
 
-    /// Advance by `count` pages, rejecting addresses beyond the `u64` byte space.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures
             r.is_some() == ((self@ + count@) * PAGE_SIZE <= u64::MAX),
@@ -64,7 +45,6 @@ impl PageAddr {
         }
     }
 
-    /// Pages from `earlier` to `self`, or zero when `self` is not later.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures r@ == if self@ < earlier@ { 0 } else { self@ - earlier@ },
     ))]
@@ -73,7 +53,6 @@ impl PageAddr {
     }
 }
 
-/// A number of pages.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct PageCount(u64);
@@ -95,7 +74,6 @@ impl PageCount {
         self.0 == 0
     }
 
-    /// Size in bytes, or `None` when it does not fit in a `u64`.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures
             r.is_some() == (self@ * PAGE_SIZE <= u64::MAX),
@@ -105,19 +83,14 @@ impl PageCount {
         self.0.checked_mul(PAGE_SIZE)
     }
 
-    /// Pages needed to cover `bytes`, rounding up.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures r@ * PAGE_SIZE >= bytes, r@ * PAGE_SIZE < bytes + PAGE_SIZE,
     ))]
     pub const fn covering_bytes(bytes: u64) -> Self {
-        // Verus models division and is_multiple_of but not div_ceil.
         Self(bytes / PAGE_SIZE + !bytes.is_multiple_of(PAGE_SIZE) as u64)
     }
 }
 
-/// A half-open range of pages: `start` inclusive, `end` exclusive.
-///
-/// Construction establishes `start <= end`, so the page count fits in `u64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct PageRange {
@@ -127,7 +100,6 @@ pub struct PageRange {
 
 #[cfg_attr(verus_only, verus_verify)]
 impl PageRange {
-    /// Build a range from a start page and a length.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures
             r.is_some() == ((start@ + count@) * PAGE_SIZE <= u64::MAX),
@@ -140,7 +112,6 @@ impl PageRange {
         }
     }
 
-    /// Build a range from its bounds, rejecting an inverted pair.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures
             r.is_some() == (start@ <= end@),
@@ -154,10 +125,6 @@ impl PageRange {
         }
     }
 
-    /// Build a range from a byte address and a page count.
-    ///
-    /// Rejects misaligned addresses, zero-length ranges, and ranges whose end
-    /// would leave the `u64` byte space.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures
             r.is_some() == (address % PAGE_SIZE == 0 && number_of_pages > 0
@@ -207,7 +174,6 @@ impl PageRange {
         self.pages().is_zero()
     }
 
-    /// Whether `other` lies entirely within `self`.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures r == (self.lo() <= other.lo() && other.hi() <= self.hi()),
     ))]
@@ -215,7 +181,6 @@ impl PageRange {
         self.start.0 <= other.start.0 && self.end.0 >= other.end.0
     }
 
-    /// The pages shared by both ranges, or `None` when they are disjoint.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures
             r.is_some() == (exists|p: int| self.holds(p) && other.holds(p)),
@@ -243,7 +208,6 @@ impl PageRange {
         }
     }
 
-    /// Whether the two ranges share at least one page.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures r == (exists|p: int| self.holds(p) && other.holds(p)),
     ))]
@@ -251,16 +215,11 @@ impl PageRange {
         self.intersection(other).is_some()
     }
 
-    /// Whether `later` begins exactly where `self` ends.
     #[cfg_attr(verus_only, verus_spec(r => ensures r == (self.hi() == later.lo())))]
     pub const fn is_adjacent_to(self, later: Self) -> bool {
         self.end.0 == later.start.0
     }
 
-    /// Split `self` around the contained range `inner`.
-    ///
-    /// Returns `None` when `inner` is not contained, so callers cannot compute
-    /// a residual from ranges that do not nest.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures
             r.is_some() == (self.lo() <= inner.lo() && inner.hi() <= self.hi()),
@@ -302,7 +261,6 @@ impl PageRange {
     }
 }
 
-/// The ranges that replace a range when a contained subrange is carved out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct RangeSplit {
@@ -348,7 +306,6 @@ verus! {
 }
 
 impl RangeSplit {
-    /// How many ranges replace the original one.
     #[cfg_attr(verus_only, verus_spec(r =>
         ensures r == 1 + (if self.head.is_some() { 1int } else { 0int })
             + (if self.tail.is_some() { 1int } else { 0int }),
@@ -357,7 +314,6 @@ impl RangeSplit {
         1 + self.head.is_some() as usize + self.tail.is_some() as usize
     }
 
-    /// The replacements in ascending address order.
     pub fn parts(self) -> impl Iterator<Item = PageRange> {
         self.head
             .into_iter()
@@ -366,10 +322,6 @@ impl RangeSplit {
     }
 }
 
-/// Whether a fixed-capacity table still fits after a replacement.
-///
-/// Written as checked arithmetic so an inconsistent `removed` count can never
-/// wrap the subtraction into a spuriously successful capacity check.
 #[cfg_attr(verus_only, verus_spec(fits =>
     ensures fits == (removed <= len && len as int - removed + inserted <= capacity),
 ))]
@@ -388,7 +340,6 @@ pub const fn fits_after_replacement(
     }
 }
 
-/// EFI memory types shared by the allocator and the standalone Verus checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 #[cfg_attr(verus_only, verus_verify)]
@@ -410,7 +361,6 @@ pub enum MemoryType {
     PersistentMemory = 14,
 }
 
-/// One live ownership record, parameterized by memory type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(verus_only, verus_verify)]
 pub struct PageAllocation<T: Copy> {
@@ -440,7 +390,6 @@ use vstd::laws_eq::obeys_concrete_eq;
 
 #[cfg(verus_only)]
 verus! {
-    // Count indices, not values: two identical records are two claims.
     pub open spec fn touching<T: Copy>(a: Seq<PageAllocation<T>>, n: int, r: PageRange) -> Set<int> {
         Set::range(0, n).filter(|i: int| exists|p: int| a[i].range.holds(p) && #[trigger] r.holds(p))
     }
@@ -468,8 +417,6 @@ verus! {
             && exists|m: PageAllocation<T>| uniform(a, all, m)
     }
 
-    // In a valid tiling the record holding the first uncovered page must
-    // start there. Otherwise it would overlap the last record of the prefix.
     proof fn next_exists<T: Copy>(a: Seq<PageAllocation<T>>, r: PageRange, seen: Set<int>, c: int)
         requires
             r.lo() <= c < r.hi(),
@@ -490,8 +437,6 @@ verus! {
         assert(a[i].range.lo() == c);
     }
 
-    // Once the prefix reaches the end, a disjoint table cannot contain
-    // another touching record: its first page is already accounted for.
     proof fn all_seen<T: Copy>(a: Seq<PageAllocation<T>>, r: PageRange, seen: Set<int>)
         requires
             seen.subset_of(touching(a, a.len() as int, r)),
@@ -547,7 +492,6 @@ fn touching_count<T: Copy>(allocations: &[PageAllocation<T>], range: PageRange) 
     count
 }
 
-// A successful lookup advances the cursor by at least one page.
 #[cfg_attr(verus_only, verus_spec(r =>
     ensures
         r matches Some(i) ==> i < allocations.len()
@@ -579,20 +523,6 @@ fn next_tile<T: Copy>(
     None
 }
 
-/// Find records whose exact, gap-free union covers `range`.
-///
-/// All records in the cover must share one memory type and one set of restore
-/// attributes, because the caller retypes the union through a single memory
-/// map descriptor. A range spanning records that differ in either field (for
-/// example a loader image holding a subclaim of a different memory type) has
-/// no single descriptor to retype and is therefore not coverable.
-///
-/// The returned synthesized record describes the full union. Empty records
-/// own no pages and are ignored. An empty request is never a cover.
-///
-/// Records are expected to be disjoint. That invariant is verified here rather
-/// than assumed: the caller drops every record inside `range`, so an unnoticed
-/// overlap would retype pages that another record still claims.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures
         obeys_concrete_eq::<T>() ==> (result.is_some() == coverable(allocations@, range)),
@@ -691,7 +621,6 @@ pub fn exact_cover<T: Copy + Eq>(
         chain_len += 1;
     }
 
-    // A duplicate or partial overlap is a touching record outside the chain.
     if touching_count(allocations, range) != chain_len {
         #[cfg(verus_only)]
         proof! {
@@ -710,7 +639,6 @@ pub fn exact_cover<T: Copy + Eq>(
 
 #[cfg(verus_only)]
 verus! {
-    // Each present slot contributes either zero or one owner of a given page.
     pub open spec fn claims<T: Copy>(slot: Option<PageAllocation<T>>, p: int) -> int {
         if slot matches Some(o) && o.range.holds(p) { 1 } else { 0 }
     }
@@ -746,10 +674,6 @@ verus! {
     }
 }
 
-/// Split one ownership record around a subrange.
-///
-/// The output is ordered as residual prefix, optional replacement, and residual
-/// suffix. Empty slots are omitted from the returned array.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures
         result.is_ok() == (allocation.range.lo() <= range.lo() && range.hi() <= allocation.range.hi()
@@ -761,8 +685,6 @@ pub fn split_allocation<T: Copy>(
     range: PageRange,
     replacement: Option<PageAllocation<T>>,
 ) -> Result<[Option<PageAllocation<T>>; 3], SplitError> {
-    // The residuals are computed around `range`, so a replacement covering
-    // anything else would leave a gap or an overlap in the ownership table.
     if matches!(replacement, Some(o) if o.range.start.0 != range.start.0 || o.range.end.0 != range.end.0)
     {
         return Err(SplitError::ReplacementRangeMismatch);
@@ -786,7 +708,6 @@ pub fn split_allocation<T: Copy>(
     };
     #[cfg(verus_only)]
     proof! { use_type_invariant(&range); }
-    // Keep occupied slots contiguous, including when freeing a prefix.
     Ok(match (head, replacement) {
         (None, None) => [tail, None, None],
         (Some(first), None) | (None, Some(first)) => [Some(first), tail, None],

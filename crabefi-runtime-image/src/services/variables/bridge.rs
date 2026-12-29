@@ -1,5 +1,3 @@
-//! Boot-time authorization and persistence callbacks.
-
 use super::VariableRequest;
 use crate::{
     efi,
@@ -9,8 +7,6 @@ use crate::{
 use crabefi_efi_types::secure_boot::{self, SecureBootVariable};
 use crabefi_runtime_abi::{BridgeRequest, VariableTimestamp, bridge_operation};
 
-/// Ask boot setup for narrowly scoped physical-presence authorization. Never
-/// consult boot callbacks at runtime, or authorize enrollment/other databases.
 pub(super) fn setup_pk_delete_authorized(
     store: &VariableStore,
     request: &VariableRequest<'_>,
@@ -38,8 +34,6 @@ pub(super) fn setup_pk_delete_authorized(
         .is_ok()
 }
 
-/// Ask boot setup whether its physical-presence action is writing exactly
-/// this SecureBootEnable value. Never consulted after ExitBootServices.
 pub(super) fn setup_secure_boot_enable_authorized(
     request: &VariableRequest<'_>,
     phase: Phase,
@@ -92,17 +86,12 @@ pub(super) fn persist_through_bridge(
     )
 }
 
-// The image audit allows a single register call site for the bridge, and the
-// link-time stack audit excuses this function's one indirect call by name.
-// Keep it a distinct symbol.
 #[inline(never)]
 fn call_boot_bridge(address: u64, request: &BridgeRequest) -> Result<(), efi::Status> {
     if address == 0 {
         return Err(efi::Status::WRITE_PROTECTED);
     }
     type Bridge = unsafe extern "C" fn(*const BridgeRequest) -> usize;
-    // The loader passes the bridge as an integer address. Recover the provenance
-    // the boot image exposed for it; a bare integer is not a callable pointer.
     let bridge = core::ptr::with_exposed_provenance::<u8>(address as usize);
     // SAFETY: runtime initialization receives this bridge address from the
     // boot loader. It is used only in BootActive and zeroed at seal.

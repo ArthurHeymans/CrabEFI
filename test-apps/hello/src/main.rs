@@ -1,8 +1,3 @@
-//! Minimal EFI test application
-//!
-//! This application prints a message to the console and returns.
-//! Used to test CrabEFI's ability to load and execute EFI applications.
-
 #![no_std]
 #![no_main]
 
@@ -23,10 +18,8 @@ fn print_line(system_table: *mut SystemTable, line: &str) {
     unsafe { ((*output).output_string)(output, chars.as_mut_ptr()) };
 }
 
-/// EFI entry point
 #[no_mangle]
 pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut SystemTable) -> Status {
-    // Get console output protocol
     let con_out = unsafe { (*system_table).con_out };
     if con_out.is_null() {
         return Status::UNSUPPORTED;
@@ -37,7 +30,6 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
         return status;
     }
 
-    // Print hello message
     let msg: &[Char16] = &[
         'H' as Char16,
         'e' as Char16,
@@ -60,7 +52,7 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
         '!' as Char16,
         '\r' as Char16,
         '\n' as Char16,
-        0, // Null terminator
+        0,
     ];
 
     unsafe {
@@ -79,7 +71,6 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
         return Status::DEVICE_ERROR;
     }
 
-    // Print success message
     let success_msg: &[Char16] = &[
         'E' as Char16,
         'F' as Char16,
@@ -124,8 +115,6 @@ pub extern "efiapi" fn efi_main(_image_handle: Handle, system_table: *mut System
     Status::SUCCESS
 }
 
-/// The cursor can move to the last cell of the screen, but not past it, and
-/// text that scrolls leaves it where it can be set again.
 fn cursor_stays_on_screen(con_out: *mut simple_text_output::Protocol) -> bool {
     let (mut columns, mut rows) = (0, 0);
     let status = unsafe { ((*con_out).query_mode)(con_out, 0, &mut columns, &mut rows) };

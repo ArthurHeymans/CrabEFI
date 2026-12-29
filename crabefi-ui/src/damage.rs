@@ -1,12 +1,3 @@
-//! Tile-based damage tracking and blitting from a RAM shadow framebuffer to a
-//! display framebuffer.
-//!
-//! Screens paint freely (including full-screen clears and alpha-blended text)
-//! into a cached RAM shadow buffer. On [`DamageTracker::flush`], each tile is
-//! hashed in RAM and only tiles whose pixels actually changed are copied to
-//! the front framebuffer, eliminating intermediate blanking flicker and VRAM
-//! reads.
-
 use crate::FramebufferConfig;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -15,7 +6,6 @@ use alloc::vec::Vec;
 /// ~4 KiB of hashes at 1080p.
 pub const TILE_SIZE: u32 = 64;
 
-/// Bounding rectangle of pixels modified during a flush.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DamageRect {
     pub x: u32,
@@ -25,7 +15,6 @@ pub struct DamageRect {
 }
 
 impl DamageRect {
-    /// Return the smallest rectangle containing both `self` and `other`.
     pub fn union(self, other: Self) -> Self {
         let x0 = self.x.min(other.x);
         let y0 = self.y.min(other.y);
@@ -40,8 +29,6 @@ impl DamageRect {
     }
 }
 
-/// Tracks per-tile hashes of the last presented frame so only changed tiles
-/// are copied from the RAM shadow framebuffer to the front framebuffer.
 pub struct DamageTracker {
     width: u32,
     height: u32,
@@ -51,8 +38,6 @@ pub struct DamageTracker {
 }
 
 impl DamageTracker {
-    /// Create a tracker for a framebuffer of `width` x `height` pixels.
-    /// All tiles start invalidated so the first flush presents the full frame.
     pub fn new(width: u32, height: u32) -> Self {
         let cols = width.div_ceil(TILE_SIZE);
         let rows = height.div_ceil(TILE_SIZE);
@@ -66,8 +51,6 @@ impl DamageTracker {
         }
     }
 
-    /// Create a tracker like [`Self::new`], returning `None` if the tile hash
-    /// table cannot be allocated.
     pub fn try_new(width: u32, height: u32) -> Option<Self> {
         let cols = width.div_ceil(TILE_SIZE);
         let rows = height.div_ceil(TILE_SIZE);
@@ -84,8 +67,6 @@ impl DamageTracker {
         })
     }
 
-    /// Byte size needed for a tightly packed (`stride == width`) shadow buffer
-    /// matching `front`.
     pub fn shadow_byte_size(front: &FramebufferConfig) -> usize {
         let bpp = (front.bits_per_pixel / 8) as usize;
         (front.width as usize)
@@ -93,8 +74,6 @@ impl DamageTracker {
             .saturating_mul(bpp)
     }
 
-    /// Build a tightly packed shadow [`FramebufferConfig`] at `shadow_addr`
-    /// matching `front`'s dimensions and pixel format.
     pub fn packed_shadow_config(front: &FramebufferConfig, shadow_addr: u64) -> FramebufferConfig {
         FramebufferConfig {
             physical_address: shadow_addr,
@@ -103,18 +82,10 @@ impl DamageTracker {
         }
     }
 
-    /// Mark every tile stale so the next [`Self::flush`] repaints the full
-    /// front framebuffer (for example after another surface drew to it).
     pub fn invalidate(&mut self) {
         self.hashes.fill(None);
     }
 
-    /// Hash each tile in `shadow` and copy changed tiles to `front`.
-    ///
-    /// Returns the bounding rectangle of all flushed tiles, or `None` if the
-    /// shadow buffer matches the last presented frame (or if dimensions/format
-    /// do not match the tracker).
-    ///
     /// # Safety
     ///
     /// - Both `shadow` and `front` must reference valid, mapped framebuffers
@@ -197,8 +168,6 @@ impl DamageTracker {
     }
 }
 
-/// Fast non-cryptographic 64-bit hash over a tile's rows in cached RAM.
-///
 /// # Safety
 ///
 /// `base` must be valid for reads up to `(y0 + th - 1) * bpl + x_byte + row_bytes`.
@@ -233,9 +202,6 @@ unsafe fn hash_tile(
     h
 }
 
-/// Copy one tile's rows of `row_bytes` bytes from `shadow_base` to
-/// `front_base`.
-///
 /// # Safety
 ///
 /// Source and destination rows in `y0..y0 + th` must be valid. They may
@@ -301,7 +267,6 @@ mod tests {
         let shadow = DamageTracker::packed_shadow_config(&front, shadow_mem.as_mut_ptr() as u64);
         let mut tracker = DamageTracker::new(w, h);
 
-        // First flush presents the full surface.
         let first = unsafe { tracker.flush(&shadow, &front) };
         assert_eq!(
             first,
@@ -312,10 +277,8 @@ mod tests {
                 height: h
             })
         );
-        // Second flush with no changes is a no-op.
         assert_eq!(unsafe { tracker.flush(&shadow, &front) }, None);
 
-        // Mutate one pixel in the bottom-right partial tile (tx=2, ty=1).
         shadow_mem[(70 * w + 140) as usize] = 0x00aa_bbcc;
         let dirty = unsafe { tracker.flush(&shadow, &front) };
         assert_eq!(
@@ -328,10 +291,8 @@ mod tests {
             })
         );
         assert_eq!(front_mem[(70 * front_stride + 140) as usize], 0x00aa_bbcc);
-        // Padding pixels beyond `width` in front remain untouched.
         assert_eq!(front_mem[(70 * front_stride + 155) as usize], 0);
 
-        // Invalidation forces a full flush even when shadow did not change.
         front_mem[0] = 0;
         tracker.invalidate();
         assert_eq!(

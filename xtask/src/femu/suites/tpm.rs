@@ -1,5 +1,3 @@
-//! Strict TPM 2.0 (TIS, CRB, I2C GSC) validation suite running CrabEFI in `femu`.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -432,7 +430,6 @@ fn build_crb_standard_ptt(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     build_crb_standard(clock, true)
 }
 
-/// A 52-byte TPM2 table without the optional log area fields.
 fn build_crb_no_log_area(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     build_crb_standard(clock, false)
 }

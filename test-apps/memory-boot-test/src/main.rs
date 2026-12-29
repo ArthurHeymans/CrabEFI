@@ -1,11 +1,3 @@
-//! Application for CrabEFI's memory-only boot profile, staged in RAM by the
-//! caller instead of loaded from a disk.
-//!
-//! Prints its load options, checks that its device handle carries the memory
-//! mapped device path of the staged buffer and that its file path is relative
-//! to that device, exits Boot Services and reports on COM1. It then spins: the
-//! caller ends the run on the COM1 marker.
-
 #![no_std]
 #![no_main]
 
@@ -52,11 +44,8 @@ fn protocol<T>(bs: &BootServices, handle: Handle, mut guid: efi::Guid) -> Option
     (status == Status::SUCCESS && !interface.is_null()).then_some(interface.cast())
 }
 
-/// The handle's device path must begin with a memory-mapped node describing a
-/// nonempty range.
 fn memory_mapped_device(bs: &BootServices, device: Handle) -> bool {
     const SUBTYPE_MEMORY_MAPPED: u8 = 0x03;
-    // Header, memory type, first and last address.
     const NODE_LENGTH: u16 = 4 + 4 + 8 + 8;
     let Some(path) = protocol::<device_path::Protocol>(bs, device, device_path::PROTOCOL_GUID)
     else {
@@ -81,8 +70,6 @@ fn memory_mapped_device(bs: &BootServices, device: Handle) -> bool {
     first != 0 && last > first
 }
 
-/// UEFI defines FilePath relative to DeviceHandle. The memory node is the
-/// whole device path, so nothing but the end node remains.
 fn relative_file_path(image: &loaded_image::Protocol) -> bool {
     let path = image.file_path;
     if path.is_null() {
@@ -95,7 +82,6 @@ fn relative_file_path(image: &loaded_image::Protocol) -> bool {
         && u16::from_le_bytes(node.length) == 4
 }
 
-/// Write to COM1 directly; ConOut is gone after ExitBootServices.
 fn serial(text: &str) {
     const DATA: u16 = 0x3f8;
     const LINE_STATUS: u16 = DATA + 5;
@@ -145,8 +131,6 @@ fn exit_boot_services(handle: Handle, bs: &BootServices) -> Result<(), &'static 
     }
 }
 
-/// EFI entry point.
-///
 /// # Safety
 /// The firmware must provide a valid system table and installed image handle.
 #[unsafe(no_mangle)]

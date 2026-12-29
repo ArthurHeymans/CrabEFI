@@ -1,7 +1,3 @@
-//! What callers of the ownership API can rely on, independent of the bodies.
-//! Each argument is arbitrary. Keep these checks outside `page_ownership` so
-//! they use the public contracts, not the private page representations.
-
 #![no_std]
 #![feature(proc_macro_hygiene)]
 #![verus::untrusted]
@@ -19,7 +15,6 @@ type PageAllocation = page_ownership::PageAllocation<MemoryType>;
 
 verus! {
 
-// Verus checks the derived EFI equality implementation against this contract.
 impl vstd::std_specs::cmp::PartialEqSpecImpl for MemoryType {
     open spec fn obeys_eq_spec() -> bool { true }
     open spec fn eq_spec(&self, other: &Self) -> bool { self == other }
@@ -105,9 +100,6 @@ fn capacity(len: usize, remove: usize, insert: usize, limit: usize) {
     assert(fits == (remove <= len && len + insert <= limit + remove));
 }
 
-// The multi-record branch of free_pages removes records by containment,
-// whereas exact_cover counts intersections. Prove these agree for every live
-// (nonempty) record, and that one restore attribute suffices for the free.
 fn free_selection(owners: &[PageAllocation], range: PageRange, index: usize, page: u64) {
     reveal(vstd::laws_eq::obeys_concrete_eq);
     assert(vstd::laws_eq::obeys_concrete_eq::<MemoryType>());

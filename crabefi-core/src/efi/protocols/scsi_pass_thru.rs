@@ -1,12 +1,3 @@
-//! EFI Extended SCSI Pass Through Protocol
-//!
-//! This module implements the EFI_EXT_SCSI_PASS_THRU_PROTOCOL which provides
-//! raw SCSI command access for USB mass storage devices.
-//!
-//! The protocol allows sending arbitrary SCSI commands to USB storage devices,
-//! which is necessary for TCG Opal self-encrypting drive management and other
-//! advanced storage operations via USB.
-
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::num::NonZeroU64;
@@ -22,8 +13,6 @@ use crate::efi::protocols::device_path_utilities;
 use crate::efi::protocols::device_path_view::Node;
 use crate::efi::utils::allocate_protocol_value_with_log;
 
-/// Extended SCSI Pass Thru Protocol GUID
-/// {143B7632-B81B-4CB7-ABD3-B625A5B9BFFE}
 pub const EXT_SCSI_PASS_THRU_GUID: Guid = Guid::from_fields(
     0x143b7632,
     0xb81b,
@@ -33,113 +22,54 @@ pub const EXT_SCSI_PASS_THRU_GUID: Guid = Guid::from_fields(
     &[0xb6, 0x25, 0xa5, 0xb9, 0xbf, 0xfe],
 );
 
-// ============================================================================
-// Attribute Flags
-// ============================================================================
-
-/// Protocol supports physical SCSI devices
 pub const ATTRIBUTES_PHYSICAL: u32 = 0x0001;
-/// Protocol supports logical SCSI devices
 pub const ATTRIBUTES_LOGICAL: u32 = 0x0002;
-/// Protocol supports non-blocking I/O
 pub const ATTRIBUTES_NONBLOCKIO: u32 = 0x0004;
 
-// ============================================================================
-// Data Direction
-// ============================================================================
-
-/// Read data from the device
 pub const DATA_DIRECTION_READ: u8 = 0;
-/// Write data to the device
 pub const DATA_DIRECTION_WRITE: u8 = 1;
-/// Bidirectional data transfer
 pub const DATA_DIRECTION_BIDIRECTIONAL: u8 = 2;
 
-// ============================================================================
-// Host Adapter Status
-// ============================================================================
-
-/// Command completed without error
 pub const HOST_ADAPTER_OK: u8 = 0x00;
-/// Command timed out
 pub const HOST_ADAPTER_TIMEOUT_COMMAND: u8 = 0x09;
-/// Unspecified error
 pub const HOST_ADAPTER_OTHER: u8 = 0x7F;
 
-// ============================================================================
-// Target Status
-// ============================================================================
-
-/// Good status
 pub const TARGET_GOOD: u8 = 0x00;
-/// Check condition
 pub const TARGET_CHECK_CONDITION: u8 = 0x02;
-/// Command terminated
 pub const TARGET_COMMAND_TERMINATED: u8 = 0x22;
 
-/// Maximum target ID bytes
 pub const TARGET_MAX_BYTES: usize = 16;
 
-/// REQUEST SENSE(6)
 const SCSI_REQUEST_SENSE: u8 = 0x03;
 
-/// Longest CDB that fits a USB Command Block Wrapper.
 const MAX_CDB_LENGTH: u8 = 16;
 
-// ============================================================================
-// Protocol Data Structures
-// ============================================================================
-
-/// Extended SCSI Pass Thru Mode
-///
-/// Describes the capabilities of the SCSI Pass Thru protocol instance.
 #[repr(C)]
 pub struct ExtScsiPassThruMode {
-    /// Adapter ID (unique identifier for the host adapter)
     pub adapter_id: u32,
-    /// Attribute flags indicating protocol capabilities
     pub attributes: u32,
-    /// I/O alignment requirement (must be power of 2)
     pub io_align: u32,
 }
 
-/// SCSI Request Packet
-///
-/// Contains all information needed to execute a SCSI command.
 #[repr(C)]
 pub struct ExtScsiPassThruScsiRequestPacket {
-    /// Timeout in 100ns units (0 = wait forever)
     pub timeout: u64,
-    /// Data buffer for read operations
     pub in_data_buffer: *mut c_void,
-    /// Data buffer for write operations
     pub out_data_buffer: *mut c_void,
-    /// Sense data buffer (for error information)
     pub sense_data: *mut c_void,
-    /// Command Descriptor Block (CDB)
     pub cdb: *mut c_void,
-    /// Input data buffer size in bytes
     pub in_transfer_length: u32,
-    /// Output data buffer size in bytes
     pub out_transfer_length: u32,
-    /// Length of the CDB
     pub cdb_length: u8,
-    /// Data direction (read, write, or bidirectional)
     pub data_direction: u8,
-    /// Host adapter status (output)
     pub host_adapter_status: u8,
-    /// Target status (output)
     pub target_status: u8,
-    /// Sense data length (input: max size, output: actual size)
     pub sense_data_length: u8,
 }
 
-/// Extended SCSI Pass Thru Protocol
 #[repr(C)]
 pub struct ExtScsiPassThruProtocol {
-    /// Protocol mode information
     pub mode: *mut ExtScsiPassThruMode,
-    /// Pass through function
     pub pass_thru: extern "efiapi" fn(
         this: *mut ExtScsiPassThruProtocol,
         target: *mut u8,
@@ -147,42 +77,33 @@ pub struct ExtScsiPassThruProtocol {
         packet: *mut ExtScsiPassThruScsiRequestPacket,
         event: Event,
     ) -> Status,
-    /// Get next target and LUN
     pub get_next_target_lun: extern "efiapi" fn(
         this: *mut ExtScsiPassThruProtocol,
         target: *mut *mut u8,
         lun: *mut u64,
     ) -> Status,
-    /// Build device path function
     pub build_device_path: extern "efiapi" fn(
         this: *mut ExtScsiPassThruProtocol,
         target: *mut u8,
         lun: u64,
         device_path: *mut *mut DevicePathProtocol,
     ) -> Status,
-    /// Get target and LUN from device path
     pub get_target_lun: extern "efiapi" fn(
         this: *mut ExtScsiPassThruProtocol,
         device_path: *mut DevicePathProtocol,
         target: *mut *mut u8,
         lun: *mut u64,
     ) -> Status,
-    /// Reset the SCSI channel
     pub reset_channel: extern "efiapi" fn(this: *mut ExtScsiPassThruProtocol) -> Status,
-    /// Reset a target and LUN
     pub reset_target_lun:
         extern "efiapi" fn(this: *mut ExtScsiPassThruProtocol, target: *mut u8, lun: u64) -> Status,
-    /// Get next target (without LUN iteration)
     pub get_next_target:
         extern "efiapi" fn(this: *mut ExtScsiPassThruProtocol, target: *mut *mut u8) -> Status,
 }
 
-/// Internal context for SCSI Pass Thru protocol instance
 #[derive(Clone, Copy)]
 struct ScsiPassThruContext {
-    /// USB controller index
     controller_index: usize,
-    /// USB device address (slot ID)
     device_addr: u8,
     attachment_id: NonZeroU64,
 }
@@ -191,16 +112,10 @@ use super::instance::Registry;
 
 static INSTANCES: Registry<ExtScsiPassThruProtocol, ScsiPassThruContext> = Registry::new();
 
-/// Get context for a protocol instance
 fn get_context(protocol: *mut ExtScsiPassThruProtocol) -> Option<ScsiPassThruContext> {
     INSTANCES.get(protocol)
 }
 
-// ============================================================================
-// Protocol Functions
-// ============================================================================
-
-/// Execute a SCSI command via pass-through
 extern "efiapi" fn scsi_pass_thru(
     this: *mut ExtScsiPassThruProtocol,
     target: *mut u8,
@@ -249,11 +164,6 @@ extern "efiapi" fn scsi_pass_thru(
     })
 }
 
-/// Execute a SCSI command that reads or writes data, or moves none
-///
-/// The USB drivers have timeouts of their own, so `packet.timeout` has no
-/// effect. The data goes through a copy: the drivers need initialized memory
-/// that they own, which the buffers of the caller need not be.
 fn execute(
     device: &mut usb::UsbMassStorage,
     controller: &mut dyn usb::UsbController,
@@ -332,7 +242,6 @@ fn execute(
     }
 }
 
-/// Why the drive refused the last command. Returns the length, 0 if unknown.
 fn request_sense(
     device: &mut usb::UsbMassStorage,
     controller: &mut dyn usb::UsbController,
@@ -347,7 +256,6 @@ fn request_sense(
         .map_or(0, |received| received as u8)
 }
 
-/// Check that `this` is one of our protocols and its disk is still attached.
 fn check_attached(this: *mut ExtScsiPassThruProtocol) -> Result<(), Status> {
     let ctx = get_context(this).ok_or(Status::INVALID_PARAMETER)?;
     let disk = (ctx.controller_index, ctx.device_addr, ctx.attachment_id);
@@ -358,8 +266,6 @@ fn check_attached(this: *mut ExtScsiPassThruProtocol) -> Result<(), Status> {
     }
 }
 
-/// Step from no target, all 0xff, to the only one, all zero.
-///
 /// # Safety
 /// `target` must be null or point to a target ID of `TARGET_MAX_BYTES` bytes.
 unsafe fn next_target(target: *mut u8) -> Status {
@@ -378,9 +284,6 @@ unsafe fn next_target(target: *mut u8) -> Status {
     }
 }
 
-/// Get the next target and LUN
-///
-/// For USB mass storage, each device is a single target with LUN 0.
 extern "efiapi" fn scsi_get_next_target_lun(
     this: *mut ExtScsiPassThruProtocol,
     target: *mut *mut u8,
@@ -401,8 +304,6 @@ extern "efiapi" fn scsi_get_next_target_lun(
     status
 }
 
-/// Whether `target` and `lun` are the only ones there are, all zero.
-///
 /// # Safety
 /// `target` must point to a target ID of `TARGET_MAX_BYTES` bytes.
 unsafe fn is_the_disk(target: *const u8, lun: u64) -> bool {
@@ -411,9 +312,6 @@ unsafe fn is_the_disk(target: *const u8, lun: u64) -> bool {
     lun == 0 && target.iter().all(|&byte| byte == 0)
 }
 
-/// Build the device path node of the only target and LUN
-///
-/// The handle's own path already ends in the USB node of the disk.
 extern "efiapi" fn scsi_build_device_path(
     this: *mut ExtScsiPassThruProtocol,
     target: *mut u8,
@@ -442,7 +340,6 @@ extern "efiapi" fn scsi_build_device_path(
     Status::SUCCESS
 }
 
-/// Get target and LUN from a device path node
 extern "efiapi" fn scsi_get_target_lun(
     this: *mut ExtScsiPassThruProtocol,
     device_path: *mut DevicePathProtocol,
@@ -477,7 +374,6 @@ extern "efiapi" fn scsi_get_target_lun(
     Status::SUCCESS
 }
 
-/// Reset the SCSI channel. The channel is a USB drive, which has no such reset.
 extern "efiapi" fn scsi_reset_channel(this: *mut ExtScsiPassThruProtocol) -> Status {
     if this.is_null() {
         return Status::INVALID_PARAMETER;
@@ -485,8 +381,6 @@ extern "efiapi" fn scsi_reset_channel(this: *mut ExtScsiPassThruProtocol) -> Sta
     Status::UNSUPPORTED
 }
 
-/// Reset a target and LUN. The USB driver resets a drive by itself when a
-/// command fails, but has no reset for callers.
 extern "efiapi" fn scsi_reset_target_lun(
     this: *mut ExtScsiPassThruProtocol,
     target: *mut u8,
@@ -498,7 +392,6 @@ extern "efiapi" fn scsi_reset_target_lun(
     Status::UNSUPPORTED
 }
 
-/// Get the next target (without LUN iteration)
 extern "efiapi" fn scsi_get_next_target(
     this: *mut ExtScsiPassThruProtocol,
     target: *mut *mut u8,
@@ -513,32 +406,24 @@ extern "efiapi" fn scsi_get_next_target(
     unsafe { next_target(*target) }
 }
 
-// ============================================================================
-// Protocol Creation
-// ============================================================================
-
 pub(super) fn discard_unpublished(protocol: *mut ExtScsiPassThruProtocol) {
     INSTANCES.remove_with(protocol, |protocol, _| {
         let _ = crate::efi::allocator::free_pool(protocol.mode as *mut u8);
     });
 }
 
-/// Create an Extended SCSI Pass Thru Protocol instance.
-/// Returns null on failure.
 pub fn create_scsi_pass_thru_protocol(
     controller_index: usize,
     device_addr: u8,
     attachment_id: NonZeroU64,
     pci_address: PciAddress,
 ) -> *mut ExtScsiPassThruProtocol {
-    // Allocate mode structure
     let mode_ptr = allocate_protocol_value_with_log(
         "ExtScsiPassThruMode",
         ExtScsiPassThruMode {
-            // Not a target, or bus drivers skip it.
             adapter_id: u32::MAX,
             attributes: ATTRIBUTES_PHYSICAL | ATTRIBUTES_LOGICAL,
-            io_align: 4, // 4-byte alignment
+            io_align: 4,
         },
     );
 
@@ -546,7 +431,6 @@ pub fn create_scsi_pass_thru_protocol(
         return core::ptr::null_mut();
     }
 
-    // Allocate the protocol only after every auxiliary allocation succeeds.
     let protocol_ptr = INSTANCES.allocate(
         "ExtScsiPassThruProtocol",
         ScsiPassThruContext {

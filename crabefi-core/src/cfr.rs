@@ -1,27 +1,3 @@
-//! CFR (Coreboot Form Representation) Parser
-//!
-//! This module parses coreboot's CFR data structure which exposes firmware
-//! configuration options to payloads. CFR allows displaying and modifying
-//! boot-time configurable options like "Hyper-Threading Enable", "SATA Mode", etc.
-//!
-//! coreboot hands CFR over in its tables; a host firmware that links CrabEFI
-//! as a library passes the same record to [`parse_cfr`] and [`store_cfr`],
-//! and shows [`crate::cfr_menu::show_cfr_menu`] from its platform hooks.
-//!
-//! # CFR Structure
-//!
-//! CFR records form a tree structure where:
-//! - Root record (LB_TAG_CFR_ROOT) contains forms
-//! - Forms (CFR_TAG_OPTION_FORM) contain options and can nest
-//! - Options (BOOL, NUMBER, ENUM, VARCHAR) have names, help text, and defaults
-//! - Each option has an `opt_name` for storage and `ui_name` for display
-//! - Dependencies between options control visibility/grayout
-//!
-//! # Reference
-//!
-//! - coreboot/src/commonlib/include/commonlib/cfr.h
-//! - coreboot/Documentation/drivers/cfr.md
-
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -29,13 +5,10 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
-/// CFR version (must match coreboot)
 pub const CFR_VERSION: u32 = 0x0000_0000;
 
-/// Coreboot table tag for CFR root
 pub const CB_TAG_CFR_ROOT: u32 = 0x0047;
 
-// CFR record tags
 pub const CFR_TAG_OPTION_FORM: u32 = 1;
 pub const CFR_TAG_ENUM_VALUE: u32 = 2;
 pub const CFR_TAG_OPTION_ENUM: u32 = 3;
@@ -49,19 +22,14 @@ pub const CFR_TAG_VARCHAR_DEF_VALUE: u32 = 10;
 pub const CFR_TAG_OPTION_COMMENT: u32 = 11;
 pub const CFR_TAG_DEP_VALUES: u32 = 12;
 
-// CFR option flags
 pub const CFR_OPTFLAG_READONLY: u32 = 1 << 0;
 pub const CFR_OPTFLAG_INACTIVE: u32 = 1 << 1;
 pub const CFR_OPTFLAG_SUPPRESS: u32 = 1 << 2;
 pub const CFR_OPTFLAG_VOLATILE: u32 = 1 << 3;
-// Set by coreboot for options that remain visible at runtime; parsed but not
-// acted on yet — kept so the flags word stays a complete transcription.
 pub const CFR_OPTFLAG_RUNTIME: u32 = 1 << 4;
 
-// Numeric display flags
 pub const CFR_NUM_OPT_DISPFLAG_HEX: u32 = 1 << 0;
 
-/// CFR root record header (matches lb_cfr in coreboot_tables.h)
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Debug, Clone, Copy)]
 pub struct CbCfrRoot {
@@ -71,7 +39,6 @@ pub struct CbCfrRoot {
     pub checksum: u32,
 }
 
-/// Generic CFR record header
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Debug, Clone, Copy)]
 pub struct CfrHeader {
@@ -79,7 +46,6 @@ pub struct CfrHeader {
     pub size: u32,
 }
 
-/// CFR option form header
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Debug, Clone, Copy)]
 pub struct CfrOptionFormHeader {
@@ -90,7 +56,6 @@ pub struct CfrOptionFormHeader {
     pub flags: u32,
 }
 
-/// CFR numeric option header (BOOL, NUMBER, ENUM)
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Debug, Clone, Copy)]
 pub struct CfrNumericOptionHeader {
@@ -106,7 +71,6 @@ pub struct CfrNumericOptionHeader {
     pub display_flags: u32,
 }
 
-/// CFR varchar option header
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Debug, Clone, Copy)]
 pub struct CfrVarcharOptionHeader {
@@ -117,7 +81,6 @@ pub struct CfrVarcharOptionHeader {
     pub flags: u32,
 }
 
-/// CFR option comment header
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Debug, Clone, Copy)]
 pub struct CfrCommentHeader {
@@ -128,7 +91,6 @@ pub struct CfrCommentHeader {
     pub flags: u32,
 }
 
-/// CFR enum value header
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Debug, Clone, Copy)]
 pub struct CfrEnumValueHeader {
@@ -137,7 +99,6 @@ pub struct CfrEnumValueHeader {
     pub value: u32,
 }
 
-/// CFR variable-length binary header (for strings and dep values)
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned, Debug, Clone, Copy)]
 pub struct CfrVarbinaryHeader {
@@ -146,18 +107,13 @@ pub struct CfrVarbinaryHeader {
     pub data_length: u32,
 }
 
-// Presentation types are shared with the settings UI in `crabefi-ui`. Parsing
-// and actual variable/CMOS storage remain firmware-owned below.
 pub use crabefi_ui::cfr::{
     CfrEnumChoice, CfrForm, CfrOption, CfrOptionType, CfrValue, OptionStore,
 };
 
-/// Parsed CFR information
 #[derive(Debug, Clone)]
 pub struct CfrInfo {
-    /// CFR version
     pub version: u32,
-    /// Top-level forms
     pub forms: Vec<CfrForm>,
 }
 
@@ -169,13 +125,10 @@ impl CfrInfo {
         }
     }
 
-    /// Get total number of options across all forms
     pub fn total_options(&self) -> usize {
         self.forms.iter().map(|f| f.options.len()).sum()
     }
 
-    /// Find an option by object_id across all forms and read its current numeric value.
-    /// Returns None if the option is not found or is not a numeric type.
     pub fn find_numeric_value(&self, object_id: u64) -> Option<u32> {
         if object_id == 0 {
             return None;
@@ -216,7 +169,6 @@ impl crabefi_ui::cfr::SettingsModel for CfrInfo {
         })
     }
     fn external_boot(&self) -> Option<(usize, usize)> {
-        // A setup item only in builds that ask for it.
         if !cfg!(feature = "external-boot-setting") {
             return None;
         }
@@ -238,17 +190,8 @@ impl Default for CfrInfo {
     }
 }
 
-// CFR info is stored separately because it can be very large with nested
-// heapless::Vec. We use a heap-allocated Box stored via AtomicPtr to avoid
-// stack overflow and keep handed-out references valid.
 static CFR_PTR: AtomicPtr<CfrInfo> = AtomicPtr::new(core::ptr::null_mut());
 
-/// Store CFR info in global state.
-///
-/// # Panics
-///
-/// Panics if called more than once. The single-call invariant ensures that
-/// `&'static` references handed out by [`get_cfr`] remain valid.
 pub fn store_cfr(cfr: CfrInfo) {
     let boxed = Box::new(cfr);
     let ptr = Box::into_raw(boxed);
@@ -259,11 +202,6 @@ pub fn store_cfr(cfr: CfrInfo) {
     );
 }
 
-/// Get access to the global CFR info.
-///
-/// Returns a reference to the CFR info if available. The data lives on the
-/// heap and is never freed, so the reference is valid for the lifetime of
-/// the program.
 pub fn get_cfr() -> Option<&'static CfrInfo> {
     let ptr = CFR_PTR.load(Ordering::SeqCst);
     if ptr.is_null() {
@@ -276,15 +214,8 @@ pub fn get_cfr() -> Option<&'static CfrInfo> {
     }
 }
 
-// ============================================================================
-// CRC32 computation (matching coreboot's CRC32 used in lb_cfr.checksum)
-// ============================================================================
-
-/// Compute CRC32 matching coreboot's `crc32_byte` implementation.
-///
-/// Coreboot's CFR checksum is not the UEFI/IEEE reflected CRC32 used for EFI
-/// table headers. It starts from zero, shifts MSB-first with polynomial
-/// `0x04c11db7`, and does not apply a final XOR.
+/// Non-reflected MSB-first CRC32 (poly 0x04c11db7, init 0, no final XOR)
+/// matching coreboot's `crc32_byte`.
 fn compute_crc32(data: &[u8]) -> u32 {
     let mut crc = 0u32;
 
@@ -303,19 +234,6 @@ fn compute_crc32(data: &[u8]) -> u32 {
     crc
 }
 
-// ============================================================================
-// Parsing
-// ============================================================================
-
-/// Parse CFR data from coreboot tables
-///
-/// # Arguments
-///
-/// * `data` - Raw bytes starting from the CFR root record
-///
-/// # Returns
-///
-/// Parsed CFR info, or None if parsing fails
 pub fn parse_cfr(data: &[u8]) -> Option<CfrInfo> {
     if data.len() < core::mem::size_of::<CbCfrRoot>() {
         log::warn!("CFR data too small for header");
@@ -348,7 +266,6 @@ pub fn parse_cfr(data: &[u8]) -> Option<CfrInfo> {
 
     log::info!("Parsing CFR data: {} bytes", size);
 
-    // Validate CRC32 checksum over the data after the root header
     let header_size = core::mem::size_of::<CbCfrRoot>();
     let total_size = (size as usize).min(data.len());
     if total_size > header_size {
@@ -365,7 +282,6 @@ pub fn parse_cfr(data: &[u8]) -> Option<CfrInfo> {
 
     let mut info = CfrInfo::new();
 
-    // Parse children (forms) after the root header
     if total_size > header_size {
         let children_data = &data[header_size..total_size];
         parse_top_level_children(children_data, &mut info.forms);
@@ -380,7 +296,6 @@ pub fn parse_cfr(data: &[u8]) -> Option<CfrInfo> {
     Some(info)
 }
 
-/// Parse top-level child records into forms
 fn parse_top_level_children(data: &[u8], forms: &mut Vec<CfrForm>) {
     let mut offset = 0;
 
@@ -413,7 +328,6 @@ fn parse_top_level_children(data: &[u8], forms: &mut Vec<CfrForm>) {
     }
 }
 
-/// Parse a CFR option form
 fn parse_form(data: &[u8]) -> Option<CfrForm> {
     if data.len() < core::mem::size_of::<CfrOptionFormHeader>() {
         return None;
@@ -447,7 +361,6 @@ fn parse_form(data: &[u8]) -> Option<CfrForm> {
     Some(form)
 }
 
-/// Parse children of a form
 fn parse_form_children(data: &[u8], form: &mut CfrForm) {
     let mut offset = 0;
 
@@ -474,11 +387,7 @@ fn parse_form_children(data: &[u8], form: &mut CfrForm) {
                 }
             }
             CFR_TAG_OPTION_FORM => {
-                // Nested form: flatten into parent.
-                // Insert the subform's ui_name as a section header comment,
-                // then inline all its options.
                 if let Some(subform) = parse_form(record_bytes) {
-                    // Add a comment with the subform name as section header
                     let section_comment = CfrOption {
                         object_id: subform.object_id,
                         dependency_id: subform.dependency_id,
@@ -491,7 +400,6 @@ fn parse_form_children(data: &[u8], form: &mut CfrForm) {
                     };
                     form.options.push(section_comment);
 
-                    // Inline all options from the nested form
                     form.options.extend(subform.options);
                 }
             }
@@ -522,7 +430,6 @@ fn parse_form_children(data: &[u8], form: &mut CfrForm) {
     }
 }
 
-/// Parse a numeric option (BOOL, NUMBER, ENUM)
 fn parse_numeric_option(data: &[u8], tag: u32) -> Option<CfrOption> {
     if data.len() < core::mem::size_of::<CfrNumericOptionHeader>() {
         return None;
@@ -580,7 +487,6 @@ fn parse_numeric_option(data: &[u8], tag: u32) -> Option<CfrOption> {
     Some(option)
 }
 
-/// Parse a varchar option
 fn parse_varchar_option(data: &[u8]) -> Option<CfrOption> {
     if data.len() < core::mem::size_of::<CfrVarcharOptionHeader>() {
         return None;
@@ -617,7 +523,6 @@ fn parse_varchar_option(data: &[u8]) -> Option<CfrOption> {
     Some(option)
 }
 
-/// Parse a comment option (informational)
 fn parse_comment_option(data: &[u8]) -> Option<CfrOption> {
     if data.len() < core::mem::size_of::<CfrCommentHeader>() {
         return None;
@@ -652,7 +557,6 @@ fn parse_comment_option(data: &[u8]) -> Option<CfrOption> {
     Some(option)
 }
 
-/// Parse children of an option
 fn parse_option_children(data: &[u8], option: &mut CfrOption) {
     let mut offset = 0;
 
@@ -716,7 +620,6 @@ fn parse_option_children(data: &[u8], option: &mut CfrOption) {
     }
 }
 
-/// Parse a varbinary record as a UTF-8 string
 fn parse_varbinary_string(data: &[u8]) -> Option<String> {
     if data.len() < core::mem::size_of::<CfrVarbinaryHeader>() {
         return None;
@@ -744,7 +647,6 @@ fn parse_varbinary_string(data: &[u8]) -> Option<String> {
     Some(result)
 }
 
-/// Parse dependency values from a CFR_TAG_DEP_VALUES varbinary record
 fn parse_dep_values_into(data: &[u8], dep_values: &mut Vec<u32>) {
     if data.len() < core::mem::size_of::<CfrVarbinaryHeader>() {
         return;
@@ -762,13 +664,11 @@ fn parse_dep_values_into(data: &[u8], dep_values: &mut Vec<u32>) {
     }
 
     let payload = &data[header_size..header_size + data_length];
-    // Dependency values are stored as an array of u32 (little-endian)
     for value in payload.as_chunks().0 {
         dep_values.push(u32::from_le_bytes(*value));
     }
 }
 
-/// Parse an enum value record
 fn parse_enum_value(data: &[u8]) -> Option<CfrEnumChoice> {
     if data.len() < core::mem::size_of::<CfrEnumValueHeader>() {
         return None;
@@ -819,33 +719,20 @@ fn parse_enum_value(data: &[u8]) -> Option<CfrEnumChoice> {
     Some(choice)
 }
 
-// ============================================================================
-// CFR Variable Storage
-// ============================================================================
-
-/// GUID for coreboot CFR options: EficorebootNvDataGuid
-///
-/// {ceae4c1d-335b-4685-a4a0-fc4a94eea085}
-///
-/// This is the GUID used by coreboot's `get_uint_option()` / `set_uint_option()`
-/// in `src/drivers/efi/option.c`. It must match exactly for coreboot to find
-/// the variables we write.
 pub const COREBOOT_CFR_GUID: r_efi::efi::Guid =
     r_efi::efi::Guid::from_bytes(&crabefi_efi_types::varstore::COREBOOT_CFR_GUID);
 
-/// Convert ASCII string to UCS-2 (UTF-16LE) for UEFI variable names
 fn ascii_to_ucs2(s: &str) -> Vec<u16> {
     let mut result = Vec::with_capacity(s.len() + 1);
     for c in s.chars() {
         result.push(c as u16);
     }
-    result.push(0); // NULL terminator
+    result.push(0);
     result
 }
 
 static OPTION_STORE: AtomicPtr<&'static dyn OptionStore> = AtomicPtr::new(core::ptr::null_mut());
 
-/// Keep the options `store` keeps there. Call once, before the menu runs.
 pub fn set_option_store(store: &'static dyn OptionStore) {
     let ptr = Box::into_raw(Box::new(store));
     if OPTION_STORE
@@ -863,7 +750,6 @@ pub fn set_option_store(store: &'static dyn OptionStore) {
     }
 }
 
-/// The platform store keeping `option`, if any.
 fn store_of(option: &CfrOption) -> Option<&'static dyn OptionStore> {
     let ptr = OPTION_STORE.load(Ordering::SeqCst);
     // SAFETY: set once from a leaked box, never freed.
@@ -871,9 +757,6 @@ fn store_of(option: &CfrOption) -> Option<&'static dyn OptionStore> {
     store.keeps(option).then_some(store)
 }
 
-/// Read a CFR option value from storage
-///
-/// Returns the stored value or falls back to the CFR default.
 pub fn read_option_value(option: &CfrOption) -> CfrValue {
     if let Some(store) = store_of(option) {
         return store
@@ -921,10 +804,6 @@ fn read_cfr_number(data: &[u8]) -> u32 {
         .unwrap_or(0)
 }
 
-/// Write a CFR option value to storage
-///
-/// All numeric types (Bool, Number, Enum) are stored as 4-byte LE u32
-/// for compatibility with coreboot's get_uint_option() which returns unsigned int.
 pub fn write_option_value(option: &CfrOption, value: &CfrValue) -> Result<(), &'static str> {
     if let Some(store) = store_of(option) {
         return store.write(option, value);
@@ -934,7 +813,6 @@ pub fn write_option_value(option: &CfrOption, value: &CfrValue) -> Result<(), &'
 
     let name = ascii_to_ucs2(&option.opt_name);
 
-    // Serialize value - all numeric types as 4-byte LE u32
     let data: Vec<u8> = match value {
         CfrValue::Bool(b) => {
             let val: u32 = if *b { 1 } else { 0 };
@@ -943,15 +821,11 @@ pub fn write_option_value(option: &CfrOption, value: &CfrValue) -> Result<(), &'
         CfrValue::Number(n) => n.to_le_bytes().to_vec(),
         CfrValue::Varchar(s) => {
             let mut v: Vec<u8> = s.as_bytes().to_vec();
-            v.push(0); // NULL terminator
+            v.push(0);
             v
         }
     };
 
-    // Always use NV|BS|RT (0x07) to match coreboot's convention.
-    // Coreboot's set_uint_option() in option.c always writes with these exact
-    // attributes, and while get_uint_option() doesn't check attributes when
-    // reading, consistency avoids potential issues with other consumers.
     let attrs = efi::VARIABLE_NON_VOLATILE
         | efi::VARIABLE_BOOTSERVICE_ACCESS
         | efi::VARIABLE_RUNTIME_ACCESS;
@@ -968,8 +842,6 @@ pub fn write_option_value(option: &CfrOption, value: &CfrValue) -> Result<(), &'
     Ok(())
 }
 
-/// Delete a CFR option from storage (revert to default)
-// No menu path calls this yet; the runtime lifecycle test covers the facade.
 pub fn delete_option_value(option: &CfrOption) -> Result<(), &'static str> {
     if store_of(option).is_some() {
         return Err("Cannot delete option kept by platform store");

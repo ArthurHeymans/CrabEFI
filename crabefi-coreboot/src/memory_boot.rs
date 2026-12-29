@@ -1,5 +1,3 @@
-//! The versioned CEFI CBMEM record used by LinuxBoot's kexec handoff.
-
 use crate::{
     boot_memory,
     tables::{CorebootInfo, EfiImageRecord},
@@ -16,7 +14,6 @@ const MAX_IMAGE_SIZE: usize = 512 << 20;
 const MAX_OPTIONS_SIZE: usize = 64 << 10;
 const MAX_RECORD_SIZE: usize = size_of::<Header>() + MAX_OPTIONS_SIZE + MAX_IMAGE_SIZE;
 
-/// Version 1 record header, followed by the load options and then the image.
 #[repr(C)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct Header {
@@ -27,15 +24,12 @@ struct Header {
     reserved: U32,
 }
 
-/// Why the LinuxBoot handoff names no startable image.
 pub(crate) enum CefiError {
     Missing,
     Duplicate,
-    /// Not a page-aligned reserved allocation below the record limit.
     Placement,
     Truncated,
     UnsupportedHeader,
-    /// Image or options length out of bounds, or not the record length.
     Extent,
     Image(StagedImageError),
 }
@@ -54,8 +48,6 @@ impl core::fmt::Display for CefiError {
     }
 }
 
-/// The staged application named by the single CEFI record.
-///
 /// # Safety
 /// The caller (the LinuxBoot loader) must have written the record to RAM it
 /// reserved for this boot, as `CorebootInfo` describes, and nothing may write

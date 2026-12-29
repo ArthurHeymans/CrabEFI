@@ -1,12 +1,8 @@
-//! Byte glob matching for the default BLS entry.
-
 #[cfg(verus_only)]
 use vstd::prelude::*;
 
 #[cfg(verus_only)]
 verus! {
-    // The specification tries both meanings of '*': consume nothing, or
-    // consume one byte and leave the star in place. Firmware never recurses.
     pub open spec fn matches_from(pat: Seq<u8>, text: Seq<u8>, p: int, t: int) -> bool
         recommends 0 <= p <= pat.len(), 0 <= t <= text.len(),
         decreases pat.len() - p + text.len() - t,
@@ -24,9 +20,6 @@ verus! {
         }
     }
 
-    // A later match of a star-free segment reaches the next star later too.
-    // That next star can consume the difference. At the end of the text,
-    // no later placement of the segment could fit.
     proof fn earlier_star(pat: Seq<u8>, text: Seq<u8>, p: int, t: int, later: int)
         requires
             0 <= p < pat.len(), pat[p] == b'*', 0 <= t <= later <= text.len(),
@@ -71,7 +64,6 @@ verus! {
     }
 }
 
-/// The last `*` and the text position where the following segment starts.
 #[derive(Clone, Copy)]
 #[cfg_attr(verus_only, verus_verify)]
 struct Star {
@@ -79,7 +71,6 @@ struct Star {
     base: usize,
 }
 
-/// Match `*` (any run) and `?` (any byte), ignoring ASCII case.
 #[cfg_attr(verus_only, verus_spec(result =>
     ensures result == matches_from(pattern@, text@, 0, 0),
 ))]
@@ -117,8 +108,6 @@ pub fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
         let Some(&byte) = text.get(t) else {
             return p == pattern.len();
         };
-        // Verus specifies ASCII folding on char. Widening a byte preserves
-        // its value, including non-ASCII bytes, which compare literally.
         match pattern.get(p) {
             Some(&c) if c == b'?' || (c as char).eq_ignore_ascii_case(&(byte as char)) => {
                 p += 1;
@@ -126,7 +115,6 @@ pub fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
             }
             _ => match star {
                 Some(previous) => {
-                    // A retry gives one more byte to the last star.
                     t = previous.base + 1;
                     star = Some(Star {
                         base: t,

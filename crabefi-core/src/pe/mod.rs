@@ -1,15 +1,3 @@
-//! PE32+ loader
-//!
-//! This module provides a loader for PE32+ executables (EFI applications).
-//! It supports loading, relocating, and executing UEFI applications.
-//!
-//! # Security
-//!
-//! This loader validates all bounds before accessing untrusted PE data to prevent:
-//! - Out-of-bounds reads from malformed headers
-//! - Arbitrary memory writes via crafted relocations
-//! - Integer overflows in size calculations
-
 use crate::efi::allocator::{self, AllocateType, MemoryType, PAGE_SIZE};
 use alloc::vec::Vec;
 use object::read::pe::{
@@ -20,29 +8,21 @@ use r_efi::efi::Status;
 use zerocopy::little_endian::{U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-/// DOS header magic "MZ"
 pub const DOS_MAGIC: u16 = 0x5A4D;
 
-/// PE signature "PE\0\0"
 pub const PE_SIGNATURE: u32 = 0x00004550;
 
-/// PE32+ magic
 pub const PE32_PLUS_MAGIC: u16 = 0x020B;
 
-/// PE32 magic
 pub const PE32_MAGIC: u16 = 0x010B;
 
-/// Machine type: AMD64
 #[cfg(target_arch = "x86_64")]
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
-/// Machine type: AArch64
 #[cfg(target_arch = "aarch64")]
 const IMAGE_FILE_MACHINE_AA64: u16 = 0xAA64;
-/// Machine type: RISC-V 64
 #[cfg(target_arch = "riscv64")]
 const IMAGE_FILE_MACHINE_RISCV64: u16 = 0x5064;
 
-/// Machine type for the current target architecture
 #[cfg(target_arch = "x86_64")]
 const IMAGE_FILE_MACHINE_NATIVE: u16 = IMAGE_FILE_MACHINE_AMD64;
 #[cfg(target_arch = "aarch64")]
@@ -50,25 +30,20 @@ const IMAGE_FILE_MACHINE_NATIVE: u16 = IMAGE_FILE_MACHINE_AA64;
 #[cfg(target_arch = "riscv64")]
 const IMAGE_FILE_MACHINE_NATIVE: u16 = IMAGE_FILE_MACHINE_RISCV64;
 
-/// Relocation types
 const IMAGE_REL_BASED_ABSOLUTE: u16 = 0;
 const IMAGE_REL_BASED_HIGHLOW: u16 = 3;
 const IMAGE_REL_BASED_DIR64: u16 = 10;
 
-/// Data directory index for the Certificate Table (Security Directory)
 #[cfg_attr(
     not(any(feature = "secure-boot", feature = "tpm")),
     expect(dead_code, reason = "Authenticode hashing reads it")
 )]
 pub const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
 
-/// Data directory index for base relocations
 const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
 
-/// Size of base relocation block header
 const BASE_RELOCATION_HEADER_SIZE: usize = core::mem::size_of::<BaseRelocationBlockHeader>();
 
-/// Base Relocation Block Header (`IMAGE_BASE_RELOCATION`)
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 struct BaseRelocationBlockHeader {
@@ -76,7 +51,6 @@ struct BaseRelocationBlockHeader {
     size_of_block: U32,
 }
 
-/// Size of a data directory entry
 #[cfg_attr(
     not(any(feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
     expect(
@@ -86,23 +60,19 @@ struct BaseRelocationBlockHeader {
 )]
 pub const DATA_DIRECTORY_ENTRY_SIZE: usize = 8;
 
-/// Offset of checksum field in optional header (same for PE32 and PE32+)
+/// Offset of checksum field in optional header (same for PE32 and PE32+).
 #[cfg_attr(
     not(any(feature = "secure-boot", feature = "tpm")),
     expect(dead_code, reason = "Authenticode hashing reads it")
 )]
 pub const CHECKSUM_FIELD_OFFSET: usize = 64;
 
-/// Maximum reasonable image size (256 MB) to prevent DoS
 const MAX_IMAGE_SIZE: u32 = 256 * 1024 * 1024;
 
-/// Maximum number of sections (reasonable limit)
 const MAX_SECTIONS: u16 = 96;
 
-/// Maximum number of data directories
 const MAX_DATA_DIRECTORIES: u32 = 16;
 
-/// DOS Header
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 pub struct DosHeader {
@@ -127,7 +97,6 @@ pub struct DosHeader {
     pub e_lfanew: u32,
 }
 
-/// COFF File Header
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 pub struct CoffHeader {
@@ -140,7 +109,6 @@ pub struct CoffHeader {
     pub characteristics: u16,
 }
 
-/// Optional Header (PE32+)
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 pub struct OptionalHeader64 {
@@ -173,10 +141,8 @@ pub struct OptionalHeader64 {
     pub size_of_heap_commit: u64,
     pub loader_flags: u32,
     pub number_of_rva_and_sizes: u32,
-    // Data directories follow
 }
 
-/// Data Directory entry
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 pub struct DataDirectory {
@@ -184,7 +150,6 @@ pub struct DataDirectory {
     pub size: u32,
 }
 
-/// Section Header
 #[repr(C, packed)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 pub struct SectionHeader {
@@ -200,13 +165,9 @@ pub struct SectionHeader {
     pub characteristics: u32,
 }
 
-/// Parsed PE headers information (for reading PE metadata without loading)
 pub struct PeHeaders<'a> {
-    /// Reference to the original PE data
     data: &'a [u8],
-    /// Offset of the optional header from start of file
     pub opt_header_offset: usize,
-    /// Whether this is a PE32+ (64-bit) image
     #[cfg_attr(
         not(any(feature = "tpm", feature = "fuzzing")),
         expect(
@@ -215,11 +176,8 @@ pub struct PeHeaders<'a> {
         )
     )]
     pub is_pe32_plus: bool,
-    /// COFF machine type (e.g. AMD64, AArch64, RISC-V 64)
     pub machine: u16,
-    /// Number of sections
     pub num_sections: u16,
-    /// Number of data directories
     #[cfg_attr(
         not(any(feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
         expect(
@@ -228,13 +186,11 @@ pub struct PeHeaders<'a> {
         )
     )]
     pub num_data_dirs: u32,
-    /// Size of headers
     #[cfg_attr(
         not(any(feature = "secure-boot", feature = "tpm")),
         expect(dead_code, reason = "Authenticode hashing reads it")
     )]
     pub size_of_headers: u32,
-    /// Offset where data directories start
     #[cfg_attr(
         not(any(feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
         expect(
@@ -243,15 +199,11 @@ pub struct PeHeaders<'a> {
         )
     )]
     pub data_dirs_offset: usize,
-    /// Offset where section headers start
     pub sections_offset: usize,
 }
 
-/// `IMAGE_SUBSYSTEM_EFI_APPLICATION`
 pub const SUBSYSTEM_EFI_APPLICATION: u16 = 10;
-/// `IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER`
 pub const SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER: u16 = 11;
-/// `IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER`
 pub const SUBSYSTEM_EFI_RUNTIME_DRIVER: u16 = 12;
 
 pub(crate) fn image_memory_types(subsystem: u16) -> (MemoryType, MemoryType) {
@@ -269,8 +221,6 @@ pub(crate) fn image_memory_types(subsystem: u16) -> (MemoryType, MemoryType) {
 
 type CodePages = heapless::Vec<core::ops::Range<u64>, { MAX_SECTIONS as usize }>;
 
-/// Executable sections own every page they touch; headers, data, BSS and
-/// alignment padding remain data. Shared pages must remain executable.
 fn image_code_pages(
     sections: &[u8],
     image_size: u32,
@@ -308,7 +258,6 @@ fn image_code_pages(
 }
 
 impl<'a> PeHeaders<'a> {
-    /// Get the offset of the checksum field from start of file
     #[cfg_attr(
         not(any(feature = "secure-boot", feature = "tpm")),
         expect(dead_code, reason = "Authenticode hashing reads it")
@@ -317,7 +266,6 @@ impl<'a> PeHeaders<'a> {
         self.opt_header_offset + CHECKSUM_FIELD_OFFSET
     }
 
-    /// Get the offset of a specific data directory entry from start of file
     #[cfg_attr(
         not(any(feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
         expect(
@@ -332,7 +280,6 @@ impl<'a> PeHeaders<'a> {
         Some(self.data_dirs_offset + index * DATA_DIRECTORY_ENTRY_SIZE)
     }
 
-    /// Get a data directory entry by index
     #[cfg_attr(
         not(any(feature = "secure-boot", feature = "tpm", feature = "fuzzing")),
         expect(
@@ -349,11 +296,6 @@ impl<'a> PeHeaders<'a> {
         Some((dir.virtual_address, dir.size))
     }
 
-    /// Get the PE subsystem value from the optional header.
-    ///
-    /// Common EFI values are [`SUBSYSTEM_EFI_APPLICATION`],
-    /// [`SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER`] and
-    /// [`SUBSYSTEM_EFI_RUNTIME_DRIVER`].
     pub fn subsystem(&self) -> u16 {
         // The Subsystem field is at byte offset 68 in both PE32 and PE32+
         // optional headers.
@@ -363,7 +305,6 @@ impl<'a> PeHeaders<'a> {
             .map_or(0, |(v, _)| v.get())
     }
 
-    /// Get the preferred image base recorded in the optional header.
     #[cfg_attr(
         not(any(feature = "tpm", feature = "fuzzing")),
         expect(
@@ -385,16 +326,10 @@ impl<'a> PeHeaders<'a> {
         }
     }
 
-    /// Whether this PE image targets the firmware's native CPU architecture.
     pub fn is_native_machine(&self) -> bool {
         self.machine == IMAGE_FILE_MACHINE_NATIVE
     }
 
-    /// Return the `(file_offset, byte_len)` of a named PE section (up to 8-byte
-    /// null-padded COFF short name, e.g. `".osrel"` or `".uname"`).
-    ///
-    /// Uses `min(virtual_size, size_of_raw_data)` when `virtual_size` is nonzero
-    /// so trailing file-alignment NUL padding is excluded.
     pub fn section_raw_range(&self, name: &str) -> Option<(u64, usize)> {
         let target = name.as_bytes();
         if target.is_empty() || target.len() > 8 {
@@ -415,7 +350,6 @@ impl<'a> PeHeaders<'a> {
         Some((u64::from(section.pointer_to_raw_data), effective as usize))
     }
 
-    /// Get section headers iterator
     pub fn sections(&self) -> impl Iterator<Item = &SectionHeader> {
         let section_size = core::mem::size_of::<SectionHeader>();
         (0..self.num_sections as usize).filter_map(move |i| {
@@ -430,17 +364,6 @@ impl<'a> PeHeaders<'a> {
     }
 }
 
-/// Parse PE headers without loading the image
-///
-/// This is useful for reading PE metadata (like Authenticode signature info)
-/// without allocating memory or loading the image.
-///
-/// # Arguments
-/// * `data` - Raw PE file data
-///
-/// # Returns
-/// * `Ok(PeHeaders)` - Parsed header information
-/// * `Err(Status)` - Error status
 pub fn parse_headers(data: &[u8]) -> Result<PeHeaders<'_>, Status> {
     match optional_header_magic(data).map_err(|_| Status::INVALID_PARAMETER)? {
         PE32_MAGIC => pe_headers(data, PeFile32::parse(data)),
@@ -477,8 +400,6 @@ where
     if num_sections > MAX_SECTIONS {
         return Err(Status::INVALID_PARAMETER);
     }
-    // The Authenticode hash covers the headers by this size, so a section
-    // table beyond it would not be authenticated.
     let size_of_headers = optional_header.size_of_headers();
     let sections_size = usize::from(num_sections) * core::mem::size_of::<SectionHeader>();
     if sections_offset
@@ -501,33 +422,14 @@ where
     })
 }
 
-/// Loaded PE image information
 pub struct LoadedImage {
-    /// Base address where image was loaded (aligned to section_alignment)
     pub image_base: u64,
-    /// Size of the loaded image in bytes
     pub image_size: u64,
-    /// Entry point address
     pub entry_point: u64,
-    /// Base address of the underlying page allocation (for free_pages)
     pub alloc_base: u64,
-    /// Number of pages allocated (covers alignment padding + image)
     pub num_pages: u64,
 }
 
-/// Load a PE32+ image from memory
-///
-/// # Arguments
-/// * `data` - Raw PE file data
-///
-/// # Returns
-/// * `Ok(LoadedImage)` - Successfully loaded image info
-/// * `Err(Status)` - Error status
-///
-/// # Security
-/// All header fields are validated before use to prevent out-of-bounds access.
-/// One validated section copy: `len` bytes from file offset `src` to
-/// image offset `dst`.
 #[derive(Debug, PartialEq, Eq)]
 struct SectionCopy {
     src: usize,
@@ -535,14 +437,6 @@ struct SectionCopy {
     len: usize,
 }
 
-/// Validate every section header and plan the copies [`load_image`]
-/// performs, without touching memory.
-///
-/// Strict on purpose: a section whose raw data leaves the file, whose
-/// virtual span leaves the image, or whose destination overlaps an
-/// earlier section rejects the whole image. Loading a partially copied
-/// image instead would execute bytes in a form the Authenticode hash
-/// never covered.
 fn plan_section_copies(
     section_data: &[u8],
     file_len: usize,
@@ -559,7 +453,6 @@ fn plan_section_copies(
             SectionHeader::ref_from_prefix(chunk).map_err(|_| Status::INVALID_PARAMETER)?;
         let raw_ptr = section.pointer_to_raw_data as usize;
         let raw_size = section.size_of_raw_data as usize;
-        // A zero VirtualSize means the raw size is the in-memory size.
         let virt_size = if section.virtual_size == 0 {
             raw_size
         } else {
@@ -567,8 +460,6 @@ fn plan_section_copies(
         };
         let virt_addr = section.virtual_address as usize;
 
-        // The section's whole in-memory span (copied bytes plus zero fill)
-        // must lie inside the loaded image.
         let virt_end = virt_addr
             .checked_add(virt_size)
             .ok_or(Status::INVALID_PARAMETER)?;
@@ -579,7 +470,7 @@ fn plan_section_copies(
             return Err(Status::INVALID_PARAMETER);
         }
         if raw_size == 0 {
-            continue; // BSS: covered by the zero-filled image allocation.
+            continue;
         }
         if raw_ptr == 0 {
             log::error!("PE: Section {i} has raw data but no file offset");
@@ -658,9 +549,6 @@ pub fn load_image(data: &[u8]) -> Result<LoadedImage, Status> {
     let entry_point = load_addr + layout.entry_point_rva as u64;
     let (code_type, data_type) = image_memory_types(layout.subsystem);
     if code_type != MemoryType::LoaderCode {
-        // Stage as LoaderCode until all copying and relocations succeed. Then
-        // publish a matching code/data map, including EFI_MEMORY_RUNTIME for
-        // runtime drivers, before a LoadedImage protocol can expose the image.
         let layout = (|| {
             let code = image_code_pages(layout.section_data, image_size, load_addr - alloc_base)?;
             let entry_page = (entry_point - alloc_base) / PAGE_SIZE;
@@ -702,8 +590,6 @@ pub fn load_image(data: &[u8]) -> Result<LoadedImage, Status> {
     })
 }
 
-/// A validated PE32+ file and the plan for loading it, made before any
-/// memory is allocated.
 pub struct ImageLayout<'a> {
     data: &'a [u8],
     image_size: u32,
@@ -714,14 +600,10 @@ pub struct ImageLayout<'a> {
     subsystem: u16,
     section_data: &'a [u8],
     copies: Vec<SectionCopy>,
-    /// The base relocation directory. Only an image loaded away from its
-    /// preferred base needs it, so a malformed one is only an error then.
     relocations: Result<Option<(u32, u32)>, Status>,
 }
 
-/// Validate a PE32+ file and plan where each part of it goes.
 pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
-    // Parse DOS header using zerocopy
     let dos_header = match DosHeader::ref_from_prefix(data) {
         Ok((h, _)) => h,
         Err(_) => {
@@ -730,7 +612,6 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
         }
     };
 
-    // Copy fields to avoid reference to packed struct in log macro
     let dos_magic = dos_header.e_magic;
     let pe_offset_val = dos_header.e_lfanew;
 
@@ -741,7 +622,6 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
 
     let pe_offset = pe_offset_val as usize;
 
-    // Check PE signature using zerocopy
     let Some(pe_slice) = data.get(pe_offset..) else {
         log::error!("PE: Invalid PE offset: {}", pe_offset);
         return Err(Status::INVALID_PARAMETER);
@@ -756,7 +636,6 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
         return Err(Status::INVALID_PARAMETER);
     }
 
-    // Parse COFF header using zerocopy
     let coff_offset = pe_offset.checked_add(4).ok_or(Status::INVALID_PARAMETER)?;
     let coff_header = match CoffHeader::ref_from_prefix(after_sig) {
         Ok((h, _)) => h,
@@ -769,7 +648,6 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
         .checked_add(core::mem::size_of::<CoffHeader>())
         .ok_or(Status::INVALID_PARAMETER)?;
 
-    // Copy fields to avoid reference to packed struct in log macro
     let machine = coff_header.machine;
     let num_sections = coff_header.number_of_sections;
     let opt_header_size = coff_header.size_of_optional_header;
@@ -783,20 +661,17 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
         return Err(Status::UNSUPPORTED);
     }
 
-    // Validate section count is reasonable
     if num_sections > MAX_SECTIONS {
         log::error!("PE: Too many sections: {}", num_sections);
         return Err(Status::INVALID_PARAMETER);
     }
 
-    // Validate optional header is large enough for PE32+
     let opt_offset = coff_end;
     if (opt_header_size as usize) < core::mem::size_of::<OptionalHeader64>() {
         log::error!("PE: Optional header too small for PE32+");
         return Err(Status::INVALID_PARAMETER);
     }
 
-    // Parse optional header using zerocopy
     let opt_header = match OptionalHeader64::ref_from_prefix(&data[opt_offset..]) {
         Ok((h, _)) => h,
         Err(_) => {
@@ -808,7 +683,6 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
         .checked_add(opt_header_size as usize)
         .ok_or(Status::INVALID_PARAMETER)?;
 
-    // Copy fields to avoid reference to packed struct in log macro
     let magic = opt_header.magic;
     let image_size = opt_header.size_of_image;
     let image_base_preferred = opt_header.image_base;
@@ -821,25 +695,21 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
         return Err(Status::UNSUPPORTED);
     }
 
-    // Validate image size is reasonable
     if image_size == 0 || image_size > MAX_IMAGE_SIZE {
         log::error!("PE: Invalid image size: {}", image_size);
         return Err(Status::INVALID_PARAMETER);
     }
 
-    // Validate entry point is within image
     if entry_point_rva as u64 >= image_size as u64 {
         log::error!("PE: Entry point outside image bounds");
         return Err(Status::INVALID_PARAMETER);
     }
 
-    // Validate headers size
     if size_of_headers > image_size || size_of_headers as usize > data.len() {
         log::error!("PE: Invalid headers size: {}", size_of_headers);
         return Err(Status::INVALID_PARAMETER);
     }
 
-    // Validate data directories count
     if num_data_dirs > MAX_DATA_DIRECTORIES {
         log::error!("PE: Too many data directories: {}", num_data_dirs);
         return Err(Status::INVALID_PARAMETER);
@@ -852,7 +722,6 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
         entry_point_rva
     );
 
-    // Validate section headers fit within the headers, and so within data
     let sections_offset = opt_end;
     let section_headers_size = (num_sections as usize)
         .checked_mul(core::mem::size_of::<SectionHeader>())
@@ -870,8 +739,6 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
         return Err(Status::INVALID_PARAMETER);
     }
 
-    // Validate all sections and plan the copies before allocating, so a
-    // malformed section table cannot produce a partially loaded image.
     let section_data = &data[sections_offset..sections_end];
     let section_copies = plan_section_copies(section_data, data.len(), image_size as usize)?;
 
@@ -881,8 +748,6 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
     }
 
     let relocations = (|| {
-        // Validate data directories fit within the optional header, which ends
-        // where the section headers start.
         let data_dirs_offset = opt_offset
             .checked_add(core::mem::size_of::<OptionalHeader64>())
             .ok_or(Status::INVALID_PARAMETER)?;
@@ -923,14 +788,11 @@ pub fn image_layout(data: &[u8]) -> Result<ImageLayout<'_>, Status> {
 }
 
 impl ImageLayout<'_> {
-    /// Size of the loaded image in bytes.
     pub fn image_size(&self) -> u32 {
         self.image_size
     }
 
-    /// Pages to allocate so the image can be aligned upward within them.
-    ///
-    /// ARM64 PE images (e.g. Linux) typically require 64k alignment.
+    /// ARM64 PE images (e.g. Linux) typically require 64 KiB alignment.
     pub fn allocation_pages(&self) -> u64 {
         let extra_align = if self.section_alignment > PAGE_SIZE {
             self.section_alignment
@@ -940,7 +802,6 @@ impl ImageLayout<'_> {
         (self.image_size as u64 + extra_align).div_ceil(PAGE_SIZE)
     }
 
-    /// The load address inside an allocation at `alloc_base`.
     pub fn load_address(&self, alloc_base: u64) -> u64 {
         if self.section_alignment > PAGE_SIZE {
             (alloc_base + self.section_alignment - 1) & !(self.section_alignment - 1)
@@ -949,17 +810,13 @@ impl ImageLayout<'_> {
         }
     }
 
-    /// Write the image, relocated to run at `load_address`, into `image`,
-    /// which must be exactly `image_size` bytes.
     pub fn build(&self, image: &mut [u8], load_address: u64) -> Result<(), Status> {
         if image.len() != self.image_size as usize {
             return Err(Status::INVALID_PARAMETER);
         }
         image.fill(0);
-        // image_layout checked size_of_headers against the file and image.
         let headers = self.size_of_headers as usize;
         image[..headers].copy_from_slice(&self.data[..headers]);
-        // plan_section_copies checked both ranges and that no copies overlap.
         for copy in &self.copies {
             image[copy.dst..copy.dst + copy.len]
                 .copy_from_slice(&self.data[copy.src..copy.src + copy.len]);
@@ -979,21 +836,6 @@ impl ImageLayout<'_> {
     }
 }
 
-/// Apply base relocations to a loaded image.
-///
-/// The COFF `IMAGE_FILE_RELOCS_STRIPPED` characteristic is ignored: GNU objcopy
-/// sets it on position-independent RISC-V images too, so it does not mean an
-/// image is fixed-base (U-Boot ignores it as well).
-///
-/// The relocation table lives inside the image, and an entry may patch the
-/// table itself, so every header and entry is read from the image as it is
-/// reached.
-///
-/// # Arguments
-/// * `image` - The loaded image
-/// * `reloc_rva` - RVA of the relocation directory
-/// * `reloc_size` - Size of the relocation directory
-/// * `delta` - Difference between preferred and actual load address
 fn apply_relocations(
     image: &mut [u8],
     reloc_rva: u32,
@@ -1049,9 +891,7 @@ fn apply_relocations(
             let reloc_offset = (entry & 0x0FFF) as u32;
 
             match reloc_type {
-                IMAGE_REL_BASED_ABSOLUTE => {
-                    // Padding entry, skip
-                }
+                IMAGE_REL_BASED_ABSOLUTE => {}
                 IMAGE_REL_BASED_DIR64 | IMAGE_REL_BASED_HIGHLOW => {
                     let width = if reloc_type == IMAGE_REL_BASED_DIR64 {
                         8
@@ -1077,13 +917,10 @@ fn apply_relocations(
                         slot.set(slot.get().wrapping_add_signed(delta));
                     } else {
                         let slot = U32::mut_from_bytes(field).expect("four bytes");
-                        // HIGHLOW adds the low 32 bits of the delta.
                         slot.set(slot.get().wrapping_add(delta as u32));
                     }
                 }
                 _ => {
-                    // Skipping a fixup the image needs would publish an image
-                    // with stale absolute addresses.
                     log::error!("PE: Unsupported relocation type: {}", reloc_type);
                     return Err(Status::UNSUPPORTED);
                 }
@@ -1096,7 +933,6 @@ fn apply_relocations(
     Ok(())
 }
 
-/// Unload a PE image and free its memory
 pub fn unload_image(image: &LoadedImage) -> Status {
     allocator::free_pe_image(image.alloc_base, image.num_pages)
 }

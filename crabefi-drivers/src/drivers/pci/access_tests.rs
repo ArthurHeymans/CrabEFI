@@ -64,8 +64,6 @@ struct EcamRam {
 impl EcamRam {
     fn new(read_width: EcamReadWidth) -> Self {
         let layout = alloc::alloc::Layout::from_size_align(1 << 20, 1 << 20).unwrap();
-        // A real, aligned CPU allocation backs exactly one ECAM bus. No
-        // production physical-address limits or region checks are bypassed.
         let memory = core::ptr::NonNull::new(unsafe { alloc::alloc::alloc_zeroed(layout) })
             .expect("ECAM fixture allocation");
         let region = PciEcamRegion {
@@ -89,8 +87,6 @@ impl Drop for EcamRam {
     }
 }
 
-// These requests must be rejected before touching privileged I/O ports, so
-// they are safe to exercise in a host test (through the runtime enum too).
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[test]
 fn legacy_subwords_reject_invalid_requests_before_port_io() {

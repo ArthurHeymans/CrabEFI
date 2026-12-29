@@ -1,22 +1,3 @@
-//! TPM event log management.
-//!
-//! There is one type for each TPM event log format:
-//!
-//! - **Crypto-agile log** (TPM 2.0): `TCG_PCR_EVENT2` entries with multiple
-//!   hash algorithms per event. Used by `EFI_TCG2_PROTOCOL`.
-//! - **SHA1-only log** (TPM 1.2): `TCG_PCClientPCREvent` entries with a
-//!   single SHA-1 digest. Used by `EFI_TCG_PROTOCOL`.
-//!
-//! # Coreboot integration
-//!
-//! Coreboot maintains TPM event logs in CBMEM (for example
-//! `CBMEM_ID_TCPA_TCG_LOG` 0x54445041 for TPM 1.2 and `CBMEM_ID_TPM2_TCG_LOG`
-//! 0x54504d32 for TPM 2.0). When CrabEFI runs as a coreboot payload, the
-//! platform can provide this pre-existing log data via
-//! [`crate::platform::TpmEventLogConfig`].
-//! The event log implementations support initializing from existing data,
-//! allowing CrabEFI to append firmware-phase measurements to coreboot's log.
-
 use super::types::{
     CryptoAgileEvent, SHA1_DIGEST_SIZE, SpecIdEvent, TaggedDigest, TcgError, TcgPcrEventHdr,
     digest_size_for_algorithm,
@@ -43,7 +24,6 @@ struct CryptoAgileEventPrefix {
     digest_count: U32,
 }
 
-/// A `TCG_EfiSpecIDEvent` up to its list of algorithms.
 #[repr(C)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct SpecIdHeader {
@@ -56,7 +36,6 @@ struct SpecIdHeader {
     algorithm_count: U32,
 }
 
-/// `TCG_EfiSpecIdEventAlgorithmSize`
 #[repr(C)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct SpecIdAlgorithm {
@@ -65,11 +44,6 @@ struct SpecIdAlgorithm {
 }
 
 impl SpecIdEvent {
-    /// The algorithms of a crypto-agile log, from the Spec ID event it starts with.
-    ///
-    /// Returns `None` without a valid Spec ID event, or if it declares a wrong
-    /// digest size: readers skip digests by the declared sizes. Algorithms without
-    /// a known size are returned for the caller to reject.
     pub(crate) fn read_algorithms(log: &[u8]) -> Option<heapless::Vec<u16, 5>> {
         let (event, tail) = LegacyEventHeader::ref_from_prefix(log).ok()?;
         let spec_id = tail.get(..event.event_data_size.get() as usize)?;
@@ -80,7 +54,6 @@ impl SpecIdEvent {
         let count = header.algorithm_count.get() as usize;
         let (algorithms, vendor_info) =
             <[SpecIdAlgorithm]>::ref_from_prefix_with_elems(tail, count).ok()?;
-        // The size of the vendor info, which may be zero, must be there.
         vendor_info.first()?;
 
         let mut ids = heapless::Vec::new();
@@ -127,7 +100,6 @@ fn parse_crypto_agile_last_entry_offset(data: &[u8]) -> Result<Option<usize>, ()
         return Ok(None);
     }
 
-    // Skip the legacy wrapper around the Spec ID event.
     let mut remaining = after_legacy_event(data).ok_or(())?;
     let mut last_entry = None;
     while !remaining.is_empty() {
@@ -138,13 +110,10 @@ fn parse_crypto_agile_last_entry_offset(data: &[u8]) -> Result<Option<usize>, ()
     Ok(last_entry)
 }
 
-/// Whether `bytes` were never written, in a zeroed or erased log area.
 fn is_blank(bytes: &[u8]) -> bool {
     bytes.iter().all(|byte| *byte == 0) || bytes.iter().all(|byte| *byte == 0xff)
 }
 
-/// Skip events with `next` until the rest is blank or shorter than an event
-/// header. Returns that rest, or `None` when an event does not fit.
 fn after_events<Header>(mut remaining: &[u8], next: fn(&[u8]) -> Option<&[u8]>) -> Option<&[u8]> {
     while let Some(header) = remaining.get(..core::mem::size_of::<Header>()) {
         if is_blank(header) {
@@ -155,15 +124,11 @@ fn after_events<Header>(mut remaining: &[u8], next: fn(&[u8]) -> Option<&[u8]>) 
     Some(remaining)
 }
 
-/// Bytes used in a log area with a SHA1-only (TPM 1.2) log, or `None` if it
-/// has no valid log.
 pub fn sha1_log_used_length(area: &[u8]) -> Option<usize> {
     let rest = after_events::<LegacyEventHeader>(area, after_legacy_event)?;
     Some(area.len() - rest.len()).filter(|used| *used != 0)
 }
 
-/// Bytes used in a log area with a crypto-agile (TPM 2.0) log, or `None` if it
-/// has no valid log.
 pub fn crypto_agile_log_used_length(area: &[u8]) -> Option<usize> {
     let spec_id = area.get(..core::mem::size_of::<LegacyEventHeader>())?;
     if is_blank(spec_id) {
@@ -174,46 +139,18 @@ pub fn crypto_agile_log_used_length(area: &[u8]) -> Option<usize> {
     Some(area.len() - rest.len())
 }
 
-// ============================================================================
-// Crypto-Agile Event Log (TPM 2.0)
-// ============================================================================
-
-/// Default event log buffer size: 64 KiB.
-///
-/// This matches EDK2's default `TCG2_DEFAULT_MAX_EVENT_LOG_SIZE`.
-/// The buffer is allocated from `BootServicesData` memory.
 pub const DEFAULT_EVENT_LOG_SIZE: usize = 64 * 1024;
 
-/// Crypto-agile event log for TPM 2.0.
-///
-/// The log starts with a legacy `TcgPcrEventHdr` wrapper containing a
-/// `SpecIdEvent` (as required by the TCG PFP specification), followed by
-/// `TCG_PCR_EVENT2` entries in the crypto-agile format.
 pub struct CryptoAgileEventLog {
-    /// The backing buffer for the event log.
     buffer: &'static mut [u8],
-    /// Current write offset into the buffer.
     used: usize,
-    /// Byte offset of the last event written (for `GetEventLog` last entry).
     last_entry: Option<usize>,
-    /// Whether the log was truncated (an event didn't fit).
     truncated: bool,
-    /// Active hash algorithms in this log (algorithm IDs).
     algorithms: [u16; 5],
-    /// Number of active algorithms.
     num_algorithms: usize,
 }
 
 impl CryptoAgileEventLog {
-    /// Create a new crypto-agile event log backed by the given buffer.
-    ///
-    /// Writes the Specification ID Event as the first entry. The
-    /// `algorithms` slice specifies which hash algorithms are active
-    /// (e.g., `&[TPM_ALG_SHA256]` or `&[TPM_ALG_SHA1, TPM_ALG_SHA256]`).
-    ///
-    /// # Arguments
-    /// * `buffer` - Pre-allocated buffer for the event log.
-    /// * `algorithms` - Active hash algorithm IDs.
     pub fn new(buffer: &'static mut [u8], algorithms: &[u16]) -> Result<Self, TcgError> {
         let num_algorithms = algorithms.len().min(5);
         let mut algs = [0u16; 5];
@@ -228,23 +165,11 @@ impl CryptoAgileEventLog {
             num_algorithms,
         };
 
-        // Write the Specification ID Event wrapped in a legacy event header.
         log.write_spec_id_event()?;
 
         Ok(log)
     }
 
-    /// Create a crypto-agile event log from an existing log buffer.
-    ///
-    /// This is used when appending to a coreboot-provided log. The
-    /// `existing_data` is copied into the beginning of `buffer`, and
-    /// new events are appended after it. Malformed logs and buffers with no
-    /// append capacity are rejected before any bytes are copied.
-    ///
-    /// # Arguments
-    /// * `buffer` - Pre-allocated buffer for the event log.
-    /// * `existing_data` - Pre-existing log data to prepend.
-    /// * `algorithms` - Active hash algorithm IDs.
     pub fn from_existing(
         buffer: &'static mut [u8],
         existing_data: &[u8],
@@ -272,13 +197,7 @@ impl CryptoAgileEventLog {
         })
     }
 
-    /// Write the TCG Specification ID Event as the first log entry.
-    ///
-    /// Per the TCG PFP specification, the first entry in a crypto-agile
-    /// log must be a `TCG_EfiSpecIDEvent` wrapped in a legacy
-    /// `TCG_PCClientPCREvent` header (PCR 0, EV_NO_ACTION, SHA1=zeros).
     fn write_spec_id_event(&mut self) -> Result<(), TcgError> {
-        // Build the SpecIdEvent payload.
         let mut spec_id = SpecIdEvent {
             num_algorithms: self.num_algorithms as u32,
             digest_sizes: [(0, 0); 5],
@@ -289,13 +208,11 @@ impl CryptoAgileEventLog {
             spec_id.digest_sizes[i] = (alg, size as u16);
         }
 
-        // Serialize the spec ID event data into a temporary buffer.
         let mut spec_data = [0u8; 128];
         let spec_len = spec_id
             .serialize(&mut spec_data)
             .ok_or(TcgError::InternalError)?;
 
-        // Write a legacy event header wrapping the spec ID event.
         let header = TcgPcrEventHdr {
             pcr_index: 0,
             event_type: super::types::EV_NO_ACTION,
@@ -310,7 +227,6 @@ impl CryptoAgileEventLog {
             return Err(TcgError::LogFull);
         }
 
-        // Write header as raw bytes.
         // SAFETY: TcgPcrEventHdr is repr(C, packed) and Copy.
         let header_bytes = unsafe {
             core::slice::from_raw_parts(&header as *const TcgPcrEventHdr as *const u8, header_size)
@@ -318,26 +234,22 @@ impl CryptoAgileEventLog {
         self.buffer[self.used..self.used + header_size].copy_from_slice(header_bytes);
         self.used += header_size;
 
-        // Write spec ID event data.
         self.buffer[self.used..self.used + spec_len].copy_from_slice(&spec_data[..spec_len]);
         self.used += spec_len;
 
         Ok(())
     }
 
-    /// Return the active algorithm IDs.
     pub fn algorithms(&self) -> &[u16] {
         &self.algorithms[..self.num_algorithms]
     }
 }
 
 impl CryptoAgileEventLog {
-    /// Check that a complete event can be appended.
-    /// Marks the log truncated on capacity failure, but does not write bytes.
     fn check_event(&mut self, digests: &[TaggedDigest], event_data: &[u8]) -> Result<(), TcgError> {
         u32::try_from(event_data.len()).map_err(|_| TcgError::EventTooLarge)?;
         u32::try_from(digests.len()).map_err(|_| TcgError::EventTooLarge)?;
-        let mut needed = 16usize; // PCR, type, digest count, event data size
+        let mut needed = 16usize;
         for digest in digests {
             let size = digest_size_for_algorithm(digest.algorithm)
                 .ok_or(TcgError::UnsupportedAlgorithm)?;
@@ -355,33 +267,22 @@ impl CryptoAgileEventLog {
         Ok(())
     }
 
-    /// Return the raw event log bytes written so far.
     pub fn log_data(&self) -> &[u8] {
         &self.buffer[..self.used]
     }
 
-    /// Return the total capacity of the event log buffer.
     pub fn capacity(&self) -> usize {
         self.buffer.len()
     }
 
-    /// Whether the log has been truncated (an event was dropped due to
-    /// insufficient space).
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
 
-    /// Return the byte offset of the last event written to the log.
-    ///
-    /// Returns `None` if no events have been written yet. The offset is
-    /// relative to the start of `log_data()`. Linux's `tpm_read_log_efi()`
-    /// uses this (via `GetEventLog`'s `event_log_last_entry`) to determine
-    /// the log size.
     pub fn last_entry_offset(&self) -> Option<usize> {
         self.last_entry
     }
 
-    /// Append an event to the log.
     pub fn log_event(
         &mut self,
         pcr_index: u32,
@@ -397,8 +298,6 @@ impl CryptoAgileEventLog {
             event_data,
         };
 
-        // Record the offset of this event before writing — this is the
-        // "last entry" pointer that GetEventLog returns.
         self.last_entry = Some(self.used);
 
         let written = event
@@ -410,26 +309,14 @@ impl CryptoAgileEventLog {
     }
 }
 
-// ============================================================================
-// SHA1-only Event Log (TPM 1.2)
-// ============================================================================
-
-/// SHA1-only event log for TPM 1.2.
-///
-/// Contains `TCG_PCClientPCREvent` entries with fixed SHA-1 digests.
 pub struct Sha1EventLog {
-    /// The backing buffer for the event log.
     buffer: &'static mut [u8],
-    /// Current write offset into the buffer.
     used: usize,
-    /// Byte offset of the last event written.
     last_entry: Option<usize>,
-    /// Whether the log was truncated.
     truncated: bool,
 }
 
 impl Sha1EventLog {
-    /// Create a new SHA1-only event log backed by the given buffer.
     pub fn new(buffer: &'static mut [u8]) -> Self {
         Self {
             buffer,
@@ -439,10 +326,6 @@ impl Sha1EventLog {
         }
     }
 
-    /// Create from an existing log buffer (e.g., coreboot TCPA log).
-    ///
-    /// Malformed logs and buffers with no append capacity are rejected before
-    /// any bytes are copied.
     pub fn from_existing(
         buffer: &'static mut [u8],
         existing_data: &[u8],
@@ -463,8 +346,6 @@ impl Sha1EventLog {
 }
 
 impl Sha1EventLog {
-    /// Check that a complete event can be appended.
-    /// Marks the log truncated on capacity failure, but does not write bytes.
     fn check_event(&mut self, digests: &[TaggedDigest], event_data: &[u8]) -> Result<(), TcgError> {
         if !digests
             .iter()
@@ -483,33 +364,22 @@ impl Sha1EventLog {
         Ok(())
     }
 
-    /// Return the raw event log bytes written so far.
     pub fn log_data(&self) -> &[u8] {
         &self.buffer[..self.used]
     }
 
-    /// Return the total capacity of the event log buffer.
     pub fn capacity(&self) -> usize {
         self.buffer.len()
     }
 
-    /// Whether the log has been truncated (an event was dropped due to
-    /// insufficient space).
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
 
-    /// Return the byte offset of the last event written to the log.
-    ///
-    /// Returns `None` if no events have been written yet. The offset is
-    /// relative to the start of `log_data()`. Linux's `tpm_read_log_efi()`
-    /// uses this (via `GetEventLog`'s `event_log_last_entry`) to determine
-    /// the log size.
     pub fn last_entry_offset(&self) -> Option<usize> {
         self.last_entry
     }
 
-    /// Append an event to the log with the SHA-1 digest from `digests`.
     pub fn log_event(
         &mut self,
         pcr_index: u32,
@@ -518,9 +388,6 @@ impl Sha1EventLog {
         event_data: &[u8],
     ) -> Result<(), TcgError> {
         self.check_event(digests, event_data)?;
-        // Extract the SHA-1 digest from the provided digests.
-        // Return an error if no SHA-1 digest is present — silently using
-        // a zero digest would produce a valid-looking but incorrect log entry.
         let sha1_digest = digests
             .iter()
             .find(|h| h.algorithm == super::types::TPM_ALG_SHA1)
@@ -539,10 +406,8 @@ impl Sha1EventLog {
         };
 
         let header_size = core::mem::size_of::<TcgPcrEventHdr>();
-        // Record the offset of this event before writing.
         self.last_entry = Some(self.used);
 
-        // Write header.
         // SAFETY: TcgPcrEventHdr is repr(C, packed) and Copy.
         let header_bytes = unsafe {
             core::slice::from_raw_parts(&header as *const TcgPcrEventHdr as *const u8, header_size)
@@ -550,7 +415,6 @@ impl Sha1EventLog {
         self.buffer[self.used..self.used + header_size].copy_from_slice(header_bytes);
         self.used += header_size;
 
-        // Write event data.
         self.buffer[self.used..self.used + event_data.len()].copy_from_slice(event_data);
         self.used += event_data.len();
 

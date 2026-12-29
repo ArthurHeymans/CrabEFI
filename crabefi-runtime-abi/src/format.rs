@@ -1,5 +1,3 @@
-//! Normalized runtime image file format and checked parser.
-
 use core::fmt;
 
 use zerocopy::{
@@ -11,20 +9,11 @@ use crate::exports::{EXPORT_COUNT, ExportOffsets};
 
 pub const MAGIC: [u8; 8] = *b"CRABRTI\0";
 pub const HEADER_SIZE: usize = size_of::<HeaderRecord>();
-/// Version of the boot<->runtime wire ABI: the normalized image format in
-/// this module and [`crate::handoff::RuntimeHandoff`].
-///
-/// Bump on any incompatible layout change. Both sides stamp and check it
-/// so a stale bundled runtime image (or a newer boot image) is rejected
-/// with a clear error instead of silently misinterpreting the other
-/// side's bytes. Pre-versioning images read as version 0 and are rejected.
 pub const ABI_VERSION: u32 = 2;
 pub const SECTION_SIZE: usize = size_of::<SectionRecord>();
 pub const RELOCATION_SIZE: usize = size_of::<RelocationRecord>();
-/// Byte size of the export table: one image-relative `u32` per export.
 pub const EXPORTS_SIZE: usize = size_of::<[U32; EXPORT_COUNT]>();
 pub const MAX_SECTIONS: usize = 8;
-/// Bound on the relocation manifest; the image keeps every record resident.
 pub const MAX_RELOCATIONS: usize = 128;
 pub const EFI_PAGE_SIZE: u32 = 4096;
 
@@ -49,12 +38,10 @@ pub mod feature_bits {
     pub const RESET: u64 = 1 << 2;
     pub const TIME: u64 = 1 << 3;
     pub const REQUIRED: u64 = VARIABLES | VIRTUAL_MAP | RESET | TIME;
-    /// Authenticated variables and UEFI Secure Boot policy are implemented.
     pub const SECURE_BOOT: u64 = 1 << 4;
     pub const KNOWN: u64 = REQUIRED | SECURE_BOOT;
 }
 
-/// Stable wire values for normalized-image relocation records.
 pub mod relocation_kind {
     pub const ABSOLUTE64: u16 = 1;
 }
@@ -85,10 +72,6 @@ impl fmt::Display for AbiError {
     }
 }
 
-/// [`RuntimeImageHeader`] as it is in the file.
-///
-/// Readers ignore the reserved fields of all records, which are zero on write.
-/// The relocation addend is not reserved: it must be zero.
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 struct HeaderRecord {
@@ -105,7 +88,6 @@ struct HeaderRecord {
     reserved: U32,
 }
 
-/// [`RuntimeSection`] as it is in the file.
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 struct SectionRecord {
@@ -118,7 +100,6 @@ struct SectionRecord {
     reserved: U64,
 }
 
-/// [`RuntimeRelocation`] as it is in the file.
 #[repr(C)]
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 struct RelocationRecord {
@@ -131,10 +112,8 @@ struct RelocationRecord {
     reserved: U32,
 }
 
-// The layout is ABI: it may only change together with ABI_VERSION.
 const _: () = assert!(HEADER_SIZE == 48 && SECTION_SIZE == 32 && RELOCATION_SIZE == 24);
 
-/// Normalized image header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeImageHeader {
     pub architecture: u16,
@@ -149,7 +128,6 @@ pub struct RuntimeImageHeader {
 }
 
 impl RuntimeImageHeader {
-    /// Serialize the header in its normalized little-endian layout.
     pub fn to_bytes(&self) -> [u8; HEADER_SIZE] {
         zerocopy::transmute!(HeaderRecord {
             magic: MAGIC,
@@ -194,7 +172,6 @@ pub struct RuntimeSection {
 }
 
 impl RuntimeSection {
-    /// Serialize a normalized little-endian section table entry.
     pub fn to_bytes(self) -> [u8; SECTION_SIZE] {
         zerocopy::transmute!(SectionRecord {
             file_offset: self.file_offset.into(),
@@ -247,7 +224,6 @@ pub struct RuntimeRelocation {
 }
 
 impl RuntimeRelocation {
-    /// Serialize a normalized little-endian relocation table entry.
     pub fn to_bytes(self) -> [u8; RELOCATION_SIZE] {
         let kind = match self.kind {
             RelocationKind::Absolute64 => relocation_kind::ABSOLUTE64,
@@ -255,7 +231,6 @@ impl RuntimeRelocation {
         zerocopy::transmute!(RelocationRecord {
             patch_offset: self.patch_offset.into(),
             target_offset: self.target_offset.into(),
-            // Absolute64 has a zero addend.
             addend: U64::ZERO,
             patch_section: self.patch_section,
             target_section: self.target_section,
@@ -427,8 +402,6 @@ impl<'a> ValidatedImage<'a> {
     fn validate_relocations(&self) -> Result<(), AbiError> {
         (0..self.relocations.len()).try_for_each(|index| {
             let relocation = self.relocation(index)?;
-            // Patch offsets are image-relative. Disjoint sections and
-            // aligned 8-byte slots make offset equality the only overlap.
             for earlier in 0..index {
                 if self.relocation(earlier)?.patch_offset == relocation.patch_offset {
                     return Err(AbiError::BadRelocation);
@@ -466,7 +439,6 @@ fn checked_range(bytes: &[u8], offset: u32, size: u32) -> Result<&[u8], AbiError
     bytes.get(start..end).ok_or(AbiError::FileRange)
 }
 
-/// The `count` records at `offset` in the file.
 fn table<T: FromBytes + Immutable + KnownLayout + Unaligned>(
     bytes: &[u8],
     offset: u32,

@@ -1,5 +1,3 @@
-//! Linker selection for the Cargo-only CrabEFI library-consumer fixture.
-
 fn main() {
     let target = std::env::var("TARGET").expect("TARGET");
     let architecture = if target.starts_with("x86_64") {

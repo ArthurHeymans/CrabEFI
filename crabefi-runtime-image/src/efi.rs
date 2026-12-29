@@ -1,9 +1,6 @@
-//! Canonical UEFI definitions and image-private variable attributes.
-
 pub use r_efi::efi::*;
 
 bitflags::bitflags! {
-    /// EFI variable attributes known to the image.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct VariableAttributes: u32 {
         const NON_VOLATILE = VARIABLE_NON_VOLATILE;
@@ -17,7 +14,6 @@ bitflags::bitflags! {
     }
 }
 
-/// Collapse an internal result into the status returned at an ABI boundary.
 pub fn status(result: Result<(), Status>) -> Status {
     match result {
         Ok(()) => Status::SUCCESS,

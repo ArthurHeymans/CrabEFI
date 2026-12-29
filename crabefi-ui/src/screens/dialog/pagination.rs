@@ -8,7 +8,6 @@ use alloc::vec::Vec;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
     Body,
-    /// "SHA-256 <hex groups>", prefix drawn quieter.
     Fingerprint,
     Note,
     Warn,
@@ -18,7 +17,6 @@ pub struct ReviewLine {
     pub kind: LineKind,
     pub text: String,
 }
-/// One identity or fact group; kept whole on a page whenever it fits.
 #[derive(Clone)]
 pub struct ReviewSection {
     pub label: String,
@@ -47,7 +45,6 @@ impl ReviewSection {
         });
         self
     }
-    /// Text of the section, for tests and serial logs.
     pub fn text(&self) -> String {
         let mut s = String::new();
         for line in &self.lines {
@@ -71,18 +68,14 @@ pub(super) fn section_label_width(fb: &Surface, sections: &[ReviewSection]) -> u
         + 14
 }
 
-/// One painted line of a review section.
 pub(super) struct VLine {
     kind: LineKind,
     text: String,
-    /// Space above this line (paragraph spacing inside a section).
     gap: u32,
     advance: u32,
-    /// First wrapped line of a fingerprint keeps its quieter "SHA-256" prefix.
     first: bool,
 }
 
-/// Section chrome around its lines: rule plus padding above, padding below.
 const SECTION_TOP: u32 = 8;
 const SECTION_BOTTOM: u32 = 6;
 
@@ -180,12 +173,8 @@ pub(super) fn paint_vlines(
     (cy - y) as u32 + SECTION_BOTTOM
 }
 
-/// A page shows, for each listed section, a range of its visual lines.
 pub(super) type Page = Vec<(usize, core::ops::Range<usize>)>;
 
-/// Whole sections per page where they fit. A section taller than a page is
-/// split between its lines, preferring line-group (fingerprint) boundaries,
-/// so nothing is ever painted outside the list area.
 pub(super) fn paginate(sections: &[Vec<VLine>], room: u32) -> Vec<Page> {
     let mut pages: Vec<Page> = Vec::new();
     let mut page: Page = Vec::new();
@@ -213,7 +202,6 @@ pub(super) fn paginate(sections: &[Vec<VLine>], room: u32) -> Vec<Page> {
             while end < lines.len() {
                 let line_h = lines[end].gap + lines[end].advance;
                 if end > start && acc + line_h > body_room {
-                    // Prefer not to split a wrapped line group across pages.
                     let group_start = (start..=end).rev().find(|i| lines[*i].first).unwrap_or(end);
                     if group_start > start {
                         end = group_start;
@@ -239,7 +227,6 @@ pub(super) fn mark_shown(shown: &mut [Vec<bool>], page: &Page) {
     }
 }
 
-/// Indices of pages that still hold a line the user has not seen.
 pub(super) fn unseen_pages<'a>(
     pages: &'a [Page],
     shown: &'a [Vec<bool>],
@@ -270,7 +257,6 @@ pub(super) fn block_sections(blocks: &[Block]) -> Vec<ReviewSection> {
 mod tests {
     use super::*;
 
-    /// A section of `groups` line groups, each `per` wrapped lines of 20 px.
     fn section(groups: usize, per: usize) -> Vec<VLine> {
         (0..groups)
             .flat_map(|_g| {
@@ -292,7 +278,6 @@ mod tests {
 
     #[test]
     fn identities_page_as_whole_blocks() {
-        // Section heights: 3 lines = 74 px, 1 line = 34 px.
         let sections = [section(3, 1), section(3, 1), section(1, 1), section(3, 1)];
         let pages = paginate(&sections, 190);
         assert_eq!(pages.len(), 2);
@@ -312,7 +297,6 @@ mod tests {
 
     #[test]
     fn oversized_blocks_split_between_lines_and_never_overflow() {
-        // A 2-line fingerprint group must not be split when the page can hold it.
         let sections = [section(1, 1), section(6, 2)];
         let room = 110;
         let pages = paginate(&sections, room);
@@ -348,7 +332,7 @@ mod tests {
         let mut shown: Vec<Vec<bool>> =
             sections.iter().map(|s| std::vec![false; s.len()]).collect();
         mark_shown(&mut shown, &pages[0]);
-        mark_shown(&mut shown, &pages[2]); // End
+        mark_shown(&mut shown, &pages[2]);
         assert_eq!(unseen_pages(&pages, &shown).collect::<Vec<_>>(), [1]);
         mark_shown(&mut shown, &pages[1]);
         assert_eq!(unseen_pages(&pages, &shown).count(), 0);

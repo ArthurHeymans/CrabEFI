@@ -1,14 +1,3 @@
-//! EFI Console Protocols
-//!
-//! This module implements the Simple Text Input and Simple Text Output protocols
-//! for console I/O.
-//!
-//! # Keyboard Input
-//!
-//! Input is gathered from two sources:
-//! - Serial console: ANSI escape sequences are parsed for arrow keys, function keys, etc.
-//! - PS/2 keyboard: Scancodes are translated to EFI keys via the i8042 keyboard controller.
-
 use crate::cell::{Local, LocalCell, StaticMut};
 use crate::drivers::keyboard_common as keyboard;
 use crate::drivers::serial;
@@ -22,64 +11,39 @@ use r_efi::protocols::simple_text_output::{
     Mode as SimpleTextOutputMode, Protocol as SimpleTextOutputProtocol,
 };
 
-/// EFI SimpleTextOutput mode block: cursor position, attribute, and mode.
-///
-/// `Protocol.mode` points at this cell so EFI callers can read it directly.
 static OUTPUT_MODE: LocalCell<SimpleTextOutputMode> = LocalCell::new(SimpleTextOutputMode {
     max_mode: 1,
     mode: 0,
-    attribute: 0x07, // Light gray on black
+    attribute: 0x07,
     cursor_column: 0,
     cursor_row: 0,
     cursor_visible: Boolean::TRUE,
 });
 
-// ============================================================================
-// Console State
-// ============================================================================
-
-/// Console screen mode (Text or Graphics)
-///
-/// Used by the ConsoleControl protocol to track the current display mode.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenMode {
-    /// Text mode
     Text = 0,
-    /// Graphics mode
     Graphics = 1,
-    /// Maximum mode value (for bounds checking)
     MaxValue = 2,
 }
 
-/// Console and display state
 pub struct ConsoleState {
-    /// EFI console framebuffer info
     pub efi_framebuffer: Option<FramebufferConfig>,
-    /// EFI console cursor position (col, row)
     pub cursor_pos: (u32, u32),
-    /// EFI console dimensions (cols, rows)
     pub dimensions: (u32, u32),
-    /// Console start row (EFI console uses bottom half of screen)
     pub start_row: u32,
 
-    /// Pixel offset for centering the text region horizontally (EDK2 DeltaX)
     pub delta_x: u32,
-    /// Pixel offset for centering the text region vertically (EDK2 DeltaY)
     pub delta_y: u32,
 
-    /// Current foreground color (RGB) set by SetAttribute
     pub fg_color: (u8, u8, u8),
-    /// Current background color (RGB) set by SetAttribute
     pub bg_color: (u8, u8, u8),
 
-    /// Input state for escape sequence parsing
     pub input: InputState,
 
-    /// GOP framebuffer for graphics output protocol Blt operations
     pub gop_framebuffer: Option<FramebufferConfig>,
 
-    /// Screen mode (Text or Graphics) for ConsoleControl protocol
     pub screen_mode: ScreenMode,
 }
 
@@ -92,8 +56,8 @@ impl ConsoleState {
             start_row: 0,
             delta_x: 0,
             delta_y: 0,
-            fg_color: (170, 170, 170), // EFI_LIGHTGRAY (attribute 0x07, index 7)
-            bg_color: (0, 0, 0),       // EFI_BLACK default
+            fg_color: (170, 170, 170),
+            bg_color: (0, 0, 0),
             input: InputState::new(),
             gop_framebuffer: None,
             screen_mode: ScreenMode::Graphics,
@@ -107,55 +71,35 @@ impl Default for ConsoleState {
     }
 }
 
-/// Maximum size of the escape sequence parameter/final buffer (excluding `ESC`
-/// and introducer).
 pub const ESCAPE_BUF_SIZE: usize = 16;
 
-/// Inter-byte escape sequence timeout in milliseconds.
-///
-/// Long enough for slow serial links (e.g. 9600 baud or BMC SOL) to deliver
-/// consecutive bytes without splitting arrow/function keys, while still
-/// responsive for a standalone `ESC` press.
 const ESCAPE_TIMEOUT_MS: u64 = 250;
 
-/// Introducer kind for an in-progress ANSI/VT escape sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SequenceKind {
-    /// Control Sequence Introducer (`ESC [`).
     Csi,
-    /// Single Shift 3 (`ESC O`).
     Ss3,
 }
 
-/// State machine for serial ANSI/VT escape sequence parsing.
 enum EscapeState {
-    /// Not inside an escape sequence.
     Idle,
-    /// A follow-up key deferred when bare `ESC` was followed immediately by a
-    /// non-introducer byte (e.g. `ESC` then `q`).
     Queued((u16, u16)),
-    /// Received `ESC` (`0x1B`); waiting for `[` / `O` or inter-byte timeout.
-    Esc { deadline: crate::time::Timeout },
-    /// Collecting bytes after `ESC [` (CSI) or `ESC O` (SS3).
+    Esc {
+        deadline: crate::time::Timeout,
+    },
     Sequence {
         kind: SequenceKind,
         buf: [u8; ESCAPE_BUF_SIZE],
         len: usize,
         deadline: crate::time::Timeout,
     },
-    /// Discarding the remainder of an overlong CSI/SS3 sequence (exceeding
-    /// `ESCAPE_BUF_SIZE`) until its final byte (`0x40..=0x7E`), a fresh `ESC`,
-    /// or inter-byte timeout.
-    DiscardCsi { deadline: crate::time::Timeout },
+    DiscardCsi {
+        deadline: crate::time::Timeout,
+    },
 }
 
-/// Input state for escape sequence parsing
 pub struct InputState {
-    /// Escape sequence parser state
     escape: EscapeState,
-    /// Key read-ahead by CheckEvent/WaitForEvent to confirm real input
-    /// This prevents false "keyboard ready" signals from modifier-only
-    /// or mouse data in the PS/2 output buffer.
     pending_key: Option<((u16, u16), KeyState)>,
 }
 
@@ -173,7 +117,6 @@ impl InputState {
         }
     }
 
-    /// Reset all buffered input and escape sequence state.
     pub fn reset(&mut self) {
         self.pending_key = None;
         self.escape = EscapeState::Idle;
@@ -194,34 +137,24 @@ impl InputState {
     }
 }
 
-/// The EFI console.
 static CONSOLE: Local<ConsoleState> = Local::new(ConsoleState::new());
 
-/// Borrow console state.
 #[inline]
 #[track_caller]
 pub fn state() -> crate::cell::Borrowed<'static, ConsoleState> {
     CONSOLE.borrow()
 }
 
-/// Mutate console state through a closure.
 #[inline]
 #[track_caller]
 pub fn with_state_mut<R>(f: impl FnOnce(&mut ConsoleState) -> R) -> R {
     CONSOLE.with_mut(f)
 }
 
-// ============================================================================
-// EFI Framebuffer Console
-// ============================================================================
-
-/// Initialize the EFI console with framebuffer support
 pub fn init_framebuffer(fb: FramebufferConfig) {
     let cols = fb.width / CHAR_WIDTH;
     let rows = fb.height / CHAR_HEIGHT;
 
-    // Reserve top portion for debug log, use bottom portion for EFI console
-    // Use bottom half of screen for EFI console output
     let efi_start_row = rows / 2;
 
     with_state_mut(|console| {
@@ -239,8 +172,6 @@ pub fn init_framebuffer(fb: FramebufferConfig) {
     );
 }
 
-/// Move the cursor to a cell of the EFI console area, for the framebuffer and
-/// for `Mode`.
 pub(super) fn move_cursor(column: u32, row: u32) {
     with_state_mut(|console| console.cursor_pos = (column, console.start_row + row));
     OUTPUT_MODE.update(|mode| {
@@ -249,8 +180,6 @@ pub(super) fn move_cursor(column: u32, row: u32) {
     });
 }
 
-/// Write a character to the EFI framebuffer console, if there is one, and
-/// advance the cursor. It wraps at the last column and stays in the last row.
 fn put_char(c: char) {
     let (column, row) = with_state_mut(|console| {
         let (cols, rows) = console.dimensions;
@@ -288,11 +217,6 @@ fn put_char(c: char) {
     move_cursor(column, row);
 }
 
-/// Draw a character at a specific position, applying centering offsets.
-///
-/// Uses the current foreground/background colors from ConsoleState.
-// Glyph blit coordinates map 1:1 to framebuffer axes; grouping them would
-// hide the per-axis arithmetic below.
 #[expect(
     clippy::too_many_arguments,
     reason = "existing signature; bundle into a struct if touched further"
@@ -335,10 +259,6 @@ fn fb_draw_char(
     }
 }
 
-/// Scroll the EFI console area up by one line
-///
-/// Only scrolls the centered text region (delta_x..delta_x + cols*CHAR_WIDTH)
-/// within the row range start_row..max_row.
 fn fb_scroll_up(
     fb: &FramebufferConfig,
     start_row: u32,
@@ -353,7 +273,6 @@ fn fb_scroll_up(
     let text_width_bytes = (cols * CHAR_WIDTH) as usize * bpp;
     let x_offset_bytes = delta_x as usize * bpp;
 
-    // Copy each row up within the text region
     for row in start_row..(max_row - 1) {
         let src_y = (row + 1) * CHAR_HEIGHT + delta_y;
         let dst_y = row * CHAR_HEIGHT + delta_y;
@@ -370,7 +289,6 @@ fn fb_scroll_up(
         }
     }
 
-    // Clear the last row within the text region using the current bg color
     let last_row_y = (max_row - 1) * CHAR_HEIGHT + delta_y;
     let (bg_r, bg_g, bg_b) = bg_color;
     for line in 0..CHAR_HEIGHT {
@@ -382,7 +300,6 @@ fn fb_scroll_up(
     }
 }
 
-/// Simple Text Input Protocol GUID
 pub const SIMPLE_TEXT_INPUT_PROTOCOL_GUID: Guid = Guid::from_fields(
     0x387477c1,
     0x69c7,
@@ -392,7 +309,6 @@ pub const SIMPLE_TEXT_INPUT_PROTOCOL_GUID: Guid = Guid::from_fields(
     &[0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
 );
 
-/// Simple Text Output Protocol GUID
 pub const SIMPLE_TEXT_OUTPUT_PROTOCOL_GUID: Guid = Guid::from_fields(
     0x387477c2,
     0x69c7,
@@ -402,11 +318,6 @@ pub const SIMPLE_TEXT_OUTPUT_PROTOCOL_GUID: Guid = Guid::from_fields(
     &[0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
 );
 
-// ============================================================================
-// EFI Scan Codes
-// ============================================================================
-
-/// EFI Scan codes for special keys
 mod scan_codes {
     pub const SCAN_UP: u16 = 0x0001;
     pub const SCAN_DOWN: u16 = 0x0002;
@@ -433,13 +344,6 @@ mod scan_codes {
     pub const SCAN_ESC: u16 = 0x0017;
 }
 
-// ============================================================================
-// Input Buffer for Escape Sequence Parsing (stored in ConsoleState::input)
-// ============================================================================
-
-/// Static text input protocol
-/// Note: wait_for_key is set to KEYBOARD_EVENT_ID which is the special event
-/// used for keyboard input polling
 static TEXT_INPUT_PROTOCOL: StaticMut<SimpleTextInputProtocol> =
     StaticMut::new(SimpleTextInputProtocol {
         reset: text_input_reset,
@@ -447,7 +351,6 @@ static TEXT_INPUT_PROTOCOL: StaticMut<SimpleTextInputProtocol> =
         wait_for_key: KEYBOARD_EVENT_ID as *mut c_void as Event,
     });
 
-/// Static text output protocol
 static TEXT_OUTPUT_PROTOCOL: StaticMut<SimpleTextOutputProtocol> =
     StaticMut::new(SimpleTextOutputProtocol {
         reset: text_output_reset,
@@ -462,12 +365,10 @@ static TEXT_OUTPUT_PROTOCOL: StaticMut<SimpleTextOutputProtocol> =
         mode: core::ptr::null_mut(),
     });
 
-/// Get the text input protocol
 pub fn get_text_input_protocol() -> *mut SimpleTextInputProtocol {
     TEXT_INPUT_PROTOCOL.get()
 }
 
-/// Get the text output protocol
 pub fn get_text_output_protocol() -> *mut SimpleTextOutputProtocol {
     // SAFETY: single-hart firmware; the static protocol is only ever handed
     // out through this function, and `mode` is firmware-owned for the
@@ -477,10 +378,6 @@ pub fn get_text_output_protocol() -> *mut SimpleTextOutputProtocol {
         TEXT_OUTPUT_PROTOCOL.get()
     }
 }
-
-// ============================================================================
-// Simple Text Input Protocol Implementation
-// ============================================================================
 
 extern "efiapi" fn text_input_reset(
     _this: *mut SimpleTextInputProtocol,
@@ -524,39 +421,22 @@ extern "efiapi" fn text_input_read_key_stroke(
     })
 }
 
-/// Try to read a key from all input sources.
-///
-/// This is the single key-reading function shared by both SimpleTextInput and
-/// SimpleTextInputEx, ensuring they consume from the same path and cannot
-/// steal keys from each other.
-///
-/// Returns `(scan_code, unicode_char)` and the modifiers that were held with it,
-/// if a key is available. A serial key has none.
 pub(crate) fn try_read_key(input_state: &mut InputState) -> Option<((u16, u16), KeyState)> {
-    // Check if WaitForEvent/CheckEvent already read ahead a key for us
     if let Some(key) = input_state.pending_key.take() {
         return Some(key);
     }
 
-    // Check queued key from previous escape sequence parsing
     if let Some(key) = input_state.take_queued_key() {
         return Some((key, KeyState::default()));
     }
 
-    // Try PS/2 and USB keyboards
     if let Some((key, state)) = keyboard::try_read_key_with_state() {
         return Some(((key.scancode, key.unicode_char), state));
     }
 
-    // Try serial port with timed escape sequence parsing.
     poll_serial_efi_key(input_state, serial::try_read).map(|key| (key, KeyState::default()))
 }
 
-/// Poll serial bytes into `input_state`, honoring inter-byte escape deadlines.
-///
-/// Pending FIFO bytes are always drained BEFORE checking the deadline so busy
-/// firmware or slow BMC SOL links never split a buffered escape sequence into
-/// bare `ESC` plus literal characters.
 fn poll_serial_efi_key(
     input_state: &mut InputState,
     mut next: impl FnMut() -> Option<u8>,
@@ -565,7 +445,6 @@ fn poll_serial_efi_key(
         return Some(key);
     }
 
-    // Drain up to 16 bytes per poll to assemble multi-byte escape sequences.
     let mut drained_any = false;
     for _ in 0..16 {
         let Some(byte) = next() else {
@@ -577,7 +456,6 @@ fn poll_serial_efi_key(
         }
     }
 
-    // Only expire an incomplete escape sequence when no bytes are pending.
     if !drained_any {
         return expire_escape_if_due(input_state);
     }
@@ -585,10 +463,6 @@ fn poll_serial_efi_key(
     None
 }
 
-/// Process a serial byte, advancing the escape sequence state machine.
-///
-/// Returns `Some((scan_code, unicode_char))` when a key is ready, or `None`
-/// while collecting or dropping an escape sequence.
 fn process_serial_byte(input_state: &mut InputState, byte: u8) -> Option<(u16, u16)> {
     let fresh_deadline = || crate::time::Timeout::from_ms(ESCAPE_TIMEOUT_MS);
 
@@ -608,7 +482,6 @@ fn process_serial_byte(input_state: &mut InputState, byte: u8) -> Option<(u16, u
             None
         }
         EscapeState::Esc { .. } => match byte {
-            // A second ESC delivers the first as bare ESC and starts a fresh ESC.
             0x1B => {
                 input_state.escape = EscapeState::Esc {
                     deadline: fresh_deadline(),
@@ -633,7 +506,6 @@ fn process_serial_byte(input_state: &mut InputState, byte: u8) -> Option<(u16, u
                 };
                 None
             }
-            // Bare ESC followed by an ordinary key (e.g. ESC then 'q').
             _ => {
                 if let Some(key) = convert_byte_to_efi_key(byte) {
                     input_state.escape = EscapeState::Queued(key);
@@ -647,7 +519,6 @@ fn process_serial_byte(input_state: &mut InputState, byte: u8) -> Option<(u16, u
             mut len,
             ..
         } => {
-            // A fresh ESC abandons the incomplete sequence and starts a new one.
             if byte == 0x1B {
                 input_state.escape = EscapeState::Esc {
                     deadline: fresh_deadline(),
@@ -664,8 +535,6 @@ fn process_serial_byte(input_state: &mut InputState, byte: u8) -> Option<(u16, u
                 return Some(key);
             }
 
-            // Final byte of an unknown CSI/SS3 sequence (0x40..=0x7E): consume
-            // and drop the unsupported sequence without leaking bytes.
             let is_final = match kind {
                 SequenceKind::Ss3 => (0x40..=0x7E).contains(&byte),
                 SequenceKind::Csi => (0x40..=0x7E).contains(&byte) && !(len == 1 && byte == b'['),
@@ -674,9 +543,6 @@ fn process_serial_byte(input_state: &mut InputState, byte: u8) -> Option<(u16, u
                 return None;
             }
 
-            // Parameter/intermediate buffer full before a final byte arrived:
-            // keep discarding until a final byte (0x40..=0x7E), fresh ESC, or
-            // timeout so trailing bytes are not leaked as ordinary keys.
             if len >= ESCAPE_BUF_SIZE {
                 input_state.escape = EscapeState::DiscardCsi {
                     deadline: fresh_deadline(),
@@ -707,30 +573,16 @@ fn process_serial_byte(input_state: &mut InputState, byte: u8) -> Option<(u16, u
     }
 }
 
-/// Convert a single byte to an EFI key (non-escape sequence).
-///
-/// Returns `None` for bare NUL (`0x00`) so `ReadKeyStroke` never yields a
-/// phantom `(0, 0)` key.
 fn convert_byte_to_efi_key(byte: u8) -> Option<(u16, u16)> {
     match byte {
-        // Ignore bare NUL
         0x00 => None,
-
-        // Enter key
-        b'\r' | b'\n' => Some((0, 0x000D)), // CHAR_CARRIAGE_RETURN
-
-        // Backspace
-        0x7F | 0x08 => Some((0, 0x0008)), // CHAR_BACKSPACE
-
-        // Tab
-        b'\t' => Some((0, 0x0009)), // CHAR_TAB
-
-        // Regular printable ASCII and other control characters
+        b'\r' | b'\n' => Some((0, 0x000D)),
+        0x7F | 0x08 => Some((0, 0x0008)),
+        b'\t' => Some((0, 0x0009)),
         _ => Some((0, u16::from(byte))),
     }
 }
 
-/// Parse a non-empty ASCII decimal CSI parameter as `u16`.
 fn parse_csi_u16(bytes: &[u8]) -> Option<u16> {
     if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) {
         return None;
@@ -738,48 +590,38 @@ fn parse_csi_u16(bytes: &[u8]) -> Option<u16> {
     core::str::from_utf8(bytes).ok()?.parse::<u16>().ok()
 }
 
-/// Try to match an escape sequence payload (bytes after `ESC [` or `ESC O`) to
-/// an EFI key.
 fn match_escape_sequence(kind: SequenceKind, buf: &[u8]) -> Option<(u16, u16)> {
     use scan_codes::*;
 
     match (kind, buf) {
-        // Function keys F1-F4 (VT SS3 style: ESC O P/Q/R/S)
         (SequenceKind::Ss3, [b'P']) => Some((SCAN_F1, 0)),
         (SequenceKind::Ss3, [b'Q']) => Some((SCAN_F2, 0)),
         (SequenceKind::Ss3, [b'R']) => Some((SCAN_F3, 0)),
         (SequenceKind::Ss3, [b'S']) => Some((SCAN_F4, 0)),
 
-        // Arrow keys (CSI: ESC [ A/B/C/D)
         (SequenceKind::Csi, [b'A']) => Some((SCAN_UP, 0)),
         (SequenceKind::Csi, [b'B']) => Some((SCAN_DOWN, 0)),
         (SequenceKind::Csi, [b'C']) => Some((SCAN_RIGHT, 0)),
         (SequenceKind::Csi, [b'D']) => Some((SCAN_LEFT, 0)),
 
-        // Home/End (VT style)
         (SequenceKind::Csi, [b'H']) => Some((SCAN_HOME, 0)),
         (SequenceKind::Csi, [b'F']) => Some((SCAN_END, 0)),
 
-        // Home/End (alternate style)
         (SequenceKind::Csi, [b'1', b'~']) => Some((SCAN_HOME, 0)),
         (SequenceKind::Csi, [b'4', b'~']) => Some((SCAN_END, 0)),
 
-        // Insert/Delete
         (SequenceKind::Csi, [b'2', b'~']) => Some((SCAN_INSERT, 0)),
         (SequenceKind::Csi, [b'3', b'~']) => Some((SCAN_DELETE, 0)),
 
-        // Page Up/Down
         (SequenceKind::Csi, [b'5', b'~']) => Some((SCAN_PAGE_UP, 0)),
         (SequenceKind::Csi, [b'6', b'~']) => Some((SCAN_PAGE_DOWN, 0)),
 
-        // Function keys F1-F5 (alternate Linux console / xterm style: ESC [ [ A..E)
         (SequenceKind::Csi, [b'[', b'A']) => Some((SCAN_F1, 0)),
         (SequenceKind::Csi, [b'[', b'B']) => Some((SCAN_F2, 0)),
         (SequenceKind::Csi, [b'[', b'C']) => Some((SCAN_F3, 0)),
         (SequenceKind::Csi, [b'[', b'D']) => Some((SCAN_F4, 0)),
         (SequenceKind::Csi, [b'[', b'E']) => Some((SCAN_F5, 0)),
 
-        // Function keys F5-F12 (VT style)
         (SequenceKind::Csi, [b'1', b'5', b'~']) => Some((SCAN_F5, 0)),
         (SequenceKind::Csi, [b'1', b'7', b'~']) => Some((SCAN_F6, 0)),
         (SequenceKind::Csi, [b'1', b'8', b'~']) => Some((SCAN_F7, 0)),
@@ -788,16 +630,6 @@ fn match_escape_sequence(kind: SequenceKind, buf: &[u8]) -> Option<(u16, u16)> {
         (SequenceKind::Csi, [b'2', b'1', b'~']) => Some((SCAN_F10, 0)),
         (SequenceKind::Csi, [b'2', b'3', b'~']) => Some((SCAN_F11, 0)),
         (SequenceKind::Csi, [b'2', b'4', b'~']) => Some((SCAN_F12, 0)),
-
-        // Modified CSI sequences in standard xterm form:
-        // - `1 ; <mod> <final>` with `<mod>` in `2..=8` (Shift/Alt/Ctrl bitmask + 1)
-        // - `<n> ; <mod> ~` with `<mod>` in `2..=8`
-        //
-        // Arbitrary two-parameter CSI sequences such as cursor position reports
-        // (`ESC [ 24 ; 80 R`) are rejected so they are never misread as F3.
-        // Note: `ESC [ 1 ; <mod> R` (for `<mod>` in `2..=8`) is structurally
-        // identical to a CPR for row 1, col 2..=8; CrabEFI never issues DSR
-        // (`CSI 6 n`), so that form is accepted as modified F3.
         (SequenceKind::Csi, rest) if rest.len() >= 2 => {
             let (&final_byte, params) = rest.split_last()?;
             if !(0x40..=0x7E).contains(&final_byte) {
@@ -845,11 +677,6 @@ fn match_escape_sequence(kind: SequenceKind, buf: &[u8]) -> Option<(u16, u16)> {
     }
 }
 
-/// Expire an incomplete escape sequence once its inter-byte deadline passes.
-///
-/// A lone `ESC` yields `SCAN_ESC`. An abandoned CSI/SS3 prefix (including an
-/// overlong sequence being discarded) is dropped cleanly so subsequent
-/// ordinary input is never wedged or reinterpreted.
 fn expire_escape_if_due(input_state: &mut InputState) -> Option<(u16, u16)> {
     match input_state.escape {
         EscapeState::Esc { deadline } if deadline.is_expired() => {
@@ -866,10 +693,6 @@ fn expire_escape_if_due(input_state: &mut InputState) -> Option<(u16, u16)> {
     }
 }
 
-// ============================================================================
-// Simple Text Output Protocol Implementation
-// ============================================================================
-
 extern "efiapi" fn text_output_reset(
     _this: *mut SimpleTextOutputProtocol,
     _extended_verification: Boolean,
@@ -877,8 +700,7 @@ extern "efiapi" fn text_output_reset(
     OUTPUT_MODE.update(|mode| mode.attribute = 0x07);
     move_cursor(0, 0);
 
-    // Send reset sequence to serial
-    serial::write_str("\x1b[2J\x1b[H"); // Clear screen, home cursor
+    serial::write_str("\x1b[2J\x1b[H");
 
     Status::SUCCESS
 }
@@ -891,13 +713,11 @@ extern "efiapi" fn text_output_string(
         return Status::INVALID_PARAMETER;
     }
 
-    // Convert UCS-2 to ASCII and output to both serial and framebuffer.
     let mut ptr = string;
     unsafe {
         while *ptr != 0 {
             let ch = *ptr as u32;
 
-            // Non-ASCII: output '?'
             let byte = if ch < 128 { ch as u8 } else { b'?' };
             if byte == b'\n' {
                 serial::write_byte(b'\r');
@@ -920,8 +740,6 @@ extern "efiapi" fn text_output_test_string(
         return Status::INVALID_PARAMETER;
     }
 
-    // Check if all characters can be displayed
-    // For serial output, we support ASCII only
     let mut ptr = string;
     unsafe {
         while *ptr != 0 {
@@ -946,12 +764,10 @@ extern "efiapi" fn text_output_query_mode(
         return Status::INVALID_PARAMETER;
     }
 
-    // We only support one mode (mode 0)
     if mode_number != 0 {
         return Status::UNSUPPORTED;
     }
 
-    // Return the actual text dimensions from the framebuffer
     with_state_mut(|console| {
         let (cols, r) = console.dimensions;
         unsafe {
@@ -976,37 +792,31 @@ extern "efiapi" fn text_output_set_mode(
     Status::SUCCESS
 }
 
-/// EFI text color index to RGB mapping (UEFI spec Table 105)
-///
-/// Index 0-15: EFI_BLACK, EFI_BLUE, EFI_GREEN, EFI_CYAN,
-/// EFI_RED, EFI_MAGENTA, EFI_BROWN, EFI_LIGHTGRAY,
-/// EFI_DARKGRAY, EFI_LIGHTBLUE, EFI_LIGHTGREEN, EFI_LIGHTCYAN,
-/// EFI_LIGHTRED, EFI_LIGHTMAGENTA, EFI_YELLOW, EFI_WHITE
+// UEFI spec Table 105
 const EFI_COLORS: [(u8, u8, u8); 16] = [
-    (0, 0, 0),       // 0  EFI_BLACK
-    (0, 0, 170),     // 1  EFI_BLUE
-    (0, 170, 0),     // 2  EFI_GREEN
-    (0, 170, 170),   // 3  EFI_CYAN
-    (170, 0, 0),     // 4  EFI_RED
-    (170, 0, 170),   // 5  EFI_MAGENTA
-    (170, 85, 0),    // 6  EFI_BROWN
-    (170, 170, 170), // 7  EFI_LIGHTGRAY
-    (85, 85, 85),    // 8  EFI_DARKGRAY
-    (85, 85, 255),   // 9  EFI_LIGHTBLUE
-    (85, 255, 85),   // 10 EFI_LIGHTGREEN
-    (85, 255, 255),  // 11 EFI_LIGHTCYAN
-    (255, 85, 85),   // 12 EFI_LIGHTRED
-    (255, 85, 255),  // 13 EFI_LIGHTMAGENTA
-    (255, 255, 85),  // 14 EFI_YELLOW
-    (255, 255, 255), // 15 EFI_WHITE
+    (0, 0, 0),
+    (0, 0, 170),
+    (0, 170, 0),
+    (0, 170, 170),
+    (170, 0, 0),
+    (170, 0, 170),
+    (170, 85, 0),
+    (170, 170, 170),
+    (85, 85, 85),
+    (85, 85, 255),
+    (85, 255, 85),
+    (85, 255, 255),
+    (255, 85, 85),
+    (255, 85, 255),
+    (255, 255, 85),
+    (255, 255, 255),
 ];
 
-/// Convert an EFI color attribute index to RGB
 fn efi_color_to_rgb(index: usize) -> (u8, u8, u8) {
     if index < EFI_COLORS.len() {
         EFI_COLORS[index]
     } else {
-        EFI_COLORS[7] // Default: light gray
+        EFI_COLORS[7]
     }
 }
 
@@ -1017,9 +827,8 @@ extern "efiapi" fn text_output_set_attribute(
     OUTPUT_MODE.update(|mode| mode.attribute = attribute as i32);
 
     let fg = attribute & 0x0F;
-    let bg = (attribute >> 4) & 0x07; // Background is only 3 bits (0-7)
+    let bg = (attribute >> 4) & 0x07;
 
-    // Update framebuffer console colors
     let fg_rgb = efi_color_to_rgb(fg);
     let bg_rgb = efi_color_to_rgb(bg);
     with_state_mut(|console| {
@@ -1027,24 +836,23 @@ extern "efiapi" fn text_output_set_attribute(
         console.bg_color = bg_rgb;
     });
 
-    // Also send ANSI escape sequence to serial
     let ansi_fg = match fg {
-        0 => 30,  // Black
-        1 => 34,  // Blue
-        2 => 32,  // Green
-        3 => 36,  // Cyan
-        4 => 31,  // Red
-        5 => 35,  // Magenta
-        6 => 33,  // Brown/Yellow
-        7 => 37,  // Light Gray
-        8 => 90,  // Dark Gray
-        9 => 94,  // Light Blue
-        10 => 92, // Light Green
-        11 => 96, // Light Cyan
-        12 => 91, // Light Red
-        13 => 95, // Light Magenta
-        14 => 93, // Yellow
-        15 => 97, // White
+        0 => 30,
+        1 => 34,
+        2 => 32,
+        3 => 36,
+        4 => 31,
+        5 => 35,
+        6 => 33,
+        7 => 37,
+        8 => 90,
+        9 => 94,
+        10 => 92,
+        11 => 96,
+        12 => 91,
+        13 => 95,
+        14 => 93,
+        15 => 97,
         _ => 37,
     };
 
@@ -1060,7 +868,6 @@ extern "efiapi" fn text_output_set_attribute(
         _ => 40,
     };
 
-    // Send ANSI escape sequence
     serial::write_fmt(format_args!("\x1b[{ansi_fg};{ansi_bg}m"));
 
     Status::SUCCESS
@@ -1069,19 +876,16 @@ extern "efiapi" fn text_output_set_attribute(
 extern "efiapi" fn text_output_clear_screen(_this: *mut SimpleTextOutputProtocol) -> Status {
     serial::write_str("\x1b[2J\x1b[H");
 
-    // Clear the ENTIRE framebuffer (bootloader expects full screen)
     with_state_mut(|console| {
         let Some(ref fb) = console.efi_framebuffer else {
             return;
         };
 
-        // Clear entire framebuffer with the current background color
         let (bg_r, bg_g, bg_b) = console.bg_color;
         unsafe {
             fb.fill_solid(bg_r, bg_g, bg_b);
         }
 
-        // Reset console to use full screen with centering
         let (cols, rows, delta_x, delta_y) = compute_centered_text_layout(fb);
 
         console.start_row = 0;
@@ -1104,7 +908,6 @@ extern "efiapi" fn text_output_set_cursor_position(
         return Status::UNSUPPORTED;
     }
 
-    // Send ANSI cursor position sequence
     serial::write_fmt(format_args!("\x1b[{};{}H", row + 1, column + 1));
 
     move_cursor(column as u32, row as u32);
@@ -1120,38 +923,23 @@ extern "efiapi" fn text_output_enable_cursor(
     OUTPUT_MODE.update(|mode| mode.cursor_visible = visible);
 
     if is_visible {
-        serial::write_str("\x1b[?25h"); // Show cursor
+        serial::write_str("\x1b[?25h");
     } else {
-        serial::write_str("\x1b[?25l"); // Hide cursor
+        serial::write_str("\x1b[?25l");
     }
 
     Status::SUCCESS
 }
 
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
-/// Check if keyboard input is truly available.
-///
-/// This attempts to actually read a key from all input sources. If a key
-/// is obtained, it is stashed in `pending_key` so the next `ReadKeyStroke`
-/// or `ReadKeyStrokeEx` call will return it immediately. This prevents
-/// false positives from modifier-only scancodes or mouse data in the PS/2
-/// output buffer that would cause `has_key()` to return true without any
-/// actual EFI key being produced.
 pub(crate) fn keyboard_check_ready() -> bool {
     with_state_mut(|console| {
         let input = &mut console.input;
 
-        // Already have a pending key from a previous check
         if input.pending_key.is_some() || input.has_queued_key() {
             return true;
         }
 
-        // Attempt to read a real key
         if let Some(key) = try_read_key(input) {
-            // Stash it for the next ReadKeyStroke/ReadKeyStrokeEx call
             input.pending_key = Some(key);
             true
         } else {
@@ -1160,11 +948,6 @@ pub(crate) fn keyboard_check_ready() -> bool {
     })
 }
 
-/// Compute the centered text layout for a framebuffer.
-///
-/// Returns `(cols, rows, delta_x, delta_y)` where `cols`/`rows` are the text
-/// grid dimensions and `delta_x`/`delta_y` are the pixel offsets to center
-/// the grid within the framebuffer (matching EDK2 GraphicsConsole behavior).
 pub(crate) fn compute_centered_text_layout(
     fb: &crate::platform::FramebufferConfig,
 ) -> (u32, u32, u32, u32) {
@@ -1219,7 +1002,6 @@ mod escape_tests {
                 let res = poll_serial_efi_key(&mut state, || one.take());
                 if i + 1 < seq.len() {
                     assert_eq!(res, None, "premature decode on {seq:?}");
-                    // An empty poll before the deadline expires must NOT abort the sequence.
                     assert_eq!(poll_serial_efi_key(&mut state, || None), None);
                 } else {
                     got = res;
@@ -1237,7 +1019,6 @@ mod escape_tests {
         assert_eq!(poll_serial_efi_key(&mut state, || esc.take()), None);
         assert!(matches!(state.escape, EscapeState::Esc { .. }));
 
-        // Simulate firmware stall past the deadline while `[A` buffered in FIFO.
         expire_state(&mut state);
         let mut rest = b"[A".iter().copied();
         assert_eq!(
@@ -1253,7 +1034,6 @@ mod escape_tests {
         let mut esc = Some(0x1Bu8);
         assert_eq!(poll_serial_efi_key(&mut state, || esc.take()), None);
 
-        // Expire the first deadline, then receive '[' — deadline must refresh.
         expire_state(&mut state);
         let mut bracket = Some(b'[');
         assert_eq!(poll_serial_efi_key(&mut state, || bracket.take()), None);
@@ -1265,7 +1045,6 @@ mod escape_tests {
             }
         ));
 
-        // An empty poll right after receiving '[' must NOT expire the sequence.
         assert_eq!(poll_serial_efi_key(&mut state, || None), None);
 
         let mut tail = b"1;5C".iter().copied();
@@ -1319,12 +1098,10 @@ mod escape_tests {
         assert_eq!(poll_serial_efi_key(&mut state, || prefix.next()), None);
         assert!(matches!(state.escape, EscapeState::Sequence { .. }));
 
-        // Empty poll after deadline drops the incomplete CSI cleanly.
         expire_state(&mut state);
         assert_eq!(poll_serial_efi_key(&mut state, || None), None);
         assert!(matches!(state.escape, EscapeState::Idle));
 
-        // Subsequent byte is decoded as ordinary input.
         let mut next = Some(b'A');
         assert_eq!(
             poll_serial_efi_key(&mut state, || next.take()),
@@ -1335,10 +1112,8 @@ mod escape_tests {
     #[test]
     fn overlong_csi_discards_until_final_byte_esc_or_timeout() {
         let mut state = InputState::new();
-        // 20 parameter bytes (> ESCAPE_BUF_SIZE = 16) followed by final byte 's' and ordinary 'x'.
         let mut bytes = b"\x1b[1;2;3;4;5;6;7;8;9;0s".iter().copied();
         assert_eq!(poll_serial_efi_key(&mut state, || bytes.next()), None);
-        // Drain remaining bytes in second poll (first poll drained 16 bytes).
         assert_eq!(poll_serial_efi_key(&mut state, || bytes.next()), None);
         assert!(matches!(state.escape, EscapeState::Idle));
 
@@ -1348,7 +1123,6 @@ mod escape_tests {
             Some((0, u16::from(b'x')))
         );
 
-        // Fresh ESC during DiscardCsi starts a new sequence cleanly.
         let mut overlong_then_up = b"\x1b[012345678901234567\x1b[A".iter().copied();
         assert_eq!(
             poll_serial_efi_key(&mut state, || overlong_then_up.next()),
@@ -1359,7 +1133,6 @@ mod escape_tests {
             Some((SCAN_UP, 0))
         );
 
-        // Timeout during DiscardCsi returns cleanly to Idle.
         let mut stalled = b"\x1b[012345678901234567".iter().copied();
         assert_eq!(poll_serial_efi_key(&mut state, || stalled.next()), None);
         assert_eq!(poll_serial_efi_key(&mut state, || stalled.next()), None);
@@ -1389,14 +1162,14 @@ mod escape_tests {
     fn modified_csi_rejects_cpr_and_invalid_modifiers() {
         let mut state = InputState::new();
         let rejected: &[&[u8]] = &[
-            b"\x1b[24;80R", // Cursor Position Report (must not map to F3)
-            b"\x1b[1;80R",  // Out-of-range modifier
-            b"\x1b[2;5R",   // Primary != 1 for letter final
-            b"\x1b[1;1C",   // Modifier < 2
-            b"\x1b[1;9C",   // Modifier > 8
-            b"\x1b[1;5;2C", // Extra parameter
-            b"\x1b[3;9~",   // Out-of-range modifier for tilde form
-            b"\x1b[?1;5C",  // Private-mode prefix
+            b"\x1b[24;80R",
+            b"\x1b[1;80R",
+            b"\x1b[2;5R",
+            b"\x1b[1;1C",
+            b"\x1b[1;9C",
+            b"\x1b[1;5;2C",
+            b"\x1b[3;9~",
+            b"\x1b[?1;5C",
         ];
         for &seq in rejected {
             let mut it = seq.iter().copied();
@@ -1408,7 +1181,6 @@ mod escape_tests {
             assert!(matches!(state.escape, EscapeState::Idle));
         }
 
-        // Valid standard xterm modified keys still decode.
         let mut f3 = b"\x1b[1;2R".iter().copied();
         assert_eq!(
             poll_serial_efi_key(&mut state, || f3.next()),

@@ -1,9 +1,3 @@
-//! EFI Simple File System Protocol over the shared FAT implementation.
-//!
-//! Open files share record identity and metadata. Handles own only access mode,
-//! path spelling and cursor state. Device borrows are temporary; allocator and
-//! mutation state live for the lifetime of the mount.
-
 use core::ffi::c_void;
 use r_efi::efi::{Char16, Guid, Status};
 use r_efi::protocols::file as efi_file;
@@ -20,32 +14,20 @@ mod path;
 use handles::{FilePool, HandleId, Snapshot};
 use path::{build_full_path, path_str, strip_device_path_prefix, utf16_to_utf8};
 
-/// The mounted volume behind one published protocol instance. Media IDs are checked when supported by the
-/// device; removable devices also reread the BPB. Same-geometry replacements
-/// cannot be detected when a driver does not advance its media ID.
 #[derive(Clone, Copy)]
 pub struct FilesystemState {
-    /// Storage device holding the mounted filesystem.
     pub storage: StorageId,
-    /// Independently known partition extent, in device blocks.
     pub partition_start: u64,
     pub partition_blocks: u64,
-    /// Validated on-media layout, not proof of removable-media identity.
     pub geometry: FatGeometry,
-    /// Live device properties captured at mount and rechecked on each borrow.
     pub device_block_size: u32,
     pub removable: bool,
-    /// Root directory cluster (FAT32), or zero for FAT12/16 fixed roots.
     pub root_cluster: u32,
-    /// Cached writability; every operation also checks the live FAT/device state.
     pub read_only: bool,
     media_id: u32,
-    /// Updated after every temporary FAT borrow, including failed operations.
     volume: FatVolumeState,
 }
 
-/// A published volume, named by the address of its protocol instance. The
-/// address is only ever compared.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Volume(usize);
 
@@ -65,19 +47,14 @@ impl Volume {
     }
 }
 
-/// `None` once the volume was withdrawn; its protocol stays allocated because
-/// an image may still hold the pointer.
 static VOLUMES: Registry<efi_sfs::Protocol, Option<FilesystemState>> = Registry::new();
 pub const SIMPLE_FILE_SYSTEM_GUID: Guid = efi_sfs::PROTOCOL_GUID;
 pub const FILE_INFO_GUID: Guid = efi_file::INFO_ID;
 pub const FILE_SYSTEM_INFO_GUID: Guid = efi_file::SYSTEM_INFO_ID;
 pub const FILE_SYSTEM_VOLUME_LABEL_GUID: Guid = efi_file::SYSTEM_VOLUME_LABEL_ID;
 
-// Both information formats expose the existing firmware-assigned volume name.
-// Reading or renaming the on-media FAT label is not implemented.
 const VOLUME_LABEL: &str = "EFI";
 
-// A FAT name may contain 255 BMP characters (up to 765 UTF-8 bytes).
 const MAX_PATH_LEN: usize = 1024;
 pub const FILE_MODE_READ: u64 = efi_file::MODE_READ;
 pub const FILE_MODE_WRITE: u64 = efi_file::MODE_WRITE;
@@ -85,15 +62,8 @@ pub const FILE_MODE_CREATE: u64 = efi_file::MODE_CREATE;
 const FILE_MODE_READ_WRITE: u64 = FILE_MODE_READ | FILE_MODE_WRITE;
 pub const FILE_DIRECTORY: u64 = efi_file::DIRECTORY;
 
-// Protocol addresses are stable for the lifetime of the firmware. The file-pool
-// lock is released before FAT/device I/O; storage owns its exclusive device borrow.
 static FILES: Mutex<FilePool> = Mutex::new(FilePool::new());
 
-/// Mount the FAT volume of a partition, using the partition's GPT/MBR bounds
-/// rather than its untrusted BPB size.
-///
-/// Reads the boot sector only. Returns null when the partition holds no FAT
-/// volume CrabEFI can read.
 pub fn create_protocol(
     storage: StorageId,
     partition_start: u64,
@@ -141,12 +111,10 @@ pub fn create_protocol(
     )
 }
 
-/// Free an instance that could not be installed on a handle.
 pub fn discard_unpublished(volume: *mut efi_sfs::Protocol) {
     VOLUMES.remove(volume);
 }
 
-/// Finish what an exited image left on a volume, and refuse later calls.
 pub fn retire(volume: *mut efi_sfs::Protocol) {
     let volume = Volume::of(volume);
     if volume.state().is_none() {
@@ -172,7 +140,6 @@ fn is_read_only(volume: Volume) -> bool {
     volume.state().is_none_or(|state| state.read_only)
 }
 
-/// The slot and volume of an open file, even when its volume failed.
 fn open_handle(this: *mut efi_file::Protocol) -> Option<(HandleId, Volume)> {
     let files = FILES.lock();
     let index = files.index(this)?;
@@ -254,7 +221,6 @@ extern "efiapi" fn file_open(
     if writable && is_read_only(parent.volume) {
         return Status::WRITE_PROTECTED;
     }
-    // Reserve a handle before creating anything on disk.
     let index = match FILES.lock().reserve() {
         Ok(index) => index,
         Err(status) => return status,
@@ -301,8 +267,6 @@ extern "efiapi" fn file_close(this: *mut efi_file::Protocol) -> Status {
         return Status::INVALID_PARAMETER;
     };
     let result = with_fat(volume, |fat| fat.flush().map_err(fat_status));
-    // Even a failed flush must not leak a handle. A poisoned volume remains
-    // dirty and rejects later access; Close must never disguise that failure.
     FILES.lock().release(index);
     result.map_or_else(|status| status, |()| Status::SUCCESS)
 }
@@ -321,9 +285,6 @@ extern "efiapi" fn file_delete(this: *mut efi_file::Protocol) -> Status {
         FILES.lock().mark_deleted(index);
         Ok(())
     });
-    // Delete closes the handle even when deletion fails. Finalize pending
-    // mutations as Close does; a successful unlink alone does not mark the
-    // volume clean. Aliases are invalidated before a final flush can fail.
     let flushed = with_fat(volume, |fat| fat.flush().map_err(fat_status));
     FILES.lock().release(index);
     if result.is_ok() && flushed.is_ok() {
@@ -584,7 +545,6 @@ extern "efiapi" fn file_set_info(
     if (update.attributes ^ entry.attributes() as u64) & FILE_DIRECTORY != 0 {
         return Status::ACCESS_DENIED;
     }
-    // Rename, timestamps and growing SetInfo are intentionally unsupported.
     let Ok(size) = u32::try_from(update.file_size) else {
         return Status::UNSUPPORTED;
     };
@@ -606,7 +566,6 @@ extern "efiapi" fn file_set_info(
         Ok(())
     });
     FILES.lock().update_file(index, file);
-    // Truncation changes shared metadata, not another handle's independent seek.
     result.map_or_else(|status| status, |()| Status::SUCCESS)
 }
 

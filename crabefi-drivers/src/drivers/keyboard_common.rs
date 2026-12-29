@@ -1,9 +1,3 @@
-//! Keyboards
-//!
-//! PS/2 and USB HID keyboards, the platform's console input and peripheral
-//! drivers each register a [`KeyboardDevice`]. Console and menu code read keys
-//! from all of them through [`try_read_key`] and [`get_efi_key_state`].
-
 use crate::cell::Local;
 use crate::platform::{Key, KeyState};
 use alloc::{boxed::Box, vec::Vec};
@@ -30,60 +24,41 @@ pub mod efi_toggle_state {
     pub const CAPS_LOCK_ACTIVE: u8 = 0x04;
 }
 
-// ============================================================================
-// Keyboard devices
-// ============================================================================
-
-/// A keyboard or equivalent key source.
 pub trait KeyboardDevice {
-    /// Whether initialization succeeded and this device can accept input.
-    /// Deferred drivers must override this; registration alone is not readiness.
     fn is_available(&mut self) -> bool {
         true
     }
 
-    /// Whether initialization is still in flight (for example, a deferred
-    /// PS/2 keyboard reset/BAT) and could still become available.
     fn is_pending(&mut self) -> bool {
         false
     }
 
-    /// Wait for any in-flight initialization to settle into ready or failed.
     fn wait_until_settled(&mut self) {}
 
-    /// Next key press, or `None` when none is waiting. Must not wait for input.
     fn read_key(&mut self) -> Option<Key>;
 
-    /// A key with the modifiers that accompanied it. Buffered devices should
-    /// override this instead of sampling state after processing releases.
     fn read_key_with_state(&mut self) -> Option<(Key, KeyState)> {
         let key = self.read_key()?;
         Some((key, self.key_state()))
     }
 
-    /// Pressed modifiers and active toggles, without the VALID bits.
     fn key_state(&mut self) -> KeyState {
         KeyState::default()
     }
 
-    /// USB identity `(controller_idx, device_address)` if this is a USB keyboard.
     fn usb_identity(&self) -> Option<(usize, u8)> {
         None
     }
 
-    /// Hand the device to the OS. Must not allocate or change the EFI memory
-    /// map.
     fn stop(&mut self) {}
 }
 
 static DEVICES: Local<Vec<Box<dyn KeyboardDevice>>> = Local::new(Vec::new());
 
-/// Register a keyboard for the rest of boot services.
 pub fn register(device: Box<dyn KeyboardDevice>) {
     DEVICES.borrow_mut().push(device);
 }
 
-/// Whether a USB keyboard with `(controller_idx, device_address)` is already registered.
 pub fn is_usb_registered(controller_idx: usize, device_address: u8) -> bool {
     DEVICES
         .borrow()
@@ -91,15 +66,12 @@ pub fn is_usb_registered(controller_idx: usize, device_address: u8) -> bool {
         .any(|device| device.usb_identity() == Some((controller_idx, device_address)))
 }
 
-/// Remove a disconnected USB keyboard from the registry.
 pub fn unregister_usb(controller_idx: usize, device_address: u8) {
     DEVICES
         .borrow_mut()
         .retain(|device| device.usb_identity() != Some((controller_idx, device_address)));
 }
 
-/// Run `f` on the registered devices without holding a borrow across their
-/// callbacks.
 fn with_devices<R>(f: impl FnOnce(&mut Vec<Box<dyn KeyboardDevice>>) -> R) -> R {
     let mut devices = core::mem::take(&mut *DEVICES.borrow_mut());
     let result = f(&mut devices);
@@ -109,17 +81,14 @@ fn with_devices<R>(f: impl FnOnce(&mut Vec<Box<dyn KeyboardDevice>>) -> R) -> R 
     result
 }
 
-/// Whether any registered keyboard is ready, without consuming a key.
 pub fn is_available() -> bool {
     with_devices(|devices| devices.iter_mut().any(|device| device.is_available()))
 }
 
-/// Whether any registered keyboard is still finishing deferred initialization.
 pub fn is_pending() -> bool {
     with_devices(|devices| devices.iter_mut().any(|device| device.is_pending()))
 }
 
-/// Wait for all registered keyboards with deferred initialization to settle.
 pub fn wait_until_settled() {
     with_devices(|devices| {
         devices
@@ -128,8 +97,6 @@ pub fn wait_until_settled() {
     });
 }
 
-/// Initialize and register the PS/2 keyboard. USB keyboards register when
-/// USB is enumerated.
 pub fn init() {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
@@ -138,24 +105,17 @@ pub fn init() {
     }
 }
 
-/// Hand every keyboard to the OS before ExitBootServices.
 pub fn cleanup() {
     let mut devices = core::mem::take(&mut *DEVICES.borrow_mut());
     devices.iter_mut().for_each(|device| device.stop());
-    // No deallocation during the handoff.
     core::mem::forget(devices);
 }
 
-/// Read a key from the first keyboard that has one.
-///
-/// Returns `(scan_code, unicode_char)` following EFI conventions.
 pub fn try_read_key() -> Option<(u16, u16)> {
     with_devices(|devices| devices.iter_mut().find_map(|device| device.read_key()))
         .map(|key| (key.scancode, key.unicode_char))
 }
 
-/// Read a key from the first keyboard that has one, with the modifiers that
-/// keyboard had for it.
 pub fn try_read_key_with_state() -> Option<(Key, KeyState)> {
     with_devices(|devices| {
         devices
@@ -164,7 +124,6 @@ pub fn try_read_key_with_state() -> Option<(Key, KeyState)> {
     })
 }
 
-/// Combined EFI shift and toggle state of every keyboard, with VALID bits.
 pub fn get_efi_key_state() -> (u32, u8) {
     let state = with_devices(|devices| {
         devices.iter_mut().map(|device| device.key_state()).fold(
@@ -181,7 +140,6 @@ pub fn get_efi_key_state() -> (u32, u8) {
     )
 }
 
-/// The platform's console input as a keyboard.
 pub struct PlatformKeyboard(pub &'static mut dyn crate::platform::ConsoleInput);
 
 impl KeyboardDevice for PlatformKeyboard {

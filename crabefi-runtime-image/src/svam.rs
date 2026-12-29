@@ -1,5 +1,3 @@
-//! Validate-then-commit SetVirtualAddressMap implementation.
-
 use crabefi_runtime_abi::{MAX_EXTERNAL_RANGES, MAX_RELOCATIONS, MAX_SECTIONS};
 use heapless::Vec;
 
@@ -114,14 +112,11 @@ pub fn set_virtual_address_map(
         })
         .inspect_err(|_| state::abort_virtual_transition())?;
 
-    // The borrow of RuntimeState has ended. The plan contains only checked,
-    // disjoint slots in the loader-exposed image.
     for slot in patches.immediate {
         // SAFETY: the complete slot was validated before the first write.
         unsafe { write_slot_at_address(slot.address, slot.value) };
     }
     state::publish_virtual_and_unlock();
-    // No access to image state after this point.
     runtime_image_commit_tail_and_return(patches.tail);
     Ok(())
 }
@@ -154,11 +149,6 @@ fn validate_descriptor_stream(
         {
             return Err(efi::Status::INVALID_PARAMETER);
         }
-        // x86 Linux includes BootServicesCode/Data descriptors in the map it
-        // passes to SetVirtualAddressMap as a compatibility mapping for buggy
-        // firmware. They are not runtime-owned mappings and are ignored below.
-        // Descriptors used for CrabEFI state are still required to carry
-        // EFI_MEMORY_RUNTIME by the individual resolvers.
         let linux_boot_services_mapping = cfg!(target_arch = "x86_64")
             && matches!(
                 descriptor.r#type,
@@ -201,7 +191,6 @@ fn validate_descriptor_stream(
     })
 }
 
-/// Find the one descriptor accepted by `matches`; a second match is ambiguous.
 fn unique_mapping(
     map: *const u8,
     stride: usize,
@@ -222,8 +211,6 @@ fn unique_mapping(
         .ok_or(efi::Status::NOT_FOUND)
 }
 
-/// Whether `candidate` is a virtually mapped runtime descriptor of
-/// `memory_type` covering `[physical, end)`.
 fn covers_runtime(candidate: &Mapping, memory_type: u32, physical: u64, end: u64) -> bool {
     candidate.memory_type == memory_type
         && candidate.attributes & efi::MEMORY_RUNTIME != 0
@@ -331,7 +318,6 @@ fn virtual_time_config(
     Ok(TimeConfig { base, ..time })
 }
 
-/// Virtual address of `physical` inside the descriptor `mapping` it.
 fn virtual_base(physical: u64, mapping: &Mapping) -> Result<u64, efi::Status> {
     physical
         .checked_sub(mapping.physical)
@@ -339,7 +325,6 @@ fn virtual_base(physical: u64, mapping: &Mapping) -> Result<u64, efi::Status> {
         .ok_or(efi::Status::INVALID_PARAMETER)
 }
 
-/// Virtual base of each physical region given the descriptor mapping it.
 fn virtual_bases<const N: usize>(
     physical_bases: impl Iterator<Item = u64>,
     mappings: &[Mapping],
@@ -378,7 +363,6 @@ fn prepare_transition<'a>(
 
     let patches = plan_relocations(runtime, &section_virtual_bases, scratch)?;
 
-    // Infallible commit begins. First publish resolved bases in image state.
     for (section, virtual_base) in runtime.sections.iter_mut().zip(&section_virtual_bases) {
         section.virtual_base = *virtual_base;
     }
@@ -405,7 +389,6 @@ fn prepare_transition<'a>(
         })
     });
 
-    // The CRC must include the final virtual values of the deferred slots.
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     runtime.tables.recompute_system_crc();
     runtime.tables.recompute_runtime_crc_with(|address, byte| {
@@ -415,7 +398,6 @@ fn prepare_transition<'a>(
     Ok(patches)
 }
 
-/// The returned plan borrows only stack scratch, not the image it patches.
 fn plan_relocations<'a>(
     runtime: &state::RuntimeState,
     section_virtual_bases: &[u64],
@@ -452,9 +434,6 @@ fn plan_relocations<'a>(
 
 #[inline(always)]
 unsafe fn write_slot_at_address(address: u64, value: u64) {
-    // The destination can be in any validated runtime-image section; it is not
-    // derived from RuntimeState's allocation. Reconstitute the loader-exposed
-    // firmware address with explicit exposed provenance instead.
     let slot = core::ptr::with_exposed_provenance_mut::<u64>(address as usize);
     // SAFETY: callers validated the complete width inside a writable relocation
     // slot whose address provenance was exposed by the boot loader.
@@ -679,8 +658,6 @@ mod proofs {
                 && limit <= u128::from(u64::MAX)
                 && u128::from(end) <= limit
         );
-        // The descriptor validator checks the exclusive virtual end before
-        // resolution; state that precondition independently in u128.
         let virtual_limit = u128::from(m.virtual_address) + u128::from(m.byte_len);
         if accepted && virtual_limit <= u128::from(u64::MAX) {
             let base = virtual_base(start, &m).unwrap();
@@ -800,8 +777,6 @@ mod tests {
             }
             assert_eq!(runtime.import_relocation(&record), Ok(()));
             if index == 0 {
-                // A different target still writes the same slot. Reject it
-                // without consuming the space needed by the last record.
                 record.target_offset += 8;
                 assert_eq!(
                     runtime.import_relocation(&record),

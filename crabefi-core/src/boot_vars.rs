@@ -1,26 +1,3 @@
-//! UEFI Boot Variable Support
-//!
-//! Implements the UEFI boot manager variable protocol:
-//! - `Boot####` — individual boot option entries (EFI_LOAD_OPTION format)
-//! - `BootOrder` — ordered list of Boot#### option numbers to try
-//! - `BootNext` — one-shot next-boot override (deleted before use)
-//! - `BootCurrent` — volatile variable set during boot attempt
-//! - `Timeout` — seconds to wait before auto-booting
-//!
-//! All variables use the EFI Global Variable GUID
-//! (`8BE4DF61-93CA-11D2-AA0D-00E098032B8C`) and follow the UEFI
-//! Specification sections 3.1 (Boot Manager) and 3.1.2 (Load Options).
-//!
-//! # Binary format of Boot#### (EFI_LOAD_OPTION)
-//!
-//! ```text
-//! Offset 0:  u32    Attributes        (LOAD_OPTION_ACTIVE = 0x01, etc.)
-//! Offset 4:  u16    FilePathListLength (bytes)
-//! Offset 6:  [u16]  Description        (null-terminated UCS-2)
-//! Then:      [u8]   FilePathList       (EFI_DEVICE_PATH, FilePathListLength bytes)
-//! Then:      [u8]   OptionalData       (remaining bytes)
-//! ```
-
 use core::fmt::Write;
 
 use crabefi_efi_types::secure_boot::EFI_GLOBAL_VARIABLE_GUID;
@@ -33,7 +10,6 @@ use crate::efi::auth::attributes;
 use crate::efi::protocols::device_path_nodes::{HardDriveNode, Header};
 use heapless::Vec as HeaplessVec;
 
-/// On-wire `EFI_LOAD_OPTION` fixed header (6 bytes).
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 struct RawLoadOptionHeader {
@@ -41,33 +17,18 @@ struct RawLoadOptionHeader {
     file_path_list_length: U16,
 }
 
-// ============================================================================
-// Constants
-// ============================================================================
-
-/// EFI_LOAD_OPTION attribute: option is active and should be tried
 pub const LOAD_OPTION_ACTIVE: u32 = 0x00000001;
 
-/// EFI_LOAD_OPTION attribute mask for option category
 pub const LOAD_OPTION_CATEGORY: u32 = 0x00001F00;
 
-/// Category: this is a normal boot option
 pub const LOAD_OPTION_CATEGORY_BOOT: u32 = 0x00000000;
 
-/// BS+RT attributes for volatile boot variables (BootCurrent)
 const BS_RT: u32 = attributes::BOOTSERVICE_ACCESS | attributes::RUNTIME_ACCESS;
 
-/// Maximum description length (in UCS-2 characters, including null)
 const MAX_DESCRIPTION_CHARS: usize = 64;
 
-/// Maximum file path list length we can handle
 const MAX_FILE_PATH_SIZE: usize = 512;
 
-// ============================================================================
-// UCS-2 variable name constants
-// ============================================================================
-
-/// "BootOrder" in UCS-2
 const BOOT_ORDER_NAME: [u16; 10] = [
     b'B' as u16,
     b'o' as u16,
@@ -81,7 +42,6 @@ const BOOT_ORDER_NAME: [u16; 10] = [
     0,
 ];
 
-/// "BootNext" in UCS-2
 const BOOT_NEXT_NAME: [u16; 9] = [
     b'B' as u16,
     b'o' as u16,
@@ -94,7 +54,6 @@ const BOOT_NEXT_NAME: [u16; 9] = [
     0,
 ];
 
-/// "BootCurrent" in UCS-2
 const BOOT_CURRENT_NAME: [u16; 12] = [
     b'B' as u16,
     b'o' as u16,
@@ -110,7 +69,6 @@ const BOOT_CURRENT_NAME: [u16; 12] = [
     0,
 ];
 
-/// "Timeout" in UCS-2
 const TIMEOUT_NAME: [u16; 8] = [
     b'T' as u16,
     b'i' as u16,
@@ -122,55 +80,30 @@ const TIMEOUT_NAME: [u16; 8] = [
     0,
 ];
 
-// ============================================================================
-// EFI_LOAD_OPTION (Boot#### variable data)
-// ============================================================================
-
-/// Parsed Boot#### load option
 #[derive(Debug, Clone)]
 pub struct LoadOption {
-    /// Option number (the #### part)
     pub option_number: u16,
-    /// LOAD_OPTION_ACTIVE, etc.
     pub attributes: u32,
-    /// Human-readable description (ASCII, truncated from UCS-2)
     pub description: heapless::String<MAX_DESCRIPTION_CHARS>,
-    /// Raw file path list (EFI_DEVICE_PATH_PROTOCOL nodes)
     pub file_path: HeaplessVec<u8, MAX_FILE_PATH_SIZE>,
-    /// Optional data passed to the image as LoadOptions, whole: an EFI stub
-    /// command line easily exceeds a few hundred bytes.
     pub optional_data: alloc::vec::Vec<u8>,
 }
 
 impl LoadOption {
-    /// Check if this option is active (should be tried during boot)
     pub fn is_active(&self) -> bool {
         (self.attributes & LOAD_OPTION_ACTIVE) != 0
     }
 
-    /// Check if this is a normal boot option (not an application)
     pub fn is_boot_category(&self) -> bool {
         (self.attributes & LOAD_OPTION_CATEGORY) == LOAD_OPTION_CATEGORY_BOOT
     }
 
-    /// Check if this option should be attempted during the BootOrder loop
     pub fn should_boot(&self) -> bool {
         self.is_active() && self.is_boot_category()
     }
 }
 
-/// Parse a raw Boot#### variable value into a LoadOption
-///
-/// The binary layout is:
-/// ```text
-/// u32    Attributes
-/// u16    FilePathListLength
-/// [u16]  Description (null-terminated UCS-2)
-/// [u8]   FilePathList (FilePathListLength bytes)
-/// [u8]   OptionalData (remaining bytes)
-/// ```
 pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> {
-    // Minimum size: 4 (attrs) + 2 (fplen) + 2 (null-term description) = 8
     if data.len() < 8 {
         log::debug!(
             "Boot{:04X}: too short ({} bytes, need >= 8)",
@@ -184,7 +117,6 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
     let attrs = hdr.attributes.get();
     let fp_len = hdr.file_path_list_length.get() as usize;
 
-    // Description: null-terminated UCS-2 string
     let mut desc = heapless::String::<MAX_DESCRIPTION_CHARS>::new();
 
     loop {
@@ -198,14 +130,12 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
         rest = next;
         let ch = ch.get();
         if ch == 0 {
-            break; // Null terminator
+            break;
         }
-        // Convert UCS-2 to ASCII (best-effort: non-ASCII becomes '?')
         let ascii = if ch < 128 { ch as u8 as char } else { '?' };
         let _ = desc.push(ascii);
     }
 
-    // FilePathList
     let Some((fp_bytes, opt_bytes)) = rest.split_at_checked(fp_len) else {
         let offset = data.len() - rest.len();
         log::debug!(
@@ -230,10 +160,8 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
         );
     }
 
-    // OptionalData: everything remaining
     let mut optional_data = alloc::vec::Vec::new();
     if optional_data.try_reserve_exact(opt_bytes.len()).is_err() {
-        // Starting the image without its options would run it differently.
         log::error!(
             "Boot{:04X}: out of heap for {} bytes of OptionalData; skipping it",
             option_number,
@@ -261,35 +189,22 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
     })
 }
 
-// ============================================================================
-// Variable helpers (internal firmware API)
-// ============================================================================
-
-/// Build a "Boot####" UCS-2 name for a given option number.
-///
-/// Returns a fixed-size buffer suitable for variable lookup.
 fn boot_option_name(option_number: u16) -> [u16; MAX_VARIABLE_NAME_LEN] {
     let mut name = [0u16; MAX_VARIABLE_NAME_LEN];
-    // "Boot" prefix
     name[0] = b'B' as u16;
     name[1] = b'o' as u16;
     name[2] = b'o' as u16;
     name[3] = b't' as u16;
 
-    // 4-digit hex number
     let hex_chars = *b"0123456789ABCDEF";
     name[4] = hex_chars[((option_number >> 12) & 0xF) as usize] as u16;
     name[5] = hex_chars[((option_number >> 8) & 0xF) as usize] as u16;
     name[6] = hex_chars[((option_number >> 4) & 0xF) as usize] as u16;
     name[7] = hex_chars[(option_number & 0xF) as usize] as u16;
-    // name[8] = 0 already (null terminator)
 
     name
 }
 
-/// Read a variable from the authoritative runtime-image variable service.
-///
-/// Returns `Some((attributes, data))` if found, `None` otherwise.
 fn read_variable(name: &[u16]) -> Option<(u32, alloc::vec::Vec<u8>)> {
     crate::efi::runtime_image::client::variables::get(
         &Guid::from_bytes(&EFI_GLOBAL_VARIABLE_GUID),
@@ -297,10 +212,6 @@ fn read_variable(name: &[u16]) -> Option<(u32, alloc::vec::Vec<u8>)> {
     )
 }
 
-/// Write or create a variable through the authoritative runtime-image service.
-///
-/// If `data` is empty and `attrs` is zero, standard `SetVariable` deletion
-/// semantics apply.
 fn write_variable(name: &[u16], attrs: u32, data: &[u8]) -> bool {
     crate::efi::runtime_image::client::variables::set(
         &Guid::from_bytes(&EFI_GLOBAL_VARIABLE_GUID),
@@ -310,22 +221,10 @@ fn write_variable(name: &[u16], attrs: u32, data: &[u8]) -> bool {
     ) == r_efi::efi::Status::SUCCESS
 }
 
-/// Delete a variable through the authoritative runtime-image service.
 fn delete_variable(name: &[u16]) -> bool {
     write_variable(name, 0, &[])
 }
 
-// ============================================================================
-// BootNext
-// ============================================================================
-
-/// Read and cache the BootNext variable.
-///
-/// Returns `Some(option_number)` if BootNext is set and valid (exactly 2 bytes).
-/// Returns `None` if BootNext is not set or invalid.
-///
-/// This should be called early in the boot process, before platform hooks
-/// can modify it (matching edk2 behavior).
 pub fn read_boot_next() -> Option<u16> {
     let (_, data) = read_variable(&BOOT_NEXT_NAME)?;
 
@@ -339,24 +238,12 @@ pub fn read_boot_next() -> Option<u16> {
     Some(value)
 }
 
-/// Delete the BootNext variable.
-///
-/// Per UEFI spec, BootNext must be deleted before attempting to boot
-/// the referenced option, to prevent infinite boot loops.
 pub fn delete_boot_next() {
     if delete_variable(&BOOT_NEXT_NAME) {
         log::info!("BootNext: deleted");
     }
 }
 
-// ============================================================================
-// BootOrder
-// ============================================================================
-
-/// Read the BootOrder variable.
-///
-/// Returns an ordered list of Boot#### option numbers.
-/// Returns an empty list if BootOrder is not set.
 pub fn read_boot_order() -> alloc::vec::Vec<u16> {
     let mut order = alloc::vec::Vec::new();
 
@@ -386,26 +273,12 @@ pub fn read_boot_order() -> alloc::vec::Vec<u16> {
     order
 }
 
-// ============================================================================
-// Boot#### (Load Option)
-// ============================================================================
-
-/// Read and parse a Boot#### variable.
-///
-/// Returns `None` if the variable doesn't exist or can't be parsed.
 pub fn read_boot_option(option_number: u16) -> Option<LoadOption> {
     let name = boot_option_name(option_number);
     let (_, data) = read_variable(&name)?;
     parse_load_option(option_number, &data)
 }
 
-// ============================================================================
-// BootCurrent
-// ============================================================================
-
-/// Set the BootCurrent variable (volatile, BS+RT).
-///
-/// Called just before starting a boot option's image.
 pub fn set_boot_current(option_number: u16) {
     let data = option_number.to_le_bytes();
     if write_variable(&BOOT_CURRENT_NAME, BS_RT, &data) {
@@ -415,25 +288,11 @@ pub fn set_boot_current(option_number: u16) {
     }
 }
 
-/// Clear the BootCurrent variable.
-///
-/// Called after a boot option's image returns.
 pub fn clear_boot_current() {
     delete_variable(&BOOT_CURRENT_NAME);
     log::debug!("BootCurrent: cleared");
 }
 
-// ============================================================================
-// Timeout
-// ============================================================================
-
-/// Read the Timeout variable.
-///
-/// Returns the timeout in seconds:
-/// - `Some(0)` — no wait, boot immediately
-/// - `Some(0xFFFF)` — wait forever
-/// - `Some(n)` — wait n seconds
-/// - `None` — variable not set (caller should use a default)
 pub fn read_timeout() -> Option<u16> {
     let (_, data) = read_variable(&TIMEOUT_NAME)?;
 
@@ -447,35 +306,19 @@ pub fn read_timeout() -> Option<u16> {
     Some(value)
 }
 
-// ============================================================================
-// Device Path Extraction
-// ============================================================================
-
-/// The partition a LoadOption's FilePathList names, from its first
-/// Media/HardDrive node (type 4, subtype 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartitionTarget {
-    /// Only file path nodes: a file-only short form that any ESP may serve.
     Any,
-    /// A GPT partition, by its unique partition GUID. The number is not
-    /// compared: earlier CrabEFI numbered only populated slots, and the
-    /// options saved then must keep booting.
     Gpt([u8; 16]),
-    /// An MBR partition, by its table number, disk signature and start LBA.
     Mbr {
         number: u32,
         disk_signature: u32,
         start_lba: u64,
     },
-    /// A path CrabEFI cannot resolve to one partition: a hard-drive node
-    /// without a usable signature (none, or a zero MBR signature), a CD-ROM
-    /// node, or hardware nodes without a hard-drive node. The option is not
-    /// booted rather than served from whatever ESP holds the same file.
     Unsupported,
 }
 
 impl PartitionTarget {
-    /// The partition a whole Media/HardDrive node names.
     pub(crate) fn from_node(node: &[u8]) -> Self {
         let Ok(node) = HardDriveNode::ref_from_bytes(node) else {
             return Self::Unsupported;
@@ -483,7 +326,6 @@ impl PartitionTarget {
         let signature = node.partition_signature;
         let disk_signature = node.mbr_signature();
         match node.signature_type {
-            // MBR partitions have an all-zero GUID: it names nothing.
             HardDriveNode::SIGNATURE_GUID if signature != [0; 16] => Self::Gpt(signature),
             HardDriveNode::SIGNATURE_MBR if disk_signature != 0 => Self::Mbr {
                 number: node.partition_number.get(),
@@ -510,7 +352,6 @@ pub fn partition_target(load_option: &LoadOption) -> PartitionTarget {
         if node_type == 4 && subtype == 1 {
             return PartitionTarget::from_node(&rest[..length]);
         }
-        // Media/FilePath nodes are the file; any other node names hardware.
         if !(node_type == 4 && subtype == 4) {
             file_only = false;
         }
@@ -523,13 +364,6 @@ pub fn partition_target(load_option: &LoadOption) -> PartitionTarget {
     }
 }
 
-/// Extract a file path string from the FilePathList in a LoadOption.
-///
-/// Walks the EFI_DEVICE_PATH_PROTOCOL nodes looking for a Media/FilePath
-/// node (type=4, subtype=4) and extracts the UCS-2 path string from it.
-///
-/// Returns `None` if no file path node is found, or if the path does not fit:
-/// a shortened one could name another file.
 pub fn extract_file_path(load_option: &LoadOption) -> Option<heapless::String<128>> {
     let mut rest: &[u8] = &load_option.file_path;
 
@@ -542,12 +376,10 @@ pub fn extract_file_path(load_option: &LoadOption) -> Option<heapless::String<12
             break;
         }
 
-        // End of Device Path node (type=0x7F, subtype=0xFF)
         if node_type == 0x7F && node_subtype == 0xFF {
             break;
         }
 
-        // Media/FilePath node (type=4, subtype=4)
         let hdr_len = core::mem::size_of::<Header>();
         if node_type == 4 && node_subtype == 4 && node_length > hdr_len {
             let path_data = &rest[hdr_len..node_length];
@@ -578,39 +410,20 @@ pub fn extract_file_path(load_option: &LoadOption) -> Option<heapless::String<12
     None
 }
 
-// ============================================================================
-// Boot Manager Integration
-// ============================================================================
-
-/// Result of attempting to boot a single option
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootAttemptResult {
-    /// Boot was successful (image ran and returned SUCCESS)
     Success,
-    /// Boot failed (verification failed, the image returned an error, etc.)
     Failed,
-    /// No device in scope holds the option's file on the partition it names.
     NotFound,
-    /// Option was skipped (inactive, wrong category, etc.)
     Skipped,
 }
 
-/// Summary of the boot variable state, gathered early in boot.
-///
-/// This is cached before platform hooks run (matching edk2's approach).
 pub struct BootVarState {
-    /// Cached BootNext value (read and cached early)
     pub boot_next: Option<u16>,
-    /// BootOrder entries
     pub boot_order: alloc::vec::Vec<u16>,
-    /// Timeout in seconds (None = use default)
     pub timeout: Option<u16>,
 }
 
-/// Read all boot manager variables at once.
-///
-/// Call this early in the boot process, before platform hooks or driver
-/// binding, to cache the boot variable state.
 pub fn read_boot_var_state() -> BootVarState {
     let boot_next = read_boot_next();
     let boot_order = read_boot_order();

@@ -1,9 +1,6 @@
-//! Uniform `[PASS]`/`[FAIL]` telemetry reporting for `femu` validation suites.
-
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
-/// Structured outcome for a single executed `femu` profile.
 pub(crate) struct ProfileReport {
     pub(crate) suite: &'static str,
     pub(crate) profile: &'static str,
@@ -22,7 +19,6 @@ pub(crate) struct ProfileReport {
     pub(crate) serial_tail: Vec<String>,
 }
 
-/// Synchronizes multi-line `[PASS]`/`[FAIL]` output across parallel workers.
 #[derive(Default)]
 pub(crate) struct Reporter {
     lock: Mutex<()>,

@@ -1,4 +1,3 @@
-//! Shared CFR draft/dependency/save policy for the graphical settings UI.
 use crate::cfr::{CfrOption, CfrOptionType, CfrValue, EXTERNAL_BOOT_CHOICES, SettingsModel};
 use crate::log_level::LevelFilter;
 use alloc::{string::String, vec::Vec};
@@ -6,12 +5,6 @@ use core::cell::RefCell;
 use heapless::String as StackString;
 type CfrInfo<'a> = dyn SettingsModel + 'a;
 
-/// One menu session over a settings model. Options outside the menu (for
-/// example suppressed ones) cannot change while it is open, so their stored
-/// values are read once: a variable-store read on every pointer poll made the
-/// graphical loop too slow to see clicks. A write forgets them: platform
-/// writes can change suppressed dependencies as a side effect, even when
-/// only a prefix of a save succeeded.
 pub struct Session<'a> {
     model: &'a CfrInfo<'a>,
     stored: RefCell<Vec<(u64, Option<u32>)>>,
@@ -61,37 +54,31 @@ impl SettingsModel for Session<'_> {
 }
 #[derive(Debug, Clone)]
 pub enum MenuItem {
-    /// Form header (category separator). `form_idx` is `None` for the
-    /// built-in CrabEFI section, which no platform form can hide.
     FormHeader {
         name: String,
         form_idx: Option<usize>,
     },
-    /// CrabEFI-owned log-level setting.
     CrabLogLevel {
         current_level: log::LevelFilter,
-        /// Snapshot of the value when the menu was opened, used to detect changes.
         original_level: log::LevelFilter,
     },
-    /// CrabEFI-owned external-boot policy, as [`EXTERNAL_BOOT_CHOICES`]
-    /// indices. Only `floor` (the build policy) and stricter are offered.
     CrabExternalBoot {
         current: usize,
         original: usize,
         floor: usize,
     },
-    /// Editable option
     Option {
         form_idx: usize,
         option_idx: usize,
         current_value: CfrValue,
-        /// Snapshot of the value when the menu was opened, used to detect changes
         original_value: CfrValue,
     },
-    /// Informational comment
-    Comment { text: String },
-    /// Nested subform section header (indented)
-    SubformHeader { name: String },
+    Comment {
+        text: String,
+    },
+    SubformHeader {
+        name: String,
+    },
 }
 
 pub fn has_changes(items: &[MenuItem]) -> bool {
@@ -120,7 +107,6 @@ pub fn has_changes(items: &[MenuItem]) -> bool {
     })
 }
 
-/// External-boot choices offered: the build policy and stricter ones.
 pub fn external_boot_choices(floor: usize) -> core::ops::Range<usize> {
     floor..EXTERNAL_BOOT_CHOICES.len()
 }
@@ -129,7 +115,6 @@ pub fn external_boot_name(choice: usize) -> &'static str {
     EXTERNAL_BOOT_CHOICES.get(choice).copied().unwrap_or("?")
 }
 
-/// Cycle through the offered external-boot choices.
 pub fn step_external_boot(current: usize, floor: usize, forward: bool) -> usize {
     let choices = external_boot_choices(floor);
     match forward {
@@ -182,7 +167,6 @@ pub fn build_menu_items(cfr: &CfrInfo<'_>) -> Vec<MenuItem> {
 
             match &option.option_type {
                 CfrOptionType::Comment => {
-                    // Check if this is a flattened subform header (has object_id, no opt_name)
                     let is_subform = option.opt_name.is_empty() && option.object_id != 0;
                     if is_subform {
                         items.push(MenuItem::SubformHeader {
@@ -218,7 +202,6 @@ pub fn find_live_numeric_value(
     if object_id == 0 {
         return None;
     }
-    // Search menu items for an option whose CfrOption::object_id matches
     for item in items {
         if let MenuItem::Option {
             form_idx,
@@ -236,7 +219,6 @@ pub fn find_live_numeric_value(
             };
         }
     }
-    // Not a menu item: a menu session reads its stored value once.
     cfr.find_numeric_value(object_id)
 }
 
@@ -279,8 +261,6 @@ pub fn is_item_visible(cfr: &CfrInfo<'_>, items: &[MenuItem], item: &MenuItem) -
             form_ok && opt_ok
         }
         MenuItem::CrabLogLevel { .. } | MenuItem::CrabExternalBoot { .. } => true,
-        // Comments and subform headers don't carry their own indices, so
-        // they stay visible (their parent form header hides the section).
         MenuItem::Comment { .. } | MenuItem::SubformHeader { .. } => true,
     }
 }
@@ -379,19 +359,14 @@ impl StepDirection {
 }
 
 pub enum SettingEdit {
-    /// Step a number without wrapping, or cycle a discrete choice.
     Step(StepDirection),
-    /// Like a forward step, but wrap a number back to its minimum.
     Cycle,
     Set(CfrValue),
     SetLogLevel(LevelFilter),
-    /// Select an [`EXTERNAL_BOOT_CHOICES`] index.
     SetExternalBoot(usize),
     RestoreDefault,
 }
 
-/// Apply an edit to the current value without writing it to the store.
-/// `None` means no edit was possible; `Some` says whether the value changed.
 pub fn apply_edit(
     cfr: &CfrInfo<'_>,
     items: &mut [MenuItem],
@@ -513,7 +488,6 @@ pub(crate) fn validate_number(
 fn accepts_value(kind: &CfrOptionType, value: &CfrValue) -> bool {
     match (kind, value) {
         (CfrOptionType::Bool { .. }, CfrValue::Bool(_)) => true,
-        // The firmware store treats the first NUL as the end of the value.
         (CfrOptionType::Varchar { .. }, CfrValue::Varchar(text)) => !text.contains('\0'),
         (CfrOptionType::Enum { choices, .. }, CfrValue::Number(value)) => {
             choices.iter().any(|choice| choice.value == *value)
@@ -616,7 +590,6 @@ pub fn push_truncated<const N: usize>(out: &mut StackString<N>, text: &str, max_
         }
     }
 }
-/// Borrowed state from the real settings page, for host automation only.
 pub struct FirmwareObservation<'a> {
     pub model: &'a CfrInfo<'a>,
     pub items: &'a [MenuItem],
@@ -817,7 +790,6 @@ mod tests {
             option_type: CfrOptionType::Bool { default: false },
             dep_values: Vec::new(),
         };
-        // Even a failed write may have changed what the platform stores.
         assert!(
             session
                 .write_option_value(&option, &CfrValue::Bool(true))
@@ -862,7 +834,6 @@ mod tests {
                 None
             }
         }
-        // Nothing of CrabEFI's own is left, not even its header.
         assert!(build_menu_items(&Session::new(&Model)).is_empty());
         assert!(
             build_menu_items(&CfrInfo::new())
@@ -912,7 +883,6 @@ mod tests {
         assert_eq!(save_all_changes(&session, &mut items), (1, 0));
         assert_eq!(model.0.get(), Some(2));
         assert!(!has_changes(&items));
-        // Without a model that stores it, the setting is not offered.
         assert!(
             !build_menu_items(&CfrInfo::new())
                 .iter()

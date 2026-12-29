@@ -1,13 +1,3 @@
-//! Virtio over PCI (Virtio 1.2, section 4.1), modern interface only.
-//!
-//! The driver polls; interrupts stay off. Every capability, configuration
-//! field and used-ring entry the device reports is checked before use.
-//!
-//! Initialization (section 3.1.1) is ordered by types: [`Transport::negotiate`]
-//! turns a reset device into a [`Negotiated`] one, and [`Attached`] owns the
-//! DMA memory the device learns about from then on, so dropping it resets
-//! the device before that memory is freed.
-
 pub mod blk;
 mod queue;
 
@@ -117,73 +107,41 @@ register_structs! {
 /// Device-independent feature bits (section 6).
 mod feature {
     pub const VERSION_1: u64 = 1 << 32;
-    /// The device translates addresses like any other platform DMA master.
-    /// Without it, it accesses CPU physical addresses.
+    /// Without this bit, the device accesses CPU physical addresses instead of
+    /// translating like other platform DMA masters.
     pub const ACCESS_PLATFORM: u64 = 1 << 33;
-    /// The device needs real memory barriers, which this driver uses anyway.
     pub const ORDER_PLATFORM: u64 = 1 << 36;
 }
 
-/// A device reset must finish before the driver frees anything the device
-/// could still access.
 const RESET_TIMEOUT_MS: u64 = 1000;
-
-/// Retries for a configuration read the device keeps changing underneath.
 const CONFIG_READ_ATTEMPTS: usize = 8;
 
-/// Virtio driver failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtioError {
-    /// No usable capability of this type, so the device is legacy-only or
-    /// its structures lie outside assigned memory BARs.
     MissingCapability(CfgType),
-    /// PCI configuration space could not be read.
     ConfigSpace,
-    /// The notify multiplier or a queue's notify offset is invalid.
     BadNotifyOffset,
-    /// The device-specific configuration is shorter than a negotiated field.
     ShortDeviceConfig,
-    /// The device did not report a reset in time.
     ResetTimeout,
-    /// The device does not offer `VIRTIO_F_VERSION_1`.
     LegacyOnly,
-    /// The device cleared `FEATURES_OK`.
     FeaturesRejected,
-    /// The device set `DEVICE_NEEDS_RESET` or does not accept `DRIVER_OK`.
     DeviceFailed,
-    /// The request queue is missing or too small.
     QueueUnavailable,
-    /// The configuration generation never settled.
     ConfigUnstable,
-    /// No pages were left for queues or buffers.
     AllocationFailed,
-    /// DMA ownership synchronization failed.
     DmaError,
-    /// No platform DMA translation domain is available, or the device
-    /// bypasses a translating one.
     DmaDomainUnavailable,
-    /// The disk has no capacity.
     NoMedia,
-    /// The block size is not a power of two between 512 and 64 KiB.
     UnsupportedBlockSize(u32),
-    /// The request does not fit the disk or the buffer.
     InvalidParameter,
-    /// The device did not complete a request in time.
     Timeout,
-    /// The used ring or status byte does not match the request.
     MalformedCompletion,
-    /// An earlier request is still owned by the device.
     Quarantined,
-    /// The device was reset for OS handoff.
     Stopped,
-    /// `VIRTIO_BLK_S_IOERR`.
     IoError,
-    /// `VIRTIO_BLK_S_UNSUPP`.
     Unsupported,
 }
 
-/// The structures this driver uses: the first usable capability of each type
-/// (section 4.1.4).
 #[derive(Default)]
 struct Structures {
     common: Option<MmioRegion>,
@@ -268,7 +226,6 @@ fn map_structure(dev: &PciDevice, cfg_type: CfgType, cap: &VirtioPciCap) -> Opti
     unsafe { MmioRegion::try_new(base, length as usize) }.ok()
 }
 
-/// Device-specific configuration, bounded by its capability length.
 struct DeviceConfig {
     region: MmioRegion,
     len: u32,
@@ -283,13 +240,11 @@ impl DeviceConfig {
     }
 }
 
-/// Where to write a queue's index to notify the device.
 struct Notifier {
     doorbell: MmioRegion,
     queue: u16,
 }
 
-/// The modern virtio-pci register interface of one device.
 struct Transport {
     common: NonNull<CommonCfg>,
     notify: MmioRegion,
@@ -298,7 +253,6 @@ struct Transport {
 }
 
 impl Transport {
-    /// Locate the common, notify and device-specific structures.
     fn probe(dev: &PciDevice) -> Result<Self, VirtioError> {
         let found = find_structures(dev)?;
         let common = found
@@ -335,8 +289,6 @@ impl Transport {
         move || unsafe { common.as_ref() }.device_status.get() == 0
     }
 
-    /// Reset the device and wait until it reports the reset. Afterwards the
-    /// device no longer accesses any queue or buffer.
     async fn reset(&self) -> Result<(), VirtioError> {
         let done = self.reset_started();
         if exec::wait_for(RESET_TIMEOUT_MS, done).await {
@@ -346,7 +298,6 @@ impl Transport {
         }
     }
 
-    /// [`Self::reset`] for callers outside the executor.
     fn reset_blocking(&self) -> Result<(), VirtioError> {
         let done = self.reset_started();
         if time::wait_for(RESET_TIMEOUT_MS, done) {
@@ -356,7 +307,6 @@ impl Transport {
         }
     }
 
-    /// Tell the device the driver gave up on it.
     fn fail(&self) {
         self.common().device_status.modify(STATUS::FAILED::SET);
     }
@@ -411,14 +361,12 @@ impl Transport {
         }
     }
 
-    /// Tell the device a queue has new buffers.
     fn notify(&self, notifier: &Notifier) {
         // Order the ring updates before the MMIO write.
         barrier::mmio_write();
         notifier.doorbell.write16(0, notifier.queue);
     }
 
-    /// Whether the device asked to be reset after an internal error.
     fn needs_reset(&self) -> bool {
         self.common()
             .device_status
@@ -426,15 +374,12 @@ impl Transport {
     }
 }
 
-/// A device with `FEATURES_OK` set.
 struct Negotiated {
     transport: Transport,
     features: u64,
 }
 
 impl Negotiated {
-    /// Run the setup steps before any DMA memory is handed over. If they
-    /// fail, tell the device the driver gave up (section 3.1.1).
     fn prepare<T>(&self, steps: impl FnOnce() -> Result<T, VirtioError>) -> Result<T, VirtioError> {
         steps().inspect_err(|_| self.transport.fail())
     }
@@ -481,8 +426,6 @@ impl Negotiated {
     }
 }
 
-/// A negotiated device that may know the addresses of `memory`. Dropping it
-/// resets the device and frees `memory` only once the reset completed.
 struct Attached<M> {
     device: Negotiated,
     address: pci::PciAddress,
@@ -490,7 +433,6 @@ struct Attached<M> {
 }
 
 impl<M> Attached<M> {
-    /// Let the device master the bus; from here it may use `memory`.
     fn new(device: Negotiated, address: pci::PciAddress, memory: M) -> Result<Self, VirtioError> {
         let attached = Self {
             device,
@@ -552,8 +494,6 @@ impl<M> Attached<M> {
         Ok(())
     }
 
-    /// Reset the device so it stops all DMA. Returns whether it did; the
-    /// memory stays allocated either way until the value is dropped.
     fn quiesce(&self) -> Result<(), VirtioError> {
         self.transport().reset_blocking()
     }

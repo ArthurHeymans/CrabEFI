@@ -1,10 +1,3 @@
-//! EFI Disk I/O Protocol
-//!
-//! Provides byte-granular read/write access on top of the Block I/O protocol.
-//! The UEFI specification requires firmware to install this protocol on every
-//! handle that carries Block I/O. Windows Boot Manager uses Disk I/O to read
-//! the BCD registry hive at arbitrary byte offsets.
-
 use core::ffi::c_void;
 use r_efi::efi::{Handle, Status};
 use r_efi::protocols::disk_io;
@@ -13,25 +6,19 @@ use super::block_io::{BLOCK_IO_PROTOCOL_GUID, BlockIoMedia, BlockIoProtocol};
 use super::instance::Registry;
 use crate::efi::boot_services;
 
-/// Disk I/O Protocol GUID supplied by `r-efi`.
 pub const DISK_IO_PROTOCOL_GUID: r_efi::efi::Guid = disk_io::PROTOCOL_GUID;
 
-/// Disk I/O Protocol revision supplied by `r-efi`.
 const DISK_IO_REVISION: u64 = disk_io::REVISION;
 
-/// Disk I/O protocol ABI supplied by `r-efi`.
 pub type DiskIoProtocol = disk_io::Protocol;
 
-/// DiskIO context: stores the handle so we can find BlockIO at read time
 #[derive(Clone, Copy)]
 struct DiskIoContext {
-    /// Handle on which both DiskIO and BlockIO are installed
     handle: Handle,
 }
 
 static INSTANCES: Registry<DiskIoProtocol, DiskIoContext> = Registry::new();
 
-/// The fields present even in revision 1 of EFI_BLOCK_IO_MEDIA.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MediaPrefix {
@@ -53,32 +40,18 @@ const _: () = {
     assert!(size_of::<MediaPrefix>() == offset_of!(BlockIoMedia, lowest_aligned_lba));
 };
 
-/// Largest bounce buffer used for whole blocks that cannot go straight into
-/// the caller's buffer. Larger misaligned reads are bounced in chunks.
 const MAX_BOUNCE_BYTES: usize = 64 * 1024;
 
-/// Both directions use the same read plan. Partial writes read the head or
-/// tail block first to preserve bytes outside the requested range. Misaligned
-/// whole blocks bounce in bounded chunks without a read-modify-write.
 struct ReadPlan {
-    /// Offset of the first requested byte within the head block.
     head_offset: usize,
-    /// Bytes copied out of the partially requested first block.
     head_len: usize,
-    /// Whole blocks between the head and the tail.
     middle_blocks: usize,
-    /// Whether the middle blocks must pass through the bounce buffer.
     bounce_middle: bool,
-    /// Bytes copied out of the partially requested last block.
     tail_len: usize,
-    /// Blocks in the bounce buffer; zero when every transfer is direct.
     bounce_blocks: usize,
 }
 
 impl ReadPlan {
-    /// Plan a read of `len` bytes at byte `offset` into the buffer at address
-    /// `buffer`. `last_block` bounds the request when the media size is
-    /// known; otherwise BlockIO validates each transfer.
     fn new(
         offset: u64,
         len: usize,
@@ -92,7 +65,6 @@ impl ReadPlan {
         if len == 0 || io_align == 0 {
             return None;
         }
-        // The last requested byte; the exclusive end may not be representable.
         let last_byte = offset.checked_add(u64::try_from(len - 1).ok()?)?;
         if last_block.is_some_and(|last| last_byte / block_size > last) {
             return None;
@@ -124,7 +96,6 @@ impl ReadPlan {
     }
 }
 
-/// A pool allocation with an `IoAlign`-aligned window, freed on drop.
 struct Bounce {
     pool: *mut u8,
     data: *mut u8,
@@ -154,10 +125,6 @@ impl Drop for Bounce {
     }
 }
 
-/// Read from the disk at a byte offset
-///
-/// This reads `buffer_size` bytes starting at byte `offset` from the beginning
-/// of the partition/disk. Internally it converts to block-aligned reads via BlockIO.
 extern "efiapi" fn disk_io_read_disk(
     this: *mut DiskIoProtocol,
     media_id: u32,
@@ -219,7 +186,6 @@ fn transfer(
         }
     };
 
-    // Get the BlockIO protocol from the same handle
     let block_io_ptr = boot_services::get_protocol_on_handle(handle, &BLOCK_IO_PROTOCOL_GUID);
     if block_io_ptr.is_null() {
         log::error!("DiskIO.{op:?}Disk: no BlockIO on handle {:?}", handle);
@@ -231,13 +197,11 @@ fn transfer(
     if media.is_null() {
         return Status::DEVICE_ERROR;
     }
-    // Copy the revision-1 prefix; the provider may update it during ReadBlocks.
     let media = unsafe { media.read() };
     if media.block_size == 0 {
         return Status::DEVICE_ERROR;
     }
 
-    // Verify media ID
     if media_id != media.media_id {
         return Status::MEDIA_CHANGED;
     }
@@ -258,8 +222,6 @@ fn transfer(
         return Status::DEVICE_ERROR;
     }
 
-    // Reads can probe removable media to discover a replacement. For writes,
-    // validate the entire span before modifying even the first partial block.
     let last_block = match op {
         Operation::Write => Some(media.last_block),
         Operation::Read => {
@@ -281,8 +243,6 @@ fn transfer(
     let bounce = if plan.bounce_blocks == 0 {
         None
     } else {
-        // bounce_blocks * block cannot overflow: it is at most one block or
-        // MAX_BOUNCE_BYTES.
         let size = plan.bounce_blocks * block;
         let Some(bounce) = Bounce::new(size, io_align) else {
             log::error!(
@@ -374,16 +334,11 @@ fn transfer(
     Status::SUCCESS
 }
 
-/// Install DiskIO protocol on a handle that already has BlockIO
-///
-/// # Arguments
-/// * `handle` - Handle with BlockIO protocol already installed
 pub fn install_disk_io_on_handle(handle: Handle) {
     if handle.is_null() {
         return;
     }
 
-    // Verify BlockIO is present
     let block_io_ptr = boot_services::get_protocol_on_handle(handle, &BLOCK_IO_PROTOCOL_GUID);
     if block_io_ptr.is_null() {
         log::warn!(
@@ -393,13 +348,10 @@ pub fn install_disk_io_on_handle(handle: Handle) {
         return;
     }
 
-    // Repeated boot attempts may revisit a handle. Do not allocate another
-    // instance when DiskIO is already present.
     if !boot_services::get_protocol_on_handle(handle, &DISK_IO_PROTOCOL_GUID).is_null() {
         return;
     }
 
-    // Allocate the protocol structure and its handle context together.
     let protocol_ptr = INSTANCES.allocate(
         "DiskIoProtocol",
         DiskIoContext { handle },
@@ -414,7 +366,6 @@ pub fn install_disk_io_on_handle(handle: Handle) {
         return;
     }
 
-    // Install on the handle
     let status = boot_services::install_protocol(
         handle,
         &DISK_IO_PROTOCOL_GUID,
@@ -424,8 +375,6 @@ pub fn install_disk_io_on_handle(handle: Handle) {
     if status == Status::SUCCESS {
         log::info!("DiskIO protocol installed on handle {:?}", handle);
     } else {
-        // A failed installation never publishes the protocol pointer. Release
-        // the instance so retries cannot exhaust the firmware's boot-time heap.
         let _ = INSTANCES.remove(protocol_ptr);
         log::error!(
             "DiskIO: failed to install on handle {:?}: {:?}",

@@ -1,7 +1,3 @@
-//! TCG Opal Discovery test module
-//!
-//! Tests TCG Discovery0 command to detect Opal-capable self-encrypting drives.
-
 use core::ffi::c_void;
 use r_efi::efi::{Handle, Status};
 
@@ -10,7 +6,6 @@ use crate::storage_security::{
 };
 use crate::{console, efi_helpers};
 
-/// TCG Feature Codes
 const FEATURE_TPER: u16 = 0x0001;
 const FEATURE_LOCKING: u16 = 0x0002;
 const FEATURE_GEOMETRY: u16 = 0x0003;
@@ -20,9 +15,7 @@ const FEATURE_ENTERPRISE_SSC: u16 = 0x0100;
 const FEATURE_PYRITE_V100: u16 = 0x0302;
 const FEATURE_PYRITE_V200: u16 = 0x0303;
 
-/// Test TCG Discovery0 on all Storage Security devices
 pub fn test_tcg_discovery() -> Result<bool, Status> {
-    // Find all handles with Storage Security Command Protocol
     let mut handles: [Handle; 16] = [core::ptr::null_mut(); 16];
     let count = efi_helpers::locate_handle_buffer(&STORAGE_SECURITY_COMMAND_GUID, &mut handles)?;
 
@@ -39,7 +32,6 @@ pub fn test_tcg_discovery() -> Result<bool, Status> {
             return Err(Status::COMPROMISED_DATA);
         }
 
-        // Open the protocol
         let protocol: *mut StorageSecurityCommandProtocol =
             efi_helpers::open_protocol(handle, &STORAGE_SECURITY_COMMAND_GUID);
 
@@ -54,7 +46,6 @@ pub fn test_tcg_discovery() -> Result<bool, Status> {
                 return Err(error);
             }
         };
-        // Send Discovery0 command
         let mut buffer: [u8; 2048] = [0; 2048];
         let mut transfer_size: usize = 0;
 
@@ -62,7 +53,7 @@ pub fn test_tcg_discovery() -> Result<bool, Status> {
             ((*protocol).receive_data)(
                 protocol,
                 media_id,
-                0,    // timeout - wait forever
+                0,
                 0x01, // Security Protocol 0x01 - TCG
                 DISCOVERY_COM_ID.swap_bytes(),
                 buffer.len(),
@@ -73,7 +64,7 @@ pub fn test_tcg_discovery() -> Result<bool, Status> {
 
         efi_helpers::close_protocol(handle, &STORAGE_SECURITY_COMMAND_GUID);
         if status == Status::UNSUPPORTED {
-            continue; // TCG support is optional even on a security-capable drive.
+            continue;
         }
         if status != Status::SUCCESS {
             return Err(status);
@@ -90,7 +81,6 @@ pub fn test_tcg_discovery() -> Result<bool, Status> {
     Ok(found_opal)
 }
 
-/// Parse and display Discovery0 response
 fn parse_discovery0(data: &[u8]) -> bool {
     if data.len() < 48 {
         console().print_line("      Discovery0 response too small");
@@ -209,7 +199,6 @@ fn parse_discovery0(data: &[u8]) -> bool {
             }
         }
 
-        // Move to next feature descriptor
         offset += 4 + desc_len;
     }
 

@@ -1,9 +1,3 @@
-//! BLS Type #2 (Unified Kernel Image) discovery.
-//!
-//! Scans `/EFI/Linux/*.efi` on ESPs, reads only the PE headers and `.osrel`/`.uname`
-//! sections via [`crate::pe::parse_headers`], and produces entries launched through
-//! the normal UEFI path (preserving Secure Boot verification).
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -13,43 +7,28 @@ use crate::bls::entry::MAX_METADATA_LEN;
 use crate::fs::boot::BootFilesystem;
 use crate::pe::{self, SUBSYSTEM_EFI_APPLICATION};
 
-/// Directory on the ESP holding BLS Type #2 UKIs.
 const UKI_DIR: &str = "EFI/Linux";
 
-/// Maximum bytes read from the start of a UKI to parse its PE headers and section table.
 const MAX_PE_HEADER_READ: usize = 8 * 1024;
 
-/// Maximum bytes read from `.osrel` or `.uname` sections.
 const MAX_SECTION_READ: usize = 4 * 1024;
 
-/// A discovered BLS Type #2 UKI entry.
 #[derive(Debug, Clone)]
 pub(super) struct UkiEntry {
-    /// Full filename including `.efi` (for `loader.conf` `default *.efi` matching).
     pub filename: String,
-    /// Entry ID: filename without `.efi`.
     pub id: String,
-    /// Display title (from `.osrel` `PRETTY_NAME`/`NAME`, or filename fallback).
     pub title: String,
-    /// Version string (from `.osrel` `IMAGE_VERSION`/`VERSION_ID`, or `.uname`).
     pub version: String,
-    /// Sort key (from `.osrel` `SORT_KEY`/`ID`).
     pub sort_key: String,
-    /// UEFI-style backslash path on the ESP (e.g. `EFI\Linux\nixos-generation-428.efi`).
     pub efi_path: String,
 }
 
-/// Discover UKI entries in `EFI/Linux/*.efi` on `fs`.
-///
-/// Sorting and `loader.conf` default matching are performed together with
-/// BLS Type #1 entries in `discovery.rs` per the UAPI BLS specification.
 pub(super) fn discover_ukis(fs: &mut dyn BootFilesystem) -> Vec<UkiEntry> {
     let Ok(files) = fs.list_files(UKI_DIR, ".efi") else {
         return Vec::new();
     };
     let mut entries = Vec::new();
     for filename in files.iter() {
-        // BLS spec requires skipping dotfiles.
         if filename.starts_with('.') {
             continue;
         }
@@ -87,7 +66,6 @@ fn inspect_uki(fs: &mut dyn BootFilesystem, fs_path: &str, filename: &str) -> Op
         return None;
     }
 
-    // Per systemd-boot, a valid UKI must carry both `.linux` and `.osrel` sections.
     if headers.section_raw_range(".linux").is_none() {
         log::debug!("Skipping EFI binary without .linux section: {}", fs_path);
         return None;

@@ -1,12 +1,9 @@
-//! SHA-256 acceleration for the privileged AArch64 boot image.
-
 use core::arch::aarch64::*;
 #[cfg(target_os = "none")]
 use core::arch::asm;
 use sha2::digest::block_buffer::EagerBuffer;
 use sha2::digest::typenum::U64;
 
-// Initial state and round constants from FIPS 180-4, sections 5.3.3 and 4.2.2.
 const INITIAL: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
@@ -40,7 +37,7 @@ pub(super) fn available() -> bool {
         if el == 4 {
             let cpacr: u64;
             asm!("mrs {}, CPACR_EL1", out(reg) cpacr, options(nomem, nostack, preserves_flags));
-            cpacr & (1 << 20) != 0 // FPEN allows execution at EL1
+            cpacr & (1 << 20) != 0
         } else {
             let hcr: u64;
             let cptr: u64;
@@ -52,20 +49,17 @@ pub(super) fn available() -> bool {
 }
 
 fn has_sha256(isar0: u64) -> bool {
-    // 0b0001 implements SHA-256; 0b0010 adds SHA-512. Other values are reserved.
     matches!((isar0 >> 12) & 0xf, 1 | 2)
 }
 
 fn simd_at_el2(hcr: u64, cptr: u64) -> bool {
     if hcr & (1 << 34) != 0 {
-        cptr & (1 << 20) != 0 // E2H=1: FPEN allows execution at EL2
+        cptr & (1 << 20) != 0
     } else {
         cptr & (1 << 10) == 0 // E2H=0: TFP does not trap
     }
 }
 
-/// Hash ordered chunks without concatenating them or allocating.
-///
 /// # Safety
 /// The caller must ensure SHA-256 and Advanced SIMD are usable for
 /// the duration of the call.

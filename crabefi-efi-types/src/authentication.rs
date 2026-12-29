@@ -1,8 +1,5 @@
-//! Packed UEFI authenticated-variable and signature-list structures.
-
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-/// Packed EFI timestamp used by time-based authenticated variables.
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 pub struct EfiTime {
@@ -20,7 +17,6 @@ pub struct EfiTime {
 }
 
 impl EfiTime {
-    /// Construct an all-zero timestamp.
     pub const fn zero() -> Self {
         Self {
             year: 0,
@@ -37,7 +33,6 @@ impl EfiTime {
         }
     }
 
-    /// Return whether every field is within the EFI-defined range.
     pub fn is_valid(&self) -> bool {
         let year = self.year;
         let month = self.month;
@@ -54,16 +49,12 @@ impl EfiTime {
             && self.pad2 == 0
     }
 
-    /// Return whether Pad1, Nanosecond, TimeZone, Daylight and Pad2 are zero,
-    /// as UEFI 2.10 8.2 (SetVariable) requires of an
-    /// EFI_VARIABLE_AUTHENTICATION_2 TimeStamp.
     pub fn has_zero_authentication_fields(&self) -> bool {
         let nanosecond = self.nanosecond;
         let timezone = self.timezone;
         self.pad1 == 0 && nanosecond == 0 && timezone == 0 && self.daylight == 0 && self.pad2 == 0
     }
 
-    /// Return whether this timestamp has greater nanosecond-precision UTC units.
     pub fn is_after(&self, other: &Self) -> bool {
         self.to_utc_units() > other.to_utc_units()
     }
@@ -122,7 +113,6 @@ impl EfiTime {
     }
 }
 
-/// Base WIN_CERTIFICATE header.
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy, FromBytes, Immutable, KnownLayout, Unaligned)]
 pub struct WinCertificate {
@@ -131,7 +121,6 @@ pub struct WinCertificate {
     pub w_certificate_type: u16,
 }
 
-/// WIN_CERTIFICATE header carrying an EFI certificate-type GUID.
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy, FromBytes, Immutable, KnownLayout, Unaligned)]
 pub struct WinCertificateUefiGuid {
@@ -143,7 +132,6 @@ impl WinCertificateUefiGuid {
     pub const HEADER_SIZE: usize = core::mem::size_of::<Self>();
 }
 
-/// Header for a time-based authenticated variable update.
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy, FromBytes, Immutable, KnownLayout, Unaligned)]
 pub struct EfiVariableAuthentication2 {
@@ -175,7 +163,6 @@ impl EfiVariableAuthentication2 {
     }
 }
 
-/// Header for one list in an EFI signature database.
 #[repr(C, packed)]
 #[derive(Debug, Clone, Copy, FromBytes, Immutable, KnownLayout, Unaligned)]
 pub struct EfiSignatureList {
@@ -188,16 +175,10 @@ pub struct EfiSignatureList {
 impl EfiSignatureList {
     pub const HEADER_SIZE: usize = core::mem::size_of::<Self>();
 
-    /// The size of a list holding one X.509 certificate of `der_len` bytes:
-    /// the header, the owner GUID and the certificate.
     pub const fn x509_size(der_len: usize) -> usize {
         Self::HEADER_SIZE + 16 + der_len
     }
 
-    /// Write a list holding the X.509 certificate `der`, owned by `owner`,
-    /// to the start of `out`, as signature databases keep certificates (one
-    /// list each, their sizes differ). Returns its size; `None` if `out` is
-    /// too small.
     pub fn write_x509(out: &mut [u8], owner: &[u8; 16], der: &[u8]) -> Option<usize> {
         let size = Self::x509_size(der.len());
         let signature_size = u32::try_from(16 + der.len()).ok()?;
@@ -213,7 +194,6 @@ impl EfiSignatureList {
     }
 }
 
-/// Validate that every byte belongs to a complete EFI signature list.
 pub fn validate_signature_database(mut data: &[u8]) -> bool {
     if data.is_empty() {
         return false;
@@ -246,7 +226,6 @@ pub fn validate_signature_database(mut data: &[u8]) -> bool {
     list_count != 0
 }
 
-/// Iterator over complete lists in an EFI signature database.
 pub struct SignatureListIterator<'a> {
     data: &'a [u8],
     offset: usize,
@@ -284,7 +263,6 @@ impl<'a> Iterator for SignatureListIterator<'a> {
     }
 }
 
-/// Iterator over owner GUID and payload pairs in one signature list.
 pub struct SignatureIterator<'a> {
     list: &'a EfiSignatureList,
     data: &'a [u8],

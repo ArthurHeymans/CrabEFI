@@ -2,8 +2,6 @@
 
 use crabefi_pkcs7::{cms::SignedData, x509::Certificate};
 
-// Authenticated variables, capsules and signed images all reach this parser
-// with attacker-chosen bytes before any signature is checked.
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     if let Ok(signed) = SignedData::parse(data) {
         for certificate in signed.certificates() {

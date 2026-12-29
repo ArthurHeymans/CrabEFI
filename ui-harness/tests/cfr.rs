@@ -82,11 +82,11 @@ fn drafts_change_dependencies_but_not_saved_values_and_discard_is_guarded() {
         state(&host)["dialog"],
         "Leave Firmware with 1 unsaved change?"
     );
-    choose(&mut host, 0); // safe initial choice keeps editing
+    choose(&mut host, 0);
     assert_eq!(state(&host)["screen"], "firmware");
     assert_eq!(firmware(&host)["dirtyCount"], 1);
     key(&mut host, "b");
-    choose(&mut host, 1); // discard and leave
+    choose(&mut host, 1);
     assert_eq!(state(&host)["screen"], "boot");
     assert_eq!(firmware(&host)["dirtyCount"], 0);
     processor(&mut host);
@@ -130,7 +130,7 @@ fn save_and_leave_and_save_and_restart_keep_their_distinct_guards() {
     assert_eq!(state(&host)["dialog"], "Restart with 1 unsaved change?");
     choose(&mut host, 2);
     assert_eq!(state(&host)["dialog"], "Restart the computer?");
-    key(&mut host, "Escape"); // saving succeeds even though restart is cancelled
+    key(&mut host, "Escape");
     assert_eq!(state(&host)["screen"], "firmware");
     assert_eq!(firmware(&host)["dirtyCount"], 0);
     assert_eq!(state(&host)["savedSettings"]["hyper_threading"], true);
@@ -145,7 +145,7 @@ fn number_editor_validates_bounds_and_step_and_defaults_remain_drafts() {
     assert_eq!(state(&host)["dialog"], "CPU power limit");
     text(&mut host, "42");
     key(&mut host, "Enter");
-    assert_eq!(state(&host)["dialog"], "CPU power limit"); // invalid step: editor stays open
+    assert_eq!(state(&host)["dialog"], "CPU power limit");
     assert_eq!(firmware(&host)["dirtyCount"], 0);
     text(&mut host, "0x28");
     key(&mut host, "Enter");
@@ -258,7 +258,7 @@ fn no_op_shortcuts_keep_failed_save_feedback_until_a_draft_changes() {
     processor(&mut host);
     key(&mut host, "End");
     assert_eq!(firmware(&host)["selectedId"], 6);
-    key(&mut host, "ArrowRight"); // Enable Advanced options and reveal Debug UART.
+    key(&mut host, "ArrowRight");
     key(&mut host, "F10");
     assert_eq!(firmware(&host)["saveResult"], json!([0, 1]));
 
@@ -278,7 +278,6 @@ fn no_op_shortcuts_keep_failed_save_feedback_until_a_draft_changes() {
     key(&mut host, "ArrowUp");
     key(&mut host, "ArrowUp");
     assert_eq!(firmware(&host)["selectedId"], 5);
-    // Row feedback leaves with the row; the failed save stays.
     assert_eq!(firmware(&host)["status"], Value::Null);
     assert_eq!(firmware(&host)["saveResult"], json!([0, 1]));
     for shortcut in ["ArrowRight", "d"] {
@@ -303,9 +302,9 @@ fn discarding_before_a_cancelled_restart_clears_the_failed_save() {
     key(&mut host, "F10");
     assert_eq!(firmware(&host)["saveResult"], json!([0, 1]));
     key(&mut host, "r");
-    choose(&mut host, 1); // Discard and restart.
+    choose(&mut host, 1);
     assert!(state(&host)["dialog"].is_string());
-    key(&mut host, "Escape"); // Cancel the restart.
+    key(&mut host, "Escape");
     assert_eq!(state(&host)["screen"], "firmware");
     assert_eq!(firmware(&host)["dirtyCount"], 0);
     assert_eq!(firmware(&host)["saveResult"], Value::Null);

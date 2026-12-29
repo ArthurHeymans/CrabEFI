@@ -1,16 +1,3 @@
-//! UEFI Boot Manager
-//!
-//! Implements the UEFI boot dispatch sequence (Specification Section 3.1):
-//!
-//! 1. Initialize storage subsystem (PCI drivers; USB possibly on demand)
-//! 2. Honor a consumed firmware-UI request, bypassing automatic boot
-//! 3. **BootNext** — try the designated one-shot boot option
-//! 4. **BootOrder** — iterate Boot#### entries in order
-//! 5. **Fallback** — discover boot entries from ESPs, show interactive menu
-//!
-//! The individual boot paths (UEFI and direct Linux) are dispatched from
-//! [`boot_selected_entry`].
-
 use crate::boot_policy;
 use crate::boot_vars;
 use crate::cell::LocalCell;
@@ -24,24 +11,14 @@ use crate::timestamp;
 
 const NATIVE_BOOT_TIMEOUT_SECONDS: u32 = 5;
 
-/// Set once USB host controllers have been bound.
 static USB_READY: LocalCell<bool> = LocalCell::new(false);
 
-/// Initialize storage subsystem (PCI drivers, USB keyboards, etc.)
-///
-/// Called once before firmware-UI capability checks and boot dispatch, so USB
-/// input is enumerated before an indefinite setup session can be accepted.
-/// Without `with_usb`, USB controllers stay untouched until [`ensure_usb`].
 pub(crate) fn init_storage_subsystem<const NATIVE: bool>(with_usb: bool) {
     log::info!("Initializing storage subsystem...");
     timestamp::record(timestamp::TS_CRABEFI_STORAGE_INIT_START);
 
-    // Print PCI devices (already initialized earlier for SPI detection)
     drivers::pci::print_devices();
 
-    // Bind PCI drivers to discovered devices (NVMe, AHCI, USB, SDHCI, and Net
-    // when UEFI boot services are active).
-    // This uses the table-driven driver model instead of hardcoded init calls
     drivers::pci::bind_drivers(|device| {
         (with_usb || !device.is_usb_controller())
             && (!NATIVE || device.class_code != drivers::pci::CLASS_NETWORK)
@@ -53,7 +30,6 @@ pub(crate) fn init_storage_subsystem<const NATIVE: bool>(with_usb: bool) {
         log::info!("USB: initialization deferred");
     }
 
-    // Initialize pass-through protocols for TCG Opal support
     if !NATIVE {
         efi::protocols::pass_thru_init::init();
         #[cfg(feature = "net")]
@@ -64,24 +40,20 @@ pub(crate) fn init_storage_subsystem<const NATIVE: bool>(with_usb: bool) {
     timestamp::record(timestamp::TS_CRABEFI_STORAGE_INIT_DONE);
 }
 
-/// Drive boot-time discovery on freshly bound USB buses.
 fn init_usb_devices() {
     // Start polling only after EHCI has configured companion routing.
     drivers::usb::settle_buses();
 }
 
-/// Whether USB controllers have been bound.
 pub(crate) fn usb_ready() -> bool {
     USB_READY.get()
 }
 
-/// Whether deferred USB controllers could still provide input devices.
 pub(crate) fn usb_deferred() -> bool {
     !usb_ready()
         && drivers::pci::with_devices(|devices| devices.iter().any(PciDevice::is_usb_controller))
 }
 
-/// Bring up USB controllers, keyboards and mass storage on first need.
 pub(crate) fn ensure_usb(reason: &str) {
     if usb_ready() {
         return;
@@ -93,7 +65,6 @@ pub(crate) fn ensure_usb(reason: &str) {
     efi::protocols::pass_thru_init::update_usb_pass_thru();
 }
 
-/// Variables that make shim start MokManager, which needs a keyboard.
 const SHIM_MOK_REQUESTS: [&str; 10] = [
     "MokNew",
     "MokDel",
@@ -107,7 +78,6 @@ const SHIM_MOK_REQUESTS: [&str; 10] = [
     "MokListTrustedNew",
 ];
 
-/// Whether shim will start MokManager on this boot.
 fn shim_mok_request_pending() -> bool {
     use crate::efi::runtime_image::client::variables;
 
@@ -125,12 +95,9 @@ fn shim_mok_request_pending() -> bool {
     })
 }
 
-/// Devices an automatic boot pass may start an image from.
 #[derive(Clone, Copy)]
 enum Scope {
-    /// Every device found so far.
     Available,
-    /// Only USB devices, after on-demand USB initialization.
     Usb,
 }
 
@@ -144,8 +111,6 @@ impl Scope {
     }
 }
 
-/// Keep ordinary headless boot bounded. An explicit setup request has already
-/// been gated on an interactive console and must never autoboot.
 fn menu_configuration(
     ui: bool,
     framebuffer: bool,
@@ -162,20 +127,9 @@ fn menu_configuration(
     (ui && framebuffer, timeout)
 }
 
-/// Run the UEFI boot manager.
-///
-/// Implements the boot dispatch sequence from UEFI Specification Section 3.1:
-///
-/// 1. Initialize storage subsystem (PCI drivers)
-/// 2. On an explicit firmware-UI request, skip directly to an indefinite menu
-/// 3. **BootNext** — if set, delete it and try that Boot#### entry
-/// 4. **BootOrder** — iterate Boot#### entries in order, try each active one
-/// 5. **Fallback** — discover boot entries from ESPs (removable media path)
-/// 6. Show interactive boot menu if nothing booted automatically
 pub(crate) fn run(ready: ReadyToBoot) {
     let firmware_ui_requested = ready.firmware_ui_requested();
     let boot_var_state = boot_vars::read_boot_var_state();
-    // Apply timeout from the Timeout variable (if set) to the boot menu default
     let timeout_seconds = boot_var_state.timeout.unwrap_or(5) as u32;
 
     if !firmware_ui_requested {
@@ -185,7 +139,6 @@ pub(crate) fn run(ready: ReadyToBoot) {
         try_automatic_boot(&boot_var_state);
     }
 
-    // The menu and the removable-media path need USB keyboards and disks.
     ensure_usb(if firmware_ui_requested {
         "firmware UI requested"
     } else {
@@ -194,29 +147,18 @@ pub(crate) fn run(ready: ReadyToBoot) {
     show_boot_menu::<false>(timeout_seconds, firmware_ui_requested);
 }
 
-/// Start the native menu directly; there are no EFI variables or load options.
 pub(crate) fn run_native(_lock: FirmwareLock) {
-    // With no BootNext/BootOrder phase, the menu is the first boot path
-    // and needs USB storage and keyboards from the start.
     init_storage_subsystem::<true>(true);
     show_boot_menu::<true>(NATIVE_BOOT_TIMEOUT_SECONDS, false);
 }
 
-/// Automatic boot is deliberately separate: setup must not even delete BootNext.
-///
-/// With USB deferred, each option is first looked for on the other devices;
-/// one that none of them holds brings USB up and is retried there before the
-/// next option.
 fn try_automatic_boot(boot_var_state: &boot_vars::BootVarState) {
-    // ---- Phase 1: BootNext ----
     if let Some(boot_next_num) = boot_var_state.boot_next {
         log::info!("=== BootNext: attempting Boot{:04X} ===", boot_next_num);
 
-        // Delete BootNext BEFORE attempting boot (prevents infinite loops)
         boot_vars::delete_boot_next();
 
         if let Some(load_option) = boot_vars::read_boot_option(boot_next_num) {
-            // Match edk2 (BdsLibBootNext): skip if not active or not boot category
             if !load_option.should_boot() {
                 log::warn!(
                     "BootNext Boot{:04X}: skipped (active={}, category_boot={})",
@@ -229,7 +171,6 @@ fn try_automatic_boot(boot_var_state: &boot_vars::BootVarState) {
                 let result = try_boot_option_resolving_usb(&load_option, &file_path);
                 if result == boot_vars::BootAttemptResult::Success {
                     log::info!("BootNext succeeded, returning to boot manager");
-                    // edk2 would show BootManagerMenu here; we fall through to menu
                 }
             } else {
                 log::warn!(
@@ -242,7 +183,6 @@ fn try_automatic_boot(boot_var_state: &boot_vars::BootVarState) {
         }
     }
 
-    // ---- Phase 2: BootOrder ----
     if boot_var_state.boot_order.is_empty() {
         return;
     }
@@ -253,16 +193,11 @@ fn try_automatic_boot(boot_var_state: &boot_vars::BootVarState) {
     try_boot_order(boot_var_state);
 }
 
-/// Try a load option on the devices that are up. With USB deferred, an
-/// option that none of them holds brings USB up and is retried there before
-/// the next option, so BootOrder keeps its priority.
 fn try_boot_option_resolving_usb(
     load_option: &boot_vars::LoadOption,
     file_path: &str,
 ) -> boot_vars::BootAttemptResult {
     let result = try_boot_load_option(load_option, file_path, Scope::Available);
-    // A file-only option may be on any device, so look on USB unless it
-    // started. One bound to a partition only if that partition was not found.
     let unbound = boot_vars::partition_target(load_option) == boot_vars::PartitionTarget::Any;
     let look_on_usb = match result {
         boot_vars::BootAttemptResult::Success | boot_vars::BootAttemptResult::Skipped => false,
@@ -284,9 +219,6 @@ fn try_boot_option_resolving_usb(
     try_boot_load_option(load_option, file_path, Scope::Usb)
 }
 
-/// Try each active BootOrder option in order.
-///
-/// Returns whether an image started (and returned).
 fn try_boot_order(boot_var_state: &boot_vars::BootVarState) -> bool {
     for &option_num in boot_var_state.boot_order.iter() {
         let Some(load_option) = boot_vars::read_boot_option(option_num) else {
@@ -320,8 +252,6 @@ fn try_boot_order(boot_var_state: &boot_vars::BootVarState) -> bool {
         match result {
             boot_vars::BootAttemptResult::Success => {
                 log::info!("Boot{:04X} succeeded", option_num);
-                // edk2 retries the whole loop if boot succeeded then returned;
-                // we fall through to the menu instead
                 return true;
             }
             boot_vars::BootAttemptResult::Failed | boot_vars::BootAttemptResult::NotFound => {
@@ -337,11 +267,7 @@ fn try_boot_order(boot_var_state: &boot_vars::BootVarState) -> bool {
     false
 }
 
-/// Discover boot entries and show setup indefinitely only on an explicit request.
 fn show_boot_menu<const NATIVE: bool>(timeout_seconds: u32, firmware_ui_requested: bool) {
-    // A choice the boot policy refuses (the setup menu may have tightened it
-    // since the entries were listed) shows the menu again, rebuilt under the
-    // current policy and waiting for the user.
     let mut countdown = Some(timeout_seconds);
     loop {
         let outcome = show_boot_menu_once::<NATIVE>(countdown, firmware_ui_requested);
@@ -366,16 +292,11 @@ fn countdown_after_rebuild(configured: Option<u32>, outcome: MenuOutcome) -> Opt
     }
 }
 
-/// May a menu timeout start `entry`?
 fn may_start_automatically<const NATIVE: bool>(entry: &menu::BootEntry) -> bool {
     (NATIVE || !entry.is_linux_boot() || boot_policy::direct_linux_autoboot())
         && boot_policy::dispatch_allowed(entry.storage, true)
 }
 
-/// The entry a menu timeout starts: the default if it may. Otherwise the first
-/// one on its disk that may, preferably from the same partition, whose loader
-/// reads the same configuration. Only a default on a disk that must not boot
-/// automatically gives way to another disk.
 fn automatic_entry<const NATIVE: bool>(boot_menu: &menu::BootMenu) -> Option<usize> {
     let default = boot_menu.get_entry(boot_menu.selected)?;
     if may_start_automatically::<NATIVE>(default) {
@@ -392,17 +313,13 @@ fn automatic_entry<const NATIVE: bool>(boot_menu: &menu::BootMenu) -> Option<usi
         .map(|(index, _)| index)
 }
 
-/// `countdown` is the configured timeout, or `None` to wait for the user.
 fn show_boot_menu_once<const NATIVE: bool>(
     countdown: Option<u32>,
     firmware_ui_requested: bool,
 ) -> MenuOutcome {
-    // ---- Phase 3: Fallback to device discovery and interactive menu ----
     log::info!("=== Fallback: discovering boot entries from storage ===");
 
     let mut boot_menu = menu::discover_entries::<NATIVE>();
-    // After a refused choice the user is in the menu on purpose, like an
-    // explicit setup request: keep the menu even without media.
     let keep_menu = firmware_ui_requested
         || countdown.is_none()
         || (usb_ready() && drivers::usb::controller_count() != 0);
@@ -438,17 +355,12 @@ fn show_boot_menu_once<const NATIVE: bool>(
         countdown.unwrap_or(0),
         firmware_ui_requested,
     );
-    // Combine UEFI Timeout with any discovered `loader.conf` timeout policy.
-    // A headless menu normally never waits forever; after a refused choice or
-    // `loader.conf` `timeout menu-force`, wait indefinitely for the user.
     let timeout_seconds = if countdown.is_none() || firmware_ui_requested {
         0
     } else {
         match boot_menu.discovered_timeout {
             Some(crate::bls::LoaderTimeout::MenuForce) => 0,
             Some(crate::bls::LoaderTimeout::MenuHidden | crate::bls::LoaderTimeout::Seconds(0)) => {
-                // In CrabEFI `timeout_seconds == 0` disables autoboot; use 1s so
-                // `timeout 0` / `menu-hidden` still auto-boots promptly.
                 1
             }
             Some(crate::bls::LoaderTimeout::Seconds(secs)) => secs,
@@ -456,8 +368,6 @@ fn show_boot_menu_once<const NATIVE: bool>(
         }
     };
     boot_menu.set_timeout(timeout_seconds);
-    // A timeout is an automatic boot: default to an entry it may start, or
-    // make the user pick.
     if timeout_seconds != 0 && boot_menu.entry_count() != 0 {
         match automatic_entry::<NATIVE>(&boot_menu) {
             Some(index) if index == boot_menu.selected => {}
@@ -489,13 +399,10 @@ fn show_boot_menu_once<const NATIVE: bool>(
                 _ => MenuOutcome::Done,
             };
         }
-        // The text menu also exposes firmware/security settings without media.
     }
 
-    log::debug!("Showing boot menu..."); // Also used by the screenshot harness.
+    log::debug!("Showing boot menu...");
 
-    // The graphical menu requires a framebuffer; the text menu also works
-    // headlessly and will boot the selected entry when its timeout expires.
     #[cfg(feature = "ui")]
     let action = if graphical {
         crate::ui::show_graphical_menu_action(&mut boot_menu)
@@ -517,12 +424,7 @@ fn show_boot_menu_once<const NATIVE: bool>(
 
     if let Some(selected_index) = selected {
         log::info!("Selected index: {}", selected_index);
-        // Boot a clone so a one-shot command-line edit applies to this
-        // attempt only and never sticks to the menu's entry.
         if let Some(entry) = boot_menu.entry_for_boot(selected_index) {
-            // Both menus clear the timeout on any input, so one still set
-            // means the countdown chose this entry. Check the live policy:
-            // setup may have tightened it while the menu was open.
             let automatic = boot_menu.timeout_seconds != 0;
             let allowed = if automatic {
                 may_start_automatically::<NATIVE>(&entry)
@@ -604,25 +506,13 @@ mod menu_configuration_tests {
     }
 }
 
-/// Attempt to boot a Boot#### load option.
-///
-/// This resolves the file path from the load option's device path list and
-/// attempts to find and boot the referenced EFI application from discovered
-/// storage devices. Sets BootCurrent before booting and clears it after.
-///
-/// This matches the file path against ESPs found on storage devices. An
-/// option that names a GPT partition (a hard-drive media node) only matches
-/// that partition, so a copy of the same file on other media, such as a USB
-/// stick tried after the internal disk failed, cannot stand in for it.
 fn try_boot_load_option(
     load_option: &boot_vars::LoadOption,
     file_path: &str,
     scope: Scope,
 ) -> boot_vars::BootAttemptResult {
-    // Set BootCurrent before attempting boot
     boot_vars::set_boot_current(load_option.option_number);
 
-    // Try to find this file on the named partition, or on any discovered ESP
     let target = boot_vars::partition_target(load_option);
     let result = if target == boot_vars::PartitionTarget::Unsupported {
         log::warn!(
@@ -634,17 +524,11 @@ fn try_boot_load_option(
         try_boot_file_from_esps(file_path, target, &load_option.optional_data, scope)
     };
 
-    // Clear BootCurrent after boot returns
     boot_vars::clear_boot_current();
 
     result
 }
 
-/// Try to boot a specific file path from any ESP on the devices in `scope`.
-///
-/// Scans the storage devices, looks for ESPs, and tries to find and boot
-/// the specified file. This is the fallback path when we don't have full
-/// device path resolution yet.
 fn try_boot_file_from_esps(
     file_path: &str,
     target: boot_vars::PartitionTarget,
@@ -656,8 +540,6 @@ fn try_boot_file_from_esps(
         return boot_vars::BootAttemptResult::Skipped;
     };
 
-    // Internal storage first, then other external media, USB last: the copy
-    // that starts must not depend on whether USB came up early.
     let mut devices = crate::drivers::storage::devices();
     devices.retain(|device| scope.includes(device));
     crate::sort::sort_by_key(&mut devices, |device| {
@@ -679,15 +561,6 @@ fn try_boot_file_from_esps(
     result
 }
 
-/// Try to boot a specific file from ESPs on a given device.
-///
-/// Reads GPT/MBR partitions, finds ESP partitions, mounts FAT, checks if the file exists,
-/// Boot `file_path` from the partition `target` names on `device`, or from
-/// any ESP holding it for a file-only option.
-///
-/// `NotFound` means the device does not hold the target: no matching
-/// partition, or for a file-only option no ESP with the file. A bound target
-/// that is here but fails to boot is `Failed`.
 fn try_boot_file_on_device(
     device: &crate::drivers::storage::StorageDevice,
     file_path: &str,
@@ -698,8 +571,6 @@ fn try_boot_file_on_device(
     use crate::fs::{fat::FatFilesystem, gpt};
     use boot_vars::{BootAttemptResult, PartitionTarget};
 
-    // An MBR target is matched against the MBR itself, also on a hybrid disk
-    // whose GPT would otherwise win.
     let partitions = storage::with_disk(device.id, |disk| match target {
         PartitionTarget::Mbr { .. } => gpt::read_mbr_partitions(disk).ok(),
         _ => gpt::read_partitions_auto(disk).ok(),
@@ -740,7 +611,6 @@ fn try_boot_file_on_device(
 
         let partition_num = partition.number;
 
-        // Try to mount FAT and check for the file
         let found = storage::with_disk(device.id, |disk| {
             FatFilesystem::new(disk, partition.first_lba)
                 .is_ok_and(|mut fat| fat.file_size(file_path).is_ok())
@@ -766,7 +636,6 @@ fn try_boot_file_on_device(
             partition_num
         );
 
-        // Build a synthetic BootEntry and boot it through the standard path
         let entry = menu::BootEntry::new(
             file_path,
             file_path,
@@ -785,17 +654,10 @@ fn try_boot_file_on_device(
     BootAttemptResult::NotFound
 }
 
-/// Boot a selected menu entry
-///
-/// Dispatches to the appropriate boot method based on the entry kind:
-/// - UEFI/UKI entries: Load and execute EFI application
-/// - BLS/GRUB Linux entries: Direct Linux boot via linux_boot module
 fn boot_selected_entry<const NATIVE: bool>(entry: &menu::BootEntry) {
     log::info!("boot_selected_entry called");
 
-    // First, dispatch based on entry kind
     match &entry.kind {
-        // UEFI entries use the existing EFI boot path
         menu::BootEntryKind::Uefi | menu::BootEntryKind::BlsUki => {
             if !NATIVE {
                 log::info!("Dispatching to UEFI boot path");
@@ -803,7 +665,6 @@ fn boot_selected_entry<const NATIVE: bool>(entry: &menu::BootEntry) {
             }
         }
 
-        // Direct Linux boot entries (BLS Type #1 or GRUB)
         menu::BootEntryKind::BlsLinux {
             linux_path,
             initrd_paths,
@@ -828,11 +689,6 @@ fn boot_selected_entry<const NATIVE: bool>(entry: &menu::BootEntry) {
     }
 }
 
-/// Boot a UEFI entry (EFI application or UKI)
-///
-/// Installs BlockIO protocols for the entry's disk, then boots from its ESP
-/// through the storage-agnostic boot module.
-/// Boot a UEFI entry; `true` when the image ran and returned EFI_SUCCESS.
 fn boot_uefi_entry(entry: &menu::BootEntry) -> bool {
     boot_uefi_path(entry, &entry.path, &[])
 }
@@ -865,12 +721,6 @@ fn boot_uefi_path(entry: &menu::BootEntry, path: &str, load_options: &[u8]) -> b
     false
 }
 
-/// Boot a direct Linux entry (BLS Type #1 or GRUB)
-///
-/// This uses the linux_boot module to load and boot the kernel directly,
-/// bypassing UEFI bootloaders like GRUB or systemd-boot.
-///
-/// x86-only: uses bzImage boot protocol.
 #[cfg(target_arch = "x86_64")]
 fn boot_linux_entry<const NATIVE: bool>(
     entry: &menu::BootEntry,
@@ -878,13 +728,8 @@ fn boot_linux_entry<const NATIVE: bool>(
     initrd_paths: &[alloc::string::String],
     cmdline: &str,
 ) {
-    // Defense in depth: Direct Linux boot entries should not appear in the menu
-    // when Secure Boot is active (filtered in scan_partition_for_entries), but
-    // check here as well in case an entry somehow makes it through.
-    // Direct boot bypasses signature verification which violates Secure Boot.
     if !NATIVE && (cfg!(feature = "secure-boot-enforced") || efi::auth::is_secure_boot_enabled()) {
         log::warn!("Direct Linux boot disabled: Secure Boot is active");
-        // Only FAT volumes can provide a fallback loader through EFI SFS.
         if matches!(entry.filesystem, crate::fs::boot::Kind::Fat) {
             log::info!("Falling back to UEFI boot path for secure verification");
             boot_uefi_path(entry, menu::EFI_BOOT_PATH, &[]);
@@ -919,24 +764,16 @@ fn boot_linux_entry<const NATIVE: bool>(
                 cmdline,
                 acpi_rsdp,
                 framebuffer.as_ref(),
-                false, // Don't use EFI handover for direct boot
+                false,
             )
         });
 
     match loaded {
         Some(Ok(mut loaded)) => {
-            // The disk/controller borrow must be released before shutdown:
-            // direct boot quiesces every firmware-owned DMA engine.
             log::info!("Linux loaded successfully, booting...");
-            // After the filesystem borrow: ReadyToBoot and measurement call
-            // foreign code.
             if !NATIVE {
                 crate::efi::dma::measure_linux_start(&loaded, cmdline);
             }
-            // The kernel gets no EFI runtime services and never calls
-            // ExitBootServices, but it can still reach payload MM through
-            // the request buffer: end the firmware phase and switch MM to
-            // the runtime view first.
             if !NATIVE {
                 crate::efi::payload_mm::enter_runtime();
             }
@@ -951,8 +788,5 @@ fn boot_linux_entry<const NATIVE: bool>(
         ),
     }
 
-    // Note: We intentionally don't fall back to UEFI boot here.
-    // If the user selected a direct Linux boot entry, they want Linux,
-    // not a UEFI bootloader. If it fails, show an error and return to menu.
     log::error!("Direct Linux boot failed - returning to menu");
 }

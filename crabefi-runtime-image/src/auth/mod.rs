@@ -1,5 +1,3 @@
-//! Image-local UEFI time-based authenticated-variable enforcement.
-
 pub mod cert_db;
 mod crypto;
 mod limits;
@@ -68,8 +66,6 @@ impl From<AuthError> for efi::Status {
             AuthError::InvalidVariableName | AuthError::InvalidSignatureList => {
                 efi::Status::INVALID_PARAMETER
             }
-            // EDK2: any envelope that does not authenticate, also a truncated
-            // one, a foreign certificate type or a non-SHA-256 PKCS#7.
             AuthError::InvalidHeader
             | AuthError::CertificateParseError
             | AuthError::CryptoError

@@ -1,16 +1,3 @@
-//! Fixed-width stack Montgomery arithmetic for RSA verification.
-//!
-//! Variable-time modular exponentiation over big-endian byte slices using
-//! only `[Word; LIMBS]` stack buffers, with schoolbook CIOS Montgomery
-//! multiplication so the deepest frame stays a few operand buffers wide.
-//!
-//! Every operation runs at the full `LIMBS` width regardless of the modulus
-//! size. Verification only exponentiates by the public exponent (~19
-//! Montgomery multiplications for 65537), and in exchange every loop is
-//! bounded by a compile-time constant: no `unsafe`, no runtime width
-//! invariant and no bounds-check panics. Variable time is fine because all
-//! inputs are public (key, signature, digest).
-
 use core::cmp::Ordering;
 
 type Word = u64;
@@ -21,14 +8,10 @@ pub const LIMB_BYTES: usize = size_of::<Word>();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BigintError {
-    /// An operand is wider than `LIMBS` words.
     TooLarge,
-    /// An operand is empty, the output width differs from the modulus, or
-    /// the modulus is even or zero.
     InvalidInput,
 }
 
-/// Compare big-endian byte strings as integers (leading zeros ignored).
 pub fn cmp_be(left: &[u8], right: &[u8]) -> Ordering {
     let left = strip_leading_zeros(left);
     let right = strip_leading_zeros(right);
@@ -40,16 +23,10 @@ fn strip_leading_zeros(bytes: &[u8]) -> &[u8] {
     bytes.get(zeros..).unwrap_or_default()
 }
 
-/// Whether a big-endian value is odd (and therefore nonzero).
 pub fn is_odd_nonzero(bytes: &[u8]) -> bool {
     bytes.last().is_some_and(|byte| byte & 1 == 1)
 }
 
-/// Compute `base^exponent mod modulus` into `out_be` (big-endian, modulus
-/// width).
-///
-/// All inputs must be non-empty and at most `LIMBS` words wide, and the
-/// modulus must be odd.
 pub fn mod_pow_vartime<const LIMBS: usize>(
     base_be: &[u8],
     exponent_be: &[u8],
@@ -73,8 +50,6 @@ pub fn mod_pow_vartime<const LIMBS: usize>(
 
     let modulus = Modulus::<LIMBS>::from_be(modulus_be);
 
-    // Doubling 1 modulo m LIMBS * 64 times yields R mod m; doubling as many
-    // times again yields R^2 mod m.
     let mut accumulator = one::<LIMBS>();
     modulus.reduce_once(&mut accumulator);
     for _ in 0..LIMBS * WORD_BITS {
@@ -86,8 +61,6 @@ pub fn mod_pow_vartime<const LIMBS: usize>(
     }
     let r_squared = accumulator;
 
-    // base < R, so one multiplication by R^2 both reduces it modulo m and
-    // converts it to Montgomery form.
     let base = modulus.montgomery_mul(&load_be(base_be), &r_squared);
     let mut result = montgomery_one;
     let mut started = false;
@@ -105,13 +78,11 @@ pub fn mod_pow_vartime<const LIMBS: usize>(
         }
     }
 
-    // Leaving Montgomery form is a multiplication by 1.
     let output = modulus.montgomery_mul(&result, &one());
     write_be_bytes(&output, out_be);
     Ok(())
 }
 
-/// An odd modulus with `-m^-1 mod 2^64`.
 struct Modulus<const LIMBS: usize> {
     limbs: [Word; LIMBS],
     neg_inverse: Word,
@@ -126,14 +97,12 @@ impl<const LIMBS: usize> Modulus<LIMBS> {
         }
     }
 
-    /// `value -= m` if `value >= m`.
     fn reduce_once(&self, value: &mut [Word; LIMBS]) {
         if compare(value, &self.limbs) != Ordering::Less {
             subtract_assign(value, &self.limbs);
         }
     }
 
-    /// `value = 2 * value mod m`, for `value < m`.
     fn double(&self, value: &mut [Word; LIMBS]) {
         let carry = shift_left(value);
         if carry || compare(value, &self.limbs) != Ordering::Less {
@@ -141,9 +110,6 @@ impl<const LIMBS: usize> Modulus<LIMBS> {
         }
     }
 
-    /// CIOS Montgomery multiplication: `left * right * R^-1 mod m`.
-    ///
-    /// Requires `left < R` and `right < m`; the result is fully reduced.
     fn montgomery_mul(&self, left: &[Word; LIMBS], right: &[Word; LIMBS]) -> [Word; LIMBS] {
         let mut output = [0; LIMBS];
         let mut meta_carry: WideWord = 0;
@@ -154,7 +120,6 @@ impl<const LIMBS: usize> Modulus<LIMBS> {
             let (sum, overflow) =
                 (WideWord::from(factor) * WideWord::from(self.limbs[0])).overflowing_add(product);
             let mut carry = (WideWord::from(overflow) << WORD_BITS) | (sum >> WORD_BITS);
-            // output[i - 1] = low(output[i] + left * right[i] + factor * m[i] + carry)
             for inner in 1..LIMBS {
                 let product = WideWord::from(left_limb) * WideWord::from(right[inner])
                     + WideWord::from(output[inner]);
@@ -180,7 +145,6 @@ fn one<const LIMBS: usize>() -> [Word; LIMBS] {
     limbs
 }
 
-/// Load big-endian bytes into little-endian limbs.
 fn load_be<const LIMBS: usize>(bytes: &[u8]) -> [Word; LIMBS] {
     let mut limbs = [0; LIMBS];
     for (destination, chunk) in limbs.iter_mut().zip(bytes.rchunks(LIMB_BYTES)) {
@@ -205,7 +169,6 @@ fn subtract_assign<const LIMBS: usize>(a: &mut [Word; LIMBS], b: &[Word; LIMBS])
     }
 }
 
-/// Shift left by one bit; returns the bit shifted out of the top limb.
 fn shift_left<const LIMBS: usize>(value: &mut [Word; LIMBS]) -> bool {
     let mut carry = 0;
     for limb in value.iter_mut() {
@@ -217,7 +180,6 @@ fn shift_left<const LIMBS: usize>(value: &mut [Word; LIMBS]) -> bool {
 }
 
 fn invert_odd_word(value: Word) -> Word {
-    // Newton iteration doubles the number of correct low bits each round.
     let mut inverse: Word = 1;
     for _ in 0..6 {
         inverse = inverse.wrapping_mul(2u64.wrapping_sub(value.wrapping_mul(inverse)));
@@ -225,7 +187,6 @@ fn invert_odd_word(value: Word) -> Word {
     inverse
 }
 
-/// Write the low `output.len()` bytes of `limbs` in big-endian order.
 fn write_be_bytes<const LIMBS: usize>(limbs: &[Word; LIMBS], output: &mut [u8]) {
     for (destination, source) in output
         .iter_mut()
@@ -243,7 +204,6 @@ mod tests {
     const LIMBS: usize = 64;
     const MAX_BYTES: usize = LIMBS * LIMB_BYTES;
 
-    // Textbook RSA: p=61, q=53, n=3233, e=17, d=2753. m=65 -> c=2790.
     const N: &[u8] = &[0x0c, 0xa1];
     const E: &[u8] = &[0x11];
     const D: &[u8] = &[0x0a, 0xc1];
@@ -264,9 +224,7 @@ mod tests {
         let mut zero = [0u8; 2];
         mod_pow_vartime::<LIMBS>(&[0], E, N, &mut zero).unwrap();
         assert_eq!(zero, [0, 0]);
-        // A base above the modulus is reduced first: 3233 + 65 -> 65^17.
         assert_eq!(pow_to_vec(&[0x0c, 0xe2], E, N), C);
-        // Modulus 1: everything is congruent to zero.
         assert_eq!(pow_to_vec(M, E, &[1]), [0]);
     }
 

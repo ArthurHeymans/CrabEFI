@@ -1,12 +1,3 @@
-//! Random operation sequences against a page-level oracle.
-//!
-//! The Kani harnesses in `src/proofs.rs` (`descriptor_and_owner_splits_agree`,
-//! `owner_split_keeps_every_page_owned_once`, `exact_cover_requires_an_exact_tiling`)
-//! prove range-splitting and exact-cover arithmetic over 64-bit ranges.
-//! These property tests exercise full [`MemoryMap`] operations at table sizes
-//! where capacity failures are frequent, comparing every page
-//! in a 64-page window before and after each step.
-
 use crabefi_memmap::{
     AllocateType, MemoryDescriptor, MemoryMap, MemoryRegion, MemoryType, PAGE_SIZE, PageAllocation,
     RegionType, attributes,
@@ -33,8 +24,6 @@ enum Op {
         pages: u64,
         max_page: u64,
     },
-    /// Free part of the `owner`-th live record (modulo the count), or a random
-    /// range when there is none.
     FreeOwned {
         owner: usize,
         skip: u64,
@@ -66,7 +55,6 @@ const TYPES: [MemoryType; 7] = [
     MemoryType::BootServicesData,
     MemoryType::RuntimeServicesCode,
     MemoryType::RuntimeServicesData,
-    // Rejected by allocation.
     MemoryType::ConventionalMemory,
 ];
 
@@ -109,7 +97,6 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
-/// Platform regions inside the window: RAM with occasional reserved holes.
 fn regions() -> impl Strategy<Value = Vec<MemoryRegion>> {
     proptest::collection::vec((1..24u64, 0..3u8, 0..2u64), 1..6).prop_map(|parts| {
         let mut page = 0;
@@ -197,7 +184,6 @@ fn conventional(page: Page) -> bool {
     page.is_some_and(|(ty, _)| ty == MemoryType::ConventionalMemory as u32)
 }
 
-/// GetMemoryMap returns merged descriptors that describe the same pages.
 fn check_exported<const E: usize, const O: usize>(map: &MemoryMap<E, O>) {
     let mut buffer = vec![MemoryDescriptor::default(); E];
     let mut size = core::mem::size_of_val(buffer.as_slice());
@@ -263,8 +249,6 @@ fn run<const E: usize, const O: usize>(
     for &op in ops {
         let before = Snapshot::of(&map);
         let old = pages(&map);
-        // (first page, page count, resulting type) when the op claims or
-        // releases exactly one contiguous range.
         let (status, effect): (Status, Option<(u64, u64, MemoryType)>) = match op {
             Op::Address { ty, page, pages } => {
                 let ty = TYPES[ty as usize];
@@ -429,7 +413,6 @@ fn run<const E: usize, const O: usize>(
                             );
                             assert_ne!(attribute & attributes::EFI_MEMORY_RUNTIME, 0);
                             assert_eq!(attribute & attributes::EFI_MEMORY_XP != 0, !code_page);
-                            // The image is permanent: no public record owns it.
                             assert_eq!(owner_at(&map, p), None);
                         }
                         for (p, page) in old.iter().enumerate() {
@@ -454,7 +437,6 @@ fn run<const E: usize, const O: usize>(
         }
         assert!(map.map_key() > before.map_key());
         let new = pages(&map);
-        // Address space is neither created nor destroyed.
         for (page, (a, b)) in old.iter().zip(&new).enumerate() {
             assert_eq!(a.is_some(), b.is_some(), "{op:?} page {page}");
         }
@@ -481,7 +463,6 @@ fn run<const E: usize, const O: usize>(
         }
     }
 
-    // ExitBootServices hands firmware memory to the OS and nothing else.
     let before = Snapshot::of(&map);
     let old = pages(&map);
     assert_eq!(
@@ -509,7 +490,6 @@ fn run<const E: usize, const O: usize>(
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
-    /// Tables so small that splits often fail outright.
     #[test]
     fn small_tables(
         regions in regions(),

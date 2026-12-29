@@ -1,19 +1,3 @@
-//! Boot Menu Module
-//!
-//! This module provides a boot menu that displays on both serial console and
-//! framebuffer, allowing users to select from discovered boot entries.
-//!
-//! # Features
-//!
-//! - Discovers boot entries on every storage device (`storage::devices()`)
-//! - Supports multiple boot entry types:
-//!   - UEFI bootloaders (EFI\\BOOT\\BOOTX64.EFI or BOOTAA64.EFI)
-//!   - BLS (Boot Loader Specification) entries in /loader/entries/
-//!   - GRUB configuration entries from grub.cfg
-//! - Displays menu on serial (with ANSI escape codes) and framebuffer
-//! - Arrow key navigation and Enter to select
-//! - Configurable auto-boot timeout with countdown
-
 mod cmdline;
 mod discovery;
 mod text;
@@ -30,10 +14,8 @@ use crate::fs::{boot::Kind as FilesystemKind, gpt};
 use core::fmt::Write;
 use heapless::String;
 
-/// Default timeout in seconds for auto-boot
 const DEFAULT_TIMEOUT_SECONDS: u32 = 5;
 
-/// Architecture-specific EFI boot path
 #[cfg(target_arch = "x86_64")]
 pub const EFI_BOOT_PATH: &str = "EFI\\BOOT\\BOOTX64.EFI";
 #[cfg(target_arch = "aarch64")]
@@ -43,16 +25,11 @@ pub const EFI_BOOT_PATH: &str = "EFI\\BOOT\\BOOTRISCV64.EFI";
 
 pub use crabefi_ui::{BootCategory, BootEntryKind, Initrds, MAX_INITRDS};
 
-/// A boot entry discovered on storage media
 #[derive(Debug, Clone)]
 pub struct BootEntry {
-    /// What the menu shows: name, path, kind and partition number
     pub entry: crabefi_ui::BootEntry,
-    /// Storage device holding the entry
     pub storage: StorageId,
-    /// PCI address of the storage controller, if any
     pub pci: Option<PciAddress>,
-    /// Partition information
     pub partition: gpt::Partition,
     pub(crate) filesystem: FilesystemKind,
 }
@@ -115,7 +92,6 @@ fn storage_identity(id: StorageId) -> alloc::string::String {
 }
 
 impl BootEntry {
-    /// Create a new boot entry (defaults to UEFI type)
     pub fn new(
         name: &str,
         path: &str,
@@ -134,7 +110,6 @@ impl BootEntry {
         )
     }
 
-    /// Create a new boot entry with specific kind and category
     pub fn new_with_kind(
         name: &str,
         path: &str,
@@ -153,7 +128,6 @@ impl BootEntry {
         }
     }
 
-    /// Format a description for display
     pub fn format_description(&self, buf: &mut String<128>) {
         buf.clear();
         let _ = write!(
@@ -166,13 +140,9 @@ impl BootEntry {
     }
 }
 
-/// Boot menu state
 pub struct BootMenu {
-    /// Entries, selection and timeout, as the menus show them
     pub(crate) menu: crabefi_ui::BootMenu<BootEntry>,
-    /// `selected` is a `loader.conf` or `grub.cfg` default, which the first one sets
     default_chosen: bool,
-    /// Timeout policy discovered from `loader.conf`, if any
     pub(crate) discovered_timeout: Option<crate::bls::LoaderTimeout>,
 }
 
@@ -196,7 +166,6 @@ impl Default for BootMenu {
 }
 
 impl BootMenu {
-    /// Create a new boot menu
     pub fn new() -> Self {
         let mut menu = crabefi_ui::BootMenu::new();
         menu.timeout_seconds = DEFAULT_TIMEOUT_SECONDS;

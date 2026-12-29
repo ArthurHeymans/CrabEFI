@@ -1,14 +1,9 @@
-//! RISC-V 64-bit entry point for CrabEFI
-//!
 //! When coreboot + OpenSBI launches this payload:
 //!   - a0 = hart ID
 //!   - a1 = pointer to Flattened Device Tree (FDT)
 //!   - Running in S-mode (Supervisor mode)
 //!   - MMU is off (satp = 0), identity-mapped
 //!   - Interrupts disabled
-//!
-//! The FDT contains a `/chosen/coreboot-table` property with the
-//! physical address of the coreboot information tables.
 
 use core::arch::global_asm;
 

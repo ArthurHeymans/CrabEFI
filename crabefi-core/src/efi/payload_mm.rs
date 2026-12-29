@@ -1,12 +1,3 @@
-//! Boot firmware's channel to the payload MM image (crabefi-runtime-image's
-//! `mm` build in SMM), which owns the variable store when the platform
-//! configured an MM proxy.
-//!
-//! Variable services reach MM through the ring-0 runtime image. This module
-//! carries the firmware-only requests MM accepts until READY_TO_BOOT: setup
-//! authorizations, firmware (capsule) flash writes and protected status
-//! variables.
-
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crabefi_runtime_abi::mm::{self, DATA_MAX, DATA_OFFSET, NAME_CAPACITY, Request, command};
@@ -21,7 +12,6 @@ static COMM_SIZE: AtomicU64 = AtomicU64::new(0);
 static APM_CMD: AtomicU64 = AtomicU64::new(0);
 static READY_TO_BOOT_SENT: AtomicBool = AtomicBool::new(false);
 
-/// Use the MM proxy buffer of the runtime platform configuration.
 pub fn configure(proxy: crabefi_runtime_abi::MmProxyConfig) {
     if proxy.enabled == 0 {
         return;
@@ -31,7 +21,6 @@ pub fn configure(proxy: crabefi_runtime_abi::MmProxyConfig) {
     COMM.store(proxy.comm_base, Ordering::Release);
 }
 
-/// The variable store belongs to payload MM.
 pub fn active() -> bool {
     COMM.load(Ordering::Acquire) != 0
 }
@@ -50,13 +39,10 @@ fn call(request: Request, name: &[u16], data: &[u8]) -> Status {
     }
 }
 
-/// Run `request` and return MM's reply header.
 fn call_for_reply(request: Request, name: &[u16], data: &[u8]) -> Result<Request, Status> {
     call_with_output(request, name, data, &mut [])
 }
 
-/// Run `request`, return MM's reply header and copy the start of its data
-/// area into `output`.
 fn call_with_output(
     request: Request,
     name: &[u16],
@@ -128,18 +114,10 @@ fn request(command: u32) -> Request {
     }
 }
 
-/// End the firmware phase before the first boot option or other third-party
-/// code runs. Idempotent.
-///
-/// Until MM confirms, it still accepts firmware-only commands (setup
-/// authorizations, firmware flash writes, protected variables). Third-party
-/// code must never get to send those, so a failure stops the boot here.
 pub fn ready_to_boot() {
     if !active() || READY_TO_BOOT_SENT.load(Ordering::Acquire) {
         return;
     }
-    // The fault-injection build sends a command MM refuses, as if the request
-    // had been lost.
     let command = if cfg!(feature = "payload-mm-test-lose-ready-to-boot") {
         u32::MAX
     } else {
@@ -159,10 +137,6 @@ pub fn ready_to_boot() {
     }
 }
 
-/// Before a kernel starts without ExitBootServices (direct Linux boot): end
-/// the firmware phase and give later callers MM's runtime view only, as the
-/// runtime image's seal does for EFI boots. Stops the boot if MM does not
-/// confirm.
 pub fn enter_runtime() {
     if !active() {
         return;
@@ -180,8 +154,6 @@ pub fn enter_runtime() {
     }
 }
 
-/// Open (`true`) or close a physical-presence setup authorization
-/// (`bridge_operation::AUTHORIZE_SETUP_*`).
 pub fn setup_authorize(operation: u32, open: bool) -> Status {
     let mut setup = request(command::SETUP_AUTHORIZE);
     setup.attributes = operation;
@@ -189,8 +161,6 @@ pub fn setup_authorize(operation: u32, open: bool) -> Status {
     call(setup, &[], &[])
 }
 
-/// Erase a flash range outside the variable store (firmware phase only), in
-/// 64 KiB requests so no single SMI holds all CPUs for long.
 pub fn firmware_erase(offset: u64, length: u64) -> Status {
     const CHUNK: u64 = 64 * 1024;
     let mut done = 0;
@@ -207,8 +177,6 @@ pub fn firmware_erase(offset: u64, length: u64) -> Status {
     Status::SUCCESS
 }
 
-/// Read flash through MM's flash access (firmware phase only), which reaches
-/// all of it, unlike the window mapped below 4 GiB.
 pub fn firmware_read(offset: u64, buffer: &mut [u8]) -> Status {
     let chunk = data_capacity().max(1);
     for (index, part) in buffer.chunks_mut(chunk).enumerate() {
@@ -226,7 +194,6 @@ pub fn firmware_read(offset: u64, buffer: &mut [u8]) -> Status {
     Status::SUCCESS
 }
 
-/// Program flash outside the variable store (firmware phase only).
 pub fn firmware_write(offset: u64, data: &[u8]) -> Status {
     let chunk = data_capacity().max(1);
     for (index, part) in data.chunks(chunk).enumerate() {
@@ -241,8 +208,6 @@ pub fn firmware_write(offset: u64, data: &[u8]) -> Status {
     Status::SUCCESS
 }
 
-/// The newest authenticated timestamp MM recorded for `guid`/`name`, deletions
-/// included, as the 16 bytes of an EFI_TIME; `None` when it has none.
 pub fn auth_timestamp(guid: &Guid, name: &[u16]) -> Result<Option<[u8; 16]>, Status> {
     let name = TerminatedName::new(name).ok_or(Status::INVALID_PARAMETER)?;
     let mut query = request(command::AUTH_TIMESTAMP);
@@ -256,7 +221,6 @@ pub fn auth_timestamp(guid: &Guid, name: &[u16]) -> Result<Option<[u8; 16]>, Sta
     }
 }
 
-/// Write a protected firmware status variable (firmware phase only).
 pub fn set_firmware_variable(guid: &Guid, name: &[u16], attributes: u32, data: &[u8]) -> Status {
     let Some(name) = TerminatedName::new(name) else {
         return Status::INVALID_PARAMETER;
@@ -269,8 +233,6 @@ pub fn set_firmware_variable(guid: &Guid, name: &[u16], attributes: u32, data: &
     call(set, name.with_nul(), data)
 }
 
-/// Run a physical-presence setup action with its MM authorization open. Does
-/// nothing extra when variables are not served by payload MM.
 pub fn with_setup_authorization<R>(operation: u32, action: impl FnOnce() -> R) -> R {
     if !active() {
         return action();

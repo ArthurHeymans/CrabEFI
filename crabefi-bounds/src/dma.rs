@@ -1,8 +1,5 @@
-//! Pure range arithmetic for page-backed DMA buffers.
-
 use core::ops::Range;
 
-/// Return the number of `page_size` pages needed for `byte_len` bytes.
 pub const fn pages_for_len(byte_len: usize, page_size: u64) -> Option<u64> {
     if byte_len == 0 || page_size == 0 {
         return None;
@@ -13,7 +10,6 @@ pub const fn pages_for_len(byte_len: usize, page_size: u64) -> Option<u64> {
     }
 }
 
-/// Return whether every byte of a page allocation is visible through `mask`.
 pub const fn allocation_fits_mask(base: u64, pages: u64, page_size: u64, mask: u64) -> bool {
     if pages == 0 || page_size == 0 {
         return false;
@@ -27,7 +23,6 @@ pub const fn allocation_fits_mask(base: u64, pages: u64, page_size: u64, mask: u
     last_byte <= mask
 }
 
-/// Translate a complete CPU range through one half-open DMA window.
 pub const fn translate_dma_range(
     cpu_address: u64,
     byte_len: u64,
@@ -58,7 +53,6 @@ pub const fn translate_dma_range(
     }
 }
 
-/// Validate a half-open subrange against a buffer length.
 pub const fn checked_subrange(range: &Range<usize>, len: usize) -> Option<(usize, usize)> {
     if range.start > range.end || range.end > len {
         None

@@ -1,5 +1,3 @@
-//! Minimal TFTP client (RFC 1350 + RFC 2347/2348 `blksize`/`tsize`) over `smoltcp` UDP.
-
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
@@ -25,7 +23,6 @@ const PREFERRED_BLKSIZE: usize = 1468;
 const MAX_BLOCK_RETRIES: u32 = 8;
 const OVERALL_TIMEOUT_MS: u64 = 120_000;
 
-/// Build a TFTP RRQ packet requesting octet mode, `blksize=1468`, and `tsize=0`.
 pub(crate) fn build_rrq(filename: &str) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(filename.len() + 48);
     pkt.extend_from_slice(&OP_RRQ.to_be_bytes());
@@ -37,7 +34,6 @@ pub(crate) fn build_rrq(filename: &str) -> Vec<u8> {
     pkt
 }
 
-/// Parse an OACK packet's options (`blksize`, `tsize`).
 pub(crate) fn parse_oack(data: &[u8]) -> Result<(usize, Option<usize>), NetBootError> {
     if data.len() < 2 || u16::from_be_bytes([data[0], data[1]]) != OP_OACK {
         return Err(NetBootError::TftpFailed);
@@ -80,7 +76,6 @@ fn build_ack(block: u16) -> [u8; 4] {
     [op[0], op[1], blk[0], blk[1]]
 }
 
-/// Download `filename` from `server` via TFTP into `out`.
 pub fn download(
     phy: &mut NetDevicePhy<'_>,
     iface: &mut Interface,
@@ -149,9 +144,6 @@ pub fn download(
                     if data.len() < 2 {
                         continue;
                     }
-                    // Before locking the server TID, still require the source IP
-                    // to match the requested TFTP server; afterwards require the
-                    // exact IP + TID endpoint.
                     match peer_ep {
                         Some(expected_peer) if meta.endpoint != expected_peer => continue,
                         None if meta.endpoint.addr != IpAddress::Ipv4(server) => continue,
@@ -211,7 +203,6 @@ pub fn download(
                 }
 
                 if finished {
-                    // Flush final ACK out to wire before returning.
                     phy.reset_rx_budget();
                     iface.poll(super::smoltcp_now(), phy, &mut sockets);
                     if let Some(expected) = expected_tsize

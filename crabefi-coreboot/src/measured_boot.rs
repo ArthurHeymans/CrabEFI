@@ -1,5 +1,3 @@
-//! Select the TPM event log family and continue the firmware's log.
-
 #[cfg(target_arch = "x86_64")]
 use crate::acpi::tpm as acpi_tpm;
 use crate::tables;
@@ -7,7 +5,6 @@ use crate::tables;
 pub(crate) fn event_log(cb_info: &tables::CorebootInfo) -> crabefi::TpmEventLogConfig<'_> {
     let (existing_log, format) = match cb_info.tpm_log {
         Some(ref tpm_log) => match tpm_log.cbmem_id {
-            // TCG 2.0 crypto-agile log — continue with EFI_TCG2_PROTOCOL.
             0x54504d32 => {
                 // SAFETY: coreboot's CBMEM region persists for the entire boot.
                 let log_data = unsafe {
@@ -15,7 +12,6 @@ pub(crate) fn event_log(cb_info: &tables::CorebootInfo) -> crabefi::TpmEventLogC
                 };
                 (Some(log_data), crabefi::TpmLogFormat::CryptoAgile)
             }
-            // TCG 1.2 SHA1-only log — continue with EFI_TCG_PROTOCOL.
             0x54445041 => {
                 // SAFETY: coreboot's CBMEM region persists for the entire boot.
                 let log_data = unsafe {
@@ -23,8 +19,6 @@ pub(crate) fn event_log(cb_info: &tables::CorebootInfo) -> crabefi::TpmEventLogC
                 };
                 (Some(log_data), crabefi::TpmLogFormat::Sha1Only)
             }
-            // coreboot-specific format — start fresh (not directly
-            // compatible with either TCG log format).
             _ => {
                 log::info!("Coreboot TPM log is in CB-specific format, starting fresh");
                 (None, crabefi::TpmLogFormat::Both)
@@ -36,8 +30,6 @@ pub(crate) fn event_log(cb_info: &tables::CorebootInfo) -> crabefi::TpmEventLogC
         existing_log,
         log_area: None,
         format,
-        // Hardware TPM transport is selected after ACPI namespace discovery.
-        // Coreboot's TPM log record does not describe the transport.
         tpm2_device: crabefi::Tpm2DeviceConfig::None,
         tpm1_tis_base: None,
     }
@@ -45,16 +37,16 @@ pub(crate) fn event_log(cb_info: &tables::CorebootInfo) -> crabefi::TpmEventLogC
 
 #[cfg(target_arch = "x86_64")]
 enum DiscoveredTpm {
-    /// TPM 2.0 over CRB described by the ACPI `TPM2` table.
     Crb {
         control_area: u64,
         start: crabefi::CrbStart,
     },
-    /// TPM 2.0 over MMIO TIS (`MSFT0101`).
-    Tis20 { base: u64 },
-    /// TPM 1.2 over MMIO TIS (`PNP0C31`).
-    Tis12 { base: u64 },
-    /// TPM 2.0 peripheral (e.g. I2C GSC) that binds later during EFI init.
+    Tis20 {
+        base: u64,
+    },
+    Tis12 {
+        base: u64,
+    },
     Peripheral,
 }
 

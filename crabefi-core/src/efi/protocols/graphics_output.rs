@@ -1,9 +1,3 @@
-//! EFI Graphics Output Protocol (GOP)
-//!
-//! This module implements the UEFI Graphics Output Protocol, which provides
-//! framebuffer access to the OS. We expose the framebuffer information from
-//! coreboot tables.
-
 use r_efi::efi::Status;
 use r_efi::protocols::graphics_output;
 
@@ -12,25 +6,16 @@ use crate::efi::protocols::console;
 use crate::efi::utils::allocate_protocol_value_with_log;
 use crate::platform::FramebufferConfig;
 
-/// Graphics Output Protocol GUID supplied by `r-efi`.
 pub const GRAPHICS_OUTPUT_GUID: r_efi::efi::Guid = graphics_output::PROTOCOL_GUID;
 
-/// Pixel format ABI supplied by `r-efi`.
 pub type PixelFormat = graphics_output::GraphicsPixelFormat;
-/// Pixel bitmask ABI supplied by `r-efi`.
 pub type PixelBitmask = graphics_output::PixelBitmask;
-/// GOP mode information ABI supplied by `r-efi`.
 pub type GopModeInfo = graphics_output::ModeInformation;
-/// GOP mode ABI supplied by `r-efi`.
 pub type GopMode = graphics_output::Mode;
-/// BLT operation ABI supplied by `r-efi`.
 pub type BltOperation = graphics_output::BltOperation;
-/// BLT pixel ABI supplied by `r-efi`.
 pub type BltPixel = graphics_output::BltPixel;
-/// Graphics Output Protocol ABI supplied by `r-efi`.
 pub type GraphicsOutputProtocol = graphics_output::Protocol;
 
-/// Query available video mode information
 extern "efiapi" fn gop_query_mode(
     this: *mut GraphicsOutputProtocol,
     mode_number: u32,
@@ -48,7 +33,6 @@ extern "efiapi" fn gop_query_mode(
         return Status::INVALID_PARAMETER;
     }
 
-    // We only support mode 0
     if mode_number != 0 {
         return Status::INVALID_PARAMETER;
     }
@@ -60,14 +44,12 @@ extern "efiapi" fn gop_query_mode(
 
     let mode = unsafe { &*protocol.mode };
 
-    // Allocate memory for the mode info copy
     let info_size = core::mem::size_of::<GopModeInfo>();
     let info_ptr = match allocate_pool(MemoryType::BootServicesData, info_size) {
         Ok(p) => p as *mut GopModeInfo,
         Err(_) => return Status::OUT_OF_RESOURCES,
     };
 
-    // Copy mode info
     unsafe {
         core::ptr::copy_nonoverlapping(mode.info, info_ptr, 1);
         *size_of_info = info_size;
@@ -78,7 +60,6 @@ extern "efiapi" fn gop_query_mode(
     Status::SUCCESS
 }
 
-/// Set video mode
 extern "efiapi" fn gop_set_mode(this: *mut GraphicsOutputProtocol, mode_number: u32) -> Status {
     log::debug!("GOP.SetMode(mode_number={})", mode_number);
 
@@ -86,19 +67,14 @@ extern "efiapi" fn gop_set_mode(this: *mut GraphicsOutputProtocol, mode_number: 
         return Status::INVALID_PARAMETER;
     }
 
-    // We only support mode 0 (the current mode from coreboot)
     if mode_number != 0 {
         return Status::UNSUPPORTED;
     }
 
-    // Mode 0 is already set
     log::debug!("  -> SUCCESS (mode already set)");
     Status::SUCCESS
 }
 
-/// Whether the rectangle `(x, y, width, height)` lies inside a
-/// `bounds_width` x `bounds_height` surface. Checked arithmetic: caller-
-/// supplied coordinates near `usize::MAX` must not wrap past the test.
 fn rect_within(
     x: usize,
     y: usize,
@@ -112,9 +88,6 @@ fn rect_within(
             .is_some_and(|end| end <= bounds_height)
 }
 
-/// Whether every Blt buffer index for the rectangle can be computed
-/// without overflowing. The buffer itself is the caller's contract, but
-/// the index arithmetic must not wrap onto unrelated memory.
 fn buffer_indices_representable(
     x: usize,
     y: usize,
@@ -132,7 +105,6 @@ fn buffer_indices_representable(
         .is_some()
 }
 
-/// Block transfer (Blt) operation
 extern "efiapi" fn gop_blt(
     this: *mut GraphicsOutputProtocol,
     blt_buffer: *mut BltPixel,
@@ -168,7 +140,6 @@ extern "efiapi" fn gop_blt(
     let fb_width = fb.width as usize;
     let fb_height = fb.height as usize;
 
-    // Calculate buffer line length
     let buffer_line_length = if delta != 0 {
         delta / core::mem::size_of::<BltPixel>()
     } else {
@@ -177,7 +148,6 @@ extern "efiapi" fn gop_blt(
 
     match blt_operation {
         graphics_output::BLT_VIDEO_FILL => {
-            // Fill a rectangle with a single color
             if blt_buffer.is_null() {
                 return Status::INVALID_PARAMETER;
             }
@@ -207,7 +177,6 @@ extern "efiapi" fn gop_blt(
         }
 
         graphics_output::BLT_VIDEO_TO_BLT_BUFFER => {
-            // Copy from video memory to buffer
             if blt_buffer.is_null() {
                 return Status::INVALID_PARAMETER;
             }
@@ -239,7 +208,6 @@ extern "efiapi" fn gop_blt(
         }
 
         graphics_output::BLT_BUFFER_TO_VIDEO => {
-            // Copy from buffer to video memory
             if blt_buffer.is_null() {
                 return Status::INVALID_PARAMETER;
             }
@@ -276,7 +244,6 @@ extern "efiapi" fn gop_blt(
         }
 
         graphics_output::BLT_VIDEO_TO_VIDEO => {
-            // Copy within video memory
             if !rect_within(source_x, source_y, width, height, fb_width, fb_height) {
                 return Status::INVALID_PARAMETER;
             }
@@ -291,7 +258,6 @@ extern "efiapi" fn gop_blt(
                 return Status::INVALID_PARAMETER;
             }
 
-            // Handle overlapping regions by choosing copy direction
             let copy_forward = destination_y < source_y
                 || (destination_y == source_y && destination_x <= source_x);
 
@@ -321,25 +287,20 @@ extern "efiapi" fn gop_blt(
     Status::SUCCESS
 }
 
-/// Write a BltPixel to framebuffer at (x, y)
-///
 /// # Safety
 ///
 /// The framebuffer must be mapped and (x, y) must be inside it.
 unsafe fn write_pixel_to_fb(fb: &FramebufferConfig, x: usize, y: usize, pixel: &BltPixel) {
     let value = match fb.bits_per_pixel {
-        // Encode based on mask positions
         32 => {
             ((pixel.red as u32) << fb.red_mask_pos)
                 | ((pixel.green as u32) << fb.green_mask_pos)
                 | ((pixel.blue as u32) << fb.blue_mask_pos)
         }
-        // Bytes in memory order, BGR or RGB.
         24 if fb.blue_mask_pos < fb.red_mask_pos => {
             u32::from_le_bytes([pixel.blue, pixel.green, pixel.red, 0])
         }
         24 => u32::from_le_bytes([pixel.red, pixel.green, pixel.blue, 0]),
-        // RGB565 typically
         16 => {
             let r = (pixel.red >> 3) as u32;
             let g = (pixel.green >> 2) as u32;
@@ -353,8 +314,6 @@ unsafe fn write_pixel_to_fb(fb: &FramebufferConfig, x: usize, y: usize, pixel: &
     unsafe { fb.write_raw(x as u32, y as u32, value) };
 }
 
-/// Read a BltPixel from framebuffer at (x, y)
-///
 /// # Safety
 ///
 /// The framebuffer must be mapped and (x, y) must be inside it.
@@ -372,7 +331,6 @@ unsafe fn read_pixel_from_fb(fb: &FramebufferConfig, x: usize, y: usize) -> BltP
         24 => {
             let [b0, b1, b2, _] = value.to_le_bytes();
             if fb.blue_mask_pos < fb.red_mask_pos {
-                // BGR
                 BltPixel {
                     blue: b0,
                     green: b1,
@@ -380,7 +338,6 @@ unsafe fn read_pixel_from_fb(fb: &FramebufferConfig, x: usize, y: usize) -> BltP
                     reserved: 0,
                 }
             } else {
-                // RGB
                 BltPixel {
                     red: b0,
                     green: b1,
@@ -404,18 +361,12 @@ unsafe fn read_pixel_from_fb(fb: &FramebufferConfig, x: usize, y: usize) -> BltP
     }
 }
 
-/// Create the Graphics Output Protocol from framebuffer configuration
-///
-/// # Returns
-/// A pointer to the GraphicsOutputProtocol, or null on failure
 pub fn create_gop(framebuffer: &FramebufferConfig) -> *mut GraphicsOutputProtocol {
-    // Determine pixel format based on mask positions
     let (pixel_format, pixel_bitmask) = if framebuffer.bits_per_pixel == 32 {
         if framebuffer.red_mask_pos == 16
             && framebuffer.green_mask_pos == 8
             && framebuffer.blue_mask_pos == 0
         {
-            // BGRA (most common)
             (
                 graphics_output::PIXEL_BLUE_GREEN_RED_RESERVED_8_BIT_PER_COLOR,
                 PixelBitmask {
@@ -429,7 +380,6 @@ pub fn create_gop(framebuffer: &FramebufferConfig) -> *mut GraphicsOutputProtoco
             && framebuffer.green_mask_pos == 8
             && framebuffer.blue_mask_pos == 16
         {
-            // RGBA
             (
                 graphics_output::PIXEL_RED_GREEN_BLUE_RESERVED_8_BIT_PER_COLOR,
                 PixelBitmask {
@@ -440,7 +390,6 @@ pub fn create_gop(framebuffer: &FramebufferConfig) -> *mut GraphicsOutputProtoco
                 },
             )
         } else {
-            // Custom bitmask
             let bitmask = PixelBitmask {
                 red_mask: 0xFF << framebuffer.red_mask_pos,
                 green_mask: 0xFF << framebuffer.green_mask_pos,
@@ -450,7 +399,6 @@ pub fn create_gop(framebuffer: &FramebufferConfig) -> *mut GraphicsOutputProtoco
             (graphics_output::PIXEL_BIT_MASK, bitmask)
         }
     } else {
-        // For non-32bpp, use bitmask
         let bitmask = PixelBitmask {
             red_mask: ((1u32 << framebuffer.red_mask_size) - 1) << framebuffer.red_mask_pos,
             green_mask: ((1u32 << framebuffer.green_mask_size) - 1) << framebuffer.green_mask_pos,
@@ -460,7 +408,6 @@ pub fn create_gop(framebuffer: &FramebufferConfig) -> *mut GraphicsOutputProtoco
         (graphics_output::PIXEL_BIT_MASK, bitmask)
     };
 
-    // Allocate mode info
     let mode_info_ptr = allocate_protocol_value_with_log(
         "GopModeInfo",
         GopModeInfo {
@@ -476,11 +423,10 @@ pub fn create_gop(framebuffer: &FramebufferConfig) -> *mut GraphicsOutputProtoco
         return core::ptr::null_mut();
     }
 
-    // Allocate GOP mode structure
     let mode_ptr = allocate_protocol_value_with_log(
         "GopMode",
         GopMode {
-            max_mode: 1, // We support 1 mode (mode 0)
+            max_mode: 1,
             mode: 0,
             info: mode_info_ptr,
             size_of_info: core::mem::size_of::<GopModeInfo>(),
@@ -493,7 +439,6 @@ pub fn create_gop(framebuffer: &FramebufferConfig) -> *mut GraphicsOutputProtoco
         return core::ptr::null_mut();
     }
 
-    // Allocate protocol structure
     let protocol_ptr = allocate_protocol_value_with_log(
         "GraphicsOutputProtocol",
         GraphicsOutputProtocol {
@@ -509,7 +454,6 @@ pub fn create_gop(framebuffer: &FramebufferConfig) -> *mut GraphicsOutputProtoco
         return core::ptr::null_mut();
     }
 
-    // Store global state for Blt operations
     console::with_state_mut(|console| {
         console.gop_framebuffer = Some(*framebuffer);
     });
@@ -535,7 +479,6 @@ mod tests {
         assert!(rect_within(800, 600, 0, 0, 800, 600));
         assert!(!rect_within(799, 0, 2, 10, 800, 600));
         assert!(!rect_within(0, 599, 10, 2, 800, 600));
-        // Would wrap to a small end coordinate with unchecked addition.
         assert!(!rect_within(usize::MAX - 3, 0, 8, 10, 800, 600));
         assert!(!rect_within(0, usize::MAX - 3, 10, 8, 800, 600));
     }

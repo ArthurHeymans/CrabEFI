@@ -1,15 +1,3 @@
-//! EFI RegisterProtocolNotify Test Application
-//!
-//! Exercises the notify registration path end to end:
-//! 1. RegisterProtocolNotify with a private GUID returns a registration token
-//! 2. LocateHandle(ByRegisterNotify) reports NOT_FOUND before any install
-//! 3. InstallProtocolInterface signals the registered event
-//! 4. LocateHandle(ByRegisterNotify) yields the new handle exactly once
-//! 5. LocateHandleBuffer(ByRegisterNotify) survives its two-pass size/fill
-//!    sequence, which a destructive peek would break
-//! 6. An unknown registration token is rejected
-//! 7. CloseEvent drops the registration
-
 #![no_std]
 #![no_main]
 
@@ -21,7 +9,6 @@ use core::panic::PanicInfo;
 use r_efi::efi::{Char16, Guid, Handle, Status, SystemTable};
 use r_efi::protocols::simple_text_output::Protocol as SimpleTextOutput;
 
-/// Private protocol GUID used only by this test {6F1E2B44-9C3A-4D7E-B1F0-2A5C8D3E7401}
 const TEST_PROTOCOL_GUID: Guid = Guid::from_fields(
     0x6f1e2b44,
     0x9c3a,
@@ -31,7 +18,6 @@ const TEST_PROTOCOL_GUID: Guid = Guid::from_fields(
     &[0x2a, 0x5c, 0x8d, 0x3e, 0x74, 0x01],
 );
 
-/// Second private GUID, used to prove registrations are GUID-scoped.
 const OTHER_PROTOCOL_GUID: Guid = Guid::from_fields(
     0x6f1e2b44,
     0x9c3a,
@@ -44,7 +30,6 @@ const OTHER_PROTOCOL_GUID: Guid = Guid::from_fields(
 static mut SYSTEM_TABLE: *mut SystemTable = core::ptr::null_mut();
 static mut CON_OUT: *mut SimpleTextOutput = core::ptr::null_mut();
 
-/// Dummy interface body. Only its address matters to the handle database.
 static mut TEST_INTERFACE: u64 = 0xA5A5_A5A5_A5A5_A5A5;
 
 #[no_mangle]
@@ -76,7 +61,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         failed += 1;
     }
 
-    // Test 1: create an event and register it against our private GUID.
     print("  [1] RegisterProtocolNotify... ");
     let mut event: r_efi::efi::Event = core::ptr::null_mut();
     let status = unsafe {
@@ -106,7 +90,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         return Status::SUCCESS;
     }
 
-    // Test 2: nothing installed yet, so the queue must be empty.
     print("  [2] Empty queue... ");
     if locate_by_notify(bs, registration) == Ok(None) {
         print_line("[PASS] empty_queue: NOT_FOUND before any install");
@@ -116,7 +99,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         failed += 1;
     }
 
-    // Test 3: installing a matching interface signals the event.
     print("  [3] Install signals event... ");
     let mut handle: Handle = core::ptr::null_mut();
     let mut guid = TEST_PROTOCOL_GUID;
@@ -141,7 +123,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         failed += 1;
     }
 
-    // Test 4: the new handle is delivered exactly once.
     print("  [4] Drain once... ");
     let first = locate_by_notify(bs, registration);
     let second = locate_by_notify(bs, registration);
@@ -156,8 +137,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         failed += 1;
     }
 
-    // Test 5: LocateHandleBuffer runs LocateHandle twice (size, then fill), so a
-    // queue that popped during sizing would lose the handle before delivery.
     print("  [5] LocateHandleBuffer... ");
     let mut second_handle: Handle = core::ptr::null_mut();
     let mut guid = TEST_PROTOCOL_GUID;
@@ -200,7 +179,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         failed += 1;
     }
 
-    // Test 6: a registration only fires for its own GUID.
     print("  [6] GUID scoping... ");
     let mut unrelated_handle: Handle = core::ptr::null_mut();
     let mut other = OTHER_PROTOCOL_GUID;
@@ -223,8 +201,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         failed += 1;
     }
 
-    // Test 7: a registration token we never handed out must be rejected, not
-    // silently treated as an empty queue.
     print("  [7] Unknown registration... ");
     let mut size: usize = 0;
     let status = unsafe {
@@ -244,7 +220,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         failed += 1;
     }
 
-    // Test 8: closing the event must retire the registration with it.
     print("  [8] CloseEvent retires registration... ");
     unsafe { ((*bs).close_event)(event) };
     let mut size: usize = 0;
@@ -345,14 +320,6 @@ extern "efiapi" fn notify_callback(_event: r_efi::efi::Event, _context: *mut c_v
     unsafe { NOTIFY_FIRED = true };
 }
 
-/// Fetch one handle from a notify registration.
-///
-/// # Arguments
-/// * `bs` - Boot Services table.
-/// * `registration` - Token from RegisterProtocolNotify.
-///
-/// # Returns
-/// The next queued handle, `Ok(None)` only for NOT_FOUND, or the actual error.
 fn locate_by_notify(
     bs: *mut r_efi::efi::BootServices,
     registration: *mut c_void,

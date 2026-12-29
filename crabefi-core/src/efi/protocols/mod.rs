@@ -1,7 +1,3 @@
-//! EFI Protocol implementations
-//!
-//! This module contains implementations of the EFI protocols needed for booting.
-
 pub mod ata_pass_thru;
 pub mod block_io;
 pub mod console;

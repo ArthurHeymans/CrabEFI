@@ -1,6 +1,3 @@
-//! Dependency-free MMIO bounds and alignment checks.
-
-/// Validate a half-open access within a region.
 pub fn checked_access(
     region_base: u64,
     region_size: usize,
@@ -24,7 +21,6 @@ pub fn checked_access(
     }
 }
 
-/// Validate construction of the half-open address range `[base, base + size)`.
 pub fn checked_region(base: u64, size: usize) -> Option<u64> {
     if base == 0 || size == 0 {
         return None;

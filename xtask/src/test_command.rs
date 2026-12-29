@@ -1,6 +1,3 @@
-//! `crabefi test`: build a payload and a test disk, boot them in QEMU and check
-//! the result.
-
 use anyhow::{Context, Result, bail};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -85,10 +82,8 @@ impl TestArgs {
         let storage = self.check_app_requirements(arch)?;
         let sequence = self.sct_sequence()?;
 
-        // Create temp dir for ROM and disk
         let temp_dir = tempfile::tempdir()?;
 
-        // The payload must trust the test capsule signer.
         if app == "ab-update-test" {
             qemu::ab_update::prepare_trust_root()?;
         }
@@ -104,7 +99,6 @@ impl TestArgs {
             arch,
             machine,
             extra_devices: Vec::new(),
-            // Enable TPM emulation for TCG test app.
             enable_tpm: app == "tcg-test" && matches!(arch, Arch::X86_64),
         };
 
@@ -133,16 +127,12 @@ impl TestArgs {
         }
     }
 
-    /// Refuse what the app cannot run with before building or booting
-    /// anything, and choose its storage.
     fn check_app_requirements(&self, arch: Arch) -> Result<qemu::StorageType> {
         let app = self.app.as_str();
         let storage = self.storage.storage_type();
         if app == "usb-hotplug-test" && (arch != Arch::X86_64 || storage.is_some()) {
             bail!("usb-hotplug-test needs x86-64 USB storage");
         }
-        // Payload MM persists runtime writes at once; there is no journal
-        // replay to interrupt.
         if app == "runtime-replay-interrupt-test"
             && std::env::var_os("CRABEFI_PAYLOAD_MM").is_some()
         {
@@ -190,7 +180,6 @@ impl TestArgs {
         qemu::sct::Sequence::parse(&sequence)
     }
 
-    /// The given ROM, or one with the given or a newly built payload.
     fn prepare_firmware(
         &self,
         temp_dir: &Path,
@@ -380,14 +369,9 @@ impl TestArgs {
     }
 }
 
-/// Build the test app and a disk that boots it.
 fn create_app_disk(disk_path: &Path, app: &str, arch: Arch) -> Result<()> {
-    // mm-seal-test boots hello on a payload whose MM never closes the
-    // firmware phase: hello must never run.
     let efi_app = match app {
         "mm-seal-test" | "usb-hotplug-test" | "basic-data-test" => "hello",
-        // runtime-image-test on a payload that resets in the middle of
-        // replaying its journal.
         "runtime-replay-interrupt-test" => "runtime-image-test",
         app => app,
     };

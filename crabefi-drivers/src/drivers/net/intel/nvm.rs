@@ -1,5 +1,3 @@
-//! Intel GbE non-volatile memory readers (discrete EERD and ICH/PCH/SPT GbE flash).
-
 use tock_registers::LocalRegisterCopy;
 
 use crate::drivers::mmio::MmioRegion;
@@ -13,20 +11,19 @@ use super::regs::{
 /// Active-bank signature word offset inside each 4 KiB GbE flash bank.
 const ICH_NVM_SIG_WORD: u32 = 0x13;
 
-/// Non-volatile memory transport for MAC address fallback reads.
 pub enum Nvm {
-    /// Legacy 8254x EERD register layout.
     Eerd8254x,
-    /// Modern discrete EERD register layout (82573/82574/82576/I350).
+    /// Modern discrete EERD layout (82573/82574/82576/I350).
     EerdModern,
     /// Hardware-sequencing GbE flash window (BAR1 on ICH8–LPT, BAR0+0xE000 on SPT+).
-    Flash { regs: MmioRegion, is_spt: bool },
-    /// No software-readable NVM fallback (e.g. I210/I211 iNVM).
+    Flash {
+        regs: MmioRegion,
+        is_spt: bool,
+    },
     None,
 }
 
 impl Nvm {
-    /// Read the permanent 6-byte MAC address from NVM if supported.
     pub fn read_mac(&self, bar0: &MmioRegion) -> Option<MacAddress> {
         match self {
             Self::Eerd8254x => self.read_mac_eerd(bar0, true),
@@ -73,7 +70,6 @@ impl Nvm {
     }
 }
 
-/// Read a 16-bit word from the ICH/PCH/SPT GbE flash controller.
 fn read_flash_word(flash: &MmioRegion, is_spt: bool, byte_addr: u32) -> Option<u16> {
     // Wait for any previous flash cycle to finish and verify flash descriptor is valid.
     let ready = poll_until(50, 10, || {
@@ -131,7 +127,6 @@ fn read_flash_word(flash: &MmioRegion, is_spt: bool, byte_addr: u32) -> Option<u
     }
 }
 
-/// Fallback MAC read from the active 4 KiB GbE flash bank on ICH/PCH/SPT.
 fn read_mac_from_flash(bar0: &MmioRegion, flash: &MmioRegion, is_spt: bool) -> Option<MacAddress> {
     let (base_bytes, bank_bytes) = if is_spt {
         let strap = read_reg::<STRAP::Register>(bar0, REG_STRAP);

@@ -1,5 +1,3 @@
-//! OpenSBI entry and FDT-only boot.
-
 use crate::platform::{CorebootHooks, CorebootReset, CorebootTimer, boot_policy};
 use crate::runtime::{runtime_image_source, runtime_platform_config};
 use crate::rust_main;
@@ -7,46 +5,29 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crabefi::handoff::MAX_MEMORY_REGIONS;
 use zerocopy::big_endian::U32;
 
-/// RISC-V entry point called from assembly after BSS zeroing / stack setup.
-///
 /// On RISC-V, coreboot + OpenSBI passes:
 ///   - a0 = hart ID
 ///   - a1 = pointer to FDT (Flattened Device Tree)
-///
-/// The FDT contains a `/chosen/coreboot-table` property with the physical
-/// address of the coreboot information tables. We extract that, then
-/// call the architecture-independent `rust_main()`.
 #[unsafe(no_mangle)]
 pub extern "C" fn riscv_main(hart_id: u64, fdt_ptr: u64) -> ! {
-    // Early console: write directly to the QEMU virt 16550 UART so we
-    // get output even before logging is initialized.
     crabefi::arch::riscv64::uart_direct_write(b"CrabEFI: RISC-V entry (S-mode)\r\n");
 
-    // Parse the FDT header to get total size, then extract the coreboot
-    // table pointer from /chosen/coreboot-table.
     let (coreboot_table_ptr, fdt_size) = extract_coreboot_table_from_fdt(fdt_ptr);
 
-    // The EFI boot protocol reports this to the OS.
     crabefi::efi::set_boot_hartid(hart_id);
 
     if coreboot_table_ptr != 0 {
-        // We have coreboot tables — use the standard path.
-        // Store FDT pointer so rust_main can use it for timer freq later.
         RISCV_FDT_PTR.store(fdt_ptr, Ordering::Relaxed);
         RISCV_FDT_SIZE.store(fdt_size, Ordering::Relaxed);
         rust_main(coreboot_table_ptr)
     } else {
-        // No coreboot table pointer in FDT — run in FDT-only mode.
         riscv_fdt_only_boot(fdt_ptr, fdt_size)
     }
 }
 
-/// Saved FDT pointer from RISC-V entry (used after state init).
 static RISCV_FDT_PTR: AtomicU64 = AtomicU64::new(0);
-/// Saved FDT size from RISC-V entry.
 static RISCV_FDT_SIZE: AtomicU32 = AtomicU32::new(0);
 
-/// The 64-bit or 32-bit integer an FDT property holds.
 fn property_integer(value: &[u8]) -> Option<u64> {
     if let Some(bytes) = value.first_chunk() {
         return Some(u64::from_be_bytes(*bytes));
@@ -55,7 +36,6 @@ fn property_integer(value: &[u8]) -> Option<u64> {
     Some(u32::from_be_bytes(*bytes).into())
 }
 
-/// Extract the coreboot table pointer and FDT size from an FDT blob.
 fn extract_coreboot_table_from_fdt(fdt_ptr: u64) -> (u64, u32) {
     if fdt_ptr == 0 {
         return (0, 0);
@@ -87,9 +67,6 @@ fn extract_coreboot_table_from_fdt(fdt_ptr: u64) -> (u64, u32) {
     (coreboot_table_ptr, fdt_size)
 }
 
-/// Extract the timer frequency from the FDT and store it in driver state.
-///
-/// The RISC-V timer frequency is in `/cpus/timebase-frequency`.
 fn extract_timer_freq_from_fdt(fdt_ptr: u64, fdt_size: u32) {
     if fdt_ptr == 0 || fdt_size < 40 {
         return;
@@ -109,9 +86,6 @@ fn extract_timer_freq_from_fdt(fdt_ptr: u64, fdt_size: u32) {
     }
 }
 
-/// FDT-only boot path for RISC-V when coreboot tables are not available.
-///
-/// This builds a minimal `PlatformConfig` from FDT data and boots.
 fn riscv_fdt_only_boot(fdt_ptr: u64, fdt_size: u32) -> ! {
     // Initialize serial from MMIO (QEMU virt 16550 at 0x10000000)
     crabefi::drivers::serial::init_from_config(&crabefi::drivers::serial::SerialConfig {
@@ -138,12 +112,9 @@ fn riscv_fdt_only_boot(fdt_ptr: u64, fdt_size: u32) -> ! {
         panic!("FDT-only boot requires a non-null FDT with a complete header");
     }
 
-    // Initialize timing — use 10 MHz default first, then override with the
-    // actual frequency from the FDT /cpus/timebase-frequency property.
     crabefi::time::init(None);
     extract_timer_freq_from_fdt(fdt_ptr, fdt_size);
 
-    // Build a minimal memory map from FDT
     // QEMU virt: DRAM at 0x80000000, size from FDT /memory node
     let mut memory_regions = [crabefi::MemoryRegion {
         base: 0,
@@ -182,7 +153,6 @@ fn riscv_fdt_only_boot(fdt_ptr: u64, fdt_size: u32) -> ! {
     crabefi::init_platform(config)
 }
 
-/// Build a memory map from FDT /memory nodes.
 fn build_memory_map_from_fdt(
     fdt_ptr: u64,
     fdt_size: u32,
@@ -196,7 +166,6 @@ fn build_memory_map_from_fdt(
     // SAFETY: OpenSBI supplies a readable FDT spanning its header's total size.
     let fdt_blob = unsafe { core::slice::from_raw_parts(fdt_ptr as *const u8, fdt_size as usize) };
     if let Ok(dt) = fdt::Fdt::new(fdt_blob) {
-        // Find /memory nodes
         for node in dt.all_nodes() {
             let is_memory = node
                 .compatible()
@@ -236,7 +205,6 @@ fn build_memory_map_from_fdt(
     count
 }
 
-/// Prefer OpenSBI's full hardware description to the coreboot table entry.
 pub(crate) fn saved_fdt() -> Option<&'static [u8]> {
     let fdt_ptr = RISCV_FDT_PTR.load(Ordering::Relaxed);
     let fdt_size = RISCV_FDT_SIZE.load(Ordering::Relaxed);

@@ -1,8 +1,3 @@
-//! Shared utilities for menu modules
-//!
-//! Contains keyboard input handling, screen control, and serial output helpers
-//! shared by both the boot menu and the Secure Boot settings menu.
-
 use crate::drivers::keyboard_common as keyboard;
 use crate::drivers::serial as serial_driver;
 use crate::framebuffer_console::{Color, FramebufferConsole, TITLE_COLOR};
@@ -11,7 +6,6 @@ use core::fmt::Write;
 
 pub use crabefi_ui::KeyPress;
 
-/// Read a key from any keyboard or serial
 pub fn read_key() -> Option<KeyPress> {
     if let Some((key, state)) = keyboard::try_read_key_with_state() {
         return decode_keyboard_key(key.scancode, key.unicode_char, state.shift_state);
@@ -22,10 +16,10 @@ pub fn read_key() -> Option<KeyPress> {
 
 fn decode_keyboard_key(scan_code: u16, unicode_char: u16, shift: u32) -> Option<KeyPress> {
     match scan_code {
-        0x01 => Some(KeyPress::Up),    // SCAN_UP
-        0x02 => Some(KeyPress::Down),  // SCAN_DOWN
-        0x03 => Some(KeyPress::Right), // SCAN_RIGHT
-        0x04 => Some(KeyPress::Left),  // SCAN_LEFT
+        0x01 => Some(KeyPress::Up),
+        0x02 => Some(KeyPress::Down),
+        0x03 => Some(KeyPress::Right),
+        0x04 => Some(KeyPress::Left),
         0x05 => Some(KeyPress::Home),
         0x06 => Some(KeyPress::End),
         0x09 => Some(KeyPress::PageUp),
@@ -33,8 +27,8 @@ fn decode_keyboard_key(scan_code: u16, unicode_char: u16, shift: u32) -> Option<
         0x08 => Some(KeyPress::Delete),
         0x12 => Some(KeyPress::F8),
         0x14 => Some(KeyPress::F10),
-        0x17 => Some(KeyPress::Escape), // SCAN_ESC
-        0 if unicode_char == 0x0D => Some(KeyPress::Enter), // Carriage return
+        0x17 => Some(KeyPress::Escape),
+        0 if unicode_char == 0x0D => Some(KeyPress::Enter),
         0 if unicode_char == 9 => Some(if shift & 3 != 0 {
             KeyPress::BackTab
         } else {
@@ -46,9 +40,6 @@ fn decode_keyboard_key(scan_code: u16, unicode_char: u16, shift: u32) -> Option<
 }
 
 fn read_pointer_or_serial() -> Option<KeyPress> {
-    // Check mouse state (if UI feature is enabled).
-    // Note: callers must call mouse_cursor::poll() before read_key() —
-    // we only inspect the current state here, we do NOT poll again.
     #[cfg(feature = "ui")]
     {
         let scroll = crate::drivers::mouse_cursor::get_scroll();
@@ -76,9 +67,6 @@ enum SerialState {
     Ss3,
 }
 
-/// Retain incomplete escape sequences across polls until the caller expires
-/// them. Unsupported sequences are consumed through their final byte, never
-/// replayed as command/editor input.
 struct SerialKeyParser {
     state: SerialState,
     primary: u16,
@@ -151,9 +139,6 @@ impl SerialKeyParser {
         }
     }
 
-    /// The sequence deadline passed with bytes outstanding. A lone ESC is a
-    /// key press; an abandoned CSI/SS3 is dropped (its bytes stay consumed)
-    /// so later ordinary input is never reinterpreted as its final byte.
     fn expire_partial(&mut self) -> Option<KeyPress> {
         let key = match self.state {
             SerialState::Escape => Some(KeyPress::Escape),
@@ -192,23 +177,17 @@ fn poll_serial_key(
     deadline: &mut Option<Timeout>,
     mut next: impl FnMut() -> Option<u8>,
 ) -> Option<KeyPress> {
-    // Expire before consuming a byte: input arriving after a polling gap must
-    // not become the final byte of an abandoned escape sequence.
     if deadline.as_ref().is_some_and(Timeout::is_expired) {
         *deadline = None;
         if let Some(key) = parser.expire_partial() {
             return Some(key);
         }
     }
-    // Bound work per poll even if serial input is continuously available.
     for _ in 0..32 {
         let Some(byte) = parser.pending.take().or_else(&mut next) else {
             break;
         };
         let key = parser.feed(byte);
-        // One absolute deadline from the initial ESC covers the whole
-        // sequence; arriving parameter bytes do not extend it, so a
-        // truncated or trickling CSI/SS3 cannot stay armed indefinitely.
         match parser.state {
             SerialState::Ground => *deadline = None,
             _ if deadline.is_none() => *deadline = Some(Timeout::from_ms(30)),
@@ -291,7 +270,6 @@ mod serial_tests {
         for byte in b"\x1b[5" {
             assert_eq!(parser.feed(*byte), None);
         }
-        // An incomplete CSI survives polls until the caller expires it.
         assert_eq!(parser.feed(b'~'), Some(KeyPress::PageUp));
         for byte in b"\x1b[99;5~" {
             assert_eq!(parser.feed(*byte), None);
@@ -304,15 +282,12 @@ mod serial_tests {
     #[test]
     fn an_expired_partial_sequence_never_reinterprets_later_input() {
         let mut parser = SerialKeyParser::new();
-        // The final byte of ESC [ 5 ~ is lost (line noise, unplugged cable).
         for byte in b"\x1b[5" {
             assert_eq!(parser.feed(*byte), None);
         }
         assert_eq!(parser.expire_partial(), None);
-        // Later bytes are ordinary input: not Up, and Enter is not swallowed.
         assert_eq!(parser.feed(b'A'), Some(KeyPress::Char('A')));
         assert_eq!(parser.feed(b'\r'), Some(KeyPress::Enter));
-        // Same abandonment for an SS3 left waiting for its final byte.
         for byte in b"\x1bO" {
             assert_eq!(parser.feed(*byte), None);
         }
@@ -330,7 +305,6 @@ mod serial_tests {
     }
 }
 
-/// Clear both serial and framebuffer screens
 pub fn clear_screen(fb_console: &mut Option<FramebufferConsole>) {
     serial_driver::write_str("\x1b[2J\x1b[H");
     if let Some(console) = fb_console {
@@ -338,21 +312,17 @@ pub fn clear_screen(fb_console: &mut Option<FramebufferConsole>) {
     }
 }
 
-/// Draw a menu header with a title on both serial and framebuffer
 pub fn draw_header(title: &str, fb_console: &mut Option<FramebufferConsole>, cols: usize) {
-    // Build horizontal line
     let mut line = [0u8; 128];
     let line_len = cols.min(line.len());
     line[..line_len].fill(b'=');
     let line_str = core::str::from_utf8(&line[..line_len]).unwrap_or("");
 
-    // Serial output
-    serial_driver::write_str("\x1b[H"); // Home cursor
-    serial_driver::write_str("\x1b[1;33m"); // Yellow, bold
+    serial_driver::write_str("\x1b[H");
+    serial_driver::write_str("\x1b[1;33m");
     serial_driver::write_str(line_str);
     serial_driver::write_str("\r\n");
 
-    // Center title
     let title_pad = (cols.saturating_sub(title.len())) / 2;
     for _ in 0..title_pad {
         serial_driver::write_str(" ");
@@ -361,9 +331,8 @@ pub fn draw_header(title: &str, fb_console: &mut Option<FramebufferConsole>, col
     serial_driver::write_str("\r\n");
 
     serial_driver::write_str(line_str);
-    serial_driver::write_str("\r\n\x1b[0m"); // Reset attributes
+    serial_driver::write_str("\r\n\x1b[0m");
 
-    // Framebuffer output
     if let Some(console) = fb_console {
         console.set_position(0, 0);
         console.set_fg_color(TITLE_COLOR);
@@ -376,7 +345,6 @@ pub fn draw_header(title: &str, fb_console: &mut Option<FramebufferConsole>, col
     }
 }
 
-/// Helper for serial formatted output
 pub struct SerialWriter;
 
 impl core::fmt::Write for SerialWriter {
@@ -386,16 +354,14 @@ impl core::fmt::Write for SerialWriter {
     }
 }
 
-/// Draw centered help text in cyan on both serial and framebuffer
 pub fn draw_help(
     row: usize,
     help_text: &str,
     fb_console: &mut Option<FramebufferConsole>,
     cols: usize,
 ) {
-    // Serial output
     let _ = write!(SerialWriter, "\x1b[{};1H", row + 1);
-    serial_driver::write_str("\x1b[36m"); // Cyan
+    serial_driver::write_str("\x1b[36m");
     let help_pad = (cols.saturating_sub(help_text.len())) / 2;
     for _ in 0..help_pad {
         serial_driver::write_str(" ");
@@ -403,15 +369,13 @@ pub fn draw_help(
     serial_driver::write_str(help_text);
     serial_driver::write_str("\x1b[0m");
 
-    // Framebuffer output
     if let Some(console) = fb_console {
-        console.set_fg_color(Color::new(0, 192, 192)); // Cyan
+        console.set_fg_color(Color::new(0, 192, 192));
         console.write_centered(row as u32, help_text);
         console.reset_colors();
     }
 }
 
-/// Draw a status message in green (success) or red (failure) on both outputs
 pub fn draw_status_message(
     row: usize,
     message: &str,
@@ -441,10 +405,6 @@ pub fn draw_status_message(
     }
 }
 
-/// Show a yes/no confirmation dialog on both serial and framebuffer
-///
-/// Clears the screen, displays the `prompt` in yellow and the
-/// `instruction` below it, then waits for Y (true) or N/Escape (false).
 #[cfg_attr(
     not(any(feature = "cfr", feature = "secure-boot")),
     expect(dead_code, reason = "only the CFR and Secure Boot text menus confirm")
@@ -457,10 +417,9 @@ pub fn confirm_dialog(
     let rows = fb_console.as_ref().map(|c| c.rows()).unwrap_or(25);
     let confirm_row = rows / 2;
 
-    // Serial
     serial_driver::write_str("\x1b[2J\x1b[H");
     serial_driver::write_str("\r\n\r\n");
-    serial_driver::write_str("\x1b[1;33m"); // Yellow bold
+    serial_driver::write_str("\x1b[1;33m");
     serial_driver::write_str("  ");
     serial_driver::write_str(prompt);
     serial_driver::write_str("\x1b[0m\r\n\r\n");
@@ -468,16 +427,14 @@ pub fn confirm_dialog(
     serial_driver::write_str(instruction);
     serial_driver::write_str("\r\n");
 
-    // Framebuffer
     if let Some(console) = fb_console {
         console.clear();
-        console.set_fg_color(Color::new(255, 255, 0)); // Yellow
+        console.set_fg_color(Color::new(255, 255, 0));
         console.write_centered(confirm_row, prompt);
         console.reset_colors();
         console.write_centered(confirm_row + 2, instruction);
     }
 
-    // Wait for response
     loop {
         if let Some(key) = read_key() {
             match key {
@@ -490,7 +447,6 @@ pub fn confirm_dialog(
     }
 }
 
-/// Clear remaining characters on the current framebuffer line with spaces
 pub fn clear_line_remainder(console: &mut FramebufferConsole) {
     let (col, _) = console.position();
     for _ in col..console.cols() {

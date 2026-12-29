@@ -1,9 +1,3 @@
-//! SPI Flash Controller Drivers
-//!
-//! Intel ICH/PCH and AMD SPI100 internal programming is provided by the
-//! sibling `rflasher-internal` crate. CrabEFI keeps only the firmware-facing
-//! adapter and the QEMU pflash backend here.
-
 pub mod qemu;
 
 use rflasher_internal::{
@@ -14,13 +8,8 @@ use spin::Mutex;
 use crate::drivers::{mmio::MmioRegion, pci};
 use crate::platform::{FirmwareStorage, FirmwareStorageRegion, StorageError};
 
-/// Verified erase geometry for the connected SPI flash chip.
-///
-/// Platforms such as coreboot (`CB_TAG_SPI_FLASH`) already probe the flash
-/// device and report the erase opcode and block size. Supplying this enables
-/// Intel software-sequencing erases (`swseq_erase_blocks`) on ICH7–PCH9
-/// chipsets without requiring `LVSCC`/`UVSCC` to be programmed for hardware
-/// sequencing.
+/// Enables Intel `swseq_erase_blocks` on ICH7–PCH9 without `LVSCC`/`UVSCC`
+/// programmed for hardware sequencing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlashEraseGeometry {
     pub erase_opcode: u8,
@@ -29,7 +18,6 @@ pub struct FlashEraseGeometry {
 
 static FLASH_ERASE_GEOMETRY: Mutex<Option<FlashEraseGeometry>> = Mutex::new(None);
 
-/// Record platform-verified SPI flash erase geometry before SPI initialization.
 pub fn configure_erase_geometry(erase_opcode: u8, block_size: u32) {
     let geometry =
         (erase_opcode != 0 && block_size.is_power_of_two()).then_some(FlashEraseGeometry {
@@ -39,12 +27,10 @@ pub fn configure_erase_geometry(erase_opcode: u8, block_size: u32) {
     *FLASH_ERASE_GEOMETRY.lock() = geometry;
 }
 
-/// Return the configured platform SPI flash erase geometry, if any.
 pub fn configured_erase_geometry() -> Option<FlashEraseGeometry> {
     *FLASH_ERASE_GEOMETRY.lock()
 }
 
-/// PCI access adapter backed by CrabEFI's selected PCI config-space backend.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CrabEfiPciAccess;
 
@@ -177,37 +163,23 @@ impl HostAccess for CrabEfiPciAccess {
     }
 }
 
-/// SPI flash error types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpiError {
-    /// No supported chipset found
     NoChipset,
-    /// Chipset found but not supported
     UnsupportedChipset,
-    /// SPI controller initialization failed
     InitFailed,
-    /// SPI flash is write-protected
     WriteProtected,
-    /// Access denied by hardware (locked region)
     AccessDenied,
-    /// Hardware sequencing cycle error
     CycleError,
-    /// Operation timed out
     Timeout,
-    /// Invalid address or length
     InvalidArgument,
-    /// Address out of range for flash size
     AddressOutOfRange,
-    /// Flash descriptor not valid (Intel)
     InvalidDescriptor,
-    /// Operation not supported by this controller
     NotSupported,
 }
 
-/// Result type for SPI operations
 pub type Result<T> = core::result::Result<T, SpiError>;
 
-/// Enum containing an rflasher Intel/AMD controller or CrabEFI QEMU pflash.
 #[expect(
     clippy::large_enum_variant,
     reason = "the boot-lifetime controller is stored statically; avoid a heap allocation"
@@ -218,8 +190,6 @@ pub enum AnySpiController {
     Qemu(qemu::QemuPflashController),
 }
 
-/// The flash operations have names of their own, so that calls through the public
-/// [`FirmwareStorage`] trait stay unambiguous.
 impl AnySpiController {
     pub fn erase_granularity(&self) -> u32 {
         match self {
@@ -230,7 +200,6 @@ impl AnySpiController {
         }
     }
 
-    /// Controller name for logging
     pub fn name(&self) -> &'static str {
         match self {
             Self::Intel(_) => "Intel ICH/PCH SPI",
@@ -239,7 +208,6 @@ impl AnySpiController {
         }
     }
 
-    /// Whether BIOS writes are enabled
     pub fn writes_enabled(&self) -> bool {
         use rflasher_internal::controller::Controller;
 
@@ -250,7 +218,6 @@ impl AnySpiController {
         }
     }
 
-    /// Enable BIOS writes if possible
     pub(crate) fn enable_bios_writes(&mut self) -> Result<()> {
         use rflasher_internal::controller::Controller;
 
@@ -261,7 +228,6 @@ impl AnySpiController {
         }
     }
 
-    /// Read data from flash
     pub(crate) fn read_flash(&mut self, addr: u32, buf: &mut [u8]) -> Result<()> {
         use rflasher_internal::controller::Controller;
 
@@ -272,7 +238,6 @@ impl AnySpiController {
         }
     }
 
-    /// Write data to flash (must be erased first)
     pub(crate) fn write_flash(&mut self, addr: u32, data: &[u8]) -> Result<()> {
         use rflasher_internal::controller::Controller;
 
@@ -283,7 +248,6 @@ impl AnySpiController {
         }
     }
 
-    /// Erase a region of flash
     pub(crate) fn erase_flash(&mut self, addr: u32, len: u32) -> Result<()> {
         use rflasher_internal::controller::Controller;
 
@@ -423,12 +387,6 @@ pub fn to_rflasher_pci(dev: &pci::PciDevice) -> rflasher_internal::PciDevice {
     }
 }
 
-/// Detect and initialize the SPI controller.
-///
-/// Detection order:
-/// 1. Check if running in QEMU - if so, prefer pflash backend.
-/// 2. Try rflasher's Intel/AMD internal programmer support for real hardware.
-/// 3. Fall back to QEMU pflash if nothing else works.
 pub fn detect_and_init() -> Option<AnySpiController> {
     if cfg!(target_arch = "aarch64") || cfg!(target_arch = "riscv64") {
         log::debug!("SPI flash detection skipped on non-x86 (no memory-mapped SPI flash)");
@@ -450,8 +408,6 @@ pub fn detect_and_init() -> Option<AnySpiController> {
         }
     }
 
-    // Return only the detection result, releasing the PCI borrow before any
-    // controller initialization. Neither matcher needs an owned device list.
     let intel = pci::with_devices(|devices| {
         rflasher_internal::find_intel_chipset_in_iter(devices.iter().map(to_rflasher_pci))
     });
@@ -512,5 +468,4 @@ pub fn detect_and_init() -> Option<AnySpiController> {
     None
 }
 
-// Re-export delay functions from the calibrated time module for the QEMU backend.
 pub use crate::time::{delay_ms, delay_us};

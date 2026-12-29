@@ -1,5 +1,3 @@
-//! Sole mutable state cell and non-spinning runtime operation lease.
-
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -19,29 +17,20 @@ use crate::{
     tables::ImageTables,
 };
 
-/// Lifecycle phase of the runtime image, published through [`RUNTIME_PHASE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Phase {
-    /// No handoff has been accepted.
     Uninitialized,
-    /// The handoff is accepted and relocations are being imported.
     Loaded,
-    /// Boot services are active and persisted variables are being imported.
     Importing,
-    /// Boot services are active and the variable store is authoritative.
     BootActive,
-    /// ExitBootServices sealed the image; it still runs at physical addresses.
     SealedPhysical,
-    /// SetVirtualAddressMap committed the virtual mapping.
     Virtual,
 }
 
 impl Phase {
-    /// Phases in which boot services are still active.
     pub const BOOT_SERVICES: &[Self] = &[Self::Importing, Self::BootActive];
 
-    /// The phase currently published in [`RUNTIME_PHASE`].
     pub fn current() -> Self {
         match RUNTIME_PHASE.load(Ordering::Acquire) {
             1 => Self::Loaded,
@@ -57,19 +46,15 @@ impl Phase {
         RUNTIME_PHASE.store(self as u8, Ordering::Release);
     }
 
-    /// Boot services are active.
     pub fn boot_services(self) -> bool {
         Self::BOOT_SERVICES.contains(&self)
     }
 
-    /// ExitBootServices has completed.
     pub fn runtime(self) -> bool {
         matches!(self, Self::SealedPhysical | Self::Virtual) || mm_runtime_latched()
     }
 }
 
-/// In SMM the image never seals: it keeps persisting directly, but once the
-/// trusted payload reported ExitBootServices callers only get the runtime view.
 #[cfg(feature = "mm")]
 pub static MM_RUNTIME_LATCH: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -81,9 +66,6 @@ fn mm_runtime_latched() -> bool {
     false
 }
 
-/// Forward variable services to the payload MM image when the boot loader
-/// configured it. The buffer is RuntimeServicesData; SVAM resolves it like the
-/// retained journal.
 fn configure_mm_proxy(handoff: &RuntimeHandoff) -> Result<(), efi::Status> {
     let proxy = handoff.mm_proxy;
     if proxy.enabled == 0 {
@@ -109,7 +91,6 @@ pub struct RangeRecord {
     pub attributes: u64,
 }
 
-/// Time source selected by the handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimeConfig {
     pub mechanism: TimeMechanism,
@@ -117,14 +98,12 @@ pub struct TimeConfig {
     pub base: u64,
 }
 
-/// Reset conduit selected by the handoff.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResetConfig {
     pub mechanism: ResetMechanism,
     pub base: u64,
 }
 
-/// Only a successfully published reservation can accept runtime capsules.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Staging {
     VariablesOnly,
@@ -132,12 +111,10 @@ pub enum Staging {
     Enabled,
 }
 
-/// Retained deferred buffer described by the handoff.
 #[derive(Clone, Copy)]
 pub struct RetainedBuffer {
     pub staging: Staging,
     pub physical_base: u64,
-    /// Zero until SetVirtualAddressMap commits.
     pub virtual_base: u64,
     pub size: usize,
 }
@@ -201,9 +178,6 @@ impl RuntimeState {
                 size: usize::try_from(size).map_err(|_| efi::Status::INVALID_PARAMETER)?,
             }),
         };
-        // Publish ResetSystem's lock-free snapshot before boot services can
-        // call it. The snapshot is outside RuntimeState so a re-entrant reset
-        // never reads through an outstanding mutable state lease.
         RUNTIME_RESET_CONFIG.publish(reset);
         Ok(())
     }
@@ -219,9 +193,6 @@ impl RuntimeState {
             .get(usize::from(relocation.target_section))
             .copied()
             .ok_or(efi::Status::INVALID_PARAMETER)?;
-        // Mirror the normalized-image manifest checks (format.rs) so an
-        // invalid record is rejected at import instead of only at
-        // SetVirtualAddressMap time.
         if relocation.kind != relocation_kind::ABSOLUTE64
             || !matches!(patch.kind, SectionKind::RelocationSlots)
             || !relocation.patch_offset.is_multiple_of(8)
@@ -244,7 +215,6 @@ impl RuntimeState {
             .map_err(|_| efi::Status::OUT_OF_RESOURCES)
     }
 
-    /// The retained buffer at its address for the current phase.
     pub fn deferred_region(&mut self) -> Option<DeferredRegion<'_>> {
         let retained = self.retained?;
         let base = if Phase::current() == Phase::Virtual {
@@ -261,7 +231,6 @@ impl RuntimeState {
     }
 }
 
-/// Collect fallible `items`, failing instead of truncating beyond `N`.
 pub fn collect_bounded<T, const N: usize>(
     items: impl Iterator<Item = Result<T, efi::Status>>,
 ) -> Result<Vec<T, N>, efi::Status> {
@@ -295,8 +264,6 @@ fn section_from_handoff(section: &LoadedSection) -> Result<SectionRecord, efi::S
     })
 }
 
-/// Return whether `[offset, offset + width)` lies fully inside the section's
-/// image-relative `[image_offset, image_offset + byte_len)` range.
 fn offset_within_section(section: &SectionRecord, offset: u32, width: u32) -> bool {
     section
         .image_offset
@@ -376,7 +343,6 @@ impl RuntimeCell {
     }
 }
 
-/// Variable store and its scratch buffers, kept outside `RuntimeState`.
 #[repr(C)]
 pub struct RuntimeStore {
     pub store: VariableStore,
@@ -401,7 +367,6 @@ pub struct RuntimeStoreCell(UnsafeCell<RuntimeStore>);
 unsafe impl Sync for RuntimeStoreCell {}
 
 impl RuntimeStoreCell {
-    // Const-evaluated for static initialization; never called on a runtime stack.
     #[expect(
         clippy::large_unopt_stack_frames,
         reason = "const-evaluated for static initialization; has no runtime stack frame"
@@ -426,7 +391,6 @@ pub static RUNTIME_OPERATION_LOCK: AtomicBool = AtomicBool::new(false);
 #[unsafe(no_mangle)]
 pub static RUNTIME_PHASE: AtomicU8 = AtomicU8::new(Phase::Uninitialized as u8);
 
-/// Exclusive access to the image state for one operation.
 pub struct Lease {
     _not_send: PhantomData<*mut ()>,
 }
@@ -436,7 +400,6 @@ impl Lease {
         Phase::current()
     }
 
-    /// Publish the next lifecycle phase while holding the operation lock.
     pub fn advance(&mut self, phase: Phase) {
         phase.publish();
     }
@@ -457,7 +420,6 @@ impl Lease {
         unsafe { &(*RUNTIME_VARIABLE_STORE.get()).store }
     }
 
-    /// Disjoint mutable views of the runtime state and the variable store.
     pub fn parts_mut(&mut self) -> (&mut RuntimeState, &mut RuntimeStore) {
         // SAFETY: the two statics are distinct and this lease uniquely owns
         // the runtime operation lock for the duration of both references.
@@ -482,7 +444,6 @@ fn acquire_lock() -> bool {
         .is_ok()
 }
 
-/// Lease the state in any phase; fails while another operation holds it.
 pub fn lease() -> Result<Lease, efi::Status> {
     if !acquire_lock() {
         return Err(efi::Status::DEVICE_ERROR);
@@ -492,7 +453,6 @@ pub fn lease() -> Result<Lease, efi::Status> {
     })
 }
 
-/// Lease the state only while the image is in one of `phases`.
 pub fn lease_in(phases: &[Phase]) -> Result<Lease, efi::Status> {
     let lease = lease()?;
     if phases.contains(&lease.phase()) {
@@ -502,8 +462,6 @@ pub fn lease_in(phases: &[Phase]) -> Result<Lease, efi::Status> {
     }
 }
 
-/// Read the immutable reset configuration without taking the operation lease.
-/// ResetSystem must remain available even if a failing caller holds that lease.
 pub fn reset_config() -> Option<ResetConfig> {
     RUNTIME_RESET_CONFIG.read()
 }
@@ -531,8 +489,6 @@ pub fn abort_virtual_transition() {
     RUNTIME_OPERATION_LOCK.store(false, Ordering::Release);
 }
 
-/// Publish Virtual and release the operation lock before relocation slots that
-/// address these atomics are changed. No image state may be accessed afterward.
 pub fn publish_virtual_and_unlock() {
     Phase::Virtual.publish();
     RUNTIME_OPERATION_LOCK.store(false, Ordering::Release);

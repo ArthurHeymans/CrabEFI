@@ -1,8 +1,3 @@
-//! Firmware services for the shared setup UI in `crabefi-ui`.
-//!
-//! The screens are portable; this module supplies firmware input, time,
-//! Secure Boot actions and platform settings, and runs the screens to
-//! completion. Reset outcomes restart the machine here.
 use crate::FramebufferConfig;
 #[cfg(feature = "secure-boot")]
 use alloc::boxed::Box;
@@ -22,7 +17,6 @@ mod security_backend;
 
 #[cfg(feature = "secure-boot")]
 pub mod secure_boot {
-    /// The Security page, for menus outside the shared Boot page.
     pub fn show(fb: &crate::FramebufferConfig) -> super::ScreenNav {
         let surface = super::surface(fb);
         super::finish(embassy_futures::block_on(super::shared::secure_boot::show(
@@ -31,10 +25,8 @@ pub mod secure_boot {
     }
 }
 
-/// The F8 text size outlives each page's surface.
 static TEXT_SIZE: AtomicU8 = AtomicU8::new(0);
 
-/// Page-allocated RAM backbuffer with tile-based damage flushing to VRAM.
 struct ShadowBuffer {
     front: FramebufferConfig,
     shadow: FramebufferConfig,
@@ -231,7 +223,6 @@ pub(crate) fn surface(fb: &FramebufferConfig) -> Surface {
     surface
 }
 
-/// A page's result; a confirmed restart resets here.
 #[cfg(any(feature = "secure-boot", feature = "cfr"))]
 pub(crate) fn finish(result: ScreenNav) -> ScreenNav {
     if matches!(result, ScreenNav::Reset) {
@@ -240,10 +231,6 @@ pub(crate) fn finish(result: ScreenNav) -> ScreenNav {
     result
 }
 
-/// Show the graphical boot menu; returns the selected entry index. Boot
-/// [`BootMenu::entry_for_boot`](crabefi_ui::BootMenu::entry_for_boot) for
-/// that index so a one-shot command-line edit made in the menu applies to
-/// this boot attempt.
 pub fn show_graphical_menu(menu: &mut crate::menu::BootMenu) -> Option<usize> {
     match show_graphical_menu_action(menu) {
         crate::menu::MenuAction::Selected(index) => Some(index),
@@ -272,7 +259,6 @@ pub(crate) fn show_graphical_menu_action(
     }
 }
 
-/// Show the no-media screen until the user leaves or the entry list changes.
 pub(crate) fn show_no_media_screen() -> crate::menu::MenuAction {
     use crate::menu::MenuAction;
     let Some(fb) = crate::handoff::framebuffer() else {

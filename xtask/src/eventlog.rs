@@ -1,10 +1,3 @@
-//! Print CrabEFI's boot event log (UEFI variable `CrabEFIEventLog`).
-//!
-//! The variable holds a coreboot event log (ELOG): an 8-byte header (`"ELOG"`,
-//! version 1, header size 8, two reserved bytes), the events, and a `0xff` end
-//! marker. Each event holds type, length, BCD timestamp, payload bytes, and a
-//! trailing checksum byte that makes the event sum to zero modulo 256.
-
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -154,7 +147,6 @@ fn write_detail(out: &mut impl Write, kind: u8, data: &[u8]) -> io::Result<()> {
 }
 
 fn write_log(out: &mut impl Write, raw: &[u8], label: &str) -> Result<()> {
-    // efivarfs prepends the 4-byte UEFI variable attributes.
     let log = if raw.get(4..8) == Some(SIGNATURE.as_slice()) {
         &raw[4..]
     } else {

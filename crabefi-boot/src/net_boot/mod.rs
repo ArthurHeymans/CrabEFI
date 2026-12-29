@@ -1,9 +1,3 @@
-//! Firmware-agnostic Network Boot Client (`net-boot` feature).
-//!
-//! Performs PXE- and HTTP-Boot-aware DHCPv4 lease acquisition over `smoltcp`
-//! and downloads advertised boot files via HTTP/1.1 or TFTP (RFC 1350/2348
-//! `blksize`/`tsize`). Shared by both `CrabEFI` (UEFI) and `crabios` (BIOS).
-
 pub mod dhcp;
 pub mod http;
 pub mod phy;
@@ -23,40 +17,23 @@ use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
 pub use dhcp::{ClientArch, DhcpLease};
 pub use http::HttpUrl;
 
-/// Errors returned by the native network boot client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetBootError {
-    /// Requested NIC index is not registered.
     NoSuchDevice,
-    /// Underlying NIC driver error.
     Device(NetError),
-    /// Physical Ethernet link did not come up within the timeout.
     LinkTimeout,
-    /// DHCPv4 negotiation timed out.
     DhcpTimeout,
-    /// DHCPv4 server rejected or returned an unusable reply.
     DhcpFailed,
-    /// DHCP lease did not advertise a bootfile.
     NoBootfile,
-    /// DHCP lease did not provide a usable TFTP server IP.
     NoServerIp,
-    /// Boot URL is malformed or unsupported (e.g. non-IPv4 host or HTTPS).
     InvalidUrl,
-    /// TFTP transfer failed.
     TftpFailed,
-    /// TFTP transfer timed out.
     TftpTimeout,
-    /// HTTP transfer failed.
     HttpFailed,
-    /// HTTP transfer timed out.
     HttpTimeout,
-    /// HTTP server returned a non-200 status code.
     HttpStatus(u16),
-    /// HTTP server used an unsupported transfer encoding (e.g. chunked).
     HttpUnsupportedEncoding,
-    /// Advertised or streamed file exceeds the sink's configured limit.
     ImageTooLarge,
-    /// Failed to allocate memory for the downloaded file.
     OutOfResources,
 }
 
@@ -66,35 +43,20 @@ impl From<NetError> for NetBootError {
     }
 }
 
-/// Destination buffer for streamed TFTP/HTTP downloads.
-///
-/// Firmware consumers back this with target-specific page memory (for example
-/// UEFI `LoaderData` pool pages in `crabefi-core`, or a page-backed buffer in
-/// `crabios`) and enforce their own size limit inside [`Self::reserve`].
 pub trait DownloadSink {
-    /// Number of bytes written so far.
     fn len(&self) -> usize;
 
-    /// Whether no bytes have been written yet.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// Truncate the buffer to `new_len` bytes (no-op if `new_len >= self.len()`).
     fn truncate(&mut self, new_len: usize);
 
-    /// Reserve space for at least `additional` more bytes.
     fn reserve(&mut self, additional: usize) -> Result<(), NetBootError>;
 
-    /// Append `chunk` to the buffer.
     fn extend_from_slice(&mut self, chunk: &[u8]) -> Result<(), NetBootError>;
 }
 
-/// Heap-backed [`DownloadSink`] capped at `max_bytes`.
-///
-/// Intended for small files (e.g. boot configs) and host tests; firmware
-/// loading multi-megabyte kernels or EFI images should provide a page-backed
-/// [`DownloadSink`] instead of growing the small firmware heap.
 #[derive(Debug, Clone)]
 pub struct BoundedVecSink {
     inner: Vec<u8>,
@@ -147,7 +109,6 @@ impl DownloadSink for BoundedVecSink {
     }
 }
 
-/// Metadata returned when a boot file has been downloaded into a [`DownloadSink`].
 #[derive(Debug, Clone)]
 pub struct FetchedFile {
     pub boot_path: String,
@@ -155,7 +116,6 @@ pub struct FetchedFile {
     pub lease: DhcpLease,
 }
 
-/// Convert the platform monotonic timer into a `smoltcp::time::Instant` (microseconds).
 pub(crate) fn smoltcp_now() -> Instant {
     let freq = time::counter_frequency();
     if freq == 0 {
@@ -166,11 +126,6 @@ pub(crate) fn smoltcp_now() -> Instant {
     Instant::from_micros(micros)
 }
 
-/// Active polled NIC session before DHCP lease acquisition.
-///
-/// Dropping the session stops the NIC automatically. Call [`Self::finish`] to
-/// observe any hardware teardown error before handing the NIC to another
-/// consumer (such as a chainloaded UEFI binary).
 pub struct NetSession<'a> {
     phy: phy::NetDevicePhy<'a>,
     iface: Interface,
@@ -179,8 +134,6 @@ pub struct NetSession<'a> {
 }
 
 impl<'a> NetSession<'a> {
-    /// Start `dev`, enable unicast+broadcast receive filters, wait up to 4 s
-    /// for physical link up, and initialize a `smoltcp` Ethernet interface.
     pub fn start(dev: &'a mut dyn NetDevice) -> Result<Self, NetBootError> {
         log::info!(
             "net-boot: starting {} ({}, MAC {})",
@@ -223,8 +176,6 @@ impl<'a> NetSession<'a> {
         })
     }
 
-    /// Run DHCPv4 (+ optional PXE ProxyDHCP) advertising `arch`, bind the
-    /// leased IPv4 address and default route, and transition to [`LeasedSession`].
     pub fn acquire_lease(mut self, arch: ClientArch) -> Result<LeasedSession<'a>, NetBootError> {
         let lease = dhcp::acquire_lease(&mut self.phy, &mut self.iface, self.mac, arch)?;
         log::info!(
@@ -253,7 +204,6 @@ impl<'a> NetSession<'a> {
         })
     }
 
-    /// Stop the underlying NIC and report any hardware teardown error.
     pub fn finish(mut self) -> Result<(), NetError> {
         self.stopped = true;
         self.phy.device_mut().stop()
@@ -269,11 +219,6 @@ impl Drop for NetSession<'_> {
     }
 }
 
-/// Polled NIC session with an active IPv4 DHCP lease.
-///
-/// Supports both single-file bootfile download ([`Self::fetch_boot_file`]) and
-/// multi-file transfers ([`Self::fetch_tftp`], [`Self::fetch_http`]) over the
-/// same lease (e.g. fetching a config, kernel, and initrd in `crabios`).
 pub struct LeasedSession<'a> {
     session: NetSession<'a>,
     lease: DhcpLease,
@@ -288,7 +233,6 @@ impl<'a> LeasedSession<'a> {
         self.session.mac
     }
 
-    /// Resolve the best TFTP server IP advertised by this lease.
     pub fn tftp_server(&self) -> Option<Ipv4Addr> {
         let server = self
             .lease
@@ -303,7 +247,6 @@ impl<'a> LeasedSession<'a> {
         (!server.is_unspecified()).then_some(server)
     }
 
-    /// Download `filename` from `server` via TFTP into `sink`.
     pub fn fetch_tftp(
         &mut self,
         server: Ipv4Addr,
@@ -319,7 +262,6 @@ impl<'a> LeasedSession<'a> {
         )
     }
 
-    /// Download `url` via HTTP/1.1 GET into `sink`.
     pub fn fetch_http(
         &mut self,
         url: &HttpUrl,
@@ -328,9 +270,6 @@ impl<'a> LeasedSession<'a> {
         http::download(&mut self.session.phy, &mut self.session.iface, url, sink)
     }
 
-    /// Download the bootfile advertised by the DHCP lease (HTTP/1.1 if the
-    /// bootfile starts with `http://`, otherwise TFTP) into `sink`, returning
-    /// its canonical URI.
     pub fn fetch_boot_file(
         &mut self,
         sink: &mut impl DownloadSink,
@@ -358,20 +297,11 @@ impl<'a> LeasedSession<'a> {
         }
     }
 
-    /// Stop the underlying NIC and report any hardware teardown error.
     pub fn finish(self) -> Result<(), NetError> {
         self.session.finish()
     }
 }
 
-/// Start all unclaimed NICs in parallel, poll link status together for up to
-/// `timeout_ms` until at least one reports link up, stop them cleanly, and
-/// return the linked NICs first followed by any remaining started NICs.
-///
-/// If no NIC reports link within `timeout_ms`, returns an empty list so
-/// unplugged multi-port boards don't burn `timeout_ms` serially per port.
-/// Including slower-linking started NICs after the initially linked ones
-/// ensures a management port that links first cannot starve a slower PXE port.
 pub fn probe_linked_nics(timeout_ms: u64) -> Vec<usize> {
     let count = net::device_count();
     let mut claims = Vec::new();
@@ -412,8 +342,6 @@ pub fn probe_linked_nics(timeout_ms: u64) -> Vec<usize> {
         return linked;
     }
 
-    // Append any remaining started NICs as fallback in case a slower port
-    // finished link negotiation after the first port came up.
     for claim in &claims {
         if !linked.contains(&claim.index()) {
             linked.push(claim.index());
@@ -422,10 +350,6 @@ pub fn probe_linked_nics(timeout_ms: u64) -> Vec<usize> {
     linked
 }
 
-/// Download the DHCP-advertised bootfile on registered NIC `nic_index` into `sink`.
-///
-/// Leaves the NIC cleanly stopped (`dev.stop()`) before returning and refuses
-/// to succeed if hardware teardown could not be verified.
 pub fn fetch_boot_file_on_nic(
     nic_index: usize,
     arch: ClientArch,

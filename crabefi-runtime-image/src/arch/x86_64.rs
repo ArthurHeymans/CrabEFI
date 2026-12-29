@@ -1,5 +1,3 @@
-//! x86-64 CMOS time and legacy reset mechanisms.
-
 use crabefi_runtime_abi::{ResetMechanism, TimeMechanism};
 
 use crate::{

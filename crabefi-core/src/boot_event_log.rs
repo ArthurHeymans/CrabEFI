@@ -1,17 +1,3 @@
-//! Boot event log: one record per boot in a firmware-owned UEFI variable.
-//!
-//! `CrabEFIEventLog` under the CrabEFI settings GUID (NV|BS|RT) holds a
-//! coreboot event log (ELOG, coreboot `commonlib/bsd/elog.h`): an 8-byte
-//! header (`"ELOG"`, version 1, header size 8, two 0xff bytes), the events,
-//! then 0xff. An event is type, length, BCD year/month/day/hour/minute/second,
-//! data and a checksum byte that makes the event sum to zero.
-//!
-//! Every boot appends `ELOG_TYPE_BOOT` (0x17, little-endian `u32` boot
-//! counter, time of this boot) and then the events the platform firmware
-//! handed over for this boot (coreboot: CBMEM `ELGB`). The oldest boots are
-//! dropped beyond [`MAX_BOOTS`] boots or [`MAX_LOG_SIZE`] bytes. Only firmware
-//! writes the log, before the first boot option; SetVariable refuses it.
-
 use alloc::vec::Vec;
 
 use crabefi_efi_types::varstore::log::Overflow;
@@ -23,17 +9,13 @@ use crabefi_runtime_abi::event_log::{
 };
 use r_efi::efi;
 
-/// Boots kept in the log.
 pub const MAX_BOOTS: usize = 32;
-/// Size limit of the variable.
 pub const MAX_LOG_SIZE: usize = 2048;
-/// Platform events kept for one boot.
 pub const MAX_BOOT_EVENTS_SIZE: usize = 512;
 
 const ATTRIBUTES: u32 =
     efi::VARIABLE_NON_VOLATILE | efi::VARIABLE_BOOTSERVICE_ACCESS | efi::VARIABLE_RUNTIME_ACCESS;
 
-/// Length of the valid event at the start of `bytes`.
 fn event_len(bytes: &[u8]) -> Option<usize> {
     let (&kind, rest) = bytes.split_first()?;
     let len = usize::from(*rest.first()?);
@@ -46,7 +28,6 @@ fn event_len(bytes: &[u8]) -> Option<usize> {
     (sum == 0).then_some(len)
 }
 
-/// Offsets of the events in `events`, which holds only valid events.
 fn offsets(events: &[u8]) -> impl Iterator<Item = usize> + '_ {
     let mut offset = 0;
     core::iter::from_fn(move || {
@@ -56,7 +37,6 @@ fn offsets(events: &[u8]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
-/// The valid events of an ELOG image, up to the first end marker or damage.
 fn events(log: &[u8]) -> &[u8] {
     let header_ok = log.len() >= HEADER_SIZE
         && log[..4] == SIGNATURE
@@ -72,8 +52,6 @@ fn events(log: &[u8]) -> &[u8] {
     &body[..end]
 }
 
-/// The platform's events for this boot (an ELOG image), without boot markers,
-/// cut at an event boundary to [`MAX_BOOT_EVENTS_SIZE`] bytes.
 pub fn platform_events(log: &[u8]) -> Vec<u8> {
     let events = events(log);
     let mut kept = Vec::new();
@@ -99,7 +77,6 @@ fn boot_event(count: u32, time: &efi::Time) -> [u8; EVENT_HEADER_SIZE + 5] {
     let mut event = [0u8; EVENT_HEADER_SIZE + 5];
     event[0] = TYPE_BOOT;
     event[1] = event.len() as u8;
-    // A zero date means "time unknown", as in coreboot.
     if time.month != 0 {
         event[2] = bcd(time.year);
         event[3] = bcd(time.month.into());
@@ -114,9 +91,6 @@ fn boot_event(count: u32, time: &efi::Time) -> [u8; EVENT_HEADER_SIZE + 5] {
     event
 }
 
-/// Append a boot to `old` (the current log, empty or damaged starts a new
-/// one). `platform` holds valid events, see [`platform_events`]. Returns the
-/// new log and the number of this boot.
 pub fn append(old: &[u8], platform: &[u8], time: &efi::Time) -> (Vec<u8>, u32) {
     let old = events(old);
     let boots: Vec<usize> = offsets(old)
@@ -130,7 +104,6 @@ pub fn append(old: &[u8], platform: &[u8], time: &efi::Time) -> (Vec<u8>, u32) {
     let boot = boot_event(count, time);
     let platform = &platform[..platform.len().min(MAX_BOOT_EVENTS_SIZE)];
 
-    // Drop the oldest boots until this one fits.
     let mut first = 0;
     while boots.len() - first + 1 > MAX_BOOTS
         || HEADER_SIZE + old.len() - boots.get(first).copied().unwrap_or(old.len())
@@ -153,7 +126,6 @@ pub fn append(old: &[u8], platform: &[u8], time: &efi::Time) -> (Vec<u8>, u32) {
     (log, count)
 }
 
-/// Time of this boot from the Runtime Services clock; zero when unavailable.
 fn now() -> efi::Time {
     let mut time = efi::Time {
         year: 0,
@@ -183,8 +155,6 @@ fn now() -> efi::Time {
     time
 }
 
-/// Append this boot to the log. Call once per boot, while the variable store
-/// takes firmware writes (before the boot manager runs).
 pub fn record_boot() {
     use crate::efi::runtime_image::client::variables;
 
@@ -194,7 +164,6 @@ pub fn record_boot() {
         .unwrap_or_default();
     let platform = crate::handoff::get().boot_events.clone();
     let (log, count) = append(&old, &platform, &now());
-    // The log must not use up the room of the store's spare copy.
     match crate::efi::varstore::persistence::persist_firmware_variable(
         &guid,
         EVENT_LOG_VARIABLE_NAME,

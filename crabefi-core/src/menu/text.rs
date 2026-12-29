@@ -1,5 +1,3 @@
-//! Serial and framebuffer boot menu: selection, countdown and rendering.
-
 use super::cmdline::{EditResult, edit_cmdline};
 use super::{BootCategory, BootEntry, BootMenu};
 use crate::drivers::serial as serial_driver;
@@ -11,19 +9,13 @@ use crate::time::{Timeout, delay_ms};
 use core::fmt::Write;
 use heapless::String;
 
-/// Menu title
 const MENU_TITLE: &str = "CrabEFI Boot Menu";
 
-/// Help text
 #[cfg(feature = "secure-boot")]
 const HELP_TEXT: &str = "Enter: Boot | F: Firmware | C: Cmdline | S: Secure Boot | R: Reset";
-/// Help text without the Secure Boot entry.
 #[cfg(not(feature = "secure-boot"))]
 const HELP_TEXT: &str = "Enter: Boot | F: Firmware | C: Cmdline | R: Reset";
 
-/// Update the mouse cursor on the framebuffer.
-///
-/// Call this in the menu event loop to render the cursor at its current position.
 #[cfg(feature = "ui")]
 fn update_cursor(
     cursor_renderer: &mut crate::cursor::CursorRenderer,
@@ -37,14 +29,12 @@ fn update_cursor(
     }
 }
 
-/// Result of running an interactive boot menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MenuAction {
-    /// User (or timeout) selected the entry at this index.
     Selected(usize),
-    /// USB storage changed; re-discover entries and reopen the menu.
-    Refresh { interacted: bool },
-    /// Menu exited without selecting an entry.
+    Refresh {
+        interacted: bool,
+    },
     #[cfg_attr(
         not(feature = "ui"),
         expect(dead_code, reason = "only used when the ui feature is enabled")
@@ -52,17 +42,6 @@ pub(crate) enum MenuAction {
     Exit,
 }
 
-/// Show the boot menu and wait for user selection
-///
-/// # Arguments
-///
-/// * `menu` - The boot menu with discovered entries
-///
-/// # Returns
-///
-/// The index of the selected boot entry, or `None` if no selection was made.
-/// Boot [`BootMenu::entry_for_boot`] for that index so a one-shot
-/// command-line edit made in the menu applies to this boot attempt.
 pub fn show_menu(menu: &mut BootMenu) -> Option<usize> {
     match show_menu_for_mode::<false>(menu) {
         MenuAction::Selected(index) => Some(index),
@@ -73,38 +52,29 @@ pub fn show_menu(menu: &mut BootMenu) -> Option<usize> {
 pub(crate) fn show_menu_for_mode<const NATIVE: bool>(menu: &mut BootMenu) -> MenuAction {
     let draw_menu = draw_menu::<NATIVE>;
     menu.clear_edited_cmdline();
-    // An empty, indefinite menu still provides firmware/security settings.
-    // The boot manager uses this for explicit setup requests without media.
     if menu.entry_count() == 0 {
         menu.set_timeout(0);
     }
 
-    // Get framebuffer for console and cursor rendering.
     let fb_config = crate::handoff::framebuffer();
     #[cfg(feature = "ui")]
     let fb_info = fb_config;
     #[cfg(not(feature = "ui"))]
-    let _ = (); // fb_info unused without ui
+    let _ = ();
 
-    // Create framebuffer console if available
     let mut fb_console = fb_config.as_ref().map(FramebufferConsole::new);
 
-    // Clear screen
     menu_common::clear_screen(&mut fb_console);
 
-    // Initial display
     draw_menu(menu, &mut fb_console);
 
-    // Handle input with timeout
     let mut remaining_seconds = menu.timeout_seconds;
     let mut last_second_check = Timeout::from_ms(1000);
 
-    // Zero disables autoboot; do not announce "Booting now..." in setup.
     if remaining_seconds > 0 {
         draw_countdown(remaining_seconds, &mut fb_console);
     }
 
-    // Initialize cursor renderer for mouse support
     #[cfg(feature = "ui")]
     let mut cursor_renderer = crate::cursor::CursorRenderer::new();
 
@@ -112,36 +82,26 @@ pub(crate) fn show_menu_for_mode<const NATIVE: bool>(menu: &mut BootMenu) -> Men
     let mut interacted = false;
     loop {
         crate::exec::poll_background();
-        // Update mouse cursor on framebuffer
         #[cfg(feature = "ui")]
         update_cursor(&mut cursor_renderer, &fb_info);
-        // Read input before the countdown can expire, so a key queued during
-        // the last second still stops the automatic boot.
         let key = menu_common::read_key();
         interacted |= key.is_some();
         if storage_revision != crate::drivers::usb::storage_revision() {
             return MenuAction::Refresh { interacted };
         }
-        // Any key stops the automatic boot, as in the graphical menu: only an
-        // explicit choice boots after that. This also keeps a restricted boot
-        // policy from timing out into an external entry the user merely moved
-        // to.
         if key.is_some() && remaining_seconds > 0 {
             remaining_seconds = 0;
             menu.set_timeout(0);
             clear_countdown(&mut fb_console);
         }
 
-        // Check for timeout (first tick fires after 1 real second)
         if remaining_seconds > 0 && last_second_check.is_expired() {
             remaining_seconds -= 1;
             last_second_check = Timeout::from_ms(1000);
 
-            // Update countdown display
             draw_countdown(remaining_seconds, &mut fb_console);
 
             if remaining_seconds == 0 {
-                // Timeout - boot selected entry
                 return MenuAction::Selected(menu.selected);
             }
         }
@@ -157,7 +117,6 @@ pub(crate) fn show_menu_for_mode<const NATIVE: bool>(menu: &mut BootMenu) -> Men
                     draw_menu(menu, &mut fb_console);
                 }
                 KeyPress::Enter if menu.entry_count() > 0 => {
-                    // Show booting message before returning
                     if let Some(entry) = menu.entries.get(menu.selected) {
                         log::info!(
                             "Selected entry: name='{}', path='{}'",
@@ -176,19 +135,15 @@ pub(crate) fn show_menu_for_mode<const NATIVE: bool>(menu: &mut BootMenu) -> Men
                     return MenuAction::Selected(menu.selected);
                 }
                 KeyPress::Escape => {
-                    // Future: file browser
                     draw_status("File browser not yet implemented", &mut fb_console);
                 }
                 #[cfg(feature = "secure-boot")]
                 KeyPress::Char('s') | KeyPress::Char('S') if !NATIVE => {
-                    // Open Secure Boot settings menu
                     crate::secure_boot_menu::show_secure_boot_menu();
-                    // Redraw boot menu after returning
                     menu_common::clear_screen(&mut fb_console);
                     draw_menu(menu, &mut fb_console);
                 }
                 KeyPress::Char('f') | KeyPress::Char('F') if !NATIVE => {
-                    // Open platform-provided firmware settings menu.
                     if let Some(hooks) = crate::handoff::callbacks().hooks {
                         if !hooks.show_firmware_settings() {
                             draw_status("Firmware settings not available", &mut fb_console);
@@ -198,19 +153,15 @@ pub(crate) fn show_menu_for_mode<const NATIVE: bool>(menu: &mut BootMenu) -> Men
                         draw_status("Firmware settings not available", &mut fb_console);
                         delay_ms(500);
                     }
-                    // Redraw boot menu after returning
                     menu_common::clear_screen(&mut fb_console);
                     draw_menu(menu, &mut fb_console);
                 }
                 KeyPress::Char('r') | KeyPress::Char('R') => {
-                    // Reset the system
                     draw_status("Resetting system...", &mut fb_console);
                     delay_ms(500);
                     crate::reset_system();
                 }
                 KeyPress::Char('c') | KeyPress::Char('C') => {
-                    // Edit kernel command line (one-shot: recorded on the
-                    // menu, never written into the entry itself)
                     let selected = menu.selected;
                     let editing = menu
                         .entries
@@ -224,7 +175,6 @@ pub(crate) fn show_menu_for_mode<const NATIVE: bool>(menu: &mut BootMenu) -> Men
                         match edit_cmdline(&name, initial, &mut fb_console) {
                             (EditResult::Boot, edited) => {
                                 menu.set_edited_cmdline(selected, edited);
-                                // Boot immediately with the edited command line
                                 let mut msg: String<64> = String::new();
                                 let _ = msg.push_str("Booting ");
                                 let _ = msg.push_str(&name);
@@ -244,24 +194,19 @@ pub(crate) fn show_menu_for_mode<const NATIVE: bool>(menu: &mut BootMenu) -> Men
                     } else {
                         draw_status("This entry has no editable command line", &mut fb_console);
                     }
-                    // Redraw menu after editing (unless we're booting)
                     delay_ms(500);
                     menu_common::clear_screen(&mut fb_console);
                     draw_menu(menu, &mut fb_console);
                 }
                 KeyPress::Char(c) if c.is_ascii_digit() => {
-                    // Direct selection by number
                     let num = (c as u8 - b'0') as usize;
                     if num > 0 && num <= menu.entry_count() {
                         menu.selected = num - 1;
                         draw_menu(menu, &mut fb_console);
                     }
                 }
-                // Handle mouse clicks - select entry under cursor
                 #[cfg(feature = "ui")]
                 KeyPress::MouseClick { y, .. } => {
-                    // Map screen Y pixel to menu entry index
-                    // Menu entries start at row ~5 (after header + category)
                     let row = y / crate::framebuffer_console::CHAR_HEIGHT;
                     if let Some(idx) = row_to_entry_index(
                         menu,
@@ -286,15 +231,12 @@ pub(crate) fn show_menu_for_mode<const NATIVE: bool>(menu: &mut BootMenu) -> Men
             }
         }
 
-        // Small delay to avoid busy-waiting
         delay_ms(10);
     }
 }
 
-/// Rows 0 to 2 have the header, and row 3 is blank or shows that there is more.
 const START_ROW: usize = 4;
 
-/// A row of the list, before scrolling.
 #[derive(PartialEq)]
 enum MenuRow {
     Category(BootCategory),
@@ -312,7 +254,6 @@ fn menu_rows(menu: &BootMenu) -> impl Iterator<Item = MenuRow> {
     })
 }
 
-/// The entry shown on a row of the screen, if any.
 #[cfg(feature = "ui")]
 fn row_to_entry_index(
     menu: &BootMenu,
@@ -346,7 +287,6 @@ fn menu_scroll_offset(menu: &BootMenu, fb_console: &Option<FramebufferConsole>) 
     }
 }
 
-/// Draw the menu on both outputs
 fn draw_menu<const NATIVE: bool>(menu: &BootMenu, fb_console: &mut Option<FramebufferConsole>) {
     let cols = fb_console.as_ref().map(|c| c.cols()).unwrap_or(80) as usize;
     let rows = fb_console.as_ref().map(|c| c.rows()).unwrap_or(25) as usize;
@@ -354,10 +294,8 @@ fn draw_menu<const NATIVE: bool>(menu: &BootMenu, fb_console: &mut Option<Frameb
     let scroll_offset = menu_scroll_offset(menu, fb_console);
     let total_rows = menu_rows(menu).count();
 
-    // Draw header
     draw_header(fb_console, cols);
 
-    // Draw entries with category separators
     let rows_shown = menu_rows(menu).skip(scroll_offset).take(visible_rows);
     for (screen_row, row) in (START_ROW..).zip(rows_shown) {
         match row {
@@ -396,7 +334,6 @@ fn draw_menu<const NATIVE: bool>(menu: &BootMenu, fb_console: &mut Option<Frameb
         draw_status(message, fb_console);
     }
 
-    // Draw help text
     let help_row = rows.saturating_sub(5);
     let help = if NATIVE {
         "Enter: Boot | C: Cmdline | R: Reset"
@@ -406,7 +343,6 @@ fn draw_menu<const NATIVE: bool>(menu: &BootMenu, fb_console: &mut Option<Frameb
     menu_common::draw_help(help_row, help, fb_console, cols);
 }
 
-/// Draw a category separator line
 fn draw_category_separator(
     category: BootCategory,
     row: usize,
@@ -415,15 +351,13 @@ fn draw_category_separator(
 ) {
     let label = category.display_name();
 
-    // Build separator: "--- Category Name ---" style
-    let dashes_total = cols.saturating_sub(label.len() + 2); // 2 for spaces around label
+    let dashes_total = cols.saturating_sub(label.len() + 2);
     let dashes_left = dashes_total / 2;
     let dashes_right = dashes_total - dashes_left;
 
-    // Serial output
-    let ansi_row = row + 1; // ANSI is 1-based
+    let ansi_row = row + 1;
     let _ = write!(SerialWriter, "\x1b[{};1H", ansi_row);
-    serial_driver::write_str("\x1b[90m"); // Dark gray
+    serial_driver::write_str("\x1b[90m");
 
     for _ in 0..dashes_left.min(40) {
         serial_driver::write_str("-");
@@ -437,10 +371,9 @@ fn draw_category_separator(
 
     serial_driver::write_str("\x1b[0m\x1b[K\r\n");
 
-    // Framebuffer output
     if let Some(console) = fb_console {
         console.set_position(0, row as u32);
-        console.set_fg_color(Color::new(128, 128, 128)); // Gray
+        console.set_fg_color(Color::new(128, 128, 128));
 
         for _ in 0..dashes_left.min(40) {
             let _ = console.write_str("-");
@@ -462,7 +395,6 @@ fn draw_header(fb_console: &mut Option<FramebufferConsole>, cols: usize) {
     menu_common::draw_header(MENU_TITLE, fb_console, cols);
 }
 
-/// Draw a single boot entry
 fn draw_entry(
     index: usize,
     entry: &BootEntry,
@@ -474,27 +406,23 @@ fn draw_entry(
     let mut desc: String<128> = String::new();
     entry.format_description(&mut desc);
 
-    // Build the line
     let marker = if is_selected { "[*]" } else { "[ ]" };
 
-    // Serial output
-    let ansi_row = row + 1; // ANSI is 1-based
-    let _ = write!(SerialWriter, "\x1b[{};1H", ansi_row); // Position cursor
+    let ansi_row = row + 1;
+    let _ = write!(SerialWriter, "\x1b[{};1H", ansi_row);
 
     if is_selected {
-        serial_driver::write_str("\x1b[7m"); // Inverse video
+        serial_driver::write_str("\x1b[7m");
     }
 
     let _ = write!(SerialWriter, "   {}. {} {}", index + 1, marker, desc);
 
     if is_selected {
-        serial_driver::write_str("\x1b[0m"); // Reset
+        serial_driver::write_str("\x1b[0m");
     }
 
-    // Clear rest of line
     serial_driver::write_str("\x1b[K\r\n");
 
-    // Framebuffer output
     if let Some(console) = fb_console {
         console.set_position(3, row as u32);
 
@@ -512,7 +440,6 @@ fn draw_entry(
     }
 }
 
-/// Clear a possible scroll indicator row.
 fn clear_scroll_indicator(row: usize, fb_console: &mut Option<FramebufferConsole>) {
     let ansi_row = row + 1;
     let _ = write!(SerialWriter, "\x1b[{};40H ", ansi_row);
@@ -524,7 +451,6 @@ fn clear_scroll_indicator(row: usize, fb_console: &mut Option<FramebufferConsole
     }
 }
 
-/// Draw a simple scroll indicator when the menu does not fit on screen.
 fn draw_scroll_indicator(row: usize, indicator: &str, fb_console: &mut Option<FramebufferConsole>) {
     let ansi_row = row + 1;
     let _ = write!(SerialWriter, "\x1b[{};40H{}", ansi_row, indicator);
@@ -538,7 +464,6 @@ fn draw_scroll_indicator(row: usize, indicator: &str, fb_console: &mut Option<Fr
     }
 }
 
-/// Draw the countdown timer
 fn draw_countdown(seconds: u32, fb_console: &mut Option<FramebufferConsole>) {
     let mut msg: String<64> = String::new();
     if seconds > 0 {
@@ -547,23 +472,20 @@ fn draw_countdown(seconds: u32, fb_console: &mut Option<FramebufferConsole>) {
         let _ = write!(msg, "Booting now...");
     }
 
-    // Serial output - position at bottom area
-    serial_driver::write_str("\x1b[20;1H"); // Row 20
-    serial_driver::write_str("\x1b[33m"); // Yellow
+    serial_driver::write_str("\x1b[20;1H");
+    serial_driver::write_str("\x1b[33m");
     serial_driver::write_str(&msg);
-    serial_driver::write_str("\x1b[K"); // Clear rest of line
+    serial_driver::write_str("\x1b[K");
     serial_driver::write_str("\x1b[0m");
 
-    // Framebuffer output
     if let Some(console) = fb_console {
         let row = console.rows().saturating_sub(3);
-        console.set_fg_color(Color::new(255, 255, 0)); // Yellow
+        console.set_fg_color(Color::new(255, 255, 0));
         console.write_centered(row, &msg);
         console.reset_colors();
     }
 }
 
-/// Remove the countdown line once the automatic boot is cancelled.
 fn clear_countdown(fb_console: &mut Option<FramebufferConsole>) {
     serial_driver::write_str("\x1b[20;1H\x1b[K");
     if let Some(console) = fb_console {
@@ -572,7 +494,6 @@ fn clear_countdown(fb_console: &mut Option<FramebufferConsole>) {
     }
 }
 
-/// Draw a status message (always red — used for errors)
 fn draw_status(message: &str, fb_console: &mut Option<FramebufferConsole>) {
     let row = fb_console
         .as_ref()

@@ -48,11 +48,11 @@ fn keyboard_navigation_scrolls_and_boots_the_selected_entry() {
 fn pointer_selects_without_activating_and_tabs_use_the_shared_geometry() {
     let mut host = Playground::new(800, 600, "normal").unwrap();
     host.click(300, 165).unwrap();
-    host.advance(0); // second table row
+    host.advance(0);
     assert_eq!(state(&host)["selected"], 1);
     host.click(300, 165).unwrap();
     host.advance(0);
-    assert_eq!(state(&host)["outcome"], Value::Null); // repeated row clicks never boot
+    assert_eq!(state(&host)["outcome"], Value::Null);
     tab(&mut host, 1);
     assert_eq!(state(&host)["screen"], "security");
     tab(&mut host, 0);
@@ -63,11 +63,11 @@ fn pointer_selects_without_activating_and_tabs_use_the_shared_geometry() {
 #[test]
 fn security_actions_require_confirmation_and_keep_the_safe_choice_first() {
     let mut host = Playground::new(800, 600, "normal").unwrap();
-    select_security(&mut host, 4); // enforcement after the Keys group
+    select_security(&mut host, 4);
     key(&mut host, "Enter");
     assert_eq!(state(&host)["dialog"], "Enable Secure Boot?");
     assert_eq!(state(&host)["requested"], false);
-    key(&mut host, "Enter"); // default Cancel, not Enable
+    key(&mut host, "Enter");
     assert_eq!(state(&host)["requested"], false);
     key(&mut host, "Enter");
     confirm(&mut host);
@@ -227,7 +227,6 @@ fn key_listing_and_missing_esp_imports_are_real_review_flows() {
     select_security(&mut empty, 1);
     key(&mut empty, "Enter");
     assert_eq!(state(&empty)["keys"], json!([0, 0, 0, 0]));
-    // A failure is reported in full, in a modal the user dismisses.
     assert_eq!(state(&empty)["dialog"], "Operation failed");
     key(&mut empty, "Escape");
     assert_eq!(state(&empty)["dialog"], Value::Null);
@@ -284,15 +283,14 @@ fn dom_keys_carry_modifiers_and_leave_other_keys_to_the_page() {
         host.advance(0);
         taken
     };
-    // Shift alone, browser shortcuts and reload stay with the browser.
     for (key, ctrl) in [("Shift", false), ("F5", false), ("r", true), ("Tab", true)] {
         assert!(!press(&mut host, key, ctrl, false), "{key}");
     }
     assert!(press(&mut host, "ArrowDown", false, false));
     assert!(press(&mut host, "e", false, false));
-    assert!(press(&mut host, "U", true, false)); // Ctrl+U clears the editor
+    assert!(press(&mut host, "U", true, false));
     assert!(press(&mut host, "x", false, false));
-    assert!(press(&mut host, "Tab", false, true)); // Shift+Tab is BackTab
+    assert!(press(&mut host, "Tab", false, true));
     assert!(press(&mut host, "Tab", false, false));
     assert!(press(&mut host, "Enter", false, false));
     assert_eq!(state(&host)["commandLine"], "x");
@@ -312,19 +310,14 @@ fn every_listed_scenario_starts() {
 #[test]
 fn firmware_selection_flushes_only_changed_tiles() {
     let mut host = Playground::new(1024, 768, "cfr").unwrap();
-    // Initial frame flushes the entire screen.
     assert_eq!(host.take_dirty_rect(), vec![0, 0, 1024, 768]);
-    // Idle frame produces no damage.
     host.advance(16);
     assert!(host.take_dirty_rect().is_empty());
-    // Open the Processor section (which has multiple options).
     for k in ["BackTab", "ArrowDown", "Enter"] {
         host.key(k).unwrap();
         host.advance(16);
     }
     assert!(!host.take_dirty_rect().is_empty());
-    // Moving selection updates only the changed rows and help pane, leaving
-    // the header, sections column, and footer untouched.
     host.key("ArrowDown").unwrap();
     host.advance(16);
     let dirty = host.take_dirty_rect();

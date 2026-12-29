@@ -1,5 +1,3 @@
-//! xHCI bulk and interrupt transfers.
-
 use xhci::context::EndpointType;
 use xhci::ring::trb::{command, event, transfer};
 
@@ -15,16 +13,13 @@ fn bulk_dma_offset(address: u64) -> usize {
     (address.wrapping_neg() & (TD_MAX_TRANSFER_SIZE as u64 - 1)) as usize
 }
 
-/// Lifecycle state of one persistent interrupt-IN poll.
 enum PollState {
-    /// A TD is queued on hardware and DMA may still touch `bounce`.
     InFlight {
         td: u64,
         bounce: Option<DmaBuffer>,
         offset: usize,
         len: usize,
     },
-    /// Hardware posted a Transfer Event for this TD; `bounce` is safe to read or drop.
     Completed {
         raw: super::RawTrb,
         bounce: Option<DmaBuffer>,
@@ -38,7 +33,6 @@ enum PollState {
     },
 }
 
-/// Owns the DMA buffer for one endpoint across nonblocking polls.
 pub(super) struct InterruptPoll {
     slot: u8,
     dci: u8,
@@ -276,7 +270,6 @@ impl super::XhciController {
         Ok(())
     }
 
-    /// Configure bulk endpoints
     pub(super) fn configure_bulk_endpoints(
         &mut self,
         slot_id: u8,
@@ -318,27 +311,23 @@ impl super::XhciController {
             .ok_or(XhciError::DeviceNotFound)?;
         slot.sync_device_ctx_for_cpu()?;
 
-        // Set up input context
         let input = slot.input_ctx_ptr();
         let input_dma = slot.input_ctx_dma();
         unsafe {
             core::ptr::write_bytes(input, 0, Self::input_context_len(context_size));
         }
 
-        // Copy slot context from device context
         Self::copy_device_slot_context(input, slot.device_ctx_ptr(), context_size);
         // SAFETY: this is the slot's aligned input context, not yet published.
         let input = unsafe { Self::input_context(input, context_size) };
         let slot_ctx = input.device_mut().slot_mut();
         slot_ctx.set_context_entries(slot_ctx.context_entries().max(in_dci.max(out_dci) as u8));
 
-        // Set up endpoint contexts
         let control = input.control_mut();
         control.set_add_context_flag(0);
         control.set_add_context_flag(in_dci);
         control.set_add_context_flag(out_dci);
 
-        // Bulk IN endpoint
         let in_ep_ctx = input.device_mut().endpoint_mut(in_dci);
         in_ep_ctx.set_endpoint_type(EndpointType::BulkIn);
         in_ep_ctx.set_max_packet_size(in_max_packet);
@@ -348,7 +337,6 @@ impl super::XhciController {
         in_ep_ctx.set_dequeue_cycle_state();
         in_ep_ctx.set_average_trb_length(in_max_packet);
 
-        // Bulk OUT endpoint
         let out_ep_ctx = input.device_mut().endpoint_mut(out_dci);
         out_ep_ctx.set_endpoint_type(EndpointType::BulkOut);
         out_ep_ctx.set_max_packet_size(out_max_packet);
@@ -360,7 +348,6 @@ impl super::XhciController {
 
         slot.sync_input_ctx_for_device()?;
 
-        // Send Configure Endpoint command
         let mut command = command::ConfigureEndpoint::new();
         command
             .set_input_context_pointer(input_dma)
@@ -390,8 +377,6 @@ impl super::XhciController {
         result.map(|_| ())
     }
 
-    /// Bulk transfer
-    ///
     /// Large requests are submitted as a sequence of independent 64 KiB TDs.
     /// Only one TD is visible to the controller at a time, so a short packet
     /// ends the request before a later TD can consume the following BOT CSW.

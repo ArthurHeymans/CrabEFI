@@ -103,9 +103,6 @@ fn paint_choice_row(fb: &Surface, r: &ChoiceRow<'_>) {
     }
 }
 
-/// Enum picker anchored to the setting row. Keyboard focus (outline) and the
-/// current value (filled radio) are distinct. A row click only moves focus;
-/// "Use value" or Enter applies, Escape or Cancel leaves the value alone.
 pub async fn select(
     fb: &crate::Surface,
     backdrop: Backdrop<'_>,
@@ -122,7 +119,7 @@ pub async fn select(
     let initial = initial.min(labels.len() - 1);
     let mut selected = initial;
     let mut offset = 0;
-    let mut focus = 0usize; // list, Cancel, Use value
+    let mut focus = 0usize;
     let mut reveal_selection = true;
     let mut cursor = CursorRenderer::new();
     loop {
@@ -158,7 +155,6 @@ pub async fn select(
             &mut reveal_selection,
         );
         backdrop();
-        // The page behind a popover is visible but not clickable.
         controls::clear_buttons(fb);
         let top = popover_frame(fb, rect, title);
         let list = (rect.0 + 2, top, rect.2 - 4, slots as u32 * m.row);
@@ -167,7 +163,6 @@ pub async fn select(
         } else {
             0
         };
-        // Snapshot of this paint: any change below breaks out and repaints.
         let (offset_now, selected_now, focus_now) = (offset, selected, focus);
         let row_rect = move |i: usize| {
             (
@@ -276,7 +271,7 @@ pub async fn select(
                     }
                     KeyPress::F8 => {
                         layout::toggle_text_size(fb);
-                        reveal_selection = true; // Reconcile only after computing the new slots.
+                        reveal_selection = true;
                         break;
                     }
                     KeyPress::Up if focus == 0 => {

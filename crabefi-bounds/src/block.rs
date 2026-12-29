@@ -1,16 +1,3 @@
-//! Checked block-address arithmetic shared by storage protocols.
-
-/// Validate a relative block range and translate it to an absolute LBA.
-///
-/// # Arguments
-/// * `start_lba` - Absolute start of the exposed device or partition.
-/// * `lba` - Caller-provided LBA relative to `start_lba`.
-/// * `num_blocks` - Number of blocks requested.
-/// * `total_blocks` - Number of blocks exposed by the protocol instance.
-///
-/// # Returns
-/// The absolute starting LBA, or `None` when the absolute range does not fit
-/// in a `u64` or the requested range extends beyond the exposed device.
 pub fn checked_absolute_lba(
     start_lba: u64,
     lba: u64,
@@ -22,8 +9,6 @@ pub fn checked_absolute_lba(
         return None;
     }
     let absolute = start_lba.checked_add(lba)?;
-    // The last requested block must be addressable, not only the first. The
-    // exclusive end may be 2^64: a range can end at the last LBA.
     if num_blocks > 0 {
         absolute.checked_add(num_blocks - 1)?;
     }

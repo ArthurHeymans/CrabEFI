@@ -1,5 +1,3 @@
-//! USB bus enumeration. Root and external hub ports use the same lifecycle.
-
 use super::controller::{
     ConfigurationInfo, UsbController, UsbDevice, UsbError, allocate_legacy_address,
     configuration_length, desc_type, hub_feature, hub_port_change, hub_port_status,
@@ -1924,12 +1922,10 @@ mod tests {
         hub.note_transport_failure();
         sibling.note_transport_failure();
         assert!(!sibling.parked());
-        // A successful request clears transient failures before parking.
         hub.note_transport_success();
         hub.note_transport_failure();
         sibling.note_transport_failure();
         assert!(!hub.parked());
-        // Three consecutive failures park the hub permanently.
         hub.note_transport_failure();
         assert!(hub.parked());
         hub.note_transport_success();
@@ -2068,7 +2064,6 @@ mod tests {
         for _ in 0..200 {
             port.advance(50, task.as_mut());
         }
-        // Three attempts for this attachment, then parked until replug.
         assert_eq!(port.attempted.get(), MAX_PORT_ATTEMPTS);
         assert_eq!(port.startup_active.get(), 0);
         assert!(port.events.borrow().is_empty());
@@ -2325,11 +2320,9 @@ mod tests {
         let initial = Some(StartupActivity::new(&port.startup_active));
         let mut task = core::pin::pin!(port_task(&port, 2, initial));
         let mut drain = BootDrain::new(0, 0);
-        // Sample 1: disconnected, must keep startup active until sample 2.
         port.advance(0, task.as_mut());
         assert_eq!(port.startup_active.get(), 1);
         assert!(!drain.settled(0, 1, port.startup_active.get(), true, 0));
-        // Device connects between sample 1 and sample 2.
         port.set(true, true);
         port.advance(ROOT_POLL_MS, task.as_mut());
         assert_eq!(port.startup_active.get(), 1);
@@ -2389,7 +2382,6 @@ mod tests {
                 port.advance(PORT_RETRY_MS, task.as_mut());
             }
         }
-        // Swap bad device for good device between polls (connected=true, changed=true).
         port.set(true, true);
         port.advance(ROOT_POLL_MS, task.as_mut());
         port.advance(DEBOUNCE_MS, task.as_mut());
@@ -2417,7 +2409,6 @@ mod tests {
             port.advance(ROOT_POLL_MS, task.as_mut());
         }
         assert_eq!(port.clear_change_calls.get(), MAX_PORT_ATTEMPTS);
-        // Subsequent polls with the same disconnected+changed state must not retry clear_change.
         for _ in 0..10 {
             port.advance(ROOT_POLL_MS, task.as_mut());
         }
@@ -2440,8 +2431,6 @@ mod tests {
                 port.advance(PORT_RETRY_MS, task.as_mut());
             }
         }
-        // Final attempt saw changed=true and verified clear_change cleared it.
-        // A fast replug arriving BEFORE the first parked poll must wake immediately.
         port.set(true, true);
         port.advance(ROOT_POLL_MS, task.as_mut());
         assert_eq!(port.startup_active.get(), 1);
@@ -2474,7 +2463,6 @@ mod tests {
                 connected: true,
                 ..RootStatus::default()
             };
-            // Quarantining on root_hub() survives nested_hub being dropped.
             nested_hub
                 .root_hub()
                 .isolate_or_quarantine(reservation, false, connected);

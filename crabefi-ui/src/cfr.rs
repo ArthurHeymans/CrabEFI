@@ -1,4 +1,3 @@
-//! CFR presentation data and host-owned option storage. No firmware I/O.
 pub use crate::log_level::{DEFAULT_LEVEL, LEVEL_CHOICES, LevelFilter, level_index, level_name};
 use alloc::{string::String, vec::Vec};
 
@@ -9,8 +8,6 @@ pub const CFR_OPTFLAG_SUPPRESS: u32 = 1 << 2;
 pub const CFR_OPTFLAG_VOLATILE: u32 = 1 << 3;
 pub const CFR_OPTFLAG_RUNTIME: u32 = 1 << 4;
 
-/// CrabEFI external-boot choices, least to most restrictive. An index is the
-/// `CrabEFIExternalBoot` byte.
 pub const EXTERNAL_BOOT_CHOICES: [&str; 3] = ["Allow", "Menu only", "Deny"];
 
 #[derive(Debug, Clone)]
@@ -92,29 +89,22 @@ impl CfrValue {
     }
 }
 
-/// A platform can retain selected options outside EFI variable storage.
 pub trait OptionStore: Sync {
     fn keeps(&self, option: &CfrOption) -> bool;
     fn read(&self, option: &CfrOption) -> Option<CfrValue>;
     fn write(&self, option: &CfrOption, value: &CfrValue) -> Result<(), &'static str>;
 }
 
-/// The graphical settings page consumes metadata and calls these services only
-/// when loading/saving. Draft edits and confirmations belong to the real UI.
 pub trait SettingsModel {
     fn forms(&self) -> &[CfrForm];
     fn read_option_value(&self, option: &CfrOption) -> CfrValue;
     fn write_option_value(&self, option: &CfrOption, value: &CfrValue) -> Result<(), &'static str>;
-    /// CrabEFI's own log level; `None` hides the setting (the platform
-    /// owns the level).
     fn configured_level(&self) -> Option<LevelFilter> {
         Some(DEFAULT_LEVEL)
     }
     fn set_configured_level(&self, _level: LevelFilter) -> Result<(), &'static str> {
         Err("Log level storage unavailable")
     }
-    /// The build policy and the effective policy as [`EXTERNAL_BOOT_CHOICES`]
-    /// indices; `None` hides the setting.
     fn external_boot(&self) -> Option<(usize, usize)> {
         None
     }
@@ -138,8 +128,6 @@ pub trait SettingsModel {
     }
 }
 
-/// Metadata-only model, also used by geometry/state unit tests. Production
-/// hosts implement SettingsModel to supply actual or simulated persistence.
 #[derive(Debug, Clone, Default)]
 pub struct CfrInfo {
     pub version: u32,

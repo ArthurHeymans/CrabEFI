@@ -1,5 +1,3 @@
-//! AArch64 entry point for CrabEFI
-//!
 //! On QEMU SBSA with coreboot, the payload is called directly at EL2:
 //!   - x0 = pointer to coreboot table
 //!   - MMU state is whatever coreboot left (may be on or off)

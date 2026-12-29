@@ -1,12 +1,3 @@
-//! UHCI (USB 1.1) Host Controller Interface driver
-//!
-//! This module provides support for USB 1.1 full/low-speed devices via the
-//! Universal Host Controller Interface (Intel's USB 1.x controller).
-//!
-//! # References
-//! - UHCI Design Guide Revision 1.1
-//! - libpayload uhci.c
-
 use super::controller::{SetupPacket, UsbController, UsbDevice, UsbError, UsbSpeed};
 use super::port::{Control, PortController, RootCommand, RootKind, RootStatus};
 use super::uhci_regs::{PORTSC, USBCMD, USBSTS, UhciRegs};
@@ -19,22 +10,15 @@ use crate::time::{Timeout, wait_for};
 use core::ptr;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 
-// ============================================================================
-// UHCI Data Structures
-// ============================================================================
-
-/// Frame List Pointer (entry in frame list)
 #[repr(transparent)]
 #[derive(Clone, Copy, Default)]
 pub struct FrameListPointer(pub u32);
 
 impl FrameListPointer {
-    /// Terminate bit
     pub const TERMINATE: u32 = 1 << 0;
     /// QH/TD select (1 = QH)
     pub const QH: u32 = 1 << 1;
 
-    /// Create a terminated pointer
     pub fn terminated() -> Self {
         Self(Self::TERMINATE)
     }
@@ -44,18 +28,13 @@ impl FrameListPointer {
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
 pub struct QueueHead {
-    /// Head Link Pointer (horizontal)
     pub head_link: u32,
-    /// Element Link Pointer (vertical - to TDs)
     pub element_link: u32,
-    /// Reserved for software use
     pub reserved: [u32; 2],
 }
 
 impl QueueHead {
-    /// Terminate bit
     pub const TERMINATE: u32 = 1 << 0;
-    /// QH/TD select
     pub const QH: u32 = 1 << 1;
 
     /// # Safety
@@ -67,7 +46,6 @@ impl QueueHead {
         unsafe { DmaCell::from_ptr(&raw mut (*qh).element_link) }
     }
 
-    /// Create a new QH
     pub fn new() -> Self {
         Self {
             head_link: Self::TERMINATE,
@@ -81,15 +59,10 @@ impl QueueHead {
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
 pub struct TransferDescriptor {
-    /// Link Pointer
     pub link_ptr: u32,
-    /// Control and Status
     pub ctrl_sts: u32,
-    /// Token
     pub token: u32,
-    /// Buffer Pointer
     pub buffer_ptr: u32,
-    /// Reserved for software use
     pub reserved: [u32; 4],
 }
 
@@ -172,8 +145,6 @@ impl TransferDescriptor {
     pub const TK_ENDPOINT_MASK: u32 = 0xF << 15;
     pub const TK_TOGGLE: u32 = 1 << 19;
 
-    /// Create a SETUP TD
-    // Sequential TD field setup reads clearer than one large struct literal.
     #[expect(
         clippy::field_reassign_with_default,
         reason = "existing descriptor/controller setup"
@@ -196,7 +167,6 @@ impl TransferDescriptor {
         td
     }
 
-    /// Create a DATA TD
     #[expect(
         clippy::field_reassign_with_default,
         reason = "set up descriptor fields in hardware order"
@@ -243,8 +213,6 @@ impl TransferDescriptor {
         td
     }
 
-    /// Create a STATUS TD
-    // Sequential TD field setup reads clearer than one large struct literal.
     #[expect(
         clippy::field_reassign_with_default,
         reason = "existing descriptor/controller setup"
@@ -282,59 +250,37 @@ impl TransferDescriptor {
     }
 }
 
-// ============================================================================
-// UHCI Controller
-// ============================================================================
-
-/// Maximum number of devices
 const MAX_DEVICES: usize = 8;
 
-/// UHCI Host Controller
 pub struct UhciController {
-    /// PCI address
     pci_address: PciAddress,
-    /// I/O base address
     io_base: u16,
-    /// Number of ports (usually 2)
     num_ports: u8,
-    /// Devices
     devices: [Option<UsbDevice>; MAX_DEVICES],
-    /// Next device address
     next_address: u8,
-    /// Frame list
     frame_list: u32,
-    /// QH for bulk/control
     qh: u32,
-    /// DMA buffer
     dma_buffer: u32,
     /// Set when neither schedule halt nor HCRESET succeeds.
     dma_quarantined: bool,
 }
 
 impl UhciController {
-    /// DMA buffer size (64KB)
     const DMA_BUFFER_SIZE: usize = 64 * 1024;
-    /// Frame list entries
     const FRAME_LIST_SIZE: usize = 1024;
 
-    /// Create a new UHCI controller from a PCI device
     pub async fn new(pci_dev: &PciDevice) -> Result<Self, UsbError> {
-        // UHCI uses I/O ports, not MMIO
-        // BAR4 (or BAR0 on some) contains the I/O base
+        // UHCI uses I/O ports (BAR4, or BAR0 on some controllers), not MMIO.
         let io_base = pci_dev.io_base().ok_or(UsbError::NotReady)?.get();
 
-        // Enable the device (bus master + I/O space)
         pci::enable_device(pci_dev);
 
         log::info!("UHCI controller at I/O base {:#x}", io_base);
 
-        // Allocate frame list (4KB aligned)
+        // Frame list requires 4KB alignment.
         let frame_list = super::allocate_dma32(1)?;
-
-        // Allocate QH
         let qh = super::allocate_dma32(1)?;
 
-        // Allocate DMA buffer
         let dma_pages = Self::DMA_BUFFER_SIZE.div_ceil(4096);
         let dma_buffer = super::allocate_dma32(dma_pages as u64)?;
 
@@ -352,12 +298,9 @@ impl UhciController {
 
         controller.init().await?;
 
-        // Boot enumerates the bus after EHCI routes any companion ports.
-
         Ok(controller)
     }
 
-    /// Get typed register accessors for this controller's I/O port range
     #[inline]
     fn regs(&self) -> UhciRegs {
         UhciRegs::new(self.io_base)
@@ -420,38 +363,30 @@ impl UhciController {
         pci::write_config_u16(self.pci_address, USBLEGSUP, LEGACY_STATUS_W1C);
     }
 
-    /// Initialize the controller
     async fn init(&mut self) -> Result<(), UsbError> {
-        // First disable legacy support (BIOS keyboard emulation via SMM)
         self.disable_legacy_support();
 
         let regs = self.regs();
 
-        // Stop the controller
         regs.usbcmd().set(0);
 
-        // Wait for halt
         wait_for(100, || regs.usbsts().is_set(USBSTS::HCHALTED));
 
-        // Global reset
         regs.usbcmd().write(USBCMD::GRESET::SET);
         exec::sleep_ms(50).await;
         regs.usbcmd().set(0);
         exec::sleep_ms(10).await;
 
-        // Host controller reset
         regs.usbcmd().write(USBCMD::HCRESET::SET);
 
         if !exec::wait_for(100, || !regs.usbcmd().is_set(USBCMD::HCRESET)).await {
             return Err(UsbError::Timeout);
         }
 
-        // Initialize QH
         let qh = unsafe { &mut *(self.qh as *mut QueueHead) };
         qh.head_link = QueueHead::TERMINATE;
         qh.element_link = QueueHead::TERMINATE;
 
-        // Initialize frame list - all point to our QH
         let frame_list = self.frame_list as *mut u32;
         for i in 0..Self::FRAME_LIST_SIZE {
             // SAFETY: the frame list page holds `FRAME_LIST_SIZE` entries.
@@ -461,23 +396,13 @@ impl UhciController {
         flush_cache_range(u64::from(self.qh), core::mem::size_of::<QueueHead>());
         flush_cache_range(u64::from(self.frame_list), Self::FRAME_LIST_SIZE * 4);
 
-        // Set frame list base
         regs.flbaseadd().set(self.frame_list);
-
-        // Set frame number to 0
         regs.frnum().set(0);
-
-        // Clear status
         regs.usbsts().set(0xFFFF);
-
-        // Disable interrupts
         regs.usbintr().set(0);
-
-        // Start the controller
         regs.usbcmd()
             .write(USBCMD::RS::SET + USBCMD::CF::SET + USBCMD::MAXP::SET);
 
-        // Wait for running
         exec::wait_for(100, || !regs.usbsts().is_set(USBSTS::HCHALTED)).await;
 
         exec::sleep_ms(100).await;
@@ -513,7 +438,6 @@ impl UhciController {
         let is_low_speed = device.speed == UsbSpeed::Low;
         let max_packet = device.ep0_max_packet.max(8) as usize;
 
-        // Build setup packet at start of DMA buffer
         let setup_addr = self.dma_buffer;
         let setup_packet = SetupPacket::new(request_type, request, value, index, data_len as u16);
         unsafe {
@@ -537,7 +461,6 @@ impl UhciController {
         let td_base = self.dma_buffer + 64;
         let data_buffer = self.dma_buffer + DATA_BUF_OFFSET as u32;
 
-        // Copy data for OUT transfers
         if let Some(ref d) = data
             && !is_in
         {
@@ -564,12 +487,10 @@ impl UhciController {
             0
         };
 
-        // TD addresses
         let setup_td_addr = td_base;
         let first_data_td_addr = td_base + 32;
         let status_td_addr = td_base + 32 * (1 + num_data_tds) as u32;
 
-        // Build setup TD
         let next_after_setup = if num_data_tds > 0 {
             first_data_td_addr
         } else {
@@ -579,7 +500,6 @@ impl UhciController {
         *setup_td =
             TransferDescriptor::setup(device.address, setup_addr, next_after_setup, is_low_speed);
 
-        // Build data TDs (one per packet, alternating DATA1/DATA0)
         let mut toggle = true; // First data packet after SETUP is DATA1
         let mut remaining = data_len;
         for i in 0..num_data_tds {
@@ -615,7 +535,6 @@ impl UhciController {
             remaining -= chunk;
         }
 
-        // Build status TD (opposite direction from data, DATA1 toggle)
         let status_td = unsafe { &mut *(status_td_addr as *mut TransferDescriptor) };
         let status_dir_in = if data_len > 0 { !is_in } else { true };
         *status_td = TransferDescriptor::status(device.address, status_dir_in, 0, is_low_speed);
@@ -631,7 +550,6 @@ impl UhciController {
         flush_cache_range(u64::from(td_base), 32 * (num_data_tds + 2));
         barrier::dma_write();
 
-        // Point QH element to first TD
         // SAFETY: the live QH has no outstanding transfer and no CPU alias.
         let element_link = unsafe { QueueHead::element_link_at(self.qh) };
         element_link.set(setup_td_addr);
@@ -685,7 +603,6 @@ impl UhciController {
         invalidate_cache_range(u64::from(td_base), 32 * (num_data_tds + 2));
         barrier::dma_read();
 
-        // Copy received data for IN transfers
         if let Some(d) = data
             && is_in
         {
@@ -867,7 +784,6 @@ impl UsbController for UhciController {
             }
             let chunk = (data.len() - offset).min(max_per_td);
 
-            // Copy data for OUT
             if !is_in {
                 unsafe {
                     ptr::copy_nonoverlapping(
@@ -878,7 +794,6 @@ impl UsbController for UhciController {
                 }
             }
 
-            // Create TD for this chunk
             let mut transfer = TransferDescriptor::data(
                 address,
                 endpoint,
@@ -911,7 +826,6 @@ impl UsbController for UhciController {
             }
             barrier::dma_write();
 
-            // Point QH to TD
             // SAFETY: the live QH has no outstanding transfer and no CPU alias.
             let element_link = unsafe { QueueHead::element_link_at(self.qh) };
             element_link.set(td_addr);
@@ -965,7 +879,6 @@ impl UsbController for UhciController {
 
             let transferred = TransferDescriptor::length_in(status).min(chunk);
 
-            // Copy data for IN
             if is_in && transferred > 0 {
                 invalidate_cache_range(u64::from(data_buffer), transferred);
                 unsafe {
@@ -1000,29 +913,21 @@ impl UsbController for UhciController {
 }
 
 impl UhciController {
-    /// Clean up the controller before handing off to the OS
-    ///
-    /// This must be called before ExitBootServices to ensure Linux's UHCI
-    /// driver can properly initialize the controller. Following libpayload's
-    /// uhci_shutdown and uhci_reset patterns.
     fn reset_controller(&mut self) -> bool {
         let regs = self.regs();
 
         self.disable_legacy_support();
         regs.usbintr().set(0);
-        // 1. Stop the controller
         regs.usbcmd().set(0);
 
-        // 2. Global Reset (hold for at least 10ms per UHCI spec 2.1.1)
+        // Global Reset must be held for at least 10ms per UHCI spec 2.1.1.
         regs.usbcmd().write(USBCMD::GRESET::SET);
         crate::time::delay_ms(50);
         regs.usbcmd().set(0);
         crate::time::delay_ms(10);
 
-        // 3. Host Controller Reset
         regs.usbcmd().write(USBCMD::HCRESET::SET);
 
-        // Wait for reset to complete (should be quick, timeout after 100ms)
         let reset_ok = wait_for(100, || !regs.usbcmd().is_set(USBCMD::HCRESET));
 
         // Leave both interrupt gates disabled and acknowledge any status

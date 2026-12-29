@@ -1,5 +1,3 @@
-//! Runtime image and platform mechanisms handed to the EFI core.
-
 pub(crate) fn runtime_image_source() -> crabefi::RuntimeImageSource<'static> {
     #[cfg(not(feature = "external-runtime-image"))]
     {

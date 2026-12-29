@@ -1,20 +1,9 @@
-//! AArch64 Hardware Random Number Generation
-//!
-//! On ARMv8.5-A and later, the RNDR system register provides a
-//! hardware random number source (FEAT_RNG). On QEMU, this may
-//! or may not be available depending on the CPU model.
-//!
-//! Falls back to SMCCC TRNG (ARM True Random Number Generator)
-//! interface via HVC/SMC if RNDR is not available.
-
 use core::sync::atomic::{AtomicU8, Ordering};
 
 /// SMCCC TRNG function IDs (Arm DEN0098). Only RND has a 64-bit variant.
 const SMCCC_TRNG_VERSION: u32 = 0x8400_0050;
 const SMCCC_TRNG_RND64: u32 = 0xC400_0053;
 
-/// RNG method selector (written once during init, read many times).
-/// Stored as AtomicU8 to avoid `static mut` unsoundness.
 static RNG_METHOD: AtomicU8 = AtomicU8::new(RngMethod::None as u8);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -35,7 +24,6 @@ impl RngMethod {
     }
 }
 
-/// Check if RNDR instruction is available via ID_AA64ISAR0_EL1
 fn has_rndr() -> bool {
     let isar0: u64;
     unsafe {
@@ -49,10 +37,6 @@ fn has_rndr() -> bool {
     ((isar0 >> 60) & 0xF) >= 1
 }
 
-/// Try to read a random value using the RNDR system register
-///
-/// Returns `Some(value)` on success, `None` if the entropy source
-/// is temporarily exhausted.
 fn rndr64() -> Option<u64> {
     for _ in 0..10 {
         let val: u64;
@@ -76,7 +60,6 @@ fn rndr64() -> Option<u64> {
     None
 }
 
-/// Check if SMCCC TRNG is available (via SMC to EL3 / TF-A)
 fn check_smccc_trng() -> bool {
     let ret: u64;
     // SAFETY: SMC follows the SMCCC calling convention: x0 carries the
@@ -96,7 +79,6 @@ fn check_smccc_trng() -> bool {
     version >= 0x10000
 }
 
-/// Get random value via SMCCC TRNG (SMC to EL3 / TF-A)
 fn smccc_trng_rnd64() -> Option<u64> {
     let ret: u64;
     let val: u64;
@@ -117,17 +99,11 @@ fn smccc_trng_rnd64() -> Option<u64> {
     if ret as i64 == 0 { Some(val) } else { None }
 }
 
-/// Initialize RNG support
-///
-/// Checks for RNDR instruction support and SMCCC TRNG availability.
 pub fn init() {
-    if has_rndr() {
-        // Verify RNDR actually works
-        if rndr64().is_some() {
-            RNG_METHOD.store(RngMethod::Rndr as u8, Ordering::Release);
-            log::info!("RNG: RNDR instruction available (FEAT_RNG)");
-            return;
-        }
+    if has_rndr() && rndr64().is_some() {
+        RNG_METHOD.store(RngMethod::Rndr as u8, Ordering::Release);
+        log::info!("RNG: RNDR instruction available (FEAT_RNG)");
+        return;
     }
 
     if check_smccc_trng() {
@@ -139,15 +115,10 @@ pub fn init() {
     log::warn!("RNG: No hardware RNG available");
 }
 
-/// Check if hardware RNG is available and functional
 pub fn is_supported() -> bool {
     RngMethod::from_u8(RNG_METHOD.load(Ordering::Acquire)) != RngMethod::None
 }
 
-/// Fill a byte buffer with random data
-///
-/// # Returns
-/// `true` if the buffer was filled, `false` if RNG is not available
 pub fn fill_random(buffer: &mut [u8]) -> bool {
     let method = RngMethod::from_u8(RNG_METHOD.load(Ordering::Acquire));
     let get_random = match method {

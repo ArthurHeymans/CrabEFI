@@ -1,21 +1,3 @@
-//! Cooperative async for overlapping hardware waits.
-//!
-//! Boot-time device bring-up is dominated by fixed delays and polling loops
-//! (port power-on, resets, link training, controller ready bits). Drivers
-//! express those waits as futures so that independent controllers and ports
-//! wait concurrently instead of back-to-back.
-//!
-//! There are no interrupts and no wakers: [`block_on`] busy-polls the
-//! top-level future and every pending leaf re-checks its condition when
-//! polled. This is the same spinning the synchronous helpers in
-//! [`crate::time`] do, just interleaved.
-//!
-//! Rules for async driver code:
-//! - Never hold a lock (spin `Mutex`, `LocalCell` borrow, ...) across an
-//!   `.await`: another task polled in the meantime would deadlock on it.
-//! - Hardware sequences that must not interleave with other tasks (e.g. a
-//!   PCI config address/data pair) must not contain an `.await`.
-
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::future::Future;
@@ -29,31 +11,22 @@ pub use embassy_futures::yield_now;
 use crate::cell::{Local, LocalCell};
 use crate::time::Timeout;
 
-/// A heap-allocated future, for heterogeneous or recursive async calls.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 static BACKGROUND: Background = Background::new();
 
-/// Schedule a future to be polled from firmware idle loops.
 pub fn spawn(task: impl Future<Output = ()> + 'static) {
     BACKGROUND.spawn(task);
 }
 
-/// Poll each existing background task once, without waiting for any of them.
-/// Calls made from a background task are ignored.
 pub fn poll_background() {
     BACKGROUND.poll();
 }
 
-/// Permanently stop background work, retaining task storage for OS handoff.
 pub fn stop_background() {
     BACKGROUND.state.set(ExecState::Stopped);
 }
 
-/// Lifecycle of the cooperative background executor.
-///
-/// `Stopped` is an absorbing terminal state: once entered (even from inside a
-/// polled task), neither polling nor spawning can resume.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExecState {
     Idle,
@@ -61,7 +34,6 @@ enum ExecState {
     Stopped,
 }
 
-/// Restores `Idle` when leaving `poll()`, without clobbering `Stopped`.
 struct PollGuard<'a>(&'a LocalCell<ExecState>);
 
 impl Drop for PollGuard<'_> {
@@ -103,7 +75,6 @@ impl Background {
             if self.state.get() == ExecState::Stopped {
                 return;
             }
-            // Poll without a borrow so a task can spawn another task.
             let task = self.tasks.borrow_mut()[i].take();
             let Some(mut task) = task else { continue };
             let result = task.as_mut().poll(&mut cx);
@@ -120,7 +91,6 @@ impl Background {
     }
 }
 
-/// Wait at least `us` microseconds, letting other tasks run meanwhile.
 pub async fn sleep_us(us: u64) {
     #[cfg(miri)]
     {
@@ -136,16 +106,10 @@ pub async fn sleep_us(us: u64) {
     }
 }
 
-/// Wait at least `ms` milliseconds, letting other tasks run meanwhile.
 pub async fn sleep_ms(ms: u64) {
     sleep_us(ms * 1000).await;
 }
 
-/// Async counterpart of [`crate::time::wait_for`].
-///
-/// Returns `true` as soon as `condition()` holds, `false` once `timeout_ms`
-/// expired without it holding. The condition is checked one final time after
-/// expiry so a slow poll interleaving cannot turn success into a timeout.
 pub async fn wait_for(timeout_ms: u64, mut condition: impl FnMut() -> bool) -> bool {
     let timeout = Timeout::from_ms(timeout_ms);
     loop {
@@ -159,7 +123,6 @@ pub async fn wait_for(timeout_ms: u64, mut condition: impl FnMut() -> bool) -> b
     }
 }
 
-/// Run all futures concurrently and return their outputs in input order.
 pub async fn join_all<'a, T>(futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
     JoinAll {
         slots: futures.into_iter().map(Slot::Pending).collect(),
@@ -176,7 +139,6 @@ struct JoinAll<'a, T> {
     slots: Vec<Slot<'a, T>>,
 }
 
-// Outputs are never pinned: they are only moved in once their future is done.
 impl<T> Unpin for JoinAll<'_, T> {}
 
 impl<T> Future for JoinAll<'_, T> {
@@ -295,7 +257,6 @@ mod tests {
             .rev()
             .map(|n| {
                 Box::pin(async move {
-                    // Later inputs finish first.
                     for _ in 0..n {
                         yield_now().await;
                     }

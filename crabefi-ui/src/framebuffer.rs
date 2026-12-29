@@ -1,7 +1,3 @@
-/// Framebuffer configuration for the Graphics Output Protocol.
-///
-/// The platform provides this when a framebuffer is available. CrabEFI uses
-/// it for the EFI GOP protocol and the text-mode boot menu.
 #[derive(Debug, Clone, Copy)]
 pub struct FramebufferConfig {
     /// Physical address of the framebuffer memory.
@@ -46,21 +42,14 @@ impl FramebufferConfig {
         core::ptr::with_exposed_provenance_mut(self.physical_address as usize)
     }
 
-    /// Byte offset for a pixel at coordinates (x, y).
-    ///
-    /// Uses `u64` intermediates to avoid overflow on large framebuffers.
     pub fn pixel_offset(&self, x: u32, y: u32) -> usize {
         let bpp = self.bits_per_pixel as u64 / 8;
         (y as u64 * self.stride as u64 * bpp + x as u64 * bpp) as usize
     }
 
-    /// Encode a pixel value for the framebuffer's native format.
-    ///
     /// For 32bpp, returns the native pixel encoding.
     /// For 16bpp, returns the 16-bit pixel zero-extended to u32.
     /// For other bpp, returns 0.
-    ///
-    /// crabios encodes a text cell's two colors once with it.
     pub fn encode_pixel(&self, r: u8, g: u8, b: u8) -> u32 {
         match self.bits_per_pixel {
             32 => self.encode_pixel_32(r, g, b),
@@ -69,11 +58,8 @@ impl FramebufferConfig {
         }
     }
 
-    /// Load the pixel of type `T` at byte `offset` of the framebuffer.
-    ///
     /// `T` is `u32` or `u16` for 32 and 16 bpp, so a pixel stays one access
     /// of its width on strict-alignment targets, and `[u8; 3]` for 24 bpp.
-    ///
     /// # Safety
     ///
     /// `offset..offset + size_of::<T>()` must lie inside the mapped
@@ -83,8 +69,6 @@ impl FramebufferConfig {
         unsafe { self.as_ptr().add(offset).cast::<T>().read() }
     }
 
-    /// Store the pixel `value` at byte `offset` of the framebuffer.
-    ///
     /// # Safety
     ///
     /// As for [`Self::load`].
@@ -93,8 +77,6 @@ impl FramebufferConfig {
         unsafe { self.as_ptr().add(offset).cast::<T>().write(value) }
     }
 
-    /// Read the native pixel value at (x, y), zero-extended to `u32`.
-    ///
     /// # Safety
     ///
     /// The framebuffer must be accessible and (x, y) must be in bounds.
@@ -114,8 +96,6 @@ impl FramebufferConfig {
         }
     }
 
-    /// Write a native pixel value previously returned by [`Self::read_raw`].
-    ///
     /// # Safety
     ///
     /// The framebuffer must be accessible and (x, y) must be in bounds.
@@ -133,7 +113,6 @@ impl FramebufferConfig {
         }
     }
 
-    /// Decode a native pixel value to 8-bit RGB using the channel masks.
     pub fn decode_pixel(&self, value: u32) -> (u8, u8, u8) {
         let channel = |pos: u8, size: u8| {
             if size == 0 || pos >= 32 {
@@ -149,8 +128,6 @@ impl FramebufferConfig {
         )
     }
 
-    /// Write a pixel at (x, y) with the given RGB color.
-    ///
     /// # Safety
     ///
     /// The framebuffer must be accessible and (x, y) must be in bounds.
@@ -170,15 +147,11 @@ impl FramebufferConfig {
         }
     }
 
-    /// Fill a framebuffer region with a solid color.
-    ///
     /// # Safety
     ///
     /// `dst` must point to `pixel_count * (bits_per_pixel/8)` writable bytes
     /// within the framebuffer.
     pub unsafe fn fill_pixels(&self, dst: *mut u8, pixel_count: usize, r: u8, g: u8, b: u8) {
-        /// The `count` pixels of type `T` at `dst`, as in `load`.
-        ///
         /// # Safety
         ///
         /// As for `fill_pixels`, and `dst` must be aligned for `T`.
@@ -201,8 +174,6 @@ impl FramebufferConfig {
         }
     }
 
-    /// Fill the entire framebuffer with a solid color.
-    ///
     /// # Safety
     ///
     /// The framebuffer must be accessible.
@@ -225,11 +196,6 @@ impl FramebufferConfig {
         }
     }
 
-    /// Clear the entire framebuffer.
-    ///
-    /// Unlike [`Self::fill_solid`], leaves a framebuffer with an unsupported
-    /// pixel size untouched.
-    ///
     /// # Safety
     ///
     /// The framebuffer must be accessible.

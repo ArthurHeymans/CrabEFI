@@ -182,7 +182,6 @@ fn next_variable_name(
     output.write(name, slot.guid)
 }
 
-/// Caller-supplied GetNextVariableName output buffers.
 struct NameOutput {
     supplied: usize,
     variable_name_size: *mut usize,
@@ -317,9 +316,6 @@ fn variable_info(
     let phase = Phase::current();
     validate_query_attributes(attributes, phase.boot_services() && !phase.runtime())?;
     let lease = state::lease()?;
-    // Without retained staging the RAM store still answers: runtime-visible
-    // volatile variables stay readable (they are writable only before
-    // ExitBootServices) and SetVariable stays the authority on NV failures.
     // SAFETY: all required outputs were checked non-null.
     unsafe {
         maximum_variable_storage_size.write(VariableStore::maximum_storage());
@@ -329,11 +325,6 @@ fn variable_info(
     Ok(())
 }
 
-/// QueryVariableInfo attribute checks (UEFI 2.10 §8.2.6, as EDK II's
-/// variable driver): volatile and non-volatile queries are both valid, and
-/// so is `APPEND_WRITE` (Linux asks with the attributes of an appending
-/// write). Volatile and non-volatile variables share one arena, so both
-/// get the same answer.
 fn validate_query_attributes(attributes: u32, boot_services: bool) -> Result<(), efi::Status> {
     let attributes =
         VariableAttributes::from_bits(attributes).ok_or(efi::Status::INVALID_PARAMETER)?;
@@ -364,7 +355,6 @@ fn validate_query_attributes(attributes: u32, boot_services: bool) -> Result<(),
     Ok(())
 }
 
-/// Variable name copied out of caller memory, without its terminator.
 type Name = heapless::Vec<u16, MAX_VARIABLE_NAME_LEN>;
 
 fn read_name(pointer: *const u16) -> Result<Name, efi::Status> {
@@ -414,8 +404,6 @@ mod tests {
         ));
     }
 
-    /// UEFI 2.10, 8.2 GetVariable: a NULL Data is only an error when
-    /// DataSize is large enough.
     #[test]
     fn a_null_buffer_gets_the_size_or_invalid_parameter() {
         let value = [1, 2, 3];

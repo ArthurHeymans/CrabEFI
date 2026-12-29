@@ -1,13 +1,3 @@
-//! Reject tests that check memory layout or feed hand-assembled bytes.
-//!
-//! Such tests re-state a struct layout that zerocopy and the compiler already
-//! guarantee, or test a parser against input written to match it. Test input
-//! comes from the real toolchain or a real artifact (`include_bytes!` of a
-//! built file); layout is a `#[repr(C)]` zerocopy type, not an assertion.
-//!
-//! The check is syntactic, so it flags only unambiguous constructs: it misses
-//! fixtures that hide their offsets, and never flags ordinary arrays of values.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,12 +8,8 @@ use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, ExprLit, Item, Lit, Meta, Token};
 
-/// Integer-literal arrays longer than a GUID or IPv6 address are a dump.
 const BLOB_ELEMENTS: usize = 17;
-/// Byte strings with at least this many `\x` escapes are a hand-written dump.
 const BLOB_ESCAPES: usize = 8;
-/// zerocopy conversions between a fixed-layout type and its bytes. `as_bytes`
-/// is left out: `str` has one too.
 const ZEROCOPY_CONVERSIONS: &[&str] = &[
     "read_from_bytes",
     "read_from_prefix",
@@ -99,7 +85,6 @@ pub(crate) fn check(root: &Path) -> Result<()> {
     )
 }
 
-/// Tracked Rust files, as CI checks them out.
 fn rust_files(root: &Path) -> Result<Vec<PathBuf>> {
     let output = std::process::Command::new("git")
         .current_dir(root)
@@ -119,9 +104,6 @@ fn rust_files(root: &Path) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
-/// Integration tests, test-named files, files with `#![cfg(test)]`, and files
-/// declared only from test code. A production file that an integration test
-/// also includes with `#[path]` stays production code.
 fn test_only_files(root: &Path, parsed: &[(PathBuf, syn::File)]) -> BTreeSet<PathBuf> {
     let mut test_files: BTreeSet<PathBuf> = parsed
         .iter()
@@ -135,14 +117,12 @@ fn test_only_files(root: &Path, parsed: &[(PathBuf, syn::File)]) -> BTreeSet<Pat
         })
         .map(|(file, _)| file.clone())
         .collect();
-    // Who declares each file, and whether that declaration is test-only.
     let mut declared_by: BTreeMap<PathBuf, Vec<(&PathBuf, bool)>> = BTreeMap::new();
     for (parent, syntax) in parsed {
         for (child, test) in module_files(parent, &syntax.items) {
             declared_by.entry(child).or_default().push((parent, test));
         }
     }
-    // Grow until stable: a file is test-only when every declaration of it is.
     loop {
         let found: Vec<PathBuf> = declared_by
             .iter()
@@ -161,19 +141,15 @@ fn test_only_files(root: &Path, parsed: &[(PathBuf, syn::File)]) -> BTreeSet<Pat
     }
 }
 
-/// Files of the `mod x;` declarations in `file`, and whether each is declared
-/// from test-only code, resolved as rustc does.
 fn module_files(file: &Path, items: &[Item]) -> Vec<(PathBuf, bool)> {
     let dir = file.parent().unwrap_or(Path::new(""));
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    // Children of `foo.rs` live in `foo/`; of `mod.rs` and crate roots, beside it.
     let child_dir = if matches!(stem, "mod" | "lib" | "main") {
         dir.to_path_buf()
     } else {
         dir.join(stem)
     };
     let mut out = Vec::new();
-    // (items, test-only, directory for plain `mod x;`, directory for `#[path]`)
     let mut stack = vec![(items, false, child_dir, dir.to_path_buf())];
     while let Some((items, test, module_dir, path_dir)) = stack.pop() {
         for item in items {
@@ -212,7 +188,6 @@ fn path_attr(attrs: &[Attribute]) -> Option<String> {
     })
 }
 
-/// `#[test]`, or a `#[cfg(..)]` that requires `test`.
 fn is_test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("test")
@@ -247,15 +222,12 @@ fn is_int_literal(expr: &Expr) -> bool {
     }
 }
 
-/// An unsuffixed or `u8` integer literal that fits in a byte.
 fn is_byte_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Lit(ExprLit { lit: Lit::Int(int), .. })
         if matches!(int.suffix(), "" | "u8")
             && int.base10_parse::<u64>().is_ok_and(|value| value <= 0xff))
 }
 
-/// An integer literal, a `size_of`/`offset_of` layout constant, or arithmetic
-/// on those.
 fn is_fixed_offset(expr: &Expr) -> bool {
     match expr {
         Expr::Binary(binary) => is_fixed_offset(&binary.left) && is_fixed_offset(&binary.right),
@@ -272,7 +244,6 @@ fn is_fixed_offset(expr: &Expr) -> bool {
     }
 }
 
-/// `size_of::<T>()`, `size_of_val(&x)` or `offset_of!(T, f)`, possibly cast.
 fn is_layout_size(expr: &Expr) -> bool {
     match expr {
         Expr::Cast(cast) => is_layout_size(&cast.expr),
@@ -288,7 +259,6 @@ fn is_layout_size(expr: &Expr) -> bool {
     }
 }
 
-/// `buf[4..8]`, `buf[..4]`, `buf[76..]`, `buf[size_of::<Header>()..]`.
 fn is_fixed_range(expr: &Expr) -> bool {
     let Expr::Index(index) = expr else {
         return false;
@@ -301,7 +271,6 @@ fn is_fixed_range(expr: &Expr) -> bool {
         && range.end.as_deref().is_none_or(is_fixed_offset)
 }
 
-/// `&[2051, 2054]` or `&[0_u32, 1]`: an array of values, not of bytes.
 fn holds_wide_values(expr: &Expr) -> bool {
     match expr {
         Expr::Reference(reference) => holds_wide_values(&reference.expr),
@@ -310,7 +279,6 @@ fn holds_wide_values(expr: &Expr) -> bool {
     }
 }
 
-/// `&x.to_le_bytes()` and the like.
 fn encodes_integer(expr: &Expr) -> bool {
     match expr {
         Expr::Reference(reference) => encodes_integer(&reference.expr),
@@ -324,7 +292,6 @@ fn encodes_integer(expr: &Expr) -> bool {
 
 struct Visitor<'a> {
     file: &'a Path,
-    /// Nesting depth inside test-only code; zero outside it.
     depth: usize,
     findings: &'a mut Vec<Finding>,
 }
@@ -366,7 +333,6 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         self.within(&f.attrs, |v| visit::visit_impl_item_fn(v, f));
     }
 
-    /// Look inside `vec![..]`, `assert_eq!(..)` and other expression macros.
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         let name = mac.path.segments.last().map(|s| s.ident.to_string());
         if name.as_deref() == Some("offset_of") {
@@ -374,14 +340,12 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             return;
         }
         if let Ok(args) = mac.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated) {
-            // `vec![0x7f, 0x45, ..]` is an array literal by another name.
             if name.as_deref() == Some("vec")
                 && args.len() >= BLOB_ELEMENTS
                 && args.iter().all(is_byte_literal)
             {
                 self.flag(mac.path.segments[0].ident.span(), Rule::Dump);
             }
-            // `assert_eq!(size_of::<Header>(), 28)` re-states a layout.
             if matches!(name.as_deref(), Some("assert_eq" | "assert_ne"))
                 && args.iter().any(is_layout_size)
                 && args.iter().any(is_int_literal)

@@ -1,14 +1,5 @@
-//! Compact stable sorting for small firmware collections.
-//!
-//! `core::slice::sort*` monomorphizes Rust's full driftsort/ipnsort/heapsort
-//! machinery per element and key type (~3-4 KiB per call site). The tables and
-//! device lists sorted in CrabEFI are small (typically a handful to at most
-//! ~100 entries), where an in-place stable insertion sort avoids both that
-//! code-size cost and driftsort's heap scratch allocation.
-
 use core::cmp::Ordering;
 
-/// Sort `slice` stably in-place using `compare`.
 pub fn sort_by<T>(slice: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) {
     for i in 1..slice.len() {
         let mut j = i;
@@ -19,7 +10,6 @@ pub fn sort_by<T>(slice: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) 
     }
 }
 
-/// Sort `slice` stably in-place by a key extracted with `key`.
 pub fn sort_by_key<T, K: Ord>(slice: &mut [T], mut key: impl FnMut(&T) -> K) {
     sort_by(slice, |a, b| key(a).cmp(&key(b)));
 }

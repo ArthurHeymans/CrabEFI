@@ -1,10 +1,3 @@
-//! Device Path Protocol Test Application
-//!
-//! Tests CrabEFI's Device Path Utilities, Device Path To Text, Device Path
-//! From Text protocol implementations.
-//!
-//! Each test prints [PASS] or [FAIL] markers that the xtask test runner checks.
-
 #![no_std]
 #![no_main]
 
@@ -18,16 +11,11 @@ use r_efi::protocols::{
 static mut BOOT_SERVICES: *mut efi::BootServices = core::ptr::null_mut();
 static mut CON_OUT: *mut r_efi::protocols::simple_text_output::Protocol = core::ptr::null_mut();
 
-// ============================================================================
-// Output helpers
-// ============================================================================
-
 fn print(s: &str) {
     let con_out = unsafe { CON_OUT };
     if con_out.is_null() {
         return;
     }
-    // Print in chunks that fit our small buffer
     let mut buf: [Char16; 128] = [0; 128];
     let mut idx = 0;
     for c in s.chars() {
@@ -75,10 +63,6 @@ fn print_dec(mut val: usize) {
     print(s);
 }
 
-// ============================================================================
-// Protocol location helpers
-// ============================================================================
-
 fn locate_protocol(guid: &mut Guid) -> *mut c_void {
     let bs = unsafe { BOOT_SERVICES };
     let mut interface: *mut c_void = core::ptr::null_mut();
@@ -89,17 +73,14 @@ fn locate_protocol(guid: &mut Guid) -> *mut c_void {
     interface
 }
 
-/// Read node type at offset 0
 unsafe fn node_type(node: *const u8) -> u8 {
     unsafe { *node }
 }
 
-/// Read node length at offset 2-3
 unsafe fn node_len(node: *const u8) -> u16 {
     unsafe { u16::from_le_bytes([*node.add(2), *node.add(3)]) }
 }
 
-/// Convert a null-terminated UCS-2 string to ASCII for printing
 fn ucs2_to_ascii_print(text: *const Char16) {
     if text.is_null() {
         print("(null)");
@@ -120,13 +101,11 @@ fn ucs2_to_ascii_print(text: *const Char16) {
         }
         i += 1;
         if i > 512 {
-            break; // safety limit
+            break;
         }
     }
 }
 
-// Independent UEFI wire fixtures: ACPI PNP0A03/UID 0, PCI device 1/function
-// 0, and USB port 1/interface 0, each followed by End Entire where appropriate.
 const PCI_ROOT_PATH: [u8; 16] = [
     2, 1, 12, 0, 0xd0, 0x41, 3, 0x0a, 0, 0, 0, 0, 0x7f, 0xff, 4, 0,
 ];
@@ -156,7 +135,6 @@ fn ucs2_equals_ascii(text: *const Char16, expected: &str) -> bool {
     unsafe { *(text as *const u16).add(expected.len()) == 0 }
 }
 
-/// Free a pool allocation
 fn free_pool(ptr: *mut c_void) {
     if !ptr.is_null() {
         let bs = unsafe { BOOT_SERVICES };
@@ -164,19 +142,14 @@ fn free_pool(ptr: *mut c_void) {
     }
 }
 
-// ============================================================================
-// Device Path Utilities Tests
-// ============================================================================
-
 fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, usize) {
     let mut passed = 0usize;
     let mut failed = 0usize;
 
     println("--- Device Path Utilities Protocol ---");
 
-    // Test 1: CreateDeviceNode
     {
-        let node = unsafe { (dpu.create_device_node)(0x01, 0x01, 6) }; // PCI node: type=HW, sub=PCI, len=6
+        let node = unsafe { (dpu.create_device_node)(0x01, 0x01, 6) };
         if !node.is_null() {
             let ntype = unsafe { node_type(node as *const u8) };
             let nlen = unsafe { node_len(node as *const u8) };
@@ -198,9 +171,8 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
         }
     }
 
-    // Test 2: CreateDeviceNode with too-small length should fail
     {
-        let node = unsafe { (dpu.create_device_node)(0x01, 0x01, 2) }; // len < 4 = invalid
+        let node = unsafe { (dpu.create_device_node)(0x01, 0x01, 2) };
         if node.is_null() {
             println("[PASS] create_device_node_invalid: Rejected length < 4");
             passed += 1;
@@ -211,7 +183,6 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
         }
     }
 
-    // Test 3: GetDevicePathSize on NULL
     {
         let size = unsafe { (dpu.get_device_path_size)(core::ptr::null()) };
         if size == 0 {
@@ -225,10 +196,8 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
         }
     }
 
-    // Test 4: Build a device path and check its size
-    // Create ACPI node (12 bytes) -> we need a full path with End node
     {
-        let acpi = unsafe { (dpu.create_device_node)(0x02, 0x01, 12) }; // ACPI node
+        let acpi = unsafe { (dpu.create_device_node)(0x02, 0x01, 12) };
         if !acpi.is_null() {
             unsafe {
                 core::ptr::copy_nonoverlapping(
@@ -237,12 +206,10 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
                     8,
                 );
             }
-            // AppendDeviceNode(NULL, acpi) should create a path: acpi + end(4) = 16 bytes
             let path = unsafe { (dpu.append_device_node)(core::ptr::null(), acpi) };
             if !path.is_null() {
                 let size = unsafe { (dpu.get_device_path_size)(path) };
                 if size == 16 && unsafe { bytes_match(path, &PCI_ROOT_PATH) } {
-                    // Check node contents and the terminal End Entire node too.
                     println("[PASS] get_size: ACPI+End path is 16 bytes");
                     passed += 1;
                 } else {
@@ -252,7 +219,6 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
                     failed += 1;
                 }
 
-                // Test 5: DuplicateDevicePath
                 let dup = unsafe { (dpu.duplicate_device_path)(path) };
                 if !dup.is_null() {
                     let dup_size = unsafe { (dpu.get_device_path_size)(dup) };
@@ -286,9 +252,7 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
         }
     }
 
-    // Test 6: AppendDevicePath with two paths
     {
-        // Create path1: PCI(dev=1,func=0) + End
         let pci = unsafe { (dpu.create_device_node)(0x01, 0x01, 6) };
         if !pci.is_null() {
             unsafe {
@@ -298,7 +262,6 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
         let path1 = unsafe { (dpu.append_device_node)(core::ptr::null(), pci) };
         free_pool(pci as *mut c_void);
 
-        // Create path2: USB(port=1,iface=0) + End
         let usb = unsafe { (dpu.create_device_node)(0x03, 0x05, 6) };
         if !usb.is_null() {
             unsafe {
@@ -311,7 +274,6 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
         if !path1.is_null() && !path2.is_null() {
             let combined = unsafe { (dpu.append_device_path)(path1, path2) };
             if !combined.is_null() {
-                // Expected: PCI(6) + USB(6) + End(4) = 16
                 let size = unsafe { (dpu.get_device_path_size)(combined) };
                 if size == 16
                     && unsafe {
@@ -342,13 +304,11 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
         free_pool(path2 as *mut c_void);
     }
 
-    // Test 7: AppendDevicePath with both NULL
     {
         let result = unsafe { (dpu.append_device_path)(core::ptr::null(), core::ptr::null()) };
         if !result.is_null() {
             let size = unsafe { (dpu.get_device_path_size)(result) };
             if size == 4 && unsafe { bytes_match(result, &[0x7f, 0xff, 4, 0]) } {
-                // Exactly one End Entire node.
                 println("[PASS] append_both_null: Returns end-only path (4 bytes)");
                 passed += 1;
             } else {
@@ -364,7 +324,6 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
         }
     }
 
-    // Test 8: IsDevicePathMultiInstance (single instance)
     {
         let node = unsafe { (dpu.create_device_node)(0x01, 0x01, 6) };
         let path = unsafe { (dpu.append_device_node)(core::ptr::null(), node) };
@@ -383,7 +342,6 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
         }
     }
 
-    // Test 9: AppendDevicePathInstance + IsDevicePathMultiInstance
     {
         let node1 = unsafe { (dpu.create_device_node)(0x01, 0x01, 6) };
         if !node1.is_null() {
@@ -415,13 +373,11 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
                     failed += 1;
                 }
 
-                // Test 10: GetNextDevicePathInstance
                 let mut iter = multi_path as *mut device_path::Protocol;
                 let mut inst_size: usize = 0;
                 let inst1 =
                     unsafe { (dpu.get_next_device_path_instance)(&mut iter, &mut inst_size) };
                 if !inst1.is_null() && inst_size == 10 && unsafe { bytes_match(inst1, &PCI_PATH) } {
-                    // First instance: PCI(6) + End(4) = 10
                     println("[PASS] get_next_instance_1: First instance is 10 bytes");
                     passed += 1;
                     free_pool(inst1 as *mut c_void);
@@ -451,7 +407,6 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
                         free_pool(inst2 as *mut c_void);
                     }
 
-                    // After second instance, iter should be NULL
                     if iter.is_null() {
                         println(
                             "[PASS] get_next_instance_end: Iterator is NULL after last instance",
@@ -479,10 +434,6 @@ fn test_device_path_utilities(dpu: &device_path_utilities::Protocol) -> (usize, 
     (passed, failed)
 }
 
-// ============================================================================
-// Device Path To Text Tests
-// ============================================================================
-
 fn test_device_path_to_text(
     dpu: &device_path_utilities::Protocol,
     dpt: &device_path_to_text::Protocol,
@@ -493,24 +444,16 @@ fn test_device_path_to_text(
     println("");
     println("--- Device Path To Text Protocol ---");
 
-    // Test 1: Convert a PCI node to text
     {
         let pci = unsafe { (dpu.create_device_node)(0x01, 0x01, 6) };
         if !pci.is_null() {
-            // Set function=0, device=0x1F at offsets 4,5
             unsafe {
                 *(pci as *mut u8).add(4) = 0; // function
                 *(pci as *mut u8).add(5) = 0x1F; // device
             }
-            let text = unsafe {
-                (dpt.convert_device_node_to_text)(
-                    pci,
-                    Boolean::FALSE, // not display_only
-                    Boolean::FALSE,
-                )
-            };
+            let text =
+                unsafe { (dpt.convert_device_node_to_text)(pci, Boolean::FALSE, Boolean::FALSE) };
             if !text.is_null() {
-                // Should be "Pci(0x1F,0x0)"
                 print("[    ] node_to_text_pci: \"");
                 ucs2_to_ascii_print(text);
                 println("\"");
@@ -530,9 +473,7 @@ fn test_device_path_to_text(
         }
     }
 
-    // Test 2: Convert a full device path (ACPI/PCI) to text
     {
-        // Build ACPI(PNP0A03,0)/PCI(1,0)/End
         let acpi = unsafe { (dpu.create_device_node)(0x02, 0x01, 12) };
         if !acpi.is_null() {
             // HID = 0x0a0341d0 (PNP0A03) at offset 4, UID = 0 at offset 8
@@ -560,7 +501,6 @@ fn test_device_path_to_text(
                         (dpt.convert_device_path_to_text)(full_path, Boolean::FALSE, Boolean::FALSE)
                     };
                     if !text.is_null() {
-                        // Should be "PciRoot(0x0)/Pci(0x1,0x0)"
                         print("[    ] path_to_text_pci_root: \"");
                         ucs2_to_ascii_print(text);
                         println("\"");
@@ -584,7 +524,6 @@ fn test_device_path_to_text(
         }
     }
 
-    // Test 3: Convert a generic EISA ACPI node using EDK2-compatible PNPxxxx text
     {
         let acpi = unsafe { (dpu.create_device_node)(0x02, 0x01, 12) };
         if !acpi.is_null() {
@@ -615,7 +554,6 @@ fn test_device_path_to_text(
         }
     }
 
-    // Test 4: Convert NULL should return NULL
     {
         let text = unsafe {
             (dpt.convert_device_path_to_text)(core::ptr::null_mut(), Boolean::FALSE, Boolean::FALSE)
@@ -633,10 +571,6 @@ fn test_device_path_to_text(
     (passed, failed)
 }
 
-// ============================================================================
-// Device Path From Text Tests
-// ============================================================================
-
 fn test_device_path_from_text(
     dpu: &device_path_utilities::Protocol,
     dpft: &device_path_from_text::Protocol,
@@ -648,7 +582,6 @@ fn test_device_path_from_text(
     println("");
     println("--- Device Path From Text Protocol ---");
 
-    // Test 1: ConvertTextToDeviceNode for PciRoot(0x0)
     {
         let text: [u16; 13] = [
             b'P' as u16,
@@ -687,7 +620,6 @@ fn test_device_path_from_text(
         }
     }
 
-    // Test 2: ConvertTextToDeviceNode for EDK2-style Acpi(PNPxxxx,UID)
     {
         let text: [u16; 18] = [
             b'A' as u16,
@@ -736,7 +668,6 @@ fn test_device_path_from_text(
         }
     }
 
-    // Test 3: ConvertTextToDevicePath for "PciRoot(0x0)/Pci(0x1,0x0)"
     {
         let text: [u16; 27] = [
             b'P' as u16,
@@ -765,12 +696,11 @@ fn test_device_path_from_text(
             b'0' as u16,
             b')' as u16,
             0,
-            0, // Extra null for safety
+            0,
         ];
         let path = unsafe { (dpft.convert_text_to_device_path)(text.as_ptr() as *const Char16) };
         if !path.is_null() {
             let size = unsafe { (dpu.get_device_path_size)(path) };
-            // ACPI(12) + PCI(6) + End(4) = 22
             if size == 22 && unsafe { bytes_match(path, &PCI_ROOT_PCI_PATH) } {
                 println("[PASS] text_to_path_pci: Path is 22 bytes (ACPI+PCI+End)");
                 passed += 1;
@@ -781,7 +711,6 @@ fn test_device_path_from_text(
                 failed += 1;
             }
 
-            // Test 3: Round-trip: text->path->text should produce equivalent text
             let text_out =
                 unsafe { (dpt.convert_device_path_to_text)(path, Boolean::FALSE, Boolean::FALSE) };
             if !text_out.is_null() {
@@ -808,7 +737,6 @@ fn test_device_path_from_text(
         }
     }
 
-    // Test 4: ConvertTextToDeviceNode for a file path (unrecognized keyword -> file path node)
     {
         let text: [u16; 14] = [
             b'\\' as u16,
@@ -838,7 +766,6 @@ fn test_device_path_from_text(
                     "\\EFI\\BOOT\\t.e",
                 )
             {
-                // Media type, File Path subtype
                 println("[PASS] text_to_node_filepath: File path parsed as Media/FilePath node");
                 passed += 1;
             } else {
@@ -856,8 +783,6 @@ fn test_device_path_from_text(
         }
     }
 
-    // The canonical text of a path made from text. The input differs from it, or
-    // a file path node with the same text would pass.
     for (name, text, canonical) in [
         ("round_trip_scsi", "scsi(1,2)", "Scsi(0x1,0x2)"),
         (
@@ -888,7 +813,6 @@ fn test_device_path_from_text(
         free_pool(path.cast());
     }
 
-    // A file name outside ASCII
     {
         let name = [b'\\' as u16, 0xe9, 0x4e2d, 0];
         let expected_len = 4 + name.len() * 2;
@@ -913,7 +837,6 @@ fn test_device_path_from_text(
         free_pool(node.cast());
     }
 
-    // Recognized keyword with an out-of-range argument returns NULL (not a file path).
     {
         let text = "Pci(256,0)";
         let mut wide = [0u16; 16];
@@ -931,7 +854,6 @@ fn test_device_path_from_text(
         }
     }
 
-    // Test 5: NULL input returns NULL
     {
         let node = unsafe { (dpft.convert_text_to_device_node)(core::ptr::null()) };
         if node.is_null() {
@@ -947,7 +869,6 @@ fn test_device_path_from_text(
     (passed, failed)
 }
 
-/// The device path on a handle, or `None` if it has none or an empty one.
 fn handle_path(dpu: &device_path_utilities::Protocol, handle: Handle) -> Option<&'static [u8]> {
     let bs = unsafe { &*BOOT_SERVICES };
     let mut guid = device_path::PROTOCOL_GUID;
@@ -965,7 +886,6 @@ fn handle_path(dpu: &device_path_utilities::Protocol, handle: Handle) -> Option<
     (!bytes.is_empty()).then_some(bytes)
 }
 
-/// The handles that carry a protocol, in a pool buffer the caller frees.
 fn locate_handles(mut guid: Guid) -> Option<&'static [Handle]> {
     let bs = unsafe { &*BOOT_SERVICES };
     let mut count = 0usize;
@@ -986,11 +906,6 @@ fn locate_handles(mut guid: Guid) -> Option<&'static [Handle]> {
     Some(unsafe { core::slice::from_raw_parts(buffer, count) })
 }
 
-/// A device path names one disk or partition handle: boot loaders that match
-/// on a path could otherwise find the wrong one.
-///
-/// Compares block devices with every handle that has a path, such as those for
-/// Storage Security.
 fn test_block_device_paths_are_unique(
     dpu: &device_path_utilities::Protocol,
     dpt: &device_path_to_text::Protocol,
@@ -1032,17 +947,13 @@ fn test_block_device_paths_are_unique(
     unique
 }
 
-// ============================================================================
-// Entry point
-// ============================================================================
-
 #[no_mangle]
 pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemTable) -> Status {
     unsafe {
         CON_OUT = (*system_table).con_out;
         BOOT_SERVICES = (*system_table).boot_services;
     }
-    let _ = image_handle; // unused
+    let _ = image_handle;
 
     println("==============================================");
     println("  CrabEFI Device Path Protocol Test Suite");
@@ -1052,7 +963,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     let mut total_passed = 0usize;
     let mut total_failed = 0usize;
 
-    // Locate Device Path Utilities
     let mut dpu_guid = device_path_utilities::PROTOCOL_GUID;
     let dpu_ptr = locate_protocol(&mut dpu_guid);
     if dpu_ptr.is_null() {
@@ -1067,7 +977,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         total_passed += p;
         total_failed += f;
 
-        // Locate Device Path To Text
         let mut dpt_guid = device_path_to_text::PROTOCOL_GUID;
         let dpt_ptr = locate_protocol(&mut dpt_guid);
         if dpt_ptr.is_null() {
@@ -1090,7 +999,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
                 total_failed += 1;
             }
 
-            // Locate Device Path From Text
             let mut dpft_guid = device_path_from_text::PROTOCOL_GUID;
             let dpft_ptr = locate_protocol(&mut dpft_guid);
             if dpft_ptr.is_null() {
@@ -1108,7 +1016,6 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         }
     }
 
-    // Summary
     println("");
     println("==============================================");
     print("  Results: ");

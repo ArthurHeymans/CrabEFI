@@ -1,17 +1,5 @@
-//! OHCI Register Definitions using tock-registers
-//!
-//! This module defines OHCI (USB 1.1) Open Host Controller Interface registers
-//! using type-safe tock-registers.
-//!
-//! # References
-//! - OHCI Specification 1.0a
-
 use tock_registers::register_bitfields;
 use tock_registers::registers::{ReadOnly, ReadWrite};
-
-// ============================================================================
-// Operational Register Bitfield Definitions
-// ============================================================================
 
 register_bitfields! [
     u32,
@@ -223,10 +211,6 @@ register_bitfields! [
     ]
 ];
 
-// ============================================================================
-// OHCI Operational Registers Memory Map
-// ============================================================================
-
 /// OHCI Operational Registers (all at fixed offsets from MMIO base)
 #[repr(C)]
 pub struct OhciRegs {
@@ -280,10 +264,6 @@ pub struct OhciPortRegs {
     /// Port Status and Control
     pub portsc: ReadWrite<u32, HCRHPORTSTATUS::Register>,
 }
-
-// ============================================================================
-// Register Offsets
-// ============================================================================
 
 /// HCRHPORTSTATUS base offset (port 0)
 pub const HCRHPORTSTATUS_BASE: u64 = 0x54;

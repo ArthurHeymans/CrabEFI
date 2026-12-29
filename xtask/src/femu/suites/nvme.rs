@@ -1,5 +1,3 @@
-//! Strict NVMe 1.4/2.0 controller and Linux quirk validation suite running CrabEFI in `femu`.
-
 use femu_bus::Clock;
 use femu_nvme::{Nvme, NvmeConfig, NvmeFaultConfig, NvmeNamespaceConfig};
 use femu_pc::test_board::TestBoard;
@@ -76,9 +74,6 @@ fn finish_nvme(
     }
 }
 
-/// Strict NVMe 1.4 controller with 32-bit ASQ/ACQ split-write enforcement,
-/// 1.5s virtual-time `CSTS.RDY` enable delay (honoring `CAP.TO`), strict PRP/MDTS,
-/// and 100ms `CC.SHN` -> `CSTS.SHST=2` clean shutdown + post-handoff DMA trap.
 fn build_strict_handoff(clock: Clock, esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let cfg = NvmeConfig {
@@ -162,8 +157,6 @@ fn build_linux_quirks(clock: Clock, esp: &[u8]) -> BuiltProfile {
     finish_nvme(board, vec![bdf], true, false)
 }
 
-/// Multi-namespace controller with sparse NSIDs, 4 KiB LBA format (`FLBAS=1`),
-/// 512 B LBA format, and a namespace returning permanent `DNR=1` media errors.
 fn build_multi_ns_sparse_4k(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let cfg = NvmeConfig {
@@ -189,9 +182,6 @@ fn build_multi_ns_sparse_4k(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     finish_nvme(board, vec![bdf], false, true)
 }
 
-/// Five NVMe controllers (3 on bus 0 + 2 behind a PCIe bridge on bus 1),
-/// with the bootable ESP on the 5th controller, verifying unlimited controller discovery and
-/// clean `ExitBootServices` quiesce across all 5 controllers.
 fn build_five_controllers(clock: Clock, esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     board.pci.add_bridge(

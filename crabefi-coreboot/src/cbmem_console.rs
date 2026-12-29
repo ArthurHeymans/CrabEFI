@@ -1,10 +1,3 @@
-//! Coreboot CBMEM console output
-//!
-//! This module exposes coreboot's in-memory CBMEM console as a CrabEFI
-//! [`DebugOutput`](crabefi::DebugOutput) sink. The coreboot payload injects this
-//! sink into CrabEFI's serial subsystem so log output and EFI console bytes are
-//! mirrored into CBMEM while the physical buffer is valid.
-
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,15 +5,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 const CURSOR_MASK: u32 = (1 << 28) - 1;
 /// Cursor flag indicating that the ring buffer has wrapped.
 const OVERFLOW: u32 = 1 << 31;
-/// Largest buffer representable by the cursor offset bits.
 const MAX_CONSOLE_SIZE: u32 = CURSOR_MASK;
 
-/// CBMEM console structure header.
-///
-/// The actual console buffer follows immediately after this header.
 #[repr(C, packed)]
 struct CbmemConsoleHeader {
-    /// Size of the console buffer, not including this header.
     size: u32,
     /// Current cursor position, with overflow flag in bit 31.
     cursor: u32,
@@ -28,11 +16,9 @@ struct CbmemConsoleHeader {
 
 static CBMEM_CONSOLE_ADDR: AtomicU64 = AtomicU64::new(0);
 
-/// Debug output sink for the coreboot CBMEM console.
 pub struct CbmemConsole;
 
 impl CbmemConsole {
-    /// Create a CBMEM console debug-output sink.
     pub const fn new() -> Self {
         Self
     }
@@ -60,13 +46,6 @@ impl crabefi::DebugOutput for CbmemConsole {
     }
 }
 
-/// Initialize the CBMEM console with the given physical address.
-///
-/// # Arguments
-/// * `addr` - Physical address of the CBMEM console structure
-///
-/// # Returns
-/// `true` when the console header is valid and output was enabled.
 pub fn init(addr: u64) -> bool {
     if addr == 0 {
         return false;
@@ -94,10 +73,6 @@ pub fn init(addr: u64) -> bool {
     }
 }
 
-/// Disable the CBMEM console.
-///
-/// Called at ExitBootServices and SetVirtualAddressMap to prevent runtime code
-/// from accessing the physical-only CBMEM buffer.
 pub fn disable() {
     CBMEM_CONSOLE_ADDR.store(0, Ordering::Release);
 }

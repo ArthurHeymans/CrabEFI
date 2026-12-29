@@ -1,4 +1,3 @@
-//! Platform-owned settings share the native shell and focus contracts.
 use super::{NavItem, ScreenNav};
 use crate::{FirmwarePage, Surface};
 

@@ -1,5 +1,3 @@
-//! Authentication-envelope parsing and Secure Boot authorization selection.
-
 use crabefi_efi_types::{
     authentication::{
         EfiTime, EfiVariableAuthentication2, SignatureIterator, SignatureListIterator,
@@ -25,7 +23,6 @@ pub struct VerifiedVariable<'a> {
     pub payload: &'a [u8],
     pub timestamp: EfiTime,
     pub secure_variable: Option<SecureBootVariable>,
-    /// Signer binding of a private authenticated variable.
     pub private_signer: Option<[u8; cert_db::DIGEST_SIZE]>,
 }
 
@@ -41,8 +38,6 @@ pub fn verify_authenticated_variable<'a>(
     }
     let authentication =
         EfiVariableAuthentication2::from_bytes(data).ok_or(AuthError::InvalidHeader)?;
-    // UEFI 2.10 8.2: only the date and time of the TimeStamp may be set;
-    // EDK2 also answers EFI_SECURITY_VIOLATION.
     if !authentication.time_stamp.has_zero_authentication_fields() {
         return Err(AuthError::InvalidTimestamp);
     }
@@ -65,9 +60,6 @@ pub fn verify_authenticated_variable<'a>(
         .ok_or(AuthError::InvalidHeader)?;
     let secure_variable = identify_key_database(vendor_guid, variable_name);
 
-    // UEFI 2.10 8.2 exempts appends from the timestamp check. Microsoft
-    // relies on it: every dbx update it publishes carries the same 2010
-    // timestamp.
     if attributes & efi::VARIABLE_APPEND_WRITE == 0 {
         if let Some(variable) = secure_variable {
             let previous = super::efi_time_from_timestamp(store.auth_timestamp(variable));
@@ -75,9 +67,6 @@ pub fn verify_authenticated_variable<'a>(
                 return Err(AuthError::InvalidTimestamp);
             }
         }
-        // Every authenticated variable carries its last accepted timestamp —
-        // live or as a deletion tombstone — so replaying an older signed
-        // envelope fails even for variables outside the secure-boot databases.
         if let Some(previous) = store.auth_history_timestamp(vendor_guid, variable_name) {
             let previous = super::efi_time_from_timestamp(previous);
             if !authentication.time_stamp.is_after(&previous) {
@@ -124,9 +113,6 @@ pub fn verify_authenticated_variable<'a>(
     })
 }
 
-/// Whether a private authenticated variable may be written by `signer`
-/// (UEFI 2.10 8.2, SetVariable): any signer creates it, after that only the
-/// one bound on creation, as in EDK2's certdb.
 fn bound_to(
     store: &VariableStore,
     guid: &[u8; 16],

@@ -1,5 +1,3 @@
-//! Synthetic CFR metadata and disposable storage. All editing/guards are the
-//! real shared Firmware page, not a second implementation of its interaction.
 use super::Simulation;
 use crabefi_ui::cfr::{
     CFR_OPTFLAG_INACTIVE, CFR_OPTFLAG_READONLY, CFR_OPTFLAG_SUPPRESS, CfrEnumChoice, CfrForm,

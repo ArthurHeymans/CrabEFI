@@ -1,7 +1,3 @@
-//! Panic-free GRUB configuration lexer, word expander, and path normalizer.
-//!
-//! Designed as small, pure primitives so Kani can verify panic-freedom,
-//! progress/termination, and path-normalization invariants directly.
 #![cfg_attr(
     not(test),
     deny(
@@ -17,14 +13,12 @@ use alloc::string::String;
 
 pub use super::path::{LexError, normalize_grub_path_bytes};
 
-/// Whether word expansion rejects overflow or truncates at a UTF-8 boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpandMode {
     Exact,
     Truncate,
 }
 
-/// A raw (unexpanded) lexical token from `grub.cfg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RawToken<'a> {
     Word(&'a str),
@@ -44,8 +38,6 @@ fn is_word_delimiter(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{' | b'}')
 }
 
-/// Skip horizontal whitespace (` `, `\t`, `\r`), line continuations (`\\\n`, `\\\r\n`),
-/// and `# ...` comments (stopping before `\n`).
 fn skip_ws_and_comments(mut s: &str) -> &str {
     loop {
         let bytes = s.as_bytes();
@@ -71,10 +63,6 @@ fn skip_ws_and_comments(mut s: &str) -> &str {
     }
 }
 
-/// Scan the next raw token from `input`, returning `(token, remaining_input)`.
-///
-/// Guarantees strict progress: whenever `Some((_, rest))` is returned,
-/// `rest.len() < input.len()`.
 pub fn next_raw_token(input: &str) -> Option<(RawToken<'_>, &str)> {
     let s = skip_ws_and_comments(input);
     let bytes = s.as_bytes();
@@ -96,7 +84,6 @@ pub fn next_raw_token(input: &str) -> Option<(RawToken<'_>, &str)> {
     }
 }
 
-/// UTF-8 byte length of a character from its leading byte.
 fn utf8_char_len(first: u8) -> usize {
     if first < 0x80 {
         1
@@ -109,11 +96,6 @@ fn utf8_char_len(first: u8) -> usize {
     }
 }
 
-/// Return the byte length of one GRUB shell word starting at `s` (which is
-/// guaranteed not to start with an unquoted delimiter).
-///
-/// Implemented as a single flat loop (no nested loops) over raw UTF-8 bytes so
-/// CBMC/Kani unwinds it linearly in O(N).
 fn scan_word_end(s: &str) -> usize {
     #[derive(Clone, Copy)]
     enum State {
@@ -201,7 +183,6 @@ enum QuoteState {
     Double,
 }
 
-/// Expand a raw GRUB word (unquoting and substituting `$var` / `${var}` via `lookup`).
 pub fn expand_word_into<'env>(
     raw: &str,
     lookup: &dyn Fn(&str) -> Option<&'env str>,
@@ -335,8 +316,6 @@ pub fn expand_word_into<'env>(
     Ok(())
 }
 
-/// Parse `$var` or `${var}` starting at `dollar_pos` (where `raw.as_bytes()[dollar_pos] == b'$'`).
-/// Returns `(Some(var_name), next_byte_index)`, or `(None, dollar_pos + 1)` for a lone `$`.
 pub(crate) fn parse_var_ref(raw: &str, dollar_pos: usize) -> (Option<&str>, usize) {
     let bytes = raw.as_bytes();
     let after = dollar_pos.saturating_add(1);
@@ -369,7 +348,6 @@ pub(crate) fn parse_var_ref(raw: &str, dollar_pos: usize) -> (Option<&str>, usiz
     }
 }
 
-/// Strip matching outer single/double quotes from a raw word for leading-variable inspection.
 fn strip_outer_quotes(raw: &str) -> &str {
     let bytes = raw.as_bytes();
     if bytes.len() >= 2
@@ -382,16 +360,12 @@ fn strip_outer_quotes(raw: &str) -> &str {
     }
 }
 
-/// Whether a raw (pre-expansion) GRUB path starts with an explicit `(...)` device
-/// specifier (even when outer-quoted, e.g. `(hd0,gpt1)/vmlinuz` or `"($v)/vmlinuz"`).
 pub(crate) fn has_explicit_device_prefix(raw: &str) -> bool {
     let raw = strip_outer_quotes(raw);
     let bytes = raw.as_bytes();
     bytes.first() == Some(&b'(') && bytes.get(1..).is_some_and(|b| b.contains(&b')'))
 }
 
-/// If a raw (pre-expansion) path starts with `($var)` or `(${var})` (even when
-/// outer-quoted, e.g. `"($drive1)/vmlinuz"`), return `Some("var")`.
 pub fn extract_device_var(raw: &str) -> Option<&str> {
     let raw = strip_outer_quotes(raw);
     let bytes = raw.as_bytes();
@@ -426,7 +400,6 @@ pub fn extract_device_var(raw: &str) -> Option<&str> {
     raw.get(var_start..var_end)
 }
 
-/// If a raw path starts with `$var` or `${var}` (optionally outer-quoted), return `Some("var")`.
 pub(crate) fn leading_var_name(raw: &str) -> Option<&str> {
     let raw = strip_outer_quotes(raw);
     if raw.as_bytes().first() != Some(&b'$') {
@@ -435,10 +408,6 @@ pub(crate) fn leading_var_name(raw: &str) -> Option<&str> {
     parse_var_ref(raw, 0).0
 }
 
-/// Normalize an expanded GRUB path into `out`:
-/// - Strips a leading `(...)` GRUB device specifier (e.g. `(hd0,gpt1)`, `()`).
-/// - Converts `\` to `/`, strips leading `/`, and collapses repeated `//` into `/`.
-/// - Rejects empty paths, NUL bytes, `..` traversal components, and paths over `max_len`.
 pub fn normalize_grub_path(path: &str, out: &mut String, max_len: usize) -> Result<(), LexError> {
     out.clear();
     let cap = path.len().min(max_len);
@@ -514,7 +483,6 @@ mod tests {
         .unwrap();
         assert_eq!(out, "/boot/grub/grub.cfg");
 
-        // Double quotes keep backslashes before non-special chars (e.g. `\n`, `\a`).
         expand_word_into(
             "\"a\\nb \\\"q\\\" \\$x\"",
             &lookup,

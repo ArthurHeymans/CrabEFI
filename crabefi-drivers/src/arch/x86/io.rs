@@ -1,9 +1,5 @@
-//! I/O port access shared by 32- and 64-bit x86.
-
 use core::arch::asm;
 
-/// Read a byte from an I/O port
-///
 /// # Safety
 ///
 /// Port I/O can have side effects on hardware. The caller must ensure
@@ -18,8 +14,6 @@ pub unsafe fn inb(port: u16) -> u8 {
     value
 }
 
-/// Write a byte to an I/O port
-///
 /// # Safety
 ///
 /// Port I/O can have side effects on hardware. The caller must ensure
@@ -32,8 +26,6 @@ pub unsafe fn outb(port: u16, value: u8) {
     };
 }
 
-/// Read a word (16-bit) from an I/O port
-///
 /// # Safety
 ///
 /// Port I/O can have side effects on hardware. The caller must ensure
@@ -48,8 +40,6 @@ pub unsafe fn inw(port: u16) -> u16 {
     value
 }
 
-/// Write a word (16-bit) to an I/O port
-///
 /// # Safety
 ///
 /// Port I/O can have side effects on hardware. The caller must ensure
@@ -62,8 +52,6 @@ pub unsafe fn outw(port: u16, value: u16) {
     };
 }
 
-/// Read a dword (32-bit) from an I/O port
-///
 /// # Safety
 ///
 /// Port I/O can have side effects on hardware. The caller must ensure
@@ -78,8 +66,6 @@ pub unsafe fn inl(port: u16) -> u32 {
     value
 }
 
-/// Write a dword (32-bit) to an I/O port
-///
 /// # Safety
 ///
 /// Port I/O can have side effects on hardware. The caller must ensure

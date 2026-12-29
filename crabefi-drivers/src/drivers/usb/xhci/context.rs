@@ -1,5 +1,3 @@
-//! xHCI input-context builders.
-
 use core::ptr;
 use xhci::context::{self, InputHandler};
 

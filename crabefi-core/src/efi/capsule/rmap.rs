@@ -1,44 +1,16 @@
-//! RMAP (Region Map) Manifest Parsing
-//!
-//! Coreboot's `AppendRmapManifest.py` embeds a manifest at the end of the
-//! firmware image within a capsule. This manifest lists the FMAP region
-//! names that the capsule is allowed to write.
-//!
-//! # Manifest Format
-//!
-//! The manifest is appended to the firmware image as:
-//! ```text
-//! <firmware_image><manifest_data><manifest_length:u32>
-//! ```
-//!
-//! Where `manifest_data` is a newline-separated list of FMAP region names.
-//! The last 4 bytes of the image are the length of the manifest (little-endian u32).
-//!
-//! # Validation
-//!
-//! Each region name in the manifest is cross-checked against the actual FMAP
-//! on flash. Only regions that exist in both the manifest and the FMAP are
-//! approved for writing.
-
 use alloc::vec::Vec;
 
 use crate::platform::FmapRegion;
 
 use super::header::CapsuleError;
 
-/// An approved write region after RMAP + FMAP validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovedRegion {
-    /// FMAP region name.
     pub name: heapless::String<32>,
-    /// Flash offset of the region.
     pub offset: u32,
-    /// Size of the region in bytes.
     pub size: u32,
 }
 
-/// Split a firmware image into its data and the manifest after it, whose
-/// length is in the last four bytes.
 fn split_manifest(image_data: &[u8]) -> Option<(&[u8], &[u8])> {
     let (rest, length) = image_data.split_last_chunk()?;
     let length = u32::from_le_bytes(*length) as usize;
@@ -48,17 +20,6 @@ fn split_manifest(image_data: &[u8]) -> Option<(&[u8], &[u8])> {
     rest.split_at_checked(rest.len().checked_sub(length)?)
 }
 
-/// Parse the RMAP manifest from a firmware image and validate against FMAP.
-///
-/// # Arguments
-///
-/// - `image_data`: The complete firmware image (including the appended manifest).
-/// - `fmap_regions`: The actual FMAP regions on the flash.
-///
-/// # Returns
-///
-/// A list of approved regions that the capsule is allowed to write,
-/// or an error if the manifest is missing or invalid.
 pub fn parse_and_validate_rmap(
     image_data: &[u8],
     fmap_regions: &[FmapRegion],
@@ -71,7 +32,6 @@ pub fn parse_and_validate_rmap(
         return Err(CapsuleError::InvalidRmap);
     };
 
-    // Parse the manifest as UTF-8 lines of region names
     let manifest_str = core::str::from_utf8(manifest_bytes).map_err(|_| {
         log::warn!("RMAP manifest is not valid UTF-8");
         CapsuleError::InvalidRmap
@@ -85,7 +45,6 @@ pub fn parse_and_validate_rmap(
             continue;
         }
 
-        // Look up this region in the actual FMAP
         if let Some(fmap_region) = fmap_regions.iter().find(|r| r.name.as_str() == region_name) {
             log::info!(
                 "RMAP: approved region '{}' at offset {:#x}, size {} KB",
@@ -95,7 +54,6 @@ pub fn parse_and_validate_rmap(
             );
 
             let mut name = heapless::String::new();
-            // Truncate if needed
             for c in region_name.chars() {
                 if name.push(c).is_err() {
                     break;
@@ -108,8 +66,6 @@ pub fn parse_and_validate_rmap(
                 size: fmap_region.size,
             });
         } else {
-            // The image is the concatenation of the listed regions: skipping
-            // one would shift every later region's bytes.
             log::error!("RMAP: region '{}' not found in FMAP", region_name);
             return Err(CapsuleError::InvalidRmap);
         }
@@ -120,7 +76,6 @@ pub fn parse_and_validate_rmap(
         return Err(CapsuleError::InvalidRmap);
     }
 
-    // Two writes to the same flash would undo each other.
     let mut by_offset: Vec<&ApprovedRegion> = approved.iter().collect();
     crate::sort::sort_by_key(&mut by_offset, |region| (region.offset, region.size));
     for pair in by_offset.windows(2) {
@@ -138,10 +93,6 @@ pub fn parse_and_validate_rmap(
     Ok(approved)
 }
 
-/// Get the firmware image data without the RMAP manifest trailer.
-///
-/// Returns the image bytes up to (but not including) the manifest,
-/// or the full image if no valid manifest is found.
 pub fn strip_rmap_manifest(image_data: &[u8]) -> &[u8] {
     split_manifest(image_data).map_or(image_data, |(image, _)| image)
 }

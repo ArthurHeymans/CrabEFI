@@ -1,5 +1,3 @@
-//! Strict USB host controller validation suite running CrabEFI in `femu`.
-
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -35,7 +33,6 @@ struct InputCheck {
     expect_led: bool,
     led_reports: Rc<Cell<u64>>,
     last_led_mask: Rc<Cell<u8>>,
-    /// Set when the menu is up, before the first key.
     late_completion: Option<Rc<Cell<bool>>>,
 }
 
@@ -92,12 +89,11 @@ fn finish_input(board: TestBoard, kbd_delivered: Rc<Cell<u64>>, input: InputChec
     let expect_led = input.expect_led;
     let late_completion = input.late_completion.clone();
 
-    let mut phase: u8 = 0; // 0=waiting for menu, 1=caps lock injected, 2='s' injected
+    let mut phase: u8 = 0;
     let mut phase_insns: u64 = 0;
     let step_hook = Box::new(move |ctx: &StepContext<'_>| -> StepAction {
         match phase {
             0 if ctx.serial.contains("No bootable") || ctx.serial.contains("Enter: Boot") => {
-                // Let CrabEFI poll & NAK a few times first, then inject Caps Lock or 's'.
                 if phase_insns == 0 {
                     phase_insns = ctx.insns;
                     if let Some(late) = &late_completion {
@@ -182,7 +178,6 @@ fn usb_outcome(
     outcome
 }
 
-/// Intel 6/7-series PCH EHCI with PPC=1 and integrated HS Multi-TT RMH hub.
 fn build_ehci_intel_rmh(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let ehci = EhciController::new(EhciConfig::intel_pch(4), clock);
@@ -202,7 +197,6 @@ fn build_ehci_intel_rmh(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
-/// Intel 7/8-series PCH: xHCI + EHCI sharing one physical port bank (initially owned by EHCI).
 fn build_xhci_intel_pch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let shared = UsbBus::new_shared(8, true, PortOwner::Ehci);
@@ -227,7 +221,6 @@ fn build_xhci_intel_pch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
-/// AMD Phoenix/Zen FCH xHCI (CSZ=1 64-byte contexts) + composite HID + SuperSpeed MSC w/ UA.
 fn build_xhci_amd_fch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
@@ -250,7 +243,6 @@ fn build_xhci_amd_fch(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
-/// External PCIe Renesas uPD720201 behind a Type-1 PCIe bridge on bus 1.
 fn build_xhci_pcie_external(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     add_bridge(&mut board, Bdf::new(0, 0x1c, 0), 1, 1);
@@ -269,7 +261,6 @@ fn build_xhci_pcie_external(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
-/// External PCIe ASMedia ASM2142 + VIA VL805 behind a bridge: late hotplug + report-protocol fallback.
 fn build_xhci_asmedia_via_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     add_bridge(&mut board, Bdf::new(0, 0x1c, 0), 1, 1);
@@ -302,7 +293,6 @@ fn build_xhci_asmedia_via_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile
     finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
-/// AMD FCH EHCI + OHCI companion sharing one physical port bank.
 fn build_amd_ehci_ohci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let shared = UsbBus::new_shared(4, false, PortOwner::Companion(0));
@@ -327,7 +317,6 @@ fn build_amd_ehci_ohci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile
     finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
-/// Intel ICH9 EHCI + UHCI companion sharing one physical port bank.
 fn build_ich9_ehci_uhci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let shared = UsbBus::new_shared(2, false, PortOwner::Companion(0));
@@ -355,8 +344,6 @@ fn build_ich9_ehci_uhci_companion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfil
     finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
-/// Active-fault xHCI profile: BOT STALL + BABBLE + UNIT_ATTENTION recovery,
-/// failing hub port-control requests (hub parking), and USB2->USB3 port migration.
 fn build_xhci_active_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
@@ -378,7 +365,6 @@ fn build_xhci_active_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         bus.attach(&PortPath::root(1), Box::new(flaky_hub)).unwrap();
         bus.attach(&PortPath::root(2), Box::new(kbd)).unwrap();
         bus.attach(&PortPath::root(5), Box::new(msc)).unwrap();
-        // Migrate keyboard from port 2 to port 3 at 40 ms to exercise hot-unplug + re-attach.
         bus.script_mut().schedule(
             40_000_000,
             FaultEvent::PortMigrate {
@@ -392,7 +378,6 @@ fn build_xhci_active_faults(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
-/// End-to-end xHCI + EHCI boot of `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
 fn build_xhci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let shared = UsbBus::new_shared(8, true, PortOwner::Ehci);
@@ -410,7 +395,6 @@ fn build_xhci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     finish_handoff(board, msc_reads)
 }
 
-/// End-to-end EHCI + RMH hub + UHCI boot of `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
 fn build_ehci_rmh_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let ehci = EhciController::new(EhciConfig::intel_pch(4), clock.clone());
@@ -431,7 +415,6 @@ fn build_ehci_rmh_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile
     finish_handoff(board, msc_reads)
 }
 
-/// End-to-end AMD FCH EHCI + OHCI companion boot of `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
 fn build_amd_ehci_ohci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let shared = UsbBus::new_shared(4, false, PortOwner::Companion(0));
@@ -454,11 +437,6 @@ fn build_amd_ehci_ohci_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltPr
     finish_handoff(board, msc_reads)
 }
 
-/// Linux xHCI + USB core + usb-storage quirk gauntlet:
-/// - xHCI: MaxScratchpad=4 (DCBAA[0] check), XHCI_SPURIOUS_SUCCESS, USBLEGSUP BIOS_OWNED, AC64=0
-/// - HID: Full-Speed bMaxPacketSize0=8, SET_IDLE STALL, SET_PROTOCOL(Boot) STALL, connect bounce
-/// - MSC: non-zero interface (if=1, ep 0x83/0x04), GET_MAX_LUN STALL, US_FL_NO_WP_DETECT
-///   (MODE SENSE fail), delayed NOT_READY (2x 0x02), READ(10) PHASE_ERROR, and short-read cap (2 sectors)
 fn build_xhci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut cfg = XhciConfig::amd_fch(4, 4);
@@ -489,7 +467,6 @@ fn build_xhci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
 
     {
         let mut bus = xhci.bus.borrow_mut();
-        // Connect bounce on port 1: attach @ 10 ms, detach @ 25 ms, re-attach @ 45 ms.
         bus.script_mut().schedule(
             10_000_000,
             FaultEvent::Attach {
@@ -516,8 +493,6 @@ fn build_xhci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
-/// Linux EHCI + RMH + usb-storage quirk gauntlet:
-/// Full-Speed bMaxPacketSize0=8 + SET_IDLE STALL keyboard and unusual_devs MSC behind an RMH hub.
 fn build_ehci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let ehci = EhciController::new(EhciConfig::intel_pch(4), clock);
@@ -551,11 +526,6 @@ fn build_ehci_linux_quirks(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_boot_menu(board, Some(msc_reads), Some(kbd_delivered))
 }
 
-/// Rigorous xHCI HID input profile:
-/// - Report-ID keyboard (non-zero interface 1 / EP 0x83, Boot STALL, interrupt-IN STALL,
-///   Phantom State rollover report, late Caps Lock + `'s'` injected after idle NAKs, LED SET_REPORT)
-/// - Report-ID wheel mouse (non-zero interface 1 / EP 0x82, SET_IDLE STALL)
-/// - Absolute pointer tablet (16-bit X/Y)
 fn build_xhci_hid_report_id_mouse(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
@@ -570,7 +540,6 @@ fn build_xhci_hid_report_id_mouse(clock: Clock, _esp_disk: &[u8]) -> BuiltProfil
         stall_interrupt_in_count: 1,
         ..KeyboardProfile::default()
     });
-    // Queue a Phantom State rollover report before any real key so we prove it is ignored.
     kbd.push_rollover();
     let kbd_delivered = kbd.delivered_counter();
     let led_reports = kbd.led_reports_counter();
@@ -613,7 +582,6 @@ fn build_xhci_hid_report_id_mouse(clock: Clock, _esp_disk: &[u8]) -> BuiltProfil
     )
 }
 
-/// Rigorous xHCI NKRO bitmap keyboard (QMK/gaming style) + Boot mouse + hot-unplug during polling.
 fn build_xhci_hid_nkro_hotplug(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);
@@ -638,7 +606,6 @@ fn build_xhci_hid_nkro_hotplug(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
         b.attach(&PortPath::root(1), Box::new(nkro)).unwrap();
         b.attach(&PortPath::root(2), Box::new(extra_kbd)).unwrap();
         b.attach(&PortPath::root(3), Box::new(boot_mouse)).unwrap();
-        // Hot-unplug the secondary keyboard mid-boot and re-attach it later.
         b.script_mut().schedule(
             250_000_000,
             FaultEvent::Detach {
@@ -668,9 +635,6 @@ fn build_xhci_hid_nkro_hotplug(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     )
 }
 
-/// Rigorous EHCI + HS Multi-TT RMH hub HID input profile:
-/// Report-ID keyboard (Boot STALL + interrupt-IN STALL + Caps Lock LED + `'s'` menu transition)
-/// + Boot mouse behind an RMH hub.
 fn build_ehci_hid_rmh_input(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let ehci = EhciController::new(EhciConfig::intel_pch(4), clock);
@@ -711,9 +675,6 @@ fn build_ehci_hid_rmh_input(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     )
 }
 
-/// The disk reads at most 4 KiB at a time and ends such a short read with an
-/// empty packet. The host must count that packet, or its data toggle is wrong
-/// for the status that follows.
 fn build_ehci_empty_packet(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let ehci = EhciController::new(EhciConfig::intel_pch(4), clock);
@@ -729,14 +690,10 @@ fn build_ehci_empty_packet(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     finish_boot_menu(board, Some(msc_reads), None)
 }
 
-/// The first read returns an empty packet and nothing else. The host must not
-/// take what was in its buffer for the data.
 fn build_ohci_empty_packet(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     ohci_faulty_disk(clock, esp_disk, |faults| faults.empty_read_count = 1)
 }
 
-/// The disk never answers one read. The host has to take the transfer off the
-/// list, reset the disk and go on.
 fn build_ohci_hung_read(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     ohci_faulty_disk(clock, esp_disk, |faults| faults.hung_read_count = 1)
 }
@@ -760,8 +717,6 @@ fn ohci_faulty_disk(
     finish_boot_menu(board, Some(msc_reads), None)
 }
 
-/// The completion of a command that timed out arrives while only the keyboard
-/// is polled. Its reports come after it on the same event ring.
 fn build_xhci_late_completion(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let xhci = XhciController::new(XhciConfig::amd_fch(4, 4), clock);

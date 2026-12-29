@@ -45,7 +45,6 @@ pub(super) fn fw_layout(fb: &FramebufferInfo) -> FwLayout {
     }
 }
 
-/// Row of the `pos`-th visible section, if it is inside the viewport.
 pub(super) fn section_rect(
     fb: &FramebufferInfo,
     l: &FwLayout,

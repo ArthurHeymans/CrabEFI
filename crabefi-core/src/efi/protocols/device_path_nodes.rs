@@ -1,7 +1,3 @@
-//! The device path nodes CrabEFI builds, formats and parses from text.
-//!
-//! Each node is one struct with its type, sub-type and layout.
-
 use alloc::vec::Vec;
 
 use r_efi::efi::Guid;
@@ -13,7 +9,6 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 use crate::fs::gpt::PartitionSignature;
 
-/// `EFI_DEVICE_PATH_PROTOCOL`, the header of every node.
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub(crate) struct Header {
@@ -23,7 +18,6 @@ pub(crate) struct Header {
 }
 
 impl Header {
-    /// The header of a node of the fixed-size type `T`.
     const fn of<T: NodeType>() -> Self {
         Self {
             r#type: T::TYPE,
@@ -33,7 +27,6 @@ impl Header {
     }
 }
 
-/// A node with a fixed layout, header included.
 pub(crate) trait NodeType:
     FromBytes + IntoBytes + Immutable + KnownLayout + Unaligned
 {
@@ -62,64 +55,53 @@ macro_rules! nodes {
 }
 
 nodes! {
-    /// `Pci(Device,Function)`
     PciNode = (TYPE_HARDWARE, Hardware::SUBTYPE_PCI) {
         function: u8,
         device: u8,
     }
 
-    /// `MemoryMapped(Type,First,Last)`
     MemoryMappedNode = (TYPE_HARDWARE, Hardware::SUBTYPE_MMAP) {
         memory_type: U32,
         first: U64,
         last: U64,
     }
 
-    /// `VenHw(GUID,Data)` with four bytes of data
     VendorHardwareNode = (TYPE_HARDWARE, Hardware::SUBTYPE_VENDOR) {
         guid: [u8; 16],
         data: U32,
     }
 
-    /// `Acpi(HID,UID)`, or `PciRoot(UID)` and `PcieRoot(UID)`
     AcpiNode = (TYPE_ACPI, 0x01) {
         hid: U32,
         uid: U32,
     }
 
-    /// `Scsi(Target,LUN)`
     ScsiNode = (TYPE_MESSAGING, 0x02) {
         target: U16,
         lun: U16,
     }
 
-    /// `USB(Port,Interface)`
     UsbNode = (TYPE_MESSAGING, 0x05) {
         port: u8,
         interface: u8,
     }
 
-    /// `MAC(Address,IfType)`
     MacAddressNode = (TYPE_MESSAGING, 0x0b) {
         address: [u8; 32],
         if_type: u8,
     }
 
-    /// `Sata(Port,PortMultiplierPort,LUN)`
     SataNode = (TYPE_MESSAGING, 0x12) {
         port: U16,
         port_multiplier_port: U16,
         lun: U16,
     }
 
-    /// `NVMe(NamespaceId,EUI-64)`
     NvmeNode = (TYPE_MESSAGING, 0x17) {
         namespace_id: U32,
-        /// Zero when unknown.
         eui64: [u8; 8],
     }
 
-    /// `HD(Partition,Type,Signature,Start,Size)`
     HardDriveNode = (TYPE_MEDIA, Media::SUBTYPE_HARDDRIVE) {
         partition_number: U32,
         partition_start: U64,
@@ -129,20 +111,17 @@ nodes! {
         signature_type: u8,
     }
 
-    /// `CDROM(Entry,Start,Size)`, a boot entry of the El Torito catalog
     CdromNode = (TYPE_MEDIA, Media::SUBTYPE_CDROM) {
         boot_entry: U32,
         partition_start: U64,
         partition_size: U64,
     }
 
-    /// `VenMedia(GUID)`, without the optional data
     VendorMediaNode = (TYPE_MEDIA, Media::SUBTYPE_VENDOR) {
         guid: [u8; 16],
     }
 }
 
-/// An End node. It has no payload, so it is only a header.
 pub(crate) struct EndNode;
 
 impl EndNode {
@@ -189,13 +168,11 @@ impl VendorHardwareNode {
     }
 }
 
-/// The compressed EISA ID of `PNPxxxx`.
 const fn pnp(id: u32) -> u32 {
     id << 16 | AcpiNode::PNP_VENDOR
 }
 
 impl AcpiNode {
-    /// The low half of every `PNPxxxx` ID.
     pub(crate) const PNP_VENDOR: u32 = 0x41d0;
     pub(crate) const PCI_ROOT_HID: u32 = pnp(0x0a03);
     pub(crate) const PCIE_ROOT_HID: u32 = pnp(0x0a08);
@@ -212,7 +189,6 @@ impl AcpiNode {
         Self::new(Self::PCI_ROOT_HID, uid)
     }
 
-    /// The HID that `text` names if it is `PNPxxxx`.
     pub(crate) fn pnp_hid(text: &str) -> Option<u32> {
         let (vendor, id) = text.split_at_checked(3)?;
         if !vendor.eq_ignore_ascii_case("PNP") || id.len() != 4 {
@@ -258,7 +234,6 @@ impl MacAddressNode {
 }
 
 impl SataNode {
-    /// The port multiplier port of a drive that is not behind one.
     pub(crate) const NO_PORT_MULTIPLIER: u16 = 0xffff;
 
     pub(crate) fn new(port: u16, port_multiplier_port: u16, lun: u16) -> Self {
@@ -270,7 +245,6 @@ impl SataNode {
         }
     }
 
-    /// A drive attached directly to `port`.
     pub(crate) fn direct(port: u16) -> Self {
         Self::new(port, Self::NO_PORT_MULTIPLIER, 0)
     }
@@ -303,7 +277,6 @@ impl HardDriveNode {
                 partition_signature[..4].copy_from_slice(U32::new(disk).as_bytes());
                 (Self::SIGNATURE_MBR, Self::FORMAT_MBR)
             }
-            // For example El Torito synthetic partitions.
             PartitionSignature::None => (0, 0),
         };
         Self {
@@ -317,7 +290,6 @@ impl HardDriveNode {
         }
     }
 
-    /// The disk signature, if this node has one of type MBR.
     pub(crate) fn mbr_signature(&self) -> u32 {
         let [disk, ..] = <[U32; 4]>::read_from_bytes(&self.partition_signature).unwrap_or_default();
         disk.get()
@@ -344,7 +316,6 @@ impl VendorMediaNode {
     }
 }
 
-/// Parse an unsigned hexadecimal integer with ASCII hex digits only.
 pub(crate) fn hex_u64(digits: &str) -> Option<u64> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -352,11 +323,6 @@ pub(crate) fn hex_u64(digits: &str) -> Option<u64> {
     u64::from_str_radix(digits, 16).ok()
 }
 
-/// Append a Media/FilePath node (`path` as NUL-terminated UTF-16, with `/` as `\`)
-/// to `out`.
-///
-/// `None` when it is too long for the length field, would exceed `max_total`,
-/// or the heap cannot hold it.
 pub(crate) fn push_file_path_node(out: &mut Vec<u8>, path: &str, max_total: usize) -> Option<()> {
     let units = path.encode_utf16().chain([0]);
     let length =
@@ -382,9 +348,6 @@ pub(crate) fn push_file_path_node(out: &mut Vec<u8>, path: &str, max_total: usiz
     Some(())
 }
 
-/// A Media/FilePath node: `path` as NUL-terminated UTF-16, with `/` as `\`.
-///
-/// `None` when it is too long for the length field or the heap cannot hold it.
 pub(crate) fn file_path_node(path: &str) -> Option<Vec<u8>> {
     let mut node = Vec::new();
     push_file_path_node(&mut node, path, usize::MAX)?;

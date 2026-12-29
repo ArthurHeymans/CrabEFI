@@ -1,5 +1,3 @@
-//! TPM tables and event logs coreboot describes in ACPI, for measured boot.
-
 use super::{SdtHeader, find_table};
 use crabefi::efi::tcg::event_log::{crypto_agile_log_used_length, sha1_log_used_length};
 use zerocopy::{
@@ -35,16 +33,8 @@ struct Tpm2WithLogArea {
     log_area_start_address: U64,
 }
 
-/// ACPI `_HID`s used for x86 TIS TPM devices in DSDT/SSDT.
 pub(crate) const TIS_TPM_IDS: &[&str] = &["MSFT0101", "PNP0C31"];
 
-/// Locate a TPM 1.2 event log described by the ACPI TCPA table.
-///
-/// Some coreboot platforms publish the log through ACPI but do not export the
-/// corresponding standard-log CBMEM entry in the coreboot table. Copying this
-/// log into CrabEFI's EFI_TCG_PROTOCOL log keeps the log replayable against the
-/// PCR values coreboot extended before entering the payload.
-///
 /// # Safety
 /// `rsdp_addr` and all referenced ACPI/log memory must be identity mapped and
 /// remain valid for the firmware boot-services lifetime.
@@ -75,14 +65,11 @@ pub unsafe fn find_tcpa_event_log(rsdp_addr: u64) -> Option<&'static [u8]> {
     Some(&allocation[..used])
 }
 
-/// The TPM interface the ACPI TPM2 table describes.
 pub struct Tpm2Table {
     pub start_method: u32,
     pub control_area: u64,
 }
 
-/// Read the ACPI TPM2 table.
-///
 /// # Safety
 /// The RSDP, root table, and referenced SDT headers must be readable and
 /// identity mapped. The root table and TPM2 table must be readable for their
@@ -103,8 +90,6 @@ pub unsafe fn find_tpm2_table(rsdp_addr: u64) -> Option<Tpm2Table> {
 }
 
 impl Tpm2Table {
-    /// Return the CRB start method if this `TPM2` table describes a usable CRB
-    /// TPM (such as an AMD fTPM or Intel PTT).
     pub fn crb_start(&self) -> Option<crabefi::CrbStart> {
         if self.control_area == 0 {
             return None;
@@ -117,21 +102,12 @@ impl Tpm2Table {
     }
 }
 
-/// Whether the ACPI `TPM2` table alone describes a CRB TPM, so finding it needs
-/// no AML namespace walk.
-///
 /// # Safety
 /// Same requirements as [`find_tpm2_table`].
 pub(crate) unsafe fn tpm2_table_has_crb(rsdp_addr: u64) -> bool {
     unsafe { find_tpm2_table(rsdp_addr) }.is_some_and(|tpm2| tpm2.crb_start().is_some())
 }
 
-/// Locate a pre-populated TPM 2.0 crypto-agile event log described by the ACPI
-/// `TPM2` table's LASA/LAML fields.
-///
-/// Used as a fallback when CBMEM `CBT2` is absent so existing firmware
-/// measurements are preserved before CrabEFI replaces the ACPI log area.
-///
 /// # Safety
 /// `rsdp_addr` and all referenced ACPI/log memory must be identity mapped and
 /// remain valid for the firmware boot-services lifetime.
@@ -162,13 +138,6 @@ pub unsafe fn find_tpm2_event_log(rsdp_addr: u64) -> Option<&'static [u8]> {
     Some(&allocation[..used])
 }
 
-/// Allocate a zeroed `AcpiMemoryNvs` buffer of `size` bytes to replace the
-/// ACPI `TPM2` table's log area, without modifying the ACPI `TPM2` table yet.
-///
-/// Call [`publish_tpm2_log_area`] once a hardware TPM 2.0 has bound and a valid
-/// log has been written into the buffer so bind failures leave the original
-/// ACPI `TPM2` LASA/LAML pointer intact.
-///
 /// # Safety
 /// The RSDP, root table, and referenced SDT headers must be readable and
 /// identity mapped. The root table must be readable for its advertised length.
@@ -201,13 +170,9 @@ pub unsafe fn allocate_tpm2_log_area(rsdp_addr: u64, size: usize) -> Option<&'st
     Some(area)
 }
 
-/// Point the ACPI `TPM2` table's LASA/LAML fields at a populated replacement
-/// log area and recompute the table checksum.
-///
 /// Linux reads the log there before the EFI one. An area coreboot described
 /// holds only its own events, which the payload continues from CBMEM or ACPI,
 /// and has no room for the payload's.
-///
 /// # Safety
 /// The RSDP, root table, and referenced SDT headers must be readable and
 /// identity mapped. The root table must be readable for its advertised

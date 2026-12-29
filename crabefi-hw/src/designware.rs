@@ -148,7 +148,6 @@ pub struct DesignWare<D> {
 impl<D: DelayNs> DesignWare<D> {
     /// Program the controller as a master with `timing`; it stays disabled
     /// between transactions.
-    ///
     /// # Safety
     /// `base` is the controller's register block, decoded, clocked and
     /// UC-mapped, and nothing else uses it while this driver exists.
@@ -186,7 +185,6 @@ impl<D: DelayNs> DesignWare<D> {
     /// Adopt firmware's existing master configuration without changing SCL,
     /// SDA hold or spike-filter timings. ACPI supplies the requested bus speed;
     /// this rejects a mismatching mode rather than guessing the input clock.
-    ///
     /// # Safety
     /// The region is decoded, UC-mapped controller MMIO, exclusively owned by
     /// this driver. The platform has already initialized clocks, pads and power.

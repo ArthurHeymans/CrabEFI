@@ -1,12 +1,3 @@
-//! Split virtqueue (Virtio 1.2, section 2.7) with one request in flight.
-//!
-//! Every request is a single descriptor chain starting at descriptor 0, so
-//! the only valid used-ring entry is head 0 advancing the index by one.
-//!
-//! The driver area (descriptor table and available ring) and the device area
-//! (used ring) live in separate DMA buffers, so CPU writes and device writes
-//! never share a cache line on non-coherent platforms.
-
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::VirtioError;
@@ -31,51 +22,37 @@ struct Descriptor {
     next: u16,
 }
 
-/// Who may write a request buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Access {
     DeviceReads,
     DeviceWrites,
 }
 
-/// One buffer of a request, as the device sees it.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Segment {
-    /// Device-visible address.
     pub address: u64,
     pub len: u32,
     pub access: Access,
 }
 
-/// Who owns the request buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// The device holds no request; the driver may write request buffers.
     Idle,
-    /// A request timed out or completed malformed. The device may still
-    /// access its buffers until a completion arrives or it is reset.
+    /// The device may still access its buffers until a completion arrives or it is reset.
     Stuck,
-    /// The device was reset for OS handoff.
     Stopped,
 }
 
 pub(super) struct SplitQueue {
-    /// Descriptor table followed by the available ring.
     driver_area: DmaBuffer,
-    /// Used ring.
     device_area: DmaBuffer,
-    /// Available index of the last posted request. When idle, the device
-    /// has returned every request, so the used index equals it.
     posted: u16,
     state: State,
 }
 
-/// A queue whose device holds no request buffer, from
-/// [`SplitQueue::acquire`]. Posting a request consumes it.
 pub(super) struct Idle<'a>(&'a mut SplitQueue);
 
 impl SplitQueue {
-    /// Allocate a queue for a device that allows up to `max_size` entries.
     pub fn new(max_size: u16, domain: DmaDomain) -> Result<Self, VirtioError> {
         if max_size < SIZE {
             return Err(VirtioError::QueueUnavailable);
@@ -138,8 +115,6 @@ impl SplitQueue {
         &self.driver_area.cells()[8 * usize::from(SIZE)..]
     }
 
-    /// Confirm the device holds no request before the driver writes request
-    /// buffers. A stuck queue recovers when the late completion arrives.
     pub fn acquire(&mut self) -> Result<Idle<'_>, VirtioError> {
         match self.state {
             State::Idle => {}
@@ -152,12 +127,10 @@ impl SplitQueue {
         Ok(Idle(self))
     }
 
-    /// The device was reset, so it holds nothing and is never used again.
     pub fn stop(&mut self) {
         self.state = State::Stopped;
     }
 
-    /// Return the posted request's completion if the device published it.
     fn poll(&mut self) -> Result<Option<u32>, VirtioError> {
         let len = self.device_area.len();
         let sync = |area: &DmaBuffer| {
@@ -187,11 +160,6 @@ impl SplitQueue {
 }
 
 impl Idle<'_> {
-    /// Post `chain`, ring the device with `notify` and wait for the
-    /// completion. Returns the number of bytes the device reports writing.
-    /// `device_failed` is checked while waiting and once more after the
-    /// completion. On an error after posting, the device may still own the
-    /// buffers, so the queue stays stuck.
     pub fn transact(
         self,
         chain: &[Segment],

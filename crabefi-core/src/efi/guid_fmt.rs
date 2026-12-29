@@ -1,11 +1,5 @@
-//! GUID Formatting and Well-Known Name Lookup
-//!
-//! Provides human-readable display of UEFI GUIDs in log messages by matching
-//! against a table of well-known protocol and table GUIDs.
-
 use r_efi::efi::Guid;
 
-/// Wrapper for GUID that displays name if known, raw GUID if unknown
 pub struct GuidFmt(pub Guid);
 
 impl core::fmt::Display for GuidFmt {
@@ -24,9 +18,7 @@ impl core::fmt::Display for GuidFmt {
     }
 }
 
-/// Look up a well-known name for a GUID
 pub fn lookup_guid_name(guid: &Guid) -> &'static str {
-    /// Well-known GUID lookup table
     const GUID_NAMES: &[(Guid, &str)] = &[
         (
             Guid::from_fields(

@@ -1,6 +1,3 @@
-//! Start the one EFI application the platform staged in memory, without
-//! probing boot devices.
-
 use core::ptr;
 use r_efi::efi::{NATIVE_INTERFACE, Status};
 
@@ -11,27 +8,19 @@ use crate::efi::{
 };
 use crate::firmware_phase::ReadyToBoot;
 
-/// An EFI application the platform staged in memory for the whole boot, with
-/// its load options.
 pub struct StagedImage<'a> {
     image: &'a [u8],
     load_options: &'a [u8],
 }
 
-/// Why staged bytes cannot be started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StagedImageError {
-    /// The image has no valid PE headers.
     NotPe,
-    /// The PE image is a driver or another non-application subsystem.
     NotApplication,
-    /// Load options are not UTF-16LE ending in NUL.
     InvalidLoadOptions,
 }
 
 impl<'a> StagedImage<'a> {
-    /// `image` must be a PE EFI application; `load_options` are empty or
-    /// little-endian UTF-16 including the terminating NUL.
     pub fn new(image: &'a [u8], load_options: &'a [u8]) -> Result<Self, StagedImageError> {
         let headers = crate::pe::parse_headers(image).map_err(|_| StagedImageError::NotPe)?;
         if headers.subsystem() != crate::pe::SUBSYSTEM_EFI_APPLICATION {
@@ -51,8 +40,6 @@ impl<'a> StagedImage<'a> {
 
 pub(crate) fn run(image: StagedImage<'_>, _ready: ReadyToBoot) -> ! {
     log::info!("Memory boot: no disk, USB or network drivers initialized");
-    // The one-shot request is this call alone: if the app returns or fails,
-    // do not repeat it, start any other image, or change BootNext in flash.
     match start(image) {
         Ok(()) => log::info!("Memory boot: EFI application returned successfully"),
         Err(status) => log::error!("Memory boot: EFI application failed: {:?}", status),
@@ -62,9 +49,6 @@ pub(crate) fn run(image: StagedImage<'_>, _ready: ReadyToBoot) -> ! {
     }
 }
 
-/// Load and start the image from a memory-mapped device. The device is never
-/// released: the image may still reference it when StartImage returns, and
-/// nothing runs after it. The image record owns the copy of the load options.
 fn start(image: StagedImage<'_>) -> Result<(), Status> {
     let path = device_path::create_memory_device_path(
         image.image.as_ptr() as u64,

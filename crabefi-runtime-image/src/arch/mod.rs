@@ -1,5 +1,3 @@
-//! Architecture-local runtime mechanisms and cache synchronization.
-
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
 #[cfg(target_arch = "riscv64")]

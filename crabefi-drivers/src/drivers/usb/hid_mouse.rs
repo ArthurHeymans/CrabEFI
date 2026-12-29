@@ -1,5 +1,3 @@
-//! USB HID mouse input, using descriptor-defined relative or absolute reports.
-//!
 //! Interrupt IN requests span whole endpoint packets. Requesting e.g. eight
 //! bytes from a six-byte endpoint waits for the next report after a full first
 //! packet, then babbles because that next packet cannot fit the remaining TD.
@@ -12,19 +10,15 @@ use crate::drivers::pointer::{PointerDevice, PointerReport};
 use crate::time::Timeout;
 use alloc::vec::Vec;
 
-/// Polling lifecycle for a USB HID mouse.
 enum PollHealth {
-    /// Actively polling with consecutive error count, failure-logged flag, and deadline.
     Active {
         errors: u8,
         logged_failure: bool,
         next_poll: Option<Timeout>,
     },
-    /// Disabled after repeated terminal failures until replug.
     Disabled,
 }
 
-/// USB HID mouse, owned by the common pointer registry.
 pub struct UsbHidMouse {
     controller_idx: usize,
     device_address: u8,

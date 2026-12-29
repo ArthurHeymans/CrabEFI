@@ -1,5 +1,3 @@
-//! Allocation-free traversal of identity-mapped firmware tables before boot.
-
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
     little_endian::{U32, U64},

@@ -1,12 +1,7 @@
-//! Page-backed EFI pool free-list primitives.
-//!
-//! This module has no crate dependencies so its split, coalesce, reuse, and
-//! double-free metadata behavior can be tested directly with `rustc --test`.
-
 use core::ptr;
 
-pub const POOL_ALLOCATED_MAGIC: u64 = 0x504F4F4C_48445200; // "POOLHDR\0"
-pub const POOL_FREE_MAGIC: u64 = 0x504F4F4C_46524545; // "POOLFREE"
+pub const POOL_ALLOCATED_MAGIC: u64 = 0x504F4F4C_48445200;
+pub const POOL_FREE_MAGIC: u64 = 0x504F4F4C_46524545;
 pub const POOL_ALIGNMENT: usize = 16;
 
 #[repr(C, align(16))]
@@ -27,10 +22,6 @@ struct FreePoolBlock {
     reserved: u32,
 }
 
-/// Round a request up to the pool's alignment.
-///
-/// Lives here with [`POOL_ALIGNMENT`] so the free list and its callers cannot
-/// disagree about block granularity.
 pub fn align_pool_size(size: usize) -> Option<usize> {
     size.checked_add(POOL_ALIGNMENT - 1)
         .map(|size| size & !(POOL_ALIGNMENT - 1))
@@ -61,10 +52,6 @@ impl PoolState {
         self.free_head = ptr::null_mut();
     }
 
-    /// Take a block of at least `size` bytes.
-    ///
-    /// `size` is rounded up to [`POOL_ALIGNMENT`] here rather than trusted from
-    /// the caller, so a split can never hand out a misaligned remainder.
     pub fn take(
         &mut self,
         memory_type: u32,
@@ -138,12 +125,6 @@ impl PoolState {
         }
     }
 
-    /// Insert an owned range into the address-sorted free list.
-    ///
-    /// Adjacent blocks of the same memory type are coalesced, including blocks
-    /// from separate page chunks. Chunks are never returned to the page
-    /// allocator, so crossing a chunk boundary is safe.
-    ///
     /// # Safety
     ///
     /// The caller must exclusively own `[address, address + size)`. The range
@@ -157,9 +138,6 @@ impl PoolState {
             // Safety: current is a valid node and access is serialized.
             current = unsafe { (*current).next };
         }
-        // Re-inserting a node that is already listed would give it a `next`
-        // pointing at itself, which neither coalesce arm can clear and every
-        // later traversal would spin on. Leak the block instead of hanging.
         if current == block {
             return;
         }
@@ -249,7 +227,6 @@ mod tests {
         let mut state = PoolState::new();
         unsafe {
             state.insert(base, 256, 4);
-            // A caller-contract violation; it must leak, never hang.
             state.insert(base, 256, 4);
         }
         assert_eq!(state.take(4, 256).unwrap().unwrap(), (base, 256));
@@ -263,7 +240,6 @@ mod tests {
         let mut state = PoolState::new();
         unsafe { state.insert(base, 256, 4) };
 
-        // An unaligned request must not leave a misaligned remainder behind.
         let (allocated, allocated_size) = state.take(4, 1).unwrap().unwrap();
         assert_eq!(allocated, base);
         assert_eq!(allocated_size, POOL_ALIGNMENT);

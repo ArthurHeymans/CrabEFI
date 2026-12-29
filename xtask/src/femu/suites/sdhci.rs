@@ -1,5 +1,3 @@
-//! Strict SDHCI / SD / eMMC host controller validation suite running CrabEFI in `femu`.
-
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -76,7 +74,6 @@ fn finish_sdhci(
     }
 }
 
-/// PCI SDHCI v3.00 + SDHC card (CSD v2.0, ACMD41 virtual-time busy polling, R2 shift, 4-bit, HS 50 MHz).
 fn build_pci_sdhc_v3(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let card = SdCard::sdhc(non_zero_disk());
@@ -86,7 +83,6 @@ fn build_pci_sdhc_v3(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_sdhci(board, None, vec![reads], true)
 }
 
-/// Legacy PCI SDHCI v2.00 (8-bit power-of-2 divider) + SDSC v1.x card (CMD8 timeout fallback, CSD v1.0, byte-addressed).
 fn build_pci_sdsc_v2_legacy(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut card = SdCard::sdsc(non_zero_disk());
@@ -97,7 +93,6 @@ fn build_pci_sdsc_v2_legacy(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_sdhci(board, None, vec![reads], true)
 }
 
-/// PCI SDHCI v3.00 where 50 MHz high-speed clock fails to stabilize -> verifies clean rollback to 25 MHz default speed.
 fn build_pci_sdhc_hs_rollback(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut cfg = SdhciConfig::pci_v3();
@@ -109,7 +104,6 @@ fn build_pci_sdhc_hs_rollback(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_sdhci(board, None, vec![reads], true)
 }
 
-/// PCI SDHCI behind a Type-1 PCIe bridge on bus 1 -> verifies bridge MMIO & BME forwarding.
 fn build_pci_sdhc_pcie_bridge(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     board.pci.add_bridge(
@@ -127,7 +121,6 @@ fn build_pci_sdhc_pcie_bridge(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_sdhci(board, None, vec![reads], true)
 }
 
-/// PCI SDHCI with an empty slot (no card present) -> must not hang boot.
 fn build_pci_empty_slot(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let ctrl = SdhciController::new(SdhciConfig::pci_v3(), clock, None);
@@ -135,7 +128,6 @@ fn build_pci_empty_slot(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_sdhci(board, None, Vec::new(), false)
 }
 
-/// More than 4 SDHCI controllers (6 PCI controllers: mix of populated SDHC, SDSC, and empty slots).
 fn build_pci_many_controllers(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut reads = Vec::new();
@@ -166,7 +158,6 @@ fn build_pci_many_controllers(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_sdhci(board, None, reads, true)
 }
 
-/// AMD FCH MMIO eMMC (`AMDI0040` at `0xfedd5000` via ACPI DSDT, unwired card-detect, CMD1 busy polling, EXT_CSD SEC_COUNT).
 fn build_amd_fch_emmc_mmio(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let emmc = EmmcCard::new(non_zero_disk());
@@ -182,7 +173,6 @@ fn build_amd_fch_emmc_mmio(clock: Clock, _esp_disk: &[u8]) -> BuiltProfile {
     finish_sdhci(board, Some(coreboot), vec![reads], true)
 }
 
-/// End-to-end PCI SDHCI SDHC boot of `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
 fn build_pci_sdhc_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let card = SdCard::sdhc(esp_disk.to_vec());
@@ -192,7 +182,6 @@ fn build_pci_sdhc_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile
     finish_sdhci(board, None, vec![reads], true)
 }
 
-/// End-to-end AMD FCH MMIO eMMC (`AMDI0041`) boot of `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
 fn build_amd_emmc_handoff_quiesce(clock: Clock, esp_disk: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let emmc = EmmcCard::new(esp_disk.to_vec());

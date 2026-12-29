@@ -1,9 +1,3 @@
-//! Boot Loader Specification Support
-//!
-//! Implements Type #1 (text-based) entries from the Boot Loader Specification,
-//! plus shared UAPI ordering (`vercmp`), default glob matching, and `.osrel`
-//! parsing for Type #2 (UKI) entries.
-//!
 //! Reference: <https://uapi-group.org/specifications/specs/boot_loader_specification/>
 #![cfg_attr(
     not(test),
@@ -30,37 +24,26 @@ use alloc::format;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-/// Maximum size of a `.conf` file we'll read (16 KiB).
 const MAX_CONF_SIZE: usize = 16 * 1024;
 
-/// Path to BLS entries directory.
 const ENTRIES_DIR: &str = "loader/entries";
 
-/// Path to `loader.conf`.
 const LOADER_CONF_PATH: &str = "loader/loader.conf";
 
-/// Error during BLS discovery.
 #[derive(Debug)]
 pub enum BlsError {
-    /// Failed to read filesystem.
     FsError,
-    /// Directory not found.
     DirectoryNotFound,
-    /// No valid entries found.
     NoEntries,
 }
 
-/// Discovered BLS entries with optional loader configuration.
 #[derive(Debug)]
 pub struct BlsDiscovery {
-    /// Parsed boot entries.
     pub entries: Vec<BlsEntry>,
-    /// Loader configuration (if `loader.conf` exists).
     pub loader_conf: Option<LoaderConf>,
 }
 
 impl BlsDiscovery {
-    /// Create a new empty discovery result.
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
@@ -68,24 +51,20 @@ impl BlsDiscovery {
         }
     }
 
-    /// Get the number of discovered entries.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Check if no entries were found.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Whether `loader.conf`'s `default` names `entry`.
     pub fn is_default(&self, entry: &BlsEntry) -> bool {
         self.loader_conf
             .as_ref()
             .is_some_and(|conf| matches_type1_default(&conf.default, &entry.id))
     }
 
-    /// Get the timeout policy from `loader.conf`, if configured.
     pub fn timeout(&self) -> Option<LoaderTimeout> {
         self.loader_conf.as_ref().and_then(|c| c.timeout)
     }
@@ -97,7 +76,6 @@ impl Default for BlsDiscovery {
     }
 }
 
-/// Strip an ASCII suffix case-insensitively (e.g. `.conf` or `.CONF` on FAT).
 fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> &'a str {
     let bytes = s.as_bytes();
     let suf = suffix.as_bytes();
@@ -112,27 +90,21 @@ fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> &'a str {
     s
 }
 
-/// Match a `loader.conf` `default` pattern against a BLS Type #1 entry ID
-/// (stripping a single trailing `.conf` case-insensitively if present).
 pub fn matches_type1_default(pattern: &str, id: &str) -> bool {
     let pattern = strip_ascii_suffix_ignore_case(pattern, ".conf");
     matches_default_pattern(pattern, id)
 }
 
-/// Match a `loader.conf` `default` pattern against a BLS Type #2 UKI entry
-/// (matching either the full filename with `.efi` or the stem without `.efi`).
 pub fn matches_uki_default(pattern: &str, filename: &str, stem: &str) -> bool {
     matches_default_pattern(pattern, filename) || matches_default_pattern(pattern, stem)
 }
 
-/// Whether a `loader.conf` `default` glob pattern matches `candidate`.
 pub fn matches_default_pattern(pattern: &str, candidate: &str) -> bool {
     !pattern.is_empty()
         && !pattern.starts_with('@')
         && glob_match(pattern.as_bytes(), candidate.as_bytes())
 }
 
-/// Fields used to order two BLS entries (Type #1 or Type #2) per the UAPI spec.
 #[derive(Debug, Clone, Copy)]
 pub struct BlsOrderKey<'a> {
     pub sort_key: &'a str,
@@ -142,13 +114,6 @@ pub struct BlsOrderKey<'a> {
     pub scan_order: usize,
 }
 
-/// Compare two BLS entries (Type #1 or Type #2) per the UAPI BLS specification:
-///
-/// 1. Entries with a non-empty `sort-key` sort before those without.
-/// 2. When both have a `sort-key`, compare `sort-key` ascending, then
-///    `machine-id` ascending, then `version` descending (`vercmp`).
-/// 3. Otherwise (or on ties), compare `id` descending (`vercmp`), then
-///    `scan_order` ascending for deterministic tie-breaking.
 pub fn compare_bls_keys(a: BlsOrderKey<'_>, b: BlsOrderKey<'_>) -> Ordering {
     let primary = match (a.sort_key.is_empty(), b.sort_key.is_empty()) {
         (false, false) => a
@@ -166,7 +131,6 @@ pub fn compare_bls_keys(a: BlsOrderKey<'_>, b: BlsOrderKey<'_>) -> Ordering {
         .then_with(|| a.scan_order.cmp(&b.scan_order))
 }
 
-/// Read `loader/loader.conf` (with optional `prefix`) if present and valid UTF-8.
 pub fn read_loader_conf(fs: &mut dyn BootFilesystem, prefix: &str) -> Option<LoaderConf> {
     let loader_conf = format!("{prefix}{LOADER_CONF_PATH}");
     let size = fs.file_size(&loader_conf).ok()?;
@@ -182,12 +146,10 @@ pub fn read_loader_conf(fs: &mut dyn BootFilesystem, prefix: &str) -> Option<Loa
     Some(conf)
 }
 
-/// Discover BLS entries on a boot filesystem.
 pub fn discover_entries(fs: &mut dyn BootFilesystem) -> Result<BlsDiscovery, BlsError> {
     discover_entries_at(fs, "")
 }
 
-/// Discover BLS entries under `prefix` (e.g. `""` on an ESP or `"boot/"` on a root volume).
 pub fn discover_entries_at(
     fs: &mut dyn BootFilesystem,
     prefix: &str,
@@ -196,7 +158,6 @@ pub fn discover_entries_at(
     discover_entries_with_conf(fs, prefix, loader_conf)
 }
 
-/// Discover BLS entries under `prefix` using an already-read `loader.conf`.
 pub fn discover_entries_with_conf(
     fs: &mut dyn BootFilesystem,
     prefix: &str,
@@ -262,7 +223,6 @@ pub fn discover_entries_with_conf(
     }
 }
 
-/// Try to load and parse a single BLS entry file.
 fn try_load_entry(fs: &mut dyn BootFilesystem, path: &str) -> Option<BlsEntry> {
     let size = fs.file_size(path).ok()?;
 

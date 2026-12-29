@@ -1,33 +1,21 @@
-//! Entry points for the cargo-fuzz targets in `fuzz/`.
-//!
-//! Each function feeds attacker-controlled bytes to a parser the way the
-//! firmware does: a PE image from removable media, a disk's partition table,
-//! a FAT or ISO 9660 filesystem, or a boot configuration file. The parsers
-//! must reject malformed input with an error, never panic. Built only with
-//! the `fuzzing` feature; never part of firmware.
-
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::drivers::block::{BlockDevice, BlockDeviceInfo, BlockError};
 use crate::fs::boot::BootFilesystem;
 
-/// Largest image the PE target materializes. Larger layouts are still parsed.
 const MAX_FUZZ_IMAGE: u32 = 16 << 20;
 
-/// A read-only disk image held in memory.
 struct Disk {
     data: Vec<u8>,
     block_size: u32,
 }
 
 impl Disk {
-    /// Pick the block size from the first byte, the disk from the rest.
     fn new(data: &[u8], block_sizes: &[u32]) -> Option<Self> {
         let (&selector, rest) = data.split_first()?;
         let block_size = block_sizes[usize::from(selector) % block_sizes.len()];
         let mut data = rest.to_vec();
-        // Whole blocks only, at least one.
         let blocks = data.len().div_ceil(block_size as usize).max(1);
         data.resize(blocks * block_size as usize, 0);
         Some(Self { data, block_size })
@@ -54,7 +42,6 @@ impl BlockDevice for Disk {
     }
 }
 
-/// Parse a PE/COFF file, then lay it out and relocate it in host memory.
 pub fn pe(data: &[u8]) {
     if let Ok(headers) = crate::pe::parse_headers(data) {
         for section in headers.sections() {
@@ -72,12 +59,10 @@ pub fn pe(data: &[u8]) {
         return;
     }
     let mut image = vec![0u8; layout.image_size() as usize];
-    // Load away from the preferred base so relocations run.
     let base = layout.load_address(0x4000_0000);
     let _ = layout.build(&mut image, base);
 }
 
-/// Read a GPT or MBR partition table and look for an ESP.
 pub fn partitions(data: &[u8]) {
     let Some(mut disk) = Disk::new(data, &[512, 4096, 2048]) else {
         return;
@@ -88,7 +73,6 @@ pub fn partitions(data: &[u8]) {
     let _ = crate::fs::gpt::find_esp(&mut disk);
 }
 
-/// Mount a FAT filesystem and walk the paths boot discovery uses.
 pub fn fat(data: &[u8]) {
     let Some(mut disk) = Disk::new(data, &[512, 4096]) else {
         return;
@@ -112,7 +96,6 @@ pub fn fat(data: &[u8]) {
     let _ = fs.read_file_all("EFI/BOOT/BOOTX64.EFI", &mut buffer);
 }
 
-/// Find the El Torito EFI boot image on an ISO 9660 disc.
 pub fn iso9660(data: &[u8]) {
     let Some(mut disk) = Disk::new(data, &[2048, 512]) else {
         return;
@@ -122,7 +105,6 @@ pub fn iso9660(data: &[u8]) {
     }
 }
 
-/// Parse BLS entries, loader.conf, .osrel, and grub.cfg text.
 pub fn boot_config(data: &[u8]) {
     let Ok(text) = core::str::from_utf8(data) else {
         return;
@@ -142,13 +124,11 @@ pub fn boot_config(data: &[u8]) {
     let _ = crate::grub::lexer::normalize_grub_path(text, &mut norm, 512);
 }
 
-/// Render, split and rebuild a caller-supplied device path.
 pub fn device_path(data: &[u8]) {
     use crate::efi::protocols::device_path_to_text::{format_node, format_path};
     use crate::efi::protocols::device_path_utilities::{append, append_instance, next_instance};
     use crate::efi::protocols::device_path_view::{DevicePath, Node};
 
-    // Every path construction accepts parses again in full.
     fn parses(bytes: &[u8]) -> Option<DevicePath<'_>> {
         DevicePath::parse(bytes).filter(|path| path.as_bytes().len() == bytes.len())
     }

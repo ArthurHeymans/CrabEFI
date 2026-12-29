@@ -1,4 +1,3 @@
-//! Fail-closed checks for the disposable directory/mutation test disk.
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 use std::process::Command;
@@ -14,7 +13,6 @@ const REQUIRED: [&str; 6] = [
     "Directory enumeration test PASSED!",
 ];
 
-/// Every directory-test profile attaches a disposable, writable disk.
 pub(super) fn validate(output: &str) -> Result<()> {
     ensure!(
         !output.contains("[FAIL]") && !output.contains("test FAILED!"),
@@ -30,8 +28,6 @@ pub(super) fn validate(output: &str) -> Result<()> {
     Ok(())
 }
 
-/// Read the sentinel back with an independent FAT implementation after QEMU
-/// exits. Guest-side readback alone could have observed only cached writes.
 pub(super) fn verify_persisted_write(disk_path: &Path) -> Result<()> {
     let output = Command::new("mtype")
         .args([

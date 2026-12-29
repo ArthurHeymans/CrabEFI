@@ -1,5 +1,3 @@
-//! EFI page-allocator backend for [`crabefi_drivers::dma`].
-
 use core::ops::RangeInclusive;
 
 use r_efi::efi::Status;
@@ -132,7 +130,6 @@ pub(crate) fn measure_linux_start(
     let _ = (loaded, cmdline);
 }
 
-/// Publish the DMA backend as soon as the platform page allocator is ready.
 pub(super) fn register_page_allocator() {
     static REGISTERED: spin::Once<()> = spin::Once::new();
     REGISTERED.call_once(|| {
@@ -143,7 +140,6 @@ pub(super) fn register_page_allocator() {
     });
 }
 
-/// Install callbacks that require the EFI environment, not just its memory map.
 pub(super) fn register_efi_hooks() {
     crabefi_drivers::hooks::set_usb_removed_hook(crate::efi::protocols::block_io::mark_usb_removed);
     #[cfg(not(target_arch = "x86_64"))]
@@ -163,7 +159,6 @@ mod tests {
 
     #[test]
     fn platform_allocator_init_enables_dma_without_efi_startup() {
-        // This fixture initializes the platform allocator, not EFI boot services.
         allocator::with_host_pages(|| {
             assert!(dma::allocate_pages(0).is_none());
             let page = dma::allocate_pages(1).unwrap();

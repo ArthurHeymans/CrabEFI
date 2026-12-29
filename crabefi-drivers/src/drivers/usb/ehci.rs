@@ -1,23 +1,3 @@
-//! EHCI (USB 2.0) Host Controller Interface driver
-//!
-//! This module provides support for USB 2.0 high-speed devices via the
-//! Enhanced Host Controller Interface.
-//!
-//! # Architecture
-//!
-//! EHCI uses two main data structures for transfers:
-//! - Queue Head (QH): Describes an endpoint and links to transfer descriptors
-//! - Queue Element Transfer Descriptor (qTD): Describes a single transfer
-//!
-//! The controller maintains two schedules:
-//! - Asynchronous schedule: For control and bulk transfers (linked list of QHs)
-//! - Periodic schedule: For interrupt and isochronous transfers (frame list)
-//!
-//! # References
-//! - EHCI Specification 1.0
-//! - U-Boot drivers/usb/host/ehci-hcd.c
-//! - libpayload ehci.c
-
 use super::controller::{SetupPacket, UsbController, UsbDevice, UsbError, UsbSpeed};
 use super::port::{Control, PortController, RootCommand, RootKind, RootStatus};
 use crate::arch::{flush_cache_range, invalidate_cache_range};
@@ -30,50 +10,19 @@ use core::{mem, ptr};
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 use tock_registers::{LocalRegisterCopy, registers::ReadOnly};
 
-// Import register definitions from ehci_regs module
 use super::ehci_regs::{
-    // Bitfield types for typed register access
-    CAPLENGTH_HCIVERSION,
-    CONFIGFLAG,
-    DEBUG_CAPABILITY,
-    DEBUG_CONTROL,
-    DEBUG_PORT_CAP_ID,
-    // Register struct types
-    EhciCapRegs,
-    EhciOpRegs,
-    EhciPortRegs,
-    HCCPARAMS,
-    HCSPARAMS,
-    PORTSC,
-    QTD_TERMINATE,
-    QTD_TOKEN,
-    USBCMD,
-    USBLEGSUP_CAP_ID,
-    USBSTS,
-    // QH constants
-    qh_ep_caps,
-    qh_ep_chars,
-    qh_link,
-    // qTD constants
-    qtd_token,
-    // Legacy support
-    usblegsup,
+    CAPLENGTH_HCIVERSION, CONFIGFLAG, DEBUG_CAPABILITY, DEBUG_CONTROL, DEBUG_PORT_CAP_ID,
+    EhciCapRegs, EhciOpRegs, EhciPortRegs, HCCPARAMS, HCSPARAMS, PORTSC, QTD_TERMINATE, QTD_TOKEN,
+    USBCMD, USBLEGSUP_CAP_ID, USBSTS, qh_ep_caps, qh_ep_chars, qh_link, qtd_token, usblegsup,
 };
 
-// ============================================================================
-// EHCI Data Structures (Memory-mapped)
-// ============================================================================
-
-/// Transfer Overlay - same layout as qTD but without alignment requirements
-/// Used inside QH where it must start at offset 16 (not 32)
+/// Transfer Overlay - same layout as qTD but without alignment requirements.
+/// Used inside QH where it must start at offset 16 (not 32).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct QtdOverlay {
-    /// Next qTD Pointer
     pub next_qtd: u32,
-    /// Alternate Next qTD Pointer
     pub alt_next_qtd: u32,
-    /// qTD Token
     pub token: u32,
     /// Buffer Pointer Page 0 + Current Offset
     pub buffer: [u32; 5],
@@ -94,15 +43,12 @@ impl Default for QtdOverlay {
 }
 
 /// Queue Element Transfer Descriptor (qTD) - 32 bytes minimum, 32-byte aligned
-/// Standalone qTDs must be 32-byte aligned per EHCI spec section 3.5
+/// per EHCI spec section 3.5.
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
 pub struct Qtd {
-    /// Next qTD Pointer
     pub next_qtd: u32,
-    /// Alternate Next qTD Pointer
     pub alt_next_qtd: u32,
-    /// qTD Token
     pub token: u32,
     /// Buffer Pointer Page 0 + Current Offset
     pub buffer: [u32; 5],
@@ -134,10 +80,8 @@ impl Qtd {
         unsafe { DmaCell::from_ptr(&raw mut (*(addr as *mut Qtd)).token) }
     }
 
-    // Re-export constants from ehci_regs for compatibility
     pub const TERMINATE: u32 = QTD_TERMINATE;
 
-    // Token status bits
     pub const TOKEN_STATUS_ACTIVE: u32 = qtd_token::STATUS_ACTIVE;
     pub const TOKEN_STATUS_HALTED: u32 = qtd_token::STATUS_HALTED;
     pub const TOKEN_STATUS_BUFFER_ERR: u32 = qtd_token::STATUS_BUFFER_ERR;
@@ -146,22 +90,18 @@ impl Qtd {
     pub const TOKEN_STATUS_MISSED_UFRAME: u32 = qtd_token::STATUS_MISSED_UFRAME;
     pub const TOKEN_STATUS_PERR: u32 = qtd_token::STATUS_PERR;
 
-    // PID codes
     pub const TOKEN_PID_OUT: u32 = qtd_token::PID_OUT;
     pub const TOKEN_PID_IN: u32 = qtd_token::PID_IN;
     pub const TOKEN_PID_SETUP: u32 = qtd_token::PID_SETUP;
 
-    // Token field positions
     pub const TOKEN_CERR_SHIFT: u32 = qtd_token::CERR_SHIFT;
     pub const TOKEN_IOC: u32 = qtd_token::IOC;
     pub const TOKEN_TOGGLE: u32 = qtd_token::TOGGLE;
 
-    /// Create a new qTD
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Set up buffers for a transfer
     pub fn max_transfer_len(addr: u32) -> usize {
         let page_window = 5 * 0x1000 - (addr as usize & 0x0fff);
         page_window.min(0x7fff)
@@ -192,25 +132,14 @@ impl Qtd {
     }
 }
 
-/// Queue Head (QH) - 48 bytes minimum, 32-byte aligned
-/// Per EHCI spec section 3.6, the layout is:
-/// - DWord 0 (offset 0): Queue Head Horizontal Link Pointer
-/// - DWord 1 (offset 4): Endpoint Characteristics
-/// - DWord 2 (offset 8): Endpoint Capabilities
-/// - DWord 3 (offset 12): Current qTD Pointer
-/// - DWords 4-11 (offset 16): Transfer Overlay (embedded qTD)
 #[repr(C, align(32))]
 #[derive(Clone, Copy)]
 pub struct Qh {
-    /// Queue Head Horizontal Link Pointer
     pub qh_link: u32,
-    /// Endpoint Characteristics
     pub ep_chars: u32,
-    /// Endpoint Capabilities
     pub ep_caps: u32,
-    /// Current qTD Pointer
     pub current_qtd: u32,
-    /// Transfer overlay (qTD that HC uses for state) - must be at offset 16!
+    /// Must start at offset 16.
     pub overlay: QtdOverlay,
 }
 
@@ -235,11 +164,9 @@ impl Qh {
         unsafe { DmaCell::from_ptr(&raw mut (*qh).qh_link) }
     }
 
-    // Re-export link pointer constants from ehci_regs
     pub const TERMINATE: u32 = qh_link::TERMINATE;
     pub const TYPE_QH: u32 = qh_link::TYPE_QH;
 
-    // Endpoint Characteristics constants
     pub const EP_DEVADDR_MASK: u32 = qh_ep_chars::DEVADDR_MASK;
     pub const EP_ENDPT_SHIFT: u32 = qh_ep_chars::ENDPT_SHIFT;
     pub const EP_EPS_FULL: u32 = qh_ep_chars::EPS_FULL;
@@ -251,19 +178,16 @@ impl Qh {
     pub const EP_CTRL: u32 = qh_ep_chars::CTRL;
     pub const EP_RL_SHIFT: u32 = qh_ep_chars::RL_SHIFT;
 
-    // Endpoint Capabilities constants
     pub const CAP_SMASK_SHIFT: u32 = qh_ep_caps::SMASK_SHIFT;
     pub const CAP_CMASK_SHIFT: u32 = qh_ep_caps::CMASK_SHIFT;
     pub const CAP_HUBADDR_SHIFT: u32 = qh_ep_caps::HUBADDR_SHIFT;
     pub const CAP_PORTNUM_SHIFT: u32 = qh_ep_caps::PORTNUM_SHIFT;
     pub const CAP_MULT_SHIFT: u32 = qh_ep_caps::MULT_SHIFT;
 
-    /// Create a new QH
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Configure QH for a device endpoint
     pub fn configure(
         &mut self,
         device_addr: u8,
@@ -275,7 +199,6 @@ impl Qh {
         self.configure_with_hub(device_addr, endpoint, max_packet, speed, is_control, 0, 0);
     }
 
-    /// Configure QH with hub support for split transactions
     // Split-transaction parameters mirror the EHCI QH layout 1:1.
     #[expect(
         clippy::too_many_arguments,
@@ -359,18 +282,11 @@ impl Qh {
     }
 }
 
-// ============================================================================
-// EHCI Controller
-// ============================================================================
-
 #[cfg(test)]
 #[path = "ehci_debug_tests.rs"]
 mod debug_port_tests;
 
-/// Maximum number of devices
 const MAX_DEVICES: usize = 16;
-
-/// Maximum number of ports
 const MAX_PORTS: usize = 15;
 
 /// Decode the one-based debug BAR number and its MMIO-relative offset.
@@ -547,69 +463,45 @@ enum BulkQhState {
     AwaitingRetirement,
 }
 
-/// EHCI Host Controller
 pub struct EhciController {
-    /// PCI address
     pci_address: PciAddress,
-    /// Pointer to capability registers (hardware MMIO region — must remain referenced)
     cap_regs: *const EhciCapRegs,
-    /// Pointer to operational registers
     op_regs: *const EhciOpRegs,
-    /// Base address for port registers (first port at offset 0x44 from op_regs)
+    /// First port register is at offset 0x44 from op_regs.
     port_regs_base: u64,
-    /// Number of ports
     num_ports: u8,
-    /// 64-bit addressing supported
     has_64bit: bool,
-    /// Devices
     devices: [Option<UsbDevice>; MAX_DEVICES],
-    /// Next device address
     next_address: u8,
-    /// Async schedule list head QH
     async_qh: u32,
-    /// Periodic frame list
     periodic_list: u32,
-    /// DMA buffer for transfers
     dma_buffer: u32,
-    /// QH pool
     qh_pool: u32,
-    /// qTD pool
     qtd_pool: u32,
-    /// Bulk transfer QH (kept linked for performance)
     bulk_qh: u32,
-    /// Bulk transfer qTD
     bulk_qtd: u32,
-    /// Retirement state of the persistent bulk QH
     bulk_qh_state: BulkQhState,
-    /// Active periodic Interrupt IN endpoints
     interrupt_polls: alloc::vec::Vec<PeriodicInterrupt>,
     /// Retired periodic QH pages awaiting confirmed schedule stop or reset
     retired_interrupt_pages: alloc::vec::Vec<u32>,
-    /// Pending periodic schedule rebuild/restart after a stop or start timeout
     periodic_schedule_dirty: bool,
 }
 
 impl EhciController {
-    /// DMA buffer size (64KB)
     const DMA_BUFFER_SIZE: usize = 64 * 1024;
-    /// Frame list size (1024 entries * 4 bytes)
     const FRAME_LIST_SIZE: usize = 1024;
 
-    /// Create a new EHCI controller from a PCI device
     pub async fn new(pci_dev: &PciDevice) -> Result<Self, UsbError> {
         if debug_port_in_use(pci_dev) {
             return Err(UsbError::NotReady);
         }
-        // EHCI uses MMIO from BAR0
         let mmio_base = pci_dev.mmio_base().ok_or(UsbError::NotReady)?;
 
-        // Enable the device (bus master + memory space)
         pci::enable_device(pci_dev);
 
         Self::init_at_mmio(mmio_base, pci_dev.address, true).await
     }
 
-    /// Create a new EHCI controller from a platform-owned MMIO base address.
     pub async fn new_mmio(mmio_base: u64) -> Result<Self, UsbError> {
         Self::init_at_mmio(mmio_base, PciAddress::new(0, 0, 0, 0), false).await
     }
@@ -621,7 +513,6 @@ impl EhciController {
     ) -> Result<Self, UsbError> {
         log::info!("EHCI controller at MMIO base {:#x}", mmio_base);
 
-        // Read capability registers using typed register access
         let cap_regs = mmio_base as *const EhciCapRegs;
         let cap = unsafe { &*cap_regs };
 
@@ -643,30 +534,20 @@ impl EhciController {
             eecp
         );
 
-        // Calculate operational and port register addresses
         let op_base = mmio_base + cap_length as u64;
         let op_regs = op_base as *const EhciOpRegs;
         let port_regs_base = op_base + 0x44; // PORTSC starts at offset 0x44 from op base
 
-        // Allocate memory structures below 4GB for DMA (EHCI uses 32-bit addresses)
-        // Async QH (32-byte aligned)
+        // EHCI DMA descriptors use 32-bit addresses below 4 GiB.
         let async_qh = super::allocate_dma32(1)?;
-
-        // Periodic frame list (4KB aligned, 4KB)
         let periodic_list = super::allocate_dma32(1)?;
 
-        // DMA buffer
         let dma_pages = Self::DMA_BUFFER_SIZE.div_ceil(4096);
         let dma_buffer = super::allocate_dma32(dma_pages as u64)?;
 
-        // QH pool (enough for multiple QHs)
         let qh_pool = super::allocate_dma32(1)?;
-
-        // qTD pool (enough for multiple qTDs)
         let qtd_pool = super::allocate_dma32(2)?;
 
-        // Dedicated bulk transfer structures (kept linked for performance)
-        // Use offsets within the pools: bulk_qh at qh_pool+256, bulk_qtd at qtd_pool+512
         let bulk_qh = qh_pool + 256;
         let bulk_qtd = qtd_pool + 512;
 
@@ -692,24 +573,20 @@ impl EhciController {
             periodic_schedule_dirty: false,
         };
 
-        // Take ownership from BIOS (PCI controllers only)
         if is_pci {
             controller.take_ownership(pci_address, eecp)?;
         }
 
-        // Initialize the controller
         controller.init().await?;
 
         Ok(controller)
     }
 
-    /// Get operational registers reference
     #[inline]
     fn op(&self) -> &EhciOpRegs {
         unsafe { &*self.op_regs }
     }
 
-    /// Get port registers reference
     #[inline]
     fn port(&self, port: u8) -> &EhciPortRegs {
         let addr = self.port_regs_base + (port as u64) * 4;
@@ -760,17 +637,13 @@ impl EhciController {
         pci::try_write_config_u32(pci_addr, cap_offset + 4, 0).map_err(|_| UsbError::PciConfig)
     }
 
-    /// Initialize the controller
     async fn init(&mut self) -> Result<(), UsbError> {
-        // Stop the controller
         self.op().usbcmd.modify(USBCMD::RS::CLEAR);
 
-        // Wait for halt
         if !exec::wait_for(100, || self.op().usbsts.is_set(USBSTS::HCHALTED)).await {
             log::warn!("EHCI: Controller did not halt");
         }
 
-        // Reset the controller
         self.op().usbcmd.write(USBCMD::HCRESET::SET);
 
         if !exec::wait_for(250, || !self.op().usbcmd.is_set(USBCMD::HCRESET)).await {
@@ -779,16 +652,12 @@ impl EhciController {
 
         exec::sleep_ms(10).await;
 
-        // Set 64-bit segment selector to 0 (if supported)
         if self.has_64bit {
             self.op().ctrldssegment.set(0);
         }
 
-        // Initialize async schedule list head (reclaim list head)
         let qh = unsafe { &mut *(self.async_qh as *mut Qh) };
-        // Point to self (circular list with just the head)
         qh.qh_link = self.async_qh | Qh::TYPE_QH;
-        // Head of reclaim list, high speed
         qh.ep_chars = Qh::EP_HEAD | Qh::EP_EPS_HIGH;
         qh.ep_caps = 1 << Qh::CAP_MULT_SHIFT;
         qh.current_qtd = Qtd::TERMINATE;
@@ -798,37 +667,25 @@ impl EhciController {
         qh.overlay.token = Qtd::TOKEN_STATUS_HALTED;
         barrier::dma_write();
 
-        // Flush async head to main memory for DMA
         flush_cache_range(u64::from(self.async_qh), 96);
 
-        // Set async list address
         self.op().asynclistaddr.set(self.async_qh);
 
-        // Initialize periodic frame list (all terminate)
         let frame_list = unsafe {
             core::slice::from_raw_parts_mut(self.periodic_list as *mut u32, Self::FRAME_LIST_SIZE)
         };
         frame_list.fill(Qh::TERMINATE);
         barrier::dma_write();
 
-        // Flush periodic list to main memory
         flush_cache_range(u64::from(self.periodic_list), Self::FRAME_LIST_SIZE * 4);
 
-        // Set periodic frame list base
         self.op().periodiclistbase.set(self.periodic_list);
-
-        // Clear status bits (write 1 to clear)
         self.op().usbsts.set(0x3F);
-
-        // Disable interrupts (we poll)
         self.op().usbintr.set(0);
-
-        // Start the controller with interrupt threshold = 8 microframes
         self.op()
             .usbcmd
             .write(USBCMD::RS::SET + USBCMD::ITC::Micro8);
 
-        // Wait for running
         if !exec::wait_for(100, || !self.op().usbsts.is_set(USBSTS::HCHALTED)).await {
             log::error!("EHCI: Controller did not start");
             return Err(UsbError::Timeout);
@@ -868,7 +725,6 @@ impl EhciController {
         ready()
     }
 
-    /// Unlink the persistent bulk QH from the async schedule.
     fn unlink_bulk_qh(&mut self) {
         if self.bulk_qh_state == BulkQhState::Detached {
             return;
@@ -948,7 +804,6 @@ impl EhciController {
         }
     }
 
-    /// Perform a control transfer
     fn control_transfer_internal(
         &mut self,
         device: super::controller::TransferTarget,
@@ -987,15 +842,13 @@ impl EhciController {
             data_len
         );
 
-        // Set up buffers - all must be below 4GB
         let setup_addr = self.dma_buffer;
         let data_addr = setup_addr + 64;
-        let qh_addr = self.qh_pool + 64; // Use offset to avoid the async head
+        let qh_addr = self.qh_pool + 64;
         let qtd_setup_addr = self.qtd_pool;
         let qtd_data_addr = qtd_setup_addr + 64;
         let qtd_status_addr = qtd_data_addr + 64;
 
-        // Clear the memory regions first
         unsafe {
             core::slice::from_raw_parts_mut(qh_addr as *mut u8, 64).fill(0);
             core::slice::from_raw_parts_mut(qtd_setup_addr as *mut u8, 64).fill(0);
@@ -1004,13 +857,11 @@ impl EhciController {
         }
         barrier::dma_write();
 
-        // Build setup packet (8 bytes)
         let setup_packet = SetupPacket::new(request_type, request, value, index, data_len as u16);
         unsafe {
             ptr::copy_nonoverlapping(setup_packet.as_bytes().as_ptr(), setup_addr as *mut u8, 8);
         }
 
-        // Copy OUT data
         if let Some(ref d) = data
             && !is_in
         {
@@ -1019,8 +870,6 @@ impl EhciController {
             }
         }
 
-        // Build qTDs - work backwards from status to setup
-        // Status qTD (last in chain)
         let qtd_status = unsafe { &mut *(qtd_status_addr as *mut Qtd) };
         qtd_status.next_qtd = Qtd::TERMINATE;
         qtd_status.alt_next_qtd = Qtd::TERMINATE;
@@ -1032,9 +881,8 @@ impl EhciController {
             })
             | Qtd::TOKEN_TOGGLE
             | Qtd::TOKEN_IOC
-            | (3 << Qtd::TOKEN_CERR_SHIFT); // Zero length status
+            | (3 << Qtd::TOKEN_CERR_SHIFT);
 
-        // Data qTD (if needed)
         if data_len > 0 {
             let qtd_data = unsafe { &mut *(qtd_data_addr as *mut Qtd) };
             qtd_data.next_qtd = qtd_status_addr;
@@ -1051,7 +899,6 @@ impl EhciController {
             qtd_data.set_buffers(data_addr, data_len)?;
         }
 
-        // Setup qTD (first in chain)
         let setup_next = if data_len > 0 {
             qtd_data_addr
         } else {
@@ -1064,16 +911,14 @@ impl EhciController {
         qtd_setup.token = Qtd::TOKEN_STATUS_ACTIVE
             | Qtd::TOKEN_PID_SETUP
             | (3 << Qtd::TOKEN_CERR_SHIFT)
-            | QTD_TOKEN::BYTES.val(8).value; // Setup is always 8 bytes
+            | QTD_TOKEN::BYTES.val(8).value;
         qtd_setup.set_buffers(setup_addr, 8)?;
 
-        // Build QH for this transfer
         let mut ep_chars = (device.address as u32 & Qh::EP_DEVADDR_MASK)
-            | Qh::EP_DTC // Data toggle from qTD
+            | Qh::EP_DTC
             | ((device.ep0_max_packet as u32) << Qh::EP_MAXPKT_SHIFT)
-            | (8 << Qh::EP_RL_SHIFT); // NAK reload = 8
+            | (8 << Qh::EP_RL_SHIFT);
 
-        // Set endpoint speed
         ep_chars |= match device.speed {
             UsbSpeed::Low => Qh::EP_EPS_LOW,
             UsbSpeed::Full => Qh::EP_EPS_FULL,
@@ -1086,7 +931,6 @@ impl EhciController {
             ep_chars |= Qh::EP_CTRL;
         }
 
-        // Build ep_caps with high bandwidth multiplier
         let mut ep_caps = 1u32 << Qh::CAP_MULT_SHIFT;
 
         // For low/full-speed devices behind a high-speed hub, set hub address
@@ -1118,7 +962,6 @@ impl EhciController {
 
         barrier::dma_write();
 
-        // Flush setup packet data to main memory
         flush_cache_range(u64::from(setup_addr), 8);
         if data_len > 0 {
             if is_in {
@@ -1128,17 +971,13 @@ impl EhciController {
             }
         }
 
-        // Flush qTDs to main memory so EHCI can see them
         flush_cache_range(u64::from(qtd_setup_addr), 64);
         if data_len > 0 {
             flush_cache_range(u64::from(qtd_data_addr), 64);
         }
         flush_cache_range(u64::from(qtd_status_addr), 64);
-
-        // Flush QH to main memory
         flush_cache_range(u64::from(qh_addr), 96);
 
-        // Link QH into async schedule (insert after async head)
         // SAFETY: the async head is live; use its link cell also while the schedule runs.
         let async_link = unsafe { Qh::link_at(self.async_qh) };
         let old_link = async_link.get();
@@ -1146,12 +985,10 @@ impl EhciController {
         barrier::dma_write();
         flush_cache_range(u64::from(qh_addr), 4);
 
-        // Now link our QH into the schedule
         async_link.set(qh_addr | Qh::TYPE_QH);
         barrier::dma_write();
         flush_cache_range(u64::from(self.async_qh), 4);
 
-        // Read back for debug
         invalidate_cache_range(u64::from(self.async_qh), 64);
         invalidate_cache_range(u64::from(qh_addr), 64);
         invalidate_cache_range(u64::from(qtd_setup_addr), 64);
@@ -1186,7 +1023,6 @@ impl EhciController {
             self.op().usbcmd.get()
         );
 
-        // Enable async schedule for this transfer.
         self.op().usbcmd.modify(USBCMD::ASE::SET);
         if !self.wait_async_schedule(true, &timeout) {
             log::error!("EHCI: Async schedule failed to start");
@@ -1197,14 +1033,12 @@ impl EhciController {
             return Err(UsbError::Timeout);
         }
 
-        // Wait for transfer completion
         const ERROR_MASK: u32 = Qtd::TOKEN_STATUS_HALTED
             | Qtd::TOKEN_STATUS_BUFFER_ERR
             | Qtd::TOKEN_STATUS_BABBLE
             | Qtd::TOKEN_STATUS_XACT_ERR;
         let mut poll_count = 0u32;
         while !timeout.is_expired() {
-            // Invalidate cache to see updates from EHCI DMA
             invalidate_cache_range(u64::from(qtd_setup_addr), 64);
             invalidate_cache_range(u64::from(qtd_status_addr), 64);
             if data_len > 0 {
@@ -1216,12 +1050,10 @@ impl EhciController {
             let setup_token = unsafe { Qtd::token_at(qtd_setup_addr) }.get();
             let status_token = unsafe { Qtd::token_at(qtd_status_addr) }.get();
 
-            // Check if setup qTD completed (ACTIVE bit cleared)
             if (setup_token & Qtd::TOKEN_STATUS_ACTIVE) == 0 {
                 if (setup_token & ERROR_MASK) != 0 {
                     break;
                 }
-                // Setup done, check if we need to wait for data/status
                 if data_len > 0 {
                     // SAFETY: the data qTD stays allocated for this transfer.
                     let data_token = unsafe { Qtd::token_at(qtd_data_addr) }.get();
@@ -1238,7 +1070,7 @@ impl EhciController {
                     }
                 }
                 if (status_token & Qtd::TOKEN_STATUS_ACTIVE) == 0 {
-                    break; // All done
+                    break;
                 }
             }
 
@@ -1267,7 +1099,6 @@ impl EhciController {
             return Err(UsbError::Timeout);
         }
 
-        // Invalidate caches one more time to get final state
         invalidate_cache_range(u64::from(qtd_setup_addr), 64);
         invalidate_cache_range(u64::from(qtd_status_addr), 64);
         if data_len > 0 {
@@ -1287,7 +1118,6 @@ impl EhciController {
             0
         };
 
-        // Check for errors (HALTED, BABBLE, BUFFER_ERR, XACT_ERR)
         if (final_setup_token & ERROR_MASK) != 0
             || (final_data_token & ERROR_MASK) != 0
             || (final_status_token & ERROR_MASK) != 0
@@ -1319,31 +1149,27 @@ impl EhciController {
             return Err(UsbError::Timeout);
         }
 
-        if data_len > 0 {
-            // Copy IN data
-            if let Some(d) = data
-                && is_in
-            {
-                // Calculate bytes transferred: original - remaining
-                let remaining = Qtd::remaining_bytes(final_data_token);
-                let transferred = data_len.saturating_sub(remaining);
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        data_addr as *const u8,
-                        d.as_mut_ptr(),
-                        transferred.min(d.len()),
-                    );
-                }
-                log::trace!("EHCI: control transfer complete, {} bytes", transferred);
-                return Ok(transferred);
+        if data_len > 0
+            && let Some(d) = data
+            && is_in
+        {
+            let remaining = Qtd::remaining_bytes(final_data_token);
+            let transferred = data_len.saturating_sub(remaining);
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    data_addr as *const u8,
+                    d.as_mut_ptr(),
+                    transferred.min(d.len()),
+                );
             }
+            log::trace!("EHCI: control transfer complete, {} bytes", transferred);
+            return Ok(transferred);
         }
 
         log::trace!("EHCI: control transfer complete (no data phase)");
         Ok(data_len)
     }
 
-    /// Perform a bulk transfer (optimized - keeps QH linked)
     fn bulk_transfer_internal(
         &mut self,
         device: super::controller::TransferTarget,
@@ -1399,7 +1225,6 @@ impl EhciController {
             flush_cache_range(u64::from(data_addr), data.len());
         }
 
-        // Build qTD
         let qtd = unsafe { &mut *(qtd_addr as *mut Qtd) };
         qtd.next_qtd = Qtd::TERMINATE;
         qtd.alt_next_qtd = Qtd::TERMINATE;
@@ -1420,15 +1245,12 @@ impl EhciController {
 
         // Invalidate hardware-updated QH cache lines after !ASS before rewriting.
         invalidate_cache_range(u64::from(qh_addr), 96);
-        // Configure QH - always update for correct device/endpoint
         let qh = unsafe { &mut *(qh_addr as *mut Qh) };
 
-        // Link QH into async schedule if not already linked
         let newly_linked = self.bulk_qh_state == BulkQhState::Detached;
         if newly_linked {
             *qh = Qh::new();
 
-            // Link QH into async schedule (keep it linked)
             invalidate_cache_range(u64::from(self.async_qh), 64);
             // SAFETY: the stopped schedule still owns this live, aligned head.
             let async_link = unsafe { Qh::link_at(self.async_qh) };
@@ -1438,7 +1260,6 @@ impl EhciController {
         }
 
         // Always reconfigure QH for current device/endpoint (ep_chars changes per transfer)
-        // Include hub address/port for split transactions if device is behind a hub
         qh.configure_with_hub(
             device.address,
             endpoint,
@@ -1449,7 +1270,6 @@ impl EhciController {
             device.hub_port,
         );
 
-        // Update QH overlay to point to new qTD
         qh.overlay.next_qtd = qtd_addr;
         qh.overlay.alt_next_qtd = Qtd::TERMINATE;
         qh.overlay.token = 0; // Clear ACTIVE to let HC fetch new qTD
@@ -1461,7 +1281,6 @@ impl EhciController {
         }
         barrier::mmio_write();
 
-        // Enable async schedule if not already running in hardware.
         if !self.op().usbcmd.is_set(USBCMD::ASE) || !self.op().usbsts.is_set(USBSTS::ASS) {
             self.op().usbcmd.modify(USBCMD::ASE::SET);
             if !self.wait_async_schedule(true, &timeout) {
@@ -1482,7 +1301,6 @@ impl EhciController {
             core::hint::spin_loop();
         }
 
-        // Check results
         invalidate_cache_range(u64::from(qtd_addr), 64);
         barrier::dma_read();
         let token = qtd_token.get();
@@ -1506,14 +1324,12 @@ impl EhciController {
             return Err(UsbError::TransactionError);
         }
 
-        // Calculate bytes transferred
         let remaining = Qtd::remaining_bytes(token);
         let transferred = data.len().saturating_sub(remaining);
 
         // The controller counts the packets, also an empty one at the end.
         let new_toggle = token & Qtd::TOKEN_TOGGLE != 0;
 
-        // Copy IN data from DMA buffer
         if is_in && transferred > 0 {
             invalidate_cache_range(u64::from(data_addr), transferred);
             unsafe {
@@ -1868,24 +1684,19 @@ impl EhciController {
         }
     }
 
-    /// Clean up the controller before handing off to the OS
     pub fn cleanup(&mut self) {
         log::debug!("EHCI cleanup: stopping controller");
 
-        // Disable schedules and stop controller
         self.op()
             .usbcmd
             .modify(USBCMD::ASE::CLEAR + USBCMD::PSE::CLEAR + USBCMD::RS::CLEAR);
 
-        // Wait for halt
         wait_for(100, || self.op().usbsts.is_set(USBSTS::HCHALTED));
 
-        // Reset
         self.op().usbcmd.write(USBCMD::HCRESET::SET);
 
         let reset_done = wait_for(250, || !self.op().usbcmd.is_set(USBCMD::HCRESET));
 
-        // Clear configure flag
         self.op().configflag.set(0);
 
         if reset_done {
@@ -1906,10 +1717,6 @@ impl EhciController {
         log::debug!("EHCI cleanup complete");
     }
 }
-
-// ============================================================================
-// UsbController Implementation
-// ============================================================================
 
 impl UsbController for EhciController {
     fn controller_type(&self) -> &'static str {
@@ -1961,7 +1768,6 @@ impl UsbController for EhciController {
         let (transferred, new_toggle) =
             self.bulk_transfer_internal(dev.target(), pipe, is_in, data)?;
 
-        // Update toggle
         if let Some(dev) = self.get_device_mut(device) {
             dev.set_bulk_toggle(is_in, new_toggle);
         }
@@ -2049,10 +1855,8 @@ impl PortController for EhciController {
     }
 }
 
-/// Identifiers handled by the MMIO EHCI peripheral driver.
 pub const EHCI_IDS: &[&str] = &["generic-ehci", "allwinner,sun8i-h3-ehci"];
 
-/// Bind a platform-provided MMIO EHCI controller and register it with the USB stack.
 pub fn bind_mmio(device: crate::platform::MmioPeripheral) {
     log::info!(
         "Binding MMIO EHCI controller {:?} at {:#x}",

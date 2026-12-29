@@ -1,6 +1,3 @@
-//! Firmware-agnostic hardware drivers, DMA primitives, timing, and cooperative
-//! async executor shared between CrabEFI and crabios.
-
 #![no_std]
 // Kani 0.68 bundles nightly-2026-08-20, before `core::mem::DropGuard` stabilized.
 #![cfg_attr(kani, feature(drop_guard))]

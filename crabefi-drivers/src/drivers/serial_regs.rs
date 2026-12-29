@@ -1,24 +1,9 @@
-//! Serial Port Register Definitions
-//!
-//! This module defines register bitfields for the two UART types supported
-//! by CrabEFI:
-//!
-//! - **16550 UART** (x86): 8-bit port I/O registers with tock-registers
-//!   bitfields and a `Uart16550Regs` accessor struct.
-//! - **PL011 UART** (aarch64): 32-bit MMIO registers with a `#[repr(C)]`
-//!   register struct for direct pointer casting.
-
-// ============================================================================
-// 16550 UART Register Definitions (x86 port I/O)
-// ============================================================================
-
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod uart16550 {
     use tock_registers::register_bitfields;
 
     use crate::arch::x86::port_regs::{PortAliased8, PortReadOnly8, PortReadWrite8};
 
-    // Register offsets from the base I/O port address
     const DATA_OFFSET: u16 = 0; // THR (write) / RBR (read), DLL when DLAB=1
     const IER_OFFSET: u16 = 1; // Interrupt Enable, DLM when DLAB=1
     const IIR_FCR_OFFSET: u16 = 2; // IIR (read) / FCR (write)
@@ -154,83 +139,64 @@ pub mod uart16550 {
         ],
     ];
 
-    /// 16550 UART register accessors via port I/O
-    ///
-    /// Since the 16550 on x86 uses port-mapped I/O, we cannot cast a
-    /// `#[repr(C)]` struct. Instead, this struct stores the base I/O port
-    /// address and provides methods that construct typed port register
-    /// accessors on the fly (same pattern as `UhciRegs`).
     pub struct Uart16550Regs {
         base: u16,
     }
 
     impl Uart16550Regs {
-        /// Create a new 16550 register accessor for the given I/O base address
         pub const fn new(base: u16) -> Self {
             Self { base }
         }
 
-        /// Data register: THR (write) / RBR (read) — plain u8, no bitfields.
-        /// When DLAB=1, this is the Divisor Latch Low byte (DLL).
+        /// THR (write) / RBR (read), or DLL when DLAB=1.
         #[inline]
         pub fn data(&self) -> PortReadWrite8<()> {
             PortReadWrite8::new(self.base + DATA_OFFSET)
         }
 
-        /// Interrupt Enable Register (or DLM when DLAB=1) — plain u8 accessor
-        /// for divisor high byte writes; use `ier()` for typed bitfield access.
+        /// IER, or DLM when DLAB=1.
         #[inline]
         pub fn dlm(&self) -> PortReadWrite8<()> {
             PortReadWrite8::new(self.base + IER_OFFSET)
         }
 
-        /// Interrupt Enable Register with typed bitfields
         #[inline]
         pub fn ier(&self) -> PortReadWrite8<IER::Register> {
             PortReadWrite8::new(self.base + IER_OFFSET)
         }
 
-        /// IIR (read) / FCR (write) — aliased register
+        /// IIR (read) / FCR (write)
         #[inline]
         pub fn iir_fcr(&self) -> PortAliased8<IIR::Register, FCR::Register> {
             PortAliased8::new(self.base + IIR_FCR_OFFSET)
         }
 
-        /// Line Control Register
         #[inline]
         pub fn lcr(&self) -> PortReadWrite8<LCR::Register> {
             PortReadWrite8::new(self.base + LCR_OFFSET)
         }
 
-        /// Modem Control Register
         #[inline]
         pub fn mcr(&self) -> PortReadWrite8<MCR::Register> {
             PortReadWrite8::new(self.base + MCR_OFFSET)
         }
 
-        /// Line Status Register (read-only)
         #[inline]
         pub fn lsr(&self) -> PortReadOnly8<LSR::Register> {
             PortReadOnly8::new(self.base + LSR_OFFSET)
         }
 
-        /// Modem Status Register (read-only)
         #[inline]
         pub fn msr(&self) -> PortReadOnly8<MSR::Register> {
             PortReadOnly8::new(self.base + MSR_OFFSET)
         }
 
-        /// Scratch Register — plain u8, used for hardware detection
         #[inline]
         pub fn scratch(&self) -> PortReadWrite8<()> {
             PortReadWrite8::new(self.base + SCRATCH_OFFSET)
         }
     }
 }
-
-// ============================================================================
-// PL011 UART Register Definitions (aarch64 MMIO)
-// ============================================================================
 
 #[cfg(target_arch = "aarch64")]
 pub mod pl011 {
@@ -312,11 +278,7 @@ pub mod pl011 {
         ],
     ];
 
-    /// PL011 UART MMIO register layout
-    ///
-    /// Cast a pointer to the PL011 base address to `&Pl011Registers` for
-    /// type-safe register access. The reserved fields ensure correct offset
-    /// alignment matching the PL011 TRM.
+    /// PL011 UART MMIO register layout (PL011 TRM)
     #[repr(C)]
     pub struct Pl011Registers {
         /// Data Register (0x00)

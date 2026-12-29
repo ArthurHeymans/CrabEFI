@@ -1,5 +1,3 @@
-//! Strict AHCI / SATA / ATAPI validation suite running CrabEFI in `femu`.
-
 use std::cell::Cell;
 use std::fs;
 use std::io::ErrorKind;
@@ -31,8 +29,6 @@ fn non_zero_sata_disk(sector_size: usize) -> Vec<u8> {
     disk
 }
 
-/// Builds a real ISO9660 image once per process using `xorriso` (or `mkisofs`/`genisoimage`),
-/// failing with a clear diagnostic if none of those tools is available on `PATH`.
 fn real_iso9660_image() -> Result<Vec<u8>, String> {
     static CACHE: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
     CACHE.get_or_init(generate_iso9660_image).clone()
@@ -94,8 +90,6 @@ fn generate_iso9660_image() -> Result<Vec<u8>, String> {
     }
 }
 
-/// Mounts a multi-function Intel LPC/ISA bridge at `00:1f.0` so PCI enumeration
-/// probes sibling function `00:1f.2` (where Intel PCH/ICH AHCI lives).
 fn add_intel_lpc_bridge(board: &mut TestBoard) {
     board.pci.add_function(
         Bdf::new(0, 0x1f, 0),
@@ -179,8 +173,6 @@ fn intel_ich9_enabled(num_ports: u8) -> AhciConfig {
     cfg
 }
 
-/// COMRESET + link flapping (`DET` bouncing `0 -> 1 -> 3 -> 1 -> 3` over virtual time)
-/// to exercise `establish_link` COMRESET + `debounce.rs` stability window.
 fn build_comreset_flapping_debounce(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut ahci = AhciController::new(intel_ich9_enabled(4), clock);
@@ -209,8 +201,6 @@ fn build_comreset_flapping_debounce(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     finish_ahci(board, Some(sata_reads), None)
 }
 
-/// ATAPI CD-ROM optical drive with `UNIT ATTENTION` on both `READ CAPACITY(10)`
-/// and `READ(10)`, 2048-byte sectors, DMA mode.
 fn build_atapi_cdrom_unit_attention(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let iso = match real_iso9660_image() {
         Ok(img) => img,
@@ -252,9 +242,6 @@ fn build_legacy_32bit_bohc_error_recovery(clock: Clock, _esp: &[u8]) -> BuiltPro
     finish_ahci(board, Some(sata_reads), None)
 }
 
-/// External PCIe AHCI controller behind a Type-1 PCIe bridge (`00:1c.0` -> `01:00.0`)
-/// with a healthy SATA disk on port 0 and a permanently hung ATAPI drive on port 1
-/// (verifies fail-closed 5s IDENTIFY PACKET timeout does not wedge port 0).
 fn build_pcie_bridge_fail_closed_timeout(clock: Clock, _esp: &[u8]) -> BuiltProfile {
     let iso = match real_iso9660_image() {
         Ok(img) => img,
@@ -272,7 +259,7 @@ fn build_pcie_bridge_fail_closed_timeout(clock: Clock, _esp: &[u8]) -> BuiltProf
 
     let mut ahci = AhciController::new(intel_ich9_enabled(2), clock);
     let mut disk = SataDisk::new("FEMU PCIE SATA", non_zero_sata_disk(512));
-    disk.faults.command_latency_ns = 2_000_000; // 2 ms
+    disk.faults.command_latency_ns = 2_000_000;
     let sata_reads = disk.reads_counter();
 
     let mut hung_cd = AtapiDrive::new("FEMU HUNG ATAPI", iso);
@@ -285,8 +272,6 @@ fn build_pcie_bridge_fail_closed_timeout(clock: Clock, _esp: &[u8]) -> BuiltProf
     finish_ahci(board, Some(sata_reads), None)
 }
 
-/// End-to-end Intel Cougar Point AHCI boot of `image-exit-test.efi` through `ExitBootServices`
-/// + `audit_post_handoff` DMA trap.
 fn build_sata_handoff_quiesce(clock: Clock, esp: &[u8]) -> BuiltProfile {
     let iso = match real_iso9660_image() {
         Ok(img) => img,
@@ -310,8 +295,6 @@ fn build_sata_handoff_quiesce(clock: Clock, esp: &[u8]) -> BuiltProfile {
     finish_ahci(board, Some(sata_reads), Some(atapi_reads))
 }
 
-/// End-to-end legacy 32-bit AHCI (`CAP.S64A = 0`, BOHC handoff, SSS) boot of
-/// `image-exit-test.efi` through `ExitBootServices` + quiesce audit.
 fn build_legacy_32bit_handoff_quiesce(clock: Clock, esp: &[u8]) -> BuiltProfile {
     let mut board = TestBoard::new(RAM_BYTES, clock.clone());
     let mut ahci = AhciController::new(AhciConfig::legacy_32bit(2), clock);

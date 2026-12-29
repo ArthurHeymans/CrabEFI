@@ -1,89 +1,51 @@
-//! Request protocol between ring 0 (boot code and the runtime image proxy)
-//! and the runtime image's payload MM build, through a buffer in normal RAM.
-
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-/// Request header at the start of the communication buffer. The name area
-/// follows at [`NAME_OFFSET`], the data area at [`DATA_OFFSET`].
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, Immutable, IntoBytes)]
 pub struct Request {
     pub magic: u64,
     pub version: u32,
     pub command: u32,
-    /// EFI status; [`STATUS_PENDING`] until MM answers.
     pub status: u64,
     pub guid: [u8; 16],
     pub attributes: u32,
-    /// Bytes in the name area, including the terminator (in and out).
     pub name_size: u32,
-    /// Bytes in the data area (in: capacity or payload, out: actual/required).
     pub data_size: u64,
     pub maximum_storage: u64,
     pub remaining_storage: u64,
     pub maximum_variable: u64,
-    /// Flash offset for the firmware commands.
     pub offset: u64,
 }
 
-pub const COMM_MAGIC: u64 = 0x0056_4d4d_4241_5243; // "CRABMMV\0"
+pub const COMM_MAGIC: u64 = 0x0056_4d4d_4241_5243;
 pub const COMM_VERSION: u32 = 2;
 pub const NAME_OFFSET: u64 = 0x100;
 pub const NAME_CAPACITY: usize = 0x200;
 pub const DATA_OFFSET: u64 = NAME_OFFSET + NAME_CAPACITY as u64;
-/// Largest data payload MM accepts in one request, whatever the buffer size.
 pub const DATA_MAX: usize = 48 * 1024;
 pub const STATUS_PENDING: u64 = u64::MAX;
 
 pub mod command {
-    /// Reply `attributes`: bit 0 when MM writes the flash through coreboot's
-    /// flash services (else it drives the flash itself), bit 1 when those
-    /// services also cover firmware in this boot (capsule update).
     pub const PING: u32 = 1;
     pub const GET_VARIABLE: u32 = 2;
     pub const GET_NEXT_VARIABLE_NAME: u32 = 3;
     pub const SET_VARIABLE: u32 = 4;
     pub const QUERY_VARIABLE_INFO: u32 = 5;
-    /// No more firmware-only operations (before the first boot option runs).
     pub const READY_TO_BOOT: u32 = 6;
-    /// Only runtime-accessible variables from now on.
     pub const EXIT_BOOT_SERVICES: u32 = 7;
 
-    // Firmware-only commands: rejected once READY_TO_BOOT or EXIT_BOOT_SERVICES
-    // was seen, i.e. before any boot option or other third-party code ran.
-
-    /// Physical-presence setup action: `attributes` names the bridge
-    /// authorization (`bridge_operation::AUTHORIZE_SETUP_*`), `data_size` is 1
-    /// to open and 0 to close it.
     pub const SETUP_AUTHORIZE: u32 = 8;
-    /// Erase `data_size` bytes at flash `offset` (outside the variable store).
     pub const FIRMWARE_ERASE: u32 = 9;
-    /// Program the data area to flash `offset` (outside the variable store).
     pub const FIRMWARE_WRITE: u32 = 10;
-    /// SetVariable without the protected-variable check, for firmware status
-    /// variables such as ESRT last-attempt and capsule results. Never for
-    /// Secure Boot key databases.
     pub const SET_FIRMWARE_VARIABLE: u32 = 11;
-    /// Before ExitBootServices only, for PK, KEK, db and dbx: the timestamp an
-    /// authenticated write to `guid`/name must be newer than, i.e. its last
-    /// authenticated write, including the record an authenticated deletion
-    /// leaves. NOT_FOUND when there is none; else the 16-byte
-    /// timestamp is in `maximum_storage` and `remaining_storage`, see
-    /// [`super::unpack_timestamp`].
     pub const AUTH_TIMESTAMP: u32 = 12;
-    /// Firmware phase only: read `data_size` bytes at flash `offset` into
-    /// the data area, through the same flash access the firmware writes
-    /// use (the whole flash, not just the part mapped below 4 GiB).
     pub const FIRMWARE_READ: u32 = 13;
 }
 
-/// Carry a 16-byte EFI timestamp in the `maximum_storage` and
-/// `remaining_storage` reply fields of [`command::AUTH_TIMESTAMP`].
 pub fn pack_timestamp(bytes: [u8; 16], reply: &mut Request) {
     [reply.maximum_storage, reply.remaining_storage] = zerocopy::transmute!(bytes);
 }
 
-/// The timestamp [`pack_timestamp`] stored in `reply`.
 pub fn unpack_timestamp(reply: &Request) -> [u8; 16] {
     zerocopy::transmute!([reply.maximum_storage, reply.remaining_storage])
 }
@@ -99,14 +61,9 @@ pub const MIN_STORE_SIZE: u64 = {
     2 * ((STORE_HEADERS + LARGEST_RECORD).div_ceil(4096) * 4096) as u64
 };
 
-/// `status` of a request that is filled in or given up: MM skips it.
 pub const STATUS_IDLE: u64 = u64::MAX - 1;
-/// `status` once MM claimed a pending request (atomically, before it reads
-/// anything else): ring 0 must not touch the buffer until MM answers.
 pub const STATUS_BUSY: u64 = u64::MAX - 2;
-/// Byte offset of [`Request::status`] in the buffer.
 pub const STATUS_OFFSET: u64 = core::mem::offset_of!(Request, status) as u64;
-/// Encoded size of [`Request`].
 pub const REQUEST_SIZE: usize = core::mem::size_of::<Request>();
 const _: () = assert!(REQUEST_SIZE == 88 && STATUS_OFFSET == 16);
 
@@ -118,7 +75,6 @@ pub const SMI_ATTEMPTS: u32 = 3;
 pub const POLLS_PER_SMI: u32 = 5_000;
 
 impl Request {
-    /// The bytes MM reads from the buffer.
     pub fn to_bytes(&self) -> [u8; REQUEST_SIZE] {
         zerocopy::transmute!(*self)
     }
@@ -128,64 +84,39 @@ impl Request {
     }
 }
 
-/// The ring-0 side's access to the buffer shared with MM. Implementations
-/// do the volatile accesses; [`exchange`] owns the protocol.
 pub trait Transport {
-    /// Copy `bytes` to `offset` in the buffer.
     fn write(&mut self, offset: u64, bytes: &[u8]);
-    /// Copy from `offset` in the buffer.
     fn read(&mut self, offset: u64, bytes: &mut [u8]);
-    /// Atomically replace a `current` status with `new`; return the status
-    /// found.
     fn compare_exchange_status(&mut self, current: u64, new: u64) -> u64;
     /// Load the status (acquire: MM's reply fields are visible after it).
     fn read_status(&mut self) -> u64;
     /// Store `status` (release: everything written before is visible to MM
     /// once it sees the status).
     fn write_status(&mut self, status: u64);
-    /// Raise the software SMI that makes MM look at the buffer.
     fn raise_smi(&mut self);
     /// Wait about 10 µs between status polls.
     fn pause(&mut self);
 }
 
-/// Result of [`exchange`].
 #[derive(Clone, Copy)]
 pub enum Outcome {
-    /// MM answered; `reply` holds its status and output fields.
     Answered {
         reply: Request,
-        /// SMIs raised (1 when the first one was handled).
         smis: u32,
-        /// Polls after the last SMI before the answer showed up.
         polls: u32,
     },
-    /// MM never answered. The request was withdrawn, so a late SMI cannot
-    /// run it with the next request's name or data.
     Lost,
 }
 
-/// One request/reply round trip.
-///
-/// The request is only marked [`STATUS_PENDING`] once its name, data and
-/// header are in place. MM claims it atomically ([`STATUS_BUSY`]) before it
-/// reads anything else, and stores its answer status last. A request MM did
-/// not claim is withdrawn before returning, so a late SMI cannot run it with
-/// the next request's name or data; one MM claimed is waited for, and while
-/// it stays claimed the buffer is not reused. Callers check the name and data
-/// sizes against the buffer.
 pub fn exchange(
     transport: &mut dyn Transport,
     request: Request,
     name: &[u16],
     data: &[u8],
 ) -> Outcome {
-    // MM still owns the buffer for an earlier request.
     if transport.read_status() == STATUS_BUSY {
         return Outcome::Lost;
     }
-    // A request left pending by an earlier caller must not run with what
-    // follows. MM may claim it right now; then wait for it.
     if transport.compare_exchange_status(STATUS_PENDING, STATUS_IDLE) == STATUS_BUSY
         && !wait_while_busy(transport)
     {
@@ -223,8 +154,6 @@ pub fn exchange(
             transport.pause();
         }
     }
-    // Withdraw the request unless MM took it meanwhile; if it did, its
-    // answer is still coming.
     match transport.compare_exchange_status(STATUS_PENDING, STATUS_IDLE) {
         STATUS_PENDING => Outcome::Lost,
         STATUS_BUSY if !wait_while_busy(transport) => Outcome::Lost,
@@ -232,7 +161,6 @@ pub fn exchange(
     }
 }
 
-/// Wait for MM to answer a request it claimed; `false` if it never does.
 fn wait_while_busy(transport: &mut dyn Transport) -> bool {
     for _ in 0..SMI_ATTEMPTS * POLLS_PER_SMI {
         if transport.read_status() != STATUS_BUSY {
@@ -295,9 +223,6 @@ impl CommBuffer {
         (end <= self.size).then(|| self.base + offset)
     }
 
-    /// Copy `bytes` to `offset`, one byte at a time in ascending order.
-    /// Returns `false`, writing nothing, when the range leaves the buffer or
-    /// overlaps the status word.
     pub fn write(&self, offset: u64, bytes: &[u8]) -> bool {
         let Some(address) = self.address(offset, bytes.len()) else {
             return false;
@@ -314,9 +239,6 @@ impl CommBuffer {
         true
     }
 
-    /// Copy from `offset` into `out`, one byte at a time in ascending order.
-    /// Bytes of the status word come from one atomic load of it.
-    /// Returns `false`, zeroing `out`, when the range leaves the buffer.
     pub fn read(&self, offset: u64, out: &mut [u8]) -> bool {
         let Some(address) = self.address(offset, out.len()) else {
             out.fill(0);
@@ -341,7 +263,6 @@ impl CommBuffer {
         true
     }
 
-    /// The [`Request::status`] word.
     pub fn status(&self) -> &core::sync::atomic::AtomicU64 {
         // SAFETY: the status word is 8-byte aligned inside the buffer `new`
         // was given. A locked access is atomic against the other side on
@@ -350,8 +271,6 @@ impl CommBuffer {
     }
 }
 
-/// The communication buffer seen from ring 0, plus the SMI and the wait that
-/// only the caller knows how to do.
 #[cfg(target_has_atomic = "64")]
 pub struct SharedBuffer<'a> {
     comm: CommBuffer,

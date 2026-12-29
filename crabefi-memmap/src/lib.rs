@@ -1,25 +1,6 @@
-//! EFI memory map and page ownership.
-//!
-//! [`MemoryMap`] implements the page-granular half of EFI AllocatePages,
-//! FreePages, GetMemoryMap and ExitBootServices as plain data: a sorted list
-//! of memory descriptors plus exact ownership records for live allocations.
-//! It has no global state, no hardware access and no allocator, so the same
-//! code runs in firmware, in host tests and under Kani.
-//!
-//! Table capacities are const generics. Firmware instantiates the production
-//! sizes; unit and property tests instantiate the same code with small tables.
-//!
-//! [`MemoryMap::check_well_formed`] states the invariant every public page
-//! operation preserves (excluding trusted platform construction). Property
-//! tests check it after every step. Kani checks bounded ownership operations;
-//! Verus proves the range and exact-cover contracts for arbitrary slice lengths.
-
 #![no_std]
 #![deny(unsafe_code)]
 
-// Logging is diagnostics only. Kani does not model the `log` crate's atomic
-// level check, and `core::fmt` would dominate every proof, so proofs build
-// without it.
 macro_rules! log_at {
     ($level:ident, $($arg:tt)*) => {{
         #[cfg(not(kani))]
@@ -48,34 +29,22 @@ use page_ownership::{
     PageCount, PageRange, RangeSplit, exact_cover, fits_after_replacement, split_allocation,
 };
 
-/// Exact ownership record of one live page allocation.
 pub type PageAllocation = page_ownership::PageAllocation<MemoryType>;
 
-/// EFI memory allocation types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum AllocateType {
-    /// Allocate any available pages
     AllocateAnyPages = 0,
-    /// Allocate pages below specified address
     AllocateMaxAddress = 1,
-    /// Allocate pages at exact specified address
     AllocateAddress = 2,
 }
 
-/// End of the allowed range that [`MemoryMap::allocate_pages_in_range`] fills first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
-    /// Lowest fitting address.
     Lowest,
-    /// Highest fitting address, as for AllocateAnyPages.
     Highest,
 }
 
-/// Rejected [`AllocateType`] value from an EFI caller.
-///
-/// Carries the offending raw value so callers can log it instead of
-/// silently dropping it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidAllocateType(pub u32);
 
@@ -99,7 +68,6 @@ impl TryFrom<u32> for AllocateType {
 }
 
 impl MemoryType {
-    /// Check whether UEFI allocation services may allocate this memory type.
     pub const fn is_valid_allocation_type(self) -> bool {
         !matches!(
             self,
@@ -145,10 +113,6 @@ impl TryFrom<u32> for MemoryType {
     }
 }
 
-/// Rejected [`MemoryType`] value from an EFI caller.
-///
-/// Carries the offending raw value so callers can log it instead of
-/// silently dropping it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidMemoryType(pub u32);
 
@@ -164,20 +128,20 @@ impl core::fmt::Display for InvalidMemoryType {
 /// of the memory region — i.e. which caching modes the hardware supports —
 /// not the current setting. See UEFI Spec 2.10 §7.2.
 pub mod attributes {
-    pub const EFI_MEMORY_UC: u64 = 0x0000000000000001; // Uncacheable
-    pub const EFI_MEMORY_WC: u64 = 0x0000000000000002; // Write-Combining
-    pub const EFI_MEMORY_WT: u64 = 0x0000000000000004; // Write-Through
-    pub const EFI_MEMORY_WB: u64 = 0x0000000000000008; // Write-Back
-    pub const EFI_MEMORY_UCE: u64 = 0x0000000000000010; // Uncacheable, exported
-    pub const EFI_MEMORY_WP: u64 = 0x0000000000001000; // Write-Protected
-    pub const EFI_MEMORY_RP: u64 = 0x0000000000002000; // Read-Protected
-    pub const EFI_MEMORY_XP: u64 = 0x0000000000004000; // Execute-Protected
-    pub const EFI_MEMORY_NV: u64 = 0x0000000000008000; // Non-Volatile
+    pub const EFI_MEMORY_UC: u64 = 0x0000000000000001;
+    pub const EFI_MEMORY_WC: u64 = 0x0000000000000002;
+    pub const EFI_MEMORY_WT: u64 = 0x0000000000000004;
+    pub const EFI_MEMORY_WB: u64 = 0x0000000000000008;
+    pub const EFI_MEMORY_UCE: u64 = 0x0000000000000010;
+    pub const EFI_MEMORY_WP: u64 = 0x0000000000001000;
+    pub const EFI_MEMORY_RP: u64 = 0x0000000000002000;
+    pub const EFI_MEMORY_XP: u64 = 0x0000000000004000;
+    pub const EFI_MEMORY_NV: u64 = 0x0000000000008000;
     pub const EFI_MEMORY_MORE_RELIABLE: u64 = 0x0000000000010000;
-    pub const EFI_MEMORY_RO: u64 = 0x0000000000020000; // Read-Only
-    pub const EFI_MEMORY_SP: u64 = 0x0000000000040000; // Specific Purpose
+    pub const EFI_MEMORY_RO: u64 = 0x0000000000020000;
+    pub const EFI_MEMORY_SP: u64 = 0x0000000000040000;
     pub const EFI_MEMORY_CPU_CRYPTO: u64 = 0x0000000000080000;
-    pub const EFI_MEMORY_RUNTIME: u64 = 0x8000000000000000; // Runtime accessible
+    pub const EFI_MEMORY_RUNTIME: u64 = 0x8000000000000000;
 
     /// Cache capability set for normal DRAM.
     ///
@@ -247,23 +211,13 @@ enum BootServicesState {
     Exited = 2,
 }
 
-/// EFI memory map with exact page ownership.
-///
-/// `ADDRESS_LIMIT` is the highest byte address (inclusive) that searching
-/// allocations (`AllocateAnyPages` / `AllocateMaxAddress`) may return, for
-/// example the last identity-mapped byte. `AllocateAddress` is not limited.
-/// Keeping the limit as a const generic and storing the map key zero-based
-/// leaves a fresh `MemoryMap` all-zero so production statics live in `.bss`.
 pub struct MemoryMap<
     const ENTRIES: usize,
     const OWNERS: usize,
     const ADDRESS_LIMIT: u64 = { u64::MAX },
 > {
-    /// Memory map entries, sorted by physical address (ascending)
     entries: Vec<MemoryDescriptor, ENTRIES>,
-    /// Exact page allocations, retained even when adjacent map descriptors merge.
     allocations: Vec<PageAllocation, OWNERS>,
-    /// Offset from the initial key (`1`), incremented on every change.
     map_key_offset: usize,
     boot_services: BootServicesState,
 }
@@ -279,8 +233,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64> Defaul
 impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
     MemoryMap<ENTRIES, OWNERS, ADDRESS_LIMIT>
 {
-    /// Create an empty map whose searching allocations end at or below
-    /// `ADDRESS_LIMIT` (inclusive).
     pub const fn new() -> Self {
         const {
             assert!(ENTRIES >= 1 && OWNERS >= 1);
@@ -293,22 +245,18 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         }
     }
 
-    /// The internal descriptors, sorted and coalesced, with protection attributes intact.
     pub fn descriptors(&self) -> &[MemoryDescriptor] {
         &self.entries
     }
 
-    /// The live ownership records.
     pub fn allocations(&self) -> &[PageAllocation] {
         &self.allocations
     }
 
-    /// Whether ExitBootServices has committed.
     pub fn boot_services_exited(&self) -> bool {
         self.boot_services == BootServicesState::Exited
     }
 
-    /// The OS's map key has been accepted, but DMA has not necessarily stopped.
     pub fn boot_services_exiting(&self) -> bool {
         self.boot_services == BootServicesState::Exiting
     }
@@ -321,21 +269,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         }
     }
 
-    /// Check the invariant that AllocatePages, FreePages and the private
-    /// image retyping operations preserve:
-    ///
-    /// - every descriptor is a non-empty, page-aligned range that fits in the
-    ///   address space and has a known EFI memory type;
-    /// - descriptors are sorted, pairwise disjoint and coalesced;
-    /// - every ownership record is non-empty, has an allocatable type and lies
-    ///   inside one descriptor of that type, whose attribute is the one
-    ///   allocation derives from the record's restore attribute;
-    /// - ownership records are pairwise disjoint;
-    /// - no ownership record survives ExitBootServices.
-    ///
-    /// Platform map construction ([`Self::force_add_region`],
-    /// [`Self::mark_as_reserved`], ...) runs before any allocation and is
-    /// trusted input, not covered by this contract.
     pub fn check_well_formed(&self) -> Result<(), &'static str> {
         let mut previous_end = None;
         for entry in &self.entries {
@@ -413,7 +346,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         })
     }
 
-    /// How the descriptor at `descriptor_index` splits around `range`.
     fn descriptor_split(
         &self,
         descriptor_index: usize,
@@ -472,9 +404,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(())
     }
 
-    /// Plan the coalesced replacement before editing the map. The immediate
-    /// neighbours suffice because entries outside the edit are coalesced.
-    /// The plan holds a head, up to two middle parts, a tail and two neighbours.
     fn replace_descriptors(
         &mut self,
         old: core::ops::Range<usize>,
@@ -514,7 +443,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(())
     }
 
-    /// Add a descriptor in address order, coalescing it before charging a slot.
     fn insert_descriptor(&mut self, descriptor: MemoryDescriptor) -> Result<(), efi::Status> {
         let index = self
             .entries
@@ -522,7 +450,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         self.replace_descriptors(index..index, [descriptor])
     }
 
-    /// Replace `range` inside one descriptor, preserving its head and tail.
     fn replace_descriptor_middle(
         &mut self,
         index: usize,
@@ -544,7 +471,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         )
     }
 
-    /// Retype a range inside one descriptor while preserving its head and tail.
     fn retype_range(
         &mut self,
         descriptor_index: usize,
@@ -556,13 +482,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         self.replace_descriptor_middle(descriptor_index, range, &middle)
     }
 
-    /// Initialize the allocator from a platform-provided memory map.
-    ///
-    /// Converts `platform::MemoryRegion` entries into EFI memory descriptors.
-    ///
-    /// Idempotent: if the allocator already has entries (e.g., the caller
-    /// bootstrapped the page allocator before platform initialization to
-    /// get a heap), this is a no-op.
     pub fn init_from_platform(&mut self, regions: &[MemoryRegion]) {
         if self.require_active().is_err() || !self.entries.is_empty() {
             info!("Page allocator already initialized or inactive, skipping re-init");
@@ -620,8 +539,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         );
     }
 
-    /// Reserve a region of memory (mark it as a specific type)
-    /// This is used to mark our own code/data regions
     pub fn reserve_region(
         &mut self,
         physical_start: u64,
@@ -631,13 +548,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         self.carve_out(physical_start, num_pages, memory_type)
     }
 
-    /// Reserve all ConventionalMemory fragments within a range.
-    ///
-    /// Platform-provided ACPI/SMBIOS reservations may intentionally split the
-    /// firmware's linker-described runtime data range.  Runtime data still
-    /// has to be preserved for the OS, but those pre-typed holes should keep
-    /// their more specific memory types.  This helper carves every overlapping
-    /// ConventionalMemory fragment and skips existing non-conventional holes.
     pub fn reserve_region_fragments(
         &mut self,
         physical_start: u64,
@@ -671,14 +581,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(())
     }
 
-    /// Force-add a memory region to the map
-    ///
-    /// This is used when the region isn't in the coreboot map at all.
-    /// It adds the region directly without trying to carve from existing memory.
-    /// Memory attributes are set automatically based on type:
-    /// - `MemoryMappedIo` / `MemoryMappedIoPortSpace` → `EFI_MEMORY_UC` (uncacheable)
-    /// - `RuntimeServicesCode/Data` → `EFI_MEMORY_RAM_CAPS | EFI_MEMORY_RUNTIME`
-    /// - Everything else → `EFI_MEMORY_RAM_CAPS`
     pub fn force_add_region(
         &mut self,
         physical_start: u64,
@@ -695,21 +597,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(())
     }
 
-    /// Mark a memory region as ACPI Reclaim Memory
-    ///
-    /// This function finds the region containing the address (any memory type),
-    /// splits it if necessary, and marks the specified range as AcpiReclaimMemory.
-    /// Unlike carve_out, this works on any memory type, not just ConventionalMemory.
-    /// Re-type a memory region, splitting the containing entry as needed.
-    ///
-    /// Finds the entry containing `[addr, addr + num_pages * PAGE_SIZE)`,
-    /// splits it into up to 3 parts (before, target, after), and changes the
-    /// target portion to `target_type`. If the region is not found inside an
-    /// existing entry, it is added as a new entry with the target type.
-    ///
-    /// `skip_types` lists memory types that should NOT be re-typed (the
-    /// function returns `Ok(())` immediately if the region already has one
-    /// of these types).
     fn mark_region_as(
         &mut self,
         addr: u64,
@@ -720,15 +607,12 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         self.require_active()?;
         let range = PageRange::from_bytes(addr, num_pages).ok_or(efi::Status::INVALID_PARAMETER)?;
 
-        // Unlike carve_out this accepts any source type, so it cannot reuse
-        // find_descriptor's type filter.
         let containing = self.entries.iter().position(|entry| {
             entry
                 .page_range()
                 .is_some_and(|entry| entry.contains(range))
         });
         let Some(descriptor_index) = containing else {
-            // An entry on top of others would leave their pages allocatable.
             if self.entries.iter().any(|entry| {
                 entry
                     .page_range()
@@ -736,7 +620,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
             }) {
                 return Err(efi::Status::INVALID_PARAMETER);
             }
-            // No containing entry — add as a new entry
             self.insert_descriptor(descriptor_for_range(
                 target_type,
                 range,
@@ -751,7 +634,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
             .get_memory_type()
             .unwrap_or(MemoryType::ReservedMemoryType);
 
-        // If already the target type or a type we should skip, nothing to do
         if original_type == target_type || skip_types.contains(&original_type) {
             return Ok(());
         }
@@ -762,11 +644,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(())
     }
 
-    /// Mark a memory region as ACPI Reclaim Memory.
-    ///
-    /// Splits the containing entry as needed. Coreboot commonly places ACPI
-    /// tables inside a broadly reserved CBMEM range, so verified table pages
-    /// must override `ReservedMemoryType`. Preserve only existing ACPI types.
     pub fn mark_as_acpi_reclaim(&mut self, addr: u64, num_pages: u64) -> Result<(), efi::Status> {
         self.mark_region_as(
             addr,
@@ -776,11 +653,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         )
     }
 
-    /// Mark a memory region as Reserved Memory.
-    ///
-    /// This is the correct way to reserve pages that are already part of a
-    /// ConventionalMemory region (e.g. EL2 page tables that coreboot set up
-    /// inside a RAM region). Splits the containing entry as needed.
     pub fn mark_as_reserved(&mut self, addr: u64, num_pages: u64) -> Result<(), efi::Status> {
         self.mark_region_as(
             addr,
@@ -822,9 +694,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(())
     }
 
-    /// Retype an exclusively owned LoaderCode PE staging allocation before
-    /// publication. Code offsets are sorted, coalesced page ranges relative to
-    /// `base`: consecutive ranges must be separated by at least one data page.
     pub fn retype_pe_image(
         &mut self,
         base: u64,
@@ -834,7 +703,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         code: &[core::ops::Range<u64>],
     ) -> Result<(), efi::Status> {
         self.require_active()?;
-        // Only matching code/data pairs describe a loaded image.
         if !matches!(
             (code_type, data_type),
             (MemoryType::LoaderCode, MemoryType::LoaderData)
@@ -866,8 +734,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
             }
             previous_end = Some(range.end);
         }
-        // Each split adds at most two descriptors and ownership records. Reserve
-        // all capacity before changing anything so failure leaves staging intact.
         let extra = code
             .len()
             .checked_mul(2)
@@ -903,8 +769,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(())
     }
 
-    /// Free the complete PE allocation across its private code/data splits.
-    /// Public FreePages keeps its stricter same-type ownership contract.
     pub fn free_pe_image(&mut self, base: u64, pages: u64) -> efi::Status {
         if let Err(status) = self.require_active() {
             return status;
@@ -929,8 +793,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         if ENTRIES - self.entries.len() < 2 {
             return efi::Status::OUT_OF_RESOURCES;
         }
-        // Free in address order so the released prefix merges rather than
-        // introducing unbounded fragmentation in the descriptor table.
         while let Some(allocation) = self
             .allocations
             .iter()
@@ -949,7 +811,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         efi::Status::SUCCESS
     }
 
-    /// Allocate pages of memory.
     pub fn allocate_pages(
         &mut self,
         alloc_type: AllocateType,
@@ -991,9 +852,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
             }
             self.allocate_conventional_range(range, memory_type)
         } else if alloc_type == AllocateType::AllocateAddress {
-            // Some loaders claim a subrange of their image allocation. Split
-            // both the descriptor and ownership record so the three ranges can
-            // subsequently be freed independently.
             let claimable_types = [MemoryType::LoaderCode, MemoryType::LoaderData];
             let descriptor_index = match self.find_descriptor(range, &claimable_types) {
                 Some(index) => index,
@@ -1021,9 +879,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
                 .iter()
                 .any(|allocation| allocation.range.overlaps(range))
             {
-                // Adjacent loader allocations share one merged descriptor. A
-                // claim across them belongs to no single owner and would hand
-                // out their pages a second time.
                 return efi::Status::NOT_FOUND;
             } else if self.allocations.is_full() {
                 return efi::Status::OUT_OF_RESOURCES;
@@ -1052,22 +907,10 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         }
     }
 
-    /// Free a page allocation or an allocated subrange.
-    ///
-    /// Subrange frees split the ownership record so the residual ranges remain
-    /// independently freeable, matching the behavior expected by common UEFI
-    /// loaders.
-    ///
-    /// A whole-range free may span multiple ownership records only when their
-    /// memory type and restore attributes match. A range crossing a differently
-    /// typed loader subclaim has no single memory descriptor to restore and
-    /// returns [`efi::Status::NOT_FOUND`].
     pub fn free_pages(&mut self, memory: u64, num_pages: u64) -> efi::Status {
         if let Err(status) = self.require_active() {
             return status;
         }
-        // Rejects misaligned addresses, zero page counts, and ranges that would
-        // leave the address space in one construction.
         let Some(range) = PageRange::from_bytes(memory, num_pages) else {
             return efi::Status::INVALID_PARAMETER;
         };
@@ -1110,10 +953,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         efi::Status::SUCCESS
     }
 
-    /// Get the current memory map
-    ///
-    /// Descriptors are already coalesced in the internal map. The exported
-    /// descriptors omit page-protection attributes, which belong in the MAT.
     pub fn get_memory_map(
         &self,
         memory_map_size: &mut usize,
@@ -1130,8 +969,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
 
         let required_size = self.entries.len() * entry_size;
 
-        // An undersized null buffer is still a size query, even when the
-        // supplied size is nonzero. Reject null only once it could fit the map.
         if memory_map.is_none() && *memory_map_size >= required_size {
             return efi::Status::INVALID_PARAMETER;
         }
@@ -1145,12 +982,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
             let output = &mut map[..self.entries.len()];
             output.copy_from_slice(&self.entries);
 
-            // Strip memory protection attributes (RO, XP, RP) from returned
-            // descriptors.  EDK2's CoreGetMemoryMap does the same.  Some OSes
-            // (notably Windows) treat these as mandatory page-table attributes
-            // and will set NX or read-only on runtime memory — causing crashes
-            // when calling runtime services.  The separate Memory Attributes
-            // Table carries the authoritative protection info instead.
             const STRIP_MASK: u64 = !(attributes::EFI_MEMORY_RO
                 | attributes::EFI_MEMORY_XP
                 | attributes::EFI_MEMORY_RP);
@@ -1166,18 +997,14 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         }
     }
 
-    /// Get the current map key
     pub fn map_key(&self) -> usize {
         self.map_key_offset.wrapping_add(1)
     }
 
-    /// Get the number of entries
     pub fn entry_count(&self) -> usize {
         self.entries.len()
     }
 
-    /// Dump all memory map entries to the log (for debugging).
-    ///
     pub fn dump_entries(&self) {
         let type_name = |t: u32| -> &'static str {
             match t {
@@ -1229,8 +1056,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         }
     }
 
-    /// Accept the OS's key and freeze the map before exit callbacks and DMA
-    /// shutdown. Boot Services pages retain their types until the final commit.
     pub fn begin_exit_boot_services(&mut self, key: usize) -> Result<(), efi::Status> {
         let status = self.validate_map_key(key);
         if status != efi::Status::SUCCESS {
@@ -1240,8 +1065,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(())
     }
 
-    /// Reclaim Boot Services pages after starting exit and quiescing DMA.
-    /// No fallible key check is needed: the accepted map has been frozen.
     pub fn finish_exit_boot_services(&mut self) {
         assert!(
             self.boot_services_exiting(),
@@ -1249,9 +1072,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         );
         self.boot_services = BootServicesState::Exited;
 
-        // Log handoff-critical regions: runtime services must keep the
-        // RUNTIME attribute, and loader regions must remain reserved for the
-        // OS loader / EFI stub across ExitBootServices.
         debug!(
             "Memory map at ExitBootServices ({} entries):",
             self.entries.len()
@@ -1279,12 +1099,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
             }
         }
 
-        // Convert only firmware-owned BootServicesCode/Data to conventional
-        // memory. LoaderCode/Data belongs to the OS loader and may contain the
-        // loaded kernel, initrd, command line, PE memory-map buffers, or other
-        // handoff data. If firmware reclaims LoaderData here, Linux can reuse
-        // those ranges during early boot before it has consumed/reserved them,
-        // causing corruption (e.g. NODE_DATA over initrd/handoff memory).
         for entry in self.entries.iter_mut() {
             if matches!(
                 entry.get_memory_type(),
@@ -1294,8 +1108,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
             }
         }
 
-        // Ownership records are a Boot Services implementation detail. They
-        // must not retain stale claims on memory handed to the OS.
         self.allocations.clear();
         self.map_key_offset += 1;
         self.merge_entries();
@@ -1306,7 +1118,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         );
     }
 
-    /// Exit directly when there are no callbacks or hardware to quiesce.
     pub fn exit_boot_services(&mut self, key: usize) -> efi::Status {
         match self.begin_exit_boot_services(key) {
             Ok(()) => {
@@ -1317,8 +1128,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         }
     }
 
-    /// Allocate pages wholly contained in an inclusive physical-address range,
-    /// starting at a multiple of `alignment` (a power of two; at least a page).
     pub fn allocate_pages_in_range(
         &mut self,
         memory_type: MemoryType,
@@ -1345,13 +1154,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         }
     }
 
-    /// Allocate one contiguous runtime image and privately split its leading
-    /// code domain without exposing RuntimeServicesData to public
-    /// AllocateAddress claims.
-    ///
-    /// Performs the placement and code/data split as one atomic descriptor
-    /// replacement with no ownership record (firmware lifetime), so a failure
-    /// changes nothing—not even `map_key`.
     pub fn allocate_runtime_image_layout(
         &mut self,
         image_pages: u64,
@@ -1360,10 +1162,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         self.allocate_runtime_image_layout_preferring_below(image_pages, code_pages, u64::MAX)
     }
 
-    /// Like [`Self::allocate_runtime_image_layout`], but place the image in
-    /// the highest free range below `preferred_max` (inclusive) when one
-    /// exists and its split fits the descriptor table. Otherwise fall back
-    /// to the highest free range anywhere.
     pub fn allocate_runtime_image_layout_preferring_below(
         &mut self,
         image_pages: u64,
@@ -1375,8 +1173,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         }
         self.require_active()?;
         if preferred_max != u64::MAX {
-            // A failed attempt leaves the map unchanged, so if the preferred
-            // placement does not fit the descriptor table, retry without it.
             let preferred = self
                 .find_free_pages(
                     image_pages,
@@ -1398,9 +1194,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         self.place_runtime_image(address, image_pages, code_pages)
     }
 
-    /// Split the runtime image at `address` out of conventional memory.
-    /// Returns an error without changing the map when the split does not fit
-    /// the descriptor table.
     fn place_runtime_image(
         &mut self,
         address: u64,
@@ -1438,7 +1231,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(base)
     }
 
-    /// Copy every descriptor carrying `EFI_MEMORY_RUNTIME` into `output`.
     pub fn copy_runtime_descriptors(
         &self,
         output: &mut [MemoryDescriptor],
@@ -1458,8 +1250,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(count)
     }
 
-    /// Map only gaps in a byte range, preserving existing platform descriptors.
-    /// A capacity error leaves any earlier gaps mapped, so retrying is safe.
     pub fn add_unmapped_mmio(&mut self, base: u64, size: u64) -> Result<(), efi::Status> {
         self.require_active()?;
         if size == 0 {
@@ -1491,7 +1281,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(())
     }
 
-    /// The memory type of the descriptor containing `address`.
     pub fn memory_type_at(&self, address: u64) -> Option<MemoryType> {
         self.entries
             .iter()
@@ -1499,7 +1288,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
             .and_then(MemoryDescriptorExt::get_memory_type)
     }
 
-    /// Verify complete, gap-free descriptor coverage of a physical interval.
     pub fn range_has_memory_type(&self, base: u64, size: u64, memory_type: MemoryType) -> bool {
         let Some(end) = base.checked_add(size) else {
             return false;
@@ -1525,8 +1313,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         false
     }
 
-    /// Find `num_pages` of free memory wholly inside the inclusive `range`,
-    /// starting at a multiple of the power-of-two `alignment`.
     fn find_free_pages(
         &self,
         num_pages: u64,
@@ -1537,8 +1323,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         let mask = alignment.max(PAGE_SIZE) - 1;
         let size = num_pages.checked_mul(PAGE_SIZE)?;
 
-        // EFI AllocateMaxAddress is inclusive: the final byte of the entire
-        // allocation must be no greater than the caller's maximum address.
         let max_addr = (*range.end()).min(ADDRESS_LIMIT);
         let max_end = max_addr.checked_add(1);
 
@@ -1562,10 +1346,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         }
     }
 
-    /// Carve out a region from existing memory and mark it as a new type
-    ///
-    /// By default, carves from ConventionalMemory. Use `carve_out_from` to
-    /// specify which source types are acceptable.
     fn carve_out(
         &mut self,
         addr: u64,
@@ -1580,11 +1360,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         )
     }
 
-    /// Carve out a region from memory of any of the given source types
-    ///
-    /// Splits the containing entry (which must be one of `source_types`) into
-    /// up to 3 entries: a prefix of the original type, the carved region with
-    /// `memory_type`, and a suffix of the original type.
     pub fn carve_out_from(
         &mut self,
         addr: u64,
@@ -1604,7 +1379,6 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(())
     }
 
-    /// Merge adjacent entries of the same type and attributes
     fn merge_entries(&mut self) {
         if self.entries.len() < 2 {
             return;
@@ -1613,10 +1387,8 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         let mut i = 0;
         while i < self.entries.len() - 1 {
             if can_merge(&self.entries[i], &self.entries[i + 1]) {
-                // Merge: extend current entry and remove next
                 self.entries[i].number_of_pages += self.entries[i + 1].number_of_pages;
                 self.entries.remove(i + 1);
-                // Don't increment i, check if we can merge more
             } else {
                 i += 1;
             }

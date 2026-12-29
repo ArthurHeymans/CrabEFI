@@ -1,6 +1,3 @@
-//! Intel e1000, igb and i40e validation
-//! suite running the real CrabEFI ELF + `net-test.efi` in `femu`.
-
 use std::collections::VecDeque;
 
 use femu_bus::Clock;
@@ -31,7 +28,6 @@ pub(crate) const SUITE: Suite = Suite {
     profiles: PROFILES,
 };
 
-/// Virtual Ethernet peer that answers IPv4 ARP requests for `10.0.2.2`.
 struct ArpResponderWire {
     rx: VecDeque<Vec<u8>>,
 }
@@ -128,14 +124,11 @@ fn gbe_profile(clock: Clock, esp: &[u8], nic: IntelGbE, success: Option<u64>) ->
                     tx = gbe.tx_frames();
                     rx = gbe.rx_frames();
                     resets = gbe.resets();
-                    // Initial bring-up and SNP Reset. Only a retained descriptor
-                    // cache also requires a reset at the intermediate restart.
                     if let Some(expected_resets) = success
                         && resets != expected_resets
                     {
                         errors.push(format!("expected {expected_resets} resets, got {resets}"));
                     }
-                    // Initial ARP, 70 full round trips and a post-restart ARP.
                     if success.is_none() && (tx != 0 || rx != 0) {
                         errors.push("unexpected traffic after failed bring-up".into());
                     }
@@ -404,8 +397,6 @@ fn rejected(clock: Clock, esp: &[u8], config: IntelGbEConfig) -> BuiltProfile {
     )
 }
 
-// Exercise every alternate PCI identity with real SNP traffic, not just a
-// lookup. Primary IDs also have dedicated bring-up and fault profiles below.
 macro_rules! integrated {
     ($family:expr, $id:literal) => {
         snp(concat!("intel-", stringify!($id)), |clock, esp| {

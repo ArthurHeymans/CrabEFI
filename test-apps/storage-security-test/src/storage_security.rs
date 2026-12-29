@@ -1,14 +1,8 @@
-//! Storage Security Command Protocol test module
-//!
-//! Tests the EFI_STORAGE_SECURITY_COMMAND_PROTOCOL implementation.
-
 use core::ffi::c_void;
 use r_efi::efi::{Guid, Handle, Status};
 
 use crate::{console, efi_helpers};
 
-/// Storage Security Command Protocol GUID
-/// {C88B0B6D-0DFC-49A7-9CB4-49074B4C3A78}
 pub const STORAGE_SECURITY_COMMAND_GUID: Guid = Guid::from_fields(
     0xC88B0B6D,
     0x0DFC,
@@ -18,10 +12,8 @@ pub const STORAGE_SECURITY_COMMAND_GUID: Guid = Guid::from_fields(
     &[0x49, 0x07, 0x4B, 0x4C, 0x3A, 0x78],
 );
 
-/// Storage Security Command Protocol structure
 #[repr(C)]
 pub struct StorageSecurityCommandProtocol {
-    /// Receive data from security subsystem
     pub receive_data: extern "efiapi" fn(
         this: *mut StorageSecurityCommandProtocol,
         media_id: u32,
@@ -33,7 +25,6 @@ pub struct StorageSecurityCommandProtocol {
         payload_transfer_size: *mut usize,
     ) -> Status,
 
-    /// Send data to security subsystem
     pub send_data: extern "efiapi" fn(
         this: *mut StorageSecurityCommandProtocol,
         media_id: u32,
@@ -45,9 +36,7 @@ pub struct StorageSecurityCommandProtocol {
     ) -> Status,
 }
 
-/// Test Storage Security Command Protocol
 pub fn test_storage_security_protocol() -> Result<bool, Status> {
-    // Find all handles with Storage Security Command Protocol
     let mut handles: [Handle; 16] = [core::ptr::null_mut(); 16];
     let count = efi_helpers::locate_handle_buffer(&STORAGE_SECURITY_COMMAND_GUID, &mut handles)?;
 
@@ -72,7 +61,6 @@ pub fn test_storage_security_protocol() -> Result<bool, Status> {
         console().print_dec(i as u64);
         console().print(": ");
 
-        // Open the protocol
         let protocol: *mut StorageSecurityCommandProtocol =
             efi_helpers::open_protocol(handle, &STORAGE_SECURITY_COMMAND_GUID);
 
@@ -91,8 +79,6 @@ pub fn test_storage_security_protocol() -> Result<bool, Status> {
         };
         #[cfg(not(feature = "hardware-security-probes"))]
         let media_id = 0;
-        // The default CrabEFI probe checks that invalid outputs are rejected
-        // before media validation or device I/O; hardware probes use the public ID.
         let mut transfer_size = 0;
         let status = unsafe {
             ((*protocol).receive_data)(
@@ -118,7 +104,6 @@ pub fn test_storage_security_protocol() -> Result<bool, Status> {
         }
         #[cfg(feature = "hardware-security-probes")]
         {
-            // Only active hardware probes issue device-specific security commands.
             let mut buffer: [u8; 512] = [0; 512];
             let mut transfer_size: usize = 0;
 
@@ -126,9 +111,9 @@ pub fn test_storage_security_protocol() -> Result<bool, Status> {
                 ((*protocol).receive_data)(
                     protocol,
                     media_id,
-                    0,      // timeout - wait forever
-                    0x00,   // Security Protocol 0x00 - Supported Protocol List
-                    0x0000, // Security Protocol Specific
+                    0,
+                    0x00, // Security Protocol 0x00 - Supported Protocol List
+                    0x0000,
                     buffer.len(),
                     buffer.as_mut_ptr() as *mut c_void,
                     &mut transfer_size,
@@ -137,7 +122,7 @@ pub fn test_storage_security_protocol() -> Result<bool, Status> {
 
             efi_helpers::close_protocol(handle, &STORAGE_SECURITY_COMMAND_GUID);
             if status == Status::UNSUPPORTED {
-                continue; // An ordinary drive may not implement security commands.
+                continue;
             }
             if status != Status::SUCCESS {
                 return Err(status);
@@ -164,11 +149,8 @@ pub fn test_storage_security_protocol() -> Result<bool, Status> {
     Ok(success)
 }
 
-/// ComID of TCG Level 0 Discovery. Like EDK2, the protocol takes ComIDs
-/// byte-swapped.
 pub const DISCOVERY_COM_ID: u16 = 0x0001;
 
-/// Send a TCG Discovery0 command using Storage Security Protocol
 pub fn send_discovery0(
     protocol: *mut StorageSecurityCommandProtocol,
     media_id: u32,
@@ -184,7 +166,7 @@ pub fn send_discovery0(
         ((*protocol).receive_data)(
             protocol,
             media_id,
-            0,    // timeout - wait forever
+            0,
             0x01, // Security Protocol 0x01 - TCG
             DISCOVERY_COM_ID.swap_bytes(),
             buffer.len(),

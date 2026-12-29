@@ -1,9 +1,3 @@
-//! UEFI Network Boot Adapter (`net-boot` feature).
-//!
-//! Backs `crabefi_boot::net_boot`'s firmware-agnostic DHCPv4/TFTP/HTTP client
-//! with a UEFI `LoaderData` pool buffer so downloaded EFI images up to
-//! [`MAX_DOWNLOAD_BYTES`] can be handed to `BS.LoadImage` with zero extra copy.
-
 use alloc::string::String;
 
 pub use crabefi_boot::net_boot::NetBootError;
@@ -11,7 +5,6 @@ use crabefi_boot::net_boot::{self, ClientArch, DownloadSink};
 
 use crate::drivers::net::{self, MacAddress};
 
-/// Hard upper bound on a single network-booted UEFI image (64 MiB).
 pub const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 
 const fn current_uefi_arch() -> ClientArch {
@@ -29,11 +22,6 @@ const fn current_uefi_arch() -> ClientArch {
     }
 }
 
-/// Fallible, page-backed image buffer for UEFI network downloads.
-///
-/// In firmware builds, allocates directly from UEFI `LoaderData` pool memory
-/// (page-backed) so images up to [`MAX_DOWNLOAD_BYTES`] never touch the 4 MiB
-/// Rust heap and can be handed to `BS.LoadImage` with zero extra copy.
 #[cfg(not(test))]
 pub struct DownloadBuffer {
     ptr: *mut u8,
@@ -59,7 +47,6 @@ impl DownloadBuffer {
         self.len == 0
     }
 
-    /// Transfer ownership of the `LoaderData` pool pointer to the caller.
     pub fn into_pool_ptr(self) -> (*mut u8, usize) {
         let out = (self.ptr, self.len);
         core::mem::forget(self);
@@ -196,14 +183,12 @@ impl DownloadSink for DownloadBuffer {
     }
 }
 
-/// EFI binary downloaded over the network, ready for `LoadImage` + `StartImage`.
 pub struct DownloadedImage {
     pub bytes: DownloadBuffer,
     pub boot_path: String,
     pub mac: MacAddress,
 }
 
-/// Download a bootable EFI image using NIC `nic_index`.
 pub fn fetch_boot_image(nic_index: usize) -> Result<DownloadedImage, NetBootError> {
     let mut bytes = DownloadBuffer::new();
     let fetched = net_boot::fetch_boot_file_on_nic(nic_index, current_uefi_arch(), &mut bytes)?;
@@ -214,14 +199,12 @@ pub fn fetch_boot_image(nic_index: usize) -> Result<DownloadedImage, NetBootErro
     })
 }
 
-/// Try network boot across every registered NIC in order until one succeeds.
 pub fn try_net_boot_all() -> bool {
     let count = net::device_count();
     if count == 0 {
         return false;
     }
 
-    // Respect ExternalBoot policy: automatic network boot requires Allow.
     if !crate::boot_policy::automatic_external_allowed() {
         log::info!("net-boot: skipped by ExternalBoot policy");
         return false;

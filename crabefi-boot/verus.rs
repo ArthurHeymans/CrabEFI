@@ -1,5 +1,3 @@
-//! Standalone checks on the boot parsers used by firmware.
-
 #![no_std]
 #![feature(proc_macro_hygiene)]
 #![verus::untrusted]
@@ -13,7 +11,6 @@ use vstd::prelude::*;
 
 verus! {
 
-// An ID matches itself, even if it contains wildcards. A bare star matches every ID.
 proof fn same_id(id: Seq<u8>, i: int)
     requires 0 <= i <= id.len(),
     ensures glob::matches_from(id, id, i, i),

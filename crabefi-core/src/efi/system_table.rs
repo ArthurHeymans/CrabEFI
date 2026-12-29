@@ -1,10 +1,3 @@
-//! Boot-time discovery and client calls for image-owned EFI tables.
-//!
-//! Runtime Services, System Table, vendor string, configuration entries,
-//! Runtime Properties, Memory Attributes, and ESRT storage all live in the
-//! separately allocated runtime image. This module retains only platform table
-//! validation and immediate boot-side registration.
-
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
@@ -23,7 +16,6 @@ use zerocopy::{
 #[cfg(feature = "tpm")]
 use crate::efi::tcg::types::{CryptoAgileEvent, TaggedDigest, TcgError};
 
-/// ACPI 2.0 RSDP GUID.
 pub const ACPI_20_TABLE_GUID: Guid = Guid::from_fields(
     0x8868e871,
     0xe4f1,
@@ -32,7 +24,6 @@ pub const ACPI_20_TABLE_GUID: Guid = Guid::from_fields(
     0x22,
     &[0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81],
 );
-/// ACPI 1.0 RSDP GUID.
 pub const ACPI_TABLE_GUID: Guid = Guid::from_fields(
     0xeb9d2d30,
     0x2d88,
@@ -41,7 +32,6 @@ pub const ACPI_TABLE_GUID: Guid = Guid::from_fields(
     0x16,
     &[0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
 );
-/// SMBIOS 2.x table GUID.
 pub const SMBIOS_TABLE_GUID: Guid = Guid::from_fields(
     0xeb9d2d31,
     0x2d88,
@@ -50,7 +40,6 @@ pub const SMBIOS_TABLE_GUID: Guid = Guid::from_fields(
     0x16,
     &[0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d],
 );
-/// SMBIOS 3.x table GUID.
 pub const SMBIOS3_TABLE_GUID: Guid = Guid::from_fields(
     0xf2fd1544,
     0x9794,
@@ -59,7 +48,6 @@ pub const SMBIOS3_TABLE_GUID: Guid = Guid::from_fields(
     0x2e,
     &[0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94],
 );
-/// Flattened Device Tree configuration table GUID.
 pub const EFI_DTB_TABLE_GUID: Guid = Guid::from_fields(
     0xb1b621d5,
     0xf19c,
@@ -68,7 +56,6 @@ pub const EFI_DTB_TABLE_GUID: Guid = Guid::from_fields(
     0x0b,
     &[0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0],
 );
-/// Runtime Properties table GUID, generated inside the runtime image.
 pub const EFI_RT_PROPERTIES_TABLE_GUID: Guid = Guid::from_fields(
     0xeb66918a,
     0x7eef,
@@ -114,9 +101,6 @@ struct Smbios30Entry {
 
 pub type SystemTable = efi::SystemTable;
 
-/// Verify that the mandatory image client has already published its tables.
-///
-/// Called once during single-threaded EFI initialization.
 pub fn init() {
     assert!(
         !get_system_table().is_null(),
@@ -132,17 +116,14 @@ pub fn get_system_table_efi() -> *mut efi::SystemTable {
     get_system_table()
 }
 
-/// Set the boot-only console input fields in image-owned storage.
 pub(crate) fn set_console_in(handle: Handle, protocol: *mut SimpleTextInputProtocol) {
     set_console(0, handle, protocol.cast());
 }
 
-/// Set the boot-only console output fields in image-owned storage.
 pub(crate) fn set_console_out(handle: Handle, protocol: *mut SimpleTextOutputProtocol) {
     set_console(1, handle, protocol.cast());
 }
 
-/// Set the boot-only standard-error fields in image-owned storage.
 pub(crate) fn set_std_err(handle: Handle, protocol: *mut SimpleTextOutputProtocol) {
     set_console(2, handle, protocol.cast());
 }
@@ -164,11 +145,6 @@ fn set_console(kind: u32, handle: Handle, protocol: *mut c_void) {
     );
 }
 
-/// Install a boot-created physical handoff table in image-owned configuration storage.
-///
-/// UEFI applications such as the Linux EFI stub install their own configuration
-/// tables before EBS. Their payload storage remains at its physical address;
-/// only image-owned runtime tables are converted during SVAM.
 pub fn install_configuration_table(guid: &Guid, table: *mut c_void) -> efi::Status {
     let Some(client) = crate::efi::runtime_image::installed() else {
         return efi::Status::NOT_READY;
@@ -186,14 +162,12 @@ pub fn install_configuration_table(guid: &Guid, table: *mut c_void) -> efi::Stat
     }
 }
 
-/// An ACPI memory region (page-aligned)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AcpiRegion {
     start: u64,
     end: u64,
 }
 
-/// The FADT up to the last field that locates another table.
 #[repr(C)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct Fadt {
@@ -203,7 +177,6 @@ struct Fadt {
     x_dsdt: U64,
 }
 
-/// The part of the FADT every ACPI version has.
 #[repr(C)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct FadtV1 {
@@ -212,15 +185,12 @@ struct FadtV1 {
     dsdt: U32,
 }
 
-/// Start of the FACS, which has no common table header.
 #[repr(C)]
 struct Facs {
     signature: [u8; 4],
     length: U32,
 }
 
-/// DSDT and FACS addresses in a FADT. Its 64-bit fields, which older tables
-/// lack, take precedence when set.
 fn dsdt_and_facs(fadt: &[u8]) -> Option<(u64, u64)> {
     let (v1, _) = FadtV1::ref_from_prefix(fadt).ok()?;
     let address = |long_offset: usize, short: U32| {
@@ -237,7 +207,6 @@ fn dsdt_and_facs(fadt: &[u8]) -> Option<(u64, u64)> {
 }
 
 /// Visit the page-aligned ranges in the platform-provided ACPI table chain.
-/// The platform supplies identity-mapped ACPI tables, as for EFI publication.
 fn visit_acpi_table_ranges(rsdp_addr: u64, mut visit: impl FnMut(AcpiRegion)) {
     use super::allocator::PAGE_SIZE;
 
@@ -273,7 +242,6 @@ fn visit_acpi_table_ranges(rsdp_addr: u64, mut visit: impl FnMut(AcpiRegion)) {
         let table_addr = table.address;
         let table_length = table.length;
         add_region(table_addr, table_length as u64);
-        // If this is FADT, also add DSDT and FACS
         if table.signature == *b"FACP" {
             // SAFETY: the platform keeps the ACPI tables mapped through boot.
             let fadt =
@@ -296,9 +264,6 @@ fn visit_acpi_table_ranges(rsdp_addr: u64, mut visit: impl FnMut(AcpiRegion)) {
     }
 }
 
-/// Protect ACPI pages from native boot allocations and describe them to Linux
-/// without installing an EFI configuration table. Preserve any pre-existing
-/// non-RAM types, including NVS, even if an ACPI table crosses a map boundary.
 pub(crate) fn reserve_native_acpi_ram(rsdp: u64) {
     use super::allocator::{MemoryType, reserve_region_fragments};
 
@@ -314,7 +279,6 @@ fn reserve_acpi_ram(rsdp: u64, mut reserve: impl FnMut(u64, u64) -> Result<(), e
     });
 }
 
-/// Collect all ACPI table regions, merge overlapping ones, then mark them.
 fn mark_acpi_tables_memory(rsdp_addr: u64) {
     use super::allocator::{PAGE_SIZE, mark_as_acpi_reclaim};
 
@@ -348,10 +312,6 @@ fn mark_acpi_tables_memory(rsdp_addr: u64) {
     log::info!("ACPI table memory marking complete");
 }
 
-/// Sort the visited ranges and join those that overlap or touch.
-///
-/// Tables share pages, and the allocator rejects a range that only partly
-/// lies in a descriptor it already retyped.
 fn merge_acpi_regions(visit: impl FnOnce(&mut dyn FnMut(AcpiRegion))) -> Vec<AcpiRegion> {
     let mut regions = Vec::new();
     visit(&mut |region| {
@@ -372,14 +332,12 @@ fn merge_acpi_regions(visit: impl FnOnce(&mut dyn FnMut(AcpiRegion))) -> Vec<Acp
     regions
 }
 
-/// Install ACPI tables from coreboot
 pub fn install_acpi_tables(rsdp: u64) {
     if rsdp == 0 {
         log::warn!("ACPI RSDP address is null, skipping ACPI table installation");
         return;
     }
 
-    // Validate RSDP signature first
     let rsdp_ptr = rsdp as *const u8;
     let signature = unsafe { core::slice::from_raw_parts(rsdp_ptr, 8) };
     if signature != b"RSD PTR " {
@@ -387,7 +345,6 @@ pub fn install_acpi_tables(rsdp: u64) {
         return;
     }
 
-    // Read revision field at offset 15
     let revision = unsafe { *rsdp_ptr.add(15) };
     log::info!(
         "ACPI RSDP at {:#x}: signature valid, revision {}",
@@ -395,22 +352,8 @@ pub fn install_acpi_tables(rsdp: u64) {
         revision
     );
 
-    // Walk the complete table chain so RAM-backed tables are re-typed even
-    // when the RSDP itself lives in platform-reserved memory. Tables inside a
-    // reserved range become AcpiReclaimMemory too; the allocator only keeps
-    // the types of existing AcpiReclaimMemory and AcpiMemoryNvs descriptors.
-    // Adjacent tables are marked as one range, which fails, and leaves their
-    // types alone, when it is not inside a single descriptor.
     mark_acpi_tables_memory(rsdp);
 
-    // Install in EFI configuration table.
-    //
-    // Publish the RSDP under exactly one GUID, chosen to match its own
-    // revision. Handing an ACPI 2.0 (rev >= 2) RSDP to the OS twice via both
-    // GUIDs makes it walk/reserve the table chain twice (e.g. Linux reports
-    // and reserves FACS twice) and violates the expectation that the legacy
-    // GUID carries a genuine rev-1 RSDP. Only use the legacy GUID when the
-    // RSDP really is rev 1.
     let status = if revision >= 2 {
         install_configuration_table(&ACPI_20_TABLE_GUID, rsdp as *mut c_void)
     } else {
@@ -436,17 +379,12 @@ pub fn install_acpi_tables(rsdp: u64) {
     }
 }
 
-/// Install a device tree blob (FDT) as an EFI configuration table
-///
-/// The FDT pointer must point to a valid flattened device tree blob in memory.
-/// The OS (e.g. Linux) will use this to discover hardware on platforms without ACPI.
 pub fn install_devicetree(fdt_addr: u64, fdt_size: u32) {
     if fdt_addr == 0 || fdt_size == 0 {
         log::warn!("Devicetree address/size is zero, skipping");
         return;
     }
 
-    // Validate FDT magic (0xd00dfeed in big-endian)
     let magic = unsafe { *(fdt_addr as *const u32) };
     if u32::from_be(magic) != 0xd00dfeed {
         log::error!(
@@ -469,14 +407,6 @@ pub fn install_devicetree(fdt_addr: u64, fdt_size: u32) {
     }
 }
 
-/// Install SMBIOS tables from coreboot
-///
-/// Coreboot provides SMBIOS tables via a CBMEM entry. The address points to
-/// the SMBIOS entry point structure(s). Coreboot may provide:
-/// - SMBIOS 2.1 entry point (32-bit, anchor "_SM_") - if tables are below 4GB
-/// - SMBIOS 3.0 entry point (64-bit, anchor "_SM3_") - always present
-///
-/// We install the appropriate configuration table(s) based on what we find.
 pub fn install_smbios_tables(smbios_addr: u64) {
     if smbios_addr == 0 {
         log::warn!("SMBIOS address is null, skipping SMBIOS table installation");
@@ -490,17 +420,14 @@ pub fn install_smbios_tables(smbios_addr: u64) {
     let mut addr_21: u64 = 0;
     let mut addr_30: u64 = 0;
 
-    // Try to find SMBIOS 2.1 entry point ("_SM_")
     let ptr = smbios_addr as *const u8;
     let bytes_21 = unsafe { core::slice::from_raw_parts(ptr, 4) };
 
     if bytes_21 == b"_SM_" {
-        // This is an SMBIOS 2.1 entry point
         let entry_bytes =
             unsafe { core::slice::from_raw_parts(ptr, core::mem::size_of::<Smbios21Entry>()) };
 
         if let Ok((entry, _)) = Smbios21Entry::read_from_prefix(entry_bytes) {
-            // Copy packed struct fields to avoid misaligned references
             let major = entry.major_version;
             let minor = entry.minor_version;
             let length = entry.length;
@@ -508,7 +435,6 @@ pub fn install_smbios_tables(smbios_addr: u64) {
             let struct_count = entry.struct_count;
             let table_length = entry.struct_table_length;
 
-            // Validate intermediate anchor
             if &entry.intermediate_anchor == b"_DMI_" {
                 log::info!(
                     "Found SMBIOS {}.{} entry point at {:#x} (32-bit)",
@@ -525,8 +451,6 @@ pub fn install_smbios_tables(smbios_addr: u64) {
                 found_21 = true;
                 addr_21 = smbios_addr;
 
-                // SMBIOS 3.0 entry point typically follows after the 2.1 entry
-                // It's usually at the next 16-byte aligned address after the 2.1 entry
                 let entry_30_offset = (length as usize).div_ceil(16) * 16;
                 let ptr_30 = unsafe { ptr.add(entry_30_offset) };
                 let bytes_30 = unsafe { core::slice::from_raw_parts(ptr_30, 5) };
@@ -537,7 +461,6 @@ pub fn install_smbios_tables(smbios_addr: u64) {
                     };
 
                     if let Ok((entry30, _)) = Smbios30Entry::read_from_prefix(entry30_bytes) {
-                        // Copy packed struct fields to avoid misaligned references
                         let major30 = entry30.major_version;
                         let minor30 = entry30.minor_version;
                         let table_addr30 = entry30.struct_table_address;
@@ -567,7 +490,6 @@ pub fn install_smbios_tables(smbios_addr: u64) {
             }
         }
     } else {
-        // Check if it's directly an SMBIOS 3.0 entry point
         let bytes_30 = unsafe { core::slice::from_raw_parts(ptr, 5) };
 
         if bytes_30 == b"_SM3_" {
@@ -605,9 +527,6 @@ pub fn install_smbios_tables(smbios_addr: u64) {
         }
     }
 
-    // Install configuration tables
-    // Per UEFI spec, we install SMBIOS 3.0 with SMBIOS3_TABLE_GUID
-    // and SMBIOS 2.1 with SMBIOS_TABLE_GUID for backward compatibility
     if found_30 {
         let status = install_configuration_table(&SMBIOS3_TABLE_GUID, addr_30 as *mut c_void);
         if status == efi::Status::SUCCESS {
@@ -631,12 +550,7 @@ pub fn install_smbios_tables(smbios_addr: u64) {
     }
 }
 
-/// Update CRC32 in a UEFI table header.
-///
-/// Per the UEFI spec, the CRC is computed over `header_size` bytes with the
-/// `crc32` field itself zeroed during computation.
 unsafe fn update_table_header_crc32(header: *mut TableHeader) {
-    // No `&mut` to the header may be live while `bytes` covers it.
     unsafe {
         (*header).crc32 = 0;
         let size = (*header).header_size as usize;
@@ -645,9 +559,6 @@ unsafe fn update_table_header_crc32(header: *mut TableHeader) {
     }
 }
 
-/// Recompute the boot-owned Boot Services CRC.
-///
-/// Runtime/System CRCs are maintained by image registration and seal exports.
 pub fn update_crc32() {
     let boot_services = super::boot_services::get_boot_services();
     if !boot_services.is_null() {
@@ -656,7 +567,6 @@ pub fn update_crc32() {
     }
 }
 
-/// TCG2 Final Events Table GUID
 #[cfg(feature = "tpm")]
 pub const EFI_TCG2_FINAL_EVENTS_TABLE_GUID: Guid = Guid::from_fields(
     0x1e2ed096,
@@ -667,13 +577,10 @@ pub const EFI_TCG2_FINAL_EVENTS_TABLE_GUID: Guid = Guid::from_fields(
     &[0x86, 0x3b, 0xbe, 0xf8, 0x23, 0x25],
 );
 
-/// TCG2 Final Events Table structure
 #[repr(C)]
 #[cfg(feature = "tpm")]
 pub struct Tcg2FinalEventsTable {
-    /// Version (must be 1)
     pub version: u64,
-    /// Number of events
     pub number_of_events: u64,
 }
 
@@ -689,12 +596,6 @@ struct Tcg2FinalEventsStorage {
 #[cfg(feature = "tpm")]
 static TCG2_FINAL_EVENTS: Mutex<Option<Tcg2FinalEventsStorage>> = Mutex::new(None);
 
-/// Install the TCG2 Final Events Table configuration table.
-///
-/// The Final Events Table tracks events measured *after* `GetEventLog`
-/// is first called. This is separate from the main TCG2 event log
-/// (which is returned by `EFI_TCG2_PROTOCOL.GetEventLog`). The OS
-/// kernel concatenates both to get the complete measurement history.
 #[cfg(feature = "tpm")]
 pub fn install_tpm_event_log() {
     use super::allocator::{self, MemoryType};
@@ -749,7 +650,6 @@ pub fn install_tpm_event_log() {
     }
 }
 
-/// Append an event to the TCG2 Final Events Table.
 #[cfg(feature = "tpm")]
 pub fn append_tpm_final_event(
     pcr_index: u32,
@@ -794,7 +694,6 @@ pub fn append_tpm_final_event(
     Ok(())
 }
 
-/// Refresh image-owned MAT storage from the final allocator map in place.
 pub fn rebuild_memory_attributes_table_in_place() -> efi::Status {
     use super::allocator::{self, MemoryDescriptor, MemoryType};
     let mut descriptors = [MemoryDescriptor::new(MemoryType::ReservedMemoryType as u32, 0, 0, 0);
@@ -818,7 +717,6 @@ pub fn rebuild_memory_attributes_table_in_place() -> efi::Status {
     }
 }
 
-/// Dump image-owned configuration table entries for debugging.
 pub fn dump_configuration_tables() {
     let system = get_system_table();
     if system.is_null() {

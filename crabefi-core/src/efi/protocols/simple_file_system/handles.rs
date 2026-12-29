@@ -1,7 +1,3 @@
-//! Stable EFI protocol slots and shared ownership of live FAT records.
-//! This pool performs no device I/O. Deleted records remain tombstoned until
-//! their last handle closes, even when FAT reuses the on-disk directory slot.
-
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
@@ -17,14 +13,11 @@ use super::{
 };
 use crate::fs::fat::{FatFile, FileClusterHint};
 
-/// Only the pool constructs indices; callbacks cannot confuse a handle with
-/// its shared metadata node or manufacture a slot that was never reserved.
 #[derive(Clone, Copy)]
 pub(super) struct HandleId(usize);
 
 #[derive(Clone, Copy)]
 struct OpenFile {
-    /// The volume and record; `None` in a free node.
     file: Option<(Volume, FatFile)>,
     references: usize,
     deleted: bool,
@@ -43,19 +36,13 @@ impl OpenFile {
 struct FileHandle {
     in_use: bool,
     node: usize,
-    /// Path spelling belongs to this handle, not to the shared record.
     path: [u8; MAX_PATH_LEN],
     path_len: usize,
-    /// Independent seek position, cluster hint and access mode.
     position: u64,
     cluster_hint: FileClusterHint,
-    /// Zero means a reserved slot whose protocol has not been published.
     open_mode: u64,
 }
 
-/// The published interface of every slot. It never changes, and it lives
-/// apart from the mutable bookkeeping above, so updating a handle never
-/// reborrows the memory a caller's protocol pointer refers to.
 const FILE_PROTOCOL: efi_file::Protocol = efi_file::Protocol {
     revision: efi_file::REVISION,
     open: file_open,
@@ -88,8 +75,6 @@ impl FileHandle {
     }
 }
 
-/// An operation snapshot. Mutations must be returned to the pool afterwards;
-/// no reference into the pool is held across FAT/device I/O.
 #[derive(Clone, Copy)]
 pub(super) struct Snapshot {
     pub(super) volume: Volume,
@@ -102,12 +87,6 @@ pub(super) struct Snapshot {
 }
 
 const SLOTS_PER_SLAB: usize = 16;
-// Policy: limit retained handle/record payload and slab headers to 1 MiB,
-// one quarter of the built-in 4 MiB boot heap, to leave headroom for other
-// firmware services. This still imposes a size-derived slot ceiling, rounded
-// down to whole slabs; allocation may fail sooner. It is not a strict heap-usage
-// bound: allocator overhead, excess Vec capacity and transient old/new buffers
-// during reallocation are not counted.
 const POOL_BUDGET: usize = 1024 * 1024;
 const SLOT_COST: usize = core::mem::size_of::<FileHandle>()
     + core::mem::size_of::<UnsafeCell<efi_file::Protocol>>()
@@ -116,14 +95,8 @@ const SLOT_COST: usize = core::mem::size_of::<FileHandle>()
         + core::mem::size_of::<Box<[UnsafeCell<efi_file::Protocol>]>>())
     .div_ceil(SLOTS_PER_SLAB);
 
-/// Inner buffers never resize or move after insertion. Growing the outer Vec
-/// moves only Vec headers, never published EFI protocol objects. Closing
-/// reuses slots; it does not deallocate their published addresses.
 struct StableHandles {
     slabs: Vec<Vec<FileHandle>>,
-    /// Callers write through published pointers as well as read them (uefi-rs
-    /// forms `&mut` from a file handle), so each object sits in an
-    /// `UnsafeCell` and its pointer carries write provenance.
     protocols: Vec<Box<[UnsafeCell<efi_file::Protocol>]>>,
     len: usize,
 }
@@ -135,8 +108,6 @@ impl StableHandles {
             len: 0,
         }
     }
-    /// The published protocol of slot `index`. Firmware only compares its
-    /// address and never reads or writes through it.
     fn protocol(&self, index: usize) -> *mut efi_file::Protocol {
         self.protocols[index / SLOTS_PER_SLAB][index % SLOTS_PER_SLAB].get()
     }
@@ -207,7 +178,6 @@ impl FilePool {
             .try_reserve_exact(SLOTS_PER_SLAB)
             .map_err(|_| Status::OUT_OF_RESOURCES)?;
         protocols.resize_with(SLOTS_PER_SLAB, || UnsafeCell::new(FILE_PROTOCOL));
-        // Exact capacity: converting to a boxed slice does not reallocate.
         let protocols = protocols.into_boxed_slice();
         self.handles
             .slabs
@@ -220,8 +190,6 @@ impl FilePool {
         self.nodes
             .try_reserve_exact(SLOTS_PER_SLAB)
             .map_err(|_| Status::OUT_OF_RESOURCES)?;
-        // No fallible work after this point: failure cannot publish a half
-        // slab, consume a reservation or retag a live record/address.
         self.nodes.resize(count, OpenFile::empty());
         self.handles.slabs.push(slab);
         self.handles.protocols.push(protocols);
@@ -285,13 +253,11 @@ impl FilePool {
         handle.cluster_hint = FileClusterHint::new(0);
     }
 
-    /// The volume of an open handle, deleted files included.
     pub(super) fn volume(&self, index: HandleId) -> Option<Volume> {
         let (volume, _) = self.nodes[self.handles[index.0].node].file?;
         Some(volume)
     }
 
-    /// Close every handle on `volume`.
     pub(super) fn close_volume(&mut self, volume: Volume) {
         for index in (0..self.handles.len()).map(HandleId) {
             let handle = &self.handles[index.0];
@@ -312,8 +278,6 @@ impl FilePool {
         if path.len() >= MAX_PATH_LEN {
             return Err(Status::INVALID_PARAMETER);
         }
-        // FAT32 aliases share record identity, including long and short names.
-        // FAT12/16 is read-only; normalized spelling suffices for its metadata.
         let node = self
             .handles
             .iter()

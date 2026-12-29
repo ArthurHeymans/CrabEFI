@@ -1,12 +1,5 @@
-//! Shared time utilities for the auth subsystem
-//!
-//! Provides RTC reading for certificate validation.
-
 use crabefi_pkcs7::time::DateTime;
 
-/// Deterministic stand-in for host unit tests: the certificate fixtures in
-/// crabefi-pkcs7/testdata/ are valid across this date (2026-09-09 +825d), so
-/// time-dependent checks behave deterministically.
 #[cfg(test)]
 pub(crate) fn read_rtc_time() -> Result<DateTime, &'static str> {
     Ok(DateTime {
@@ -39,7 +32,6 @@ pub(crate) fn read_rtc_time() -> Result<DateTime, &'static str> {
     }
 }
 
-/// x86 CMOS RTC implementation
 #[cfg(target_arch = "x86_64")]
 #[cfg_attr(
     test,
@@ -124,7 +116,6 @@ fn read_rtc_time_x86() -> Result<DateTime, &'static str> {
     })
 }
 
-/// Read the current time as a Unix timestamp (seconds since epoch).
 pub(crate) fn current_unix_timestamp() -> Result<i64, &'static str> {
     read_rtc_time().map(|time| time.unix_timestamp())
 }

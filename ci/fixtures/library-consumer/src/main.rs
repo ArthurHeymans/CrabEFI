@@ -1,5 +1,3 @@
-//! Build-and-link fixture for using CrabEFI as an external Cargo library.
-
 #![no_main]
 #![no_std]
 
@@ -10,7 +8,6 @@ use crabefi::{
     ResetType, RuntimePlatformConfig, RuntimeResetConfig, RuntimeTimeConfig, Timer,
 };
 
-// A platform can construct menu entries without depending on crabefi-ui.
 const _: fn() = || {
     use crabefi::menu::{BootEntryKind, Initrds, MAX_INITRDS};
 
@@ -23,8 +20,6 @@ const _: fn() = || {
     };
 };
 
-// The embedding firmware, rather than crabefi-core, owns this symbol. The
-// fixture never runs, so the empty heap intentionally remains uninitialized.
 #[global_allocator]
 static ALLOCATOR: linked_list_allocator::LockedHeap = linked_list_allocator::LockedHeap::empty();
 

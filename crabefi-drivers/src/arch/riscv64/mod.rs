@@ -1,5 +1,3 @@
-//! riscv64 hardware primitives for drivers.
-
 pub mod cache;
 
 /// Read the monotonic time counter (`rdtime` / `time` CSR).

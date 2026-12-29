@@ -1,4 +1,3 @@
-//! Static frame sums for the actual linked EFI table, not source-level callers.
 use super::*;
 use capstone::{InsnGroupType as group, arch::ArchOperand, prelude::*};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,36 +23,22 @@ const SERVICES: [&str; 14] = [
 struct Node {
     frame: Option<u64>,
     targets: BTreeSet<u64>,
-    /// Targets reached by at least one transfer that was NOT an unbypassed
-    /// direct call immediately preceded by a non-noop `mov rsp, <reg>` write.
     unswitched_targets: BTreeSet<u64>,
     unknown: BTreeSet<String>,
-    /// Calls into another image whose stack use this image cannot bound.
     external: BTreeSet<String>,
-    /// SMC, HVC and ECALL instructions, accepted only in [`FIRMWARE_CALLS`].
     privileged: BTreeSet<String>,
-    /// Calls that switch to the private runtime stack ([`PRIVATE_ENTRY`]).
     switches: BTreeSet<u64>,
 }
 
-/// Headroom reserved on the x86-64 private stack for OS interrupt frames
-/// arriving while a runtime service runs with interrupts enabled.
 const PRIVATE_STACK_HEADROOM: u64 = 16 * 1024;
 
-/// The audited functions allowed to call PSCI (SMC/HVC) or SBI (ECALL), by
-/// demangled path. The handler runs at a higher privilege level on its own
-/// stack, so the call is a leaf for this image; anywhere else it is an
-/// unknown transfer.
 const FIRMWARE_CALLS: [&str; 2] = [
     "crabefi_runtime_image::arch::aarch64::reset",
     "crabefi_runtime_image::arch::riscv64::reset",
 ];
 
-/// The function each service runs in after switching to the private stack.
-/// Its instantiations are generic, so they share this path prefix.
 const PRIVATE_ENTRY: &str = "crabefi_runtime_image::stack::trampoline::<";
 
-/// The private stack itself; its size is the private budget.
 const PRIVATE_STACK: &str = "crabefi_runtime_image::stack::STACK";
 
 /// The stack UEFI guarantees a runtime caller (UEFI 2.10, 2.3.4.2 and
@@ -65,15 +50,10 @@ fn caller_budget(arch: Arch) -> u64 {
     }
 }
 
-/// A symbol's demangled path without its crate hash.
 fn path(name: &str) -> String {
     format!("{:#}", rustc_demangle::demangle(name))
 }
 
-/// The one function allowed to call out of the image: the BootActive bridge
-/// into boot firmware. Seal zeroes its address, so the call is unreachable
-/// once the OS owns the machine. It must remain a distinct symbol; inlined
-/// into a caller, its call fails the audit as an ordinary indirect call.
 const BOOT_BRIDGE: &str = "crabefi_runtime_image::services::variables::bridge::call_boot_bridge";
 
 fn decoder(arch: Arch) -> Result<Capstone> {
@@ -122,8 +102,6 @@ fn decode(cs: &Capstone, arch: Arch, start: u64, bytes: &[u8], frame: Option<u64
     let starts: BTreeSet<_> = instructions.iter().map(|i| i.address()).collect();
     let mut next = start;
     let mut falls_through = true;
-    // A function never runs off its end, so a call as its last instruction
-    // is a call that does not return, not a fall-through into the next symbol.
     let mut last_is_call = false;
     let mut previous = None;
     let mut prev_set_rsp = false;
@@ -258,14 +236,12 @@ fn decode(cs: &Capstone, arch: Arch, start: u64, bytes: &[u8], frame: Option<u64
 
 #[derive(Clone, Default)]
 struct Usage {
-    // Largest modeled sum, even if another branch has an unresolved edge.
     modeled: u64,
     bound: Option<u64>,
     unknown: BTreeSet<String>,
     external: BTreeSet<String>,
 }
 
-/// Trampolines reachable from `addr` on the caller's stack.
 fn switches_from(addr: u64, nodes: &BTreeMap<u64, Node>) -> BTreeSet<u64> {
     let mut seen = BTreeSet::new();
     let mut pending = vec![addr];
@@ -321,7 +297,6 @@ fn usage(
         unknown: reasons,
         external,
     };
-    // A cycle reason is path-dependent; avoid caching partial cycle traversal.
     if !u.unknown.iter().any(|s| s.starts_with("cycle")) {
         cache.insert(addr, u.clone());
     }
@@ -334,7 +309,6 @@ pub(super) fn audit(
     relocs: &[RuntimeRelocation],
     output: &Path,
 ) -> Result<()> {
-    // .stack_sizes in the final ELF contains relocated addresses and ULEB128 sizes.
     let mut data = object::read::Bytes(
         file.section_by_name(".stack_sizes")
             .context("missing .stack_sizes")?
@@ -407,7 +381,6 @@ pub(super) fn audit(
             n.external
                 .extend(calls.into_iter().map(|c| format!("boot bridge {c}")));
         }
-        // Function aliases can share an address. Never drop a possible edge.
         let entry: &mut Node = nodes.entry(addr).or_default();
         entry.frame = n.frame;
         entry.targets.extend(n.targets);
@@ -424,9 +397,6 @@ pub(super) fn audit(
             arch.dir_name(),
         );
     }
-    // A call into a trampoline continues on the private stack only when every
-    // transfer to it is an unbypassed direct call immediately preceded by a
-    // non-noop SP write: charge it to the private stack, not the caller's.
     for node in nodes.values_mut() {
         let switches: BTreeSet<u64> = node
             .targets
@@ -456,8 +426,6 @@ pub(super) fn audit(
         (None, None)
     };
     let caller_budget = caller_budget(arch);
-    // LLVM may merge EFI entries. Resolve all 14 slots by relocation, rather
-    // than guessing which Rust names survived LTO.
     let state = file
         .symbol_by_name("RUNTIME_STATE")
         .context("missing RUNTIME_STATE")?;
@@ -493,9 +461,6 @@ pub(super) fn audit(
                 .target_offset,
         );
         let caller = usage(addr, &nodes, &mut BTreeSet::new(), &mut cache);
-        // The private stack carries whatever any trampoline reachable from
-        // this entry on the caller's stack runs. Entries that fit within the
-        // UEFI caller budget do not switch.
         let mut private = Usage::default();
         let switches = switches_from(addr, &nodes);
         for switch in &switches {
@@ -513,9 +478,6 @@ pub(super) fn audit(
         } else {
             private.unknown.is_empty().then_some(private.modeled)
         };
-        // Every entry must retain a complete static bound on both stacks in
-        // every release profile. Only the BootActive bridge is excluded, and
-        // reported.
         if caller.bound.is_none() || private.bound.is_none() {
             incomplete.push(name);
         }

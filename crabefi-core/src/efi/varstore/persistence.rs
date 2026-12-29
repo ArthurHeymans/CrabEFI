@@ -1,33 +1,3 @@
-//! Boot-only EDK2 variable persistence and runtime-image import.
-//!
-//! Persistent storage is never a Runtime Services authority. Existing records
-//! and firmware-created boot values are copied directly into the separate
-//! runtime image store; the boot image retains neither a variable copy nor an
-//! ExitBootServices snapshot.
-//!
-//! # Storage Format
-//!
-//! Variables are stored in EDK2-compatible Firmware Volume (FV) format,
-//! matching what coreboot's `get_uint_option()` and `set_uint_option()` expect.
-//! This replaces the previous CRAB/postcard format which was incompatible
-//! with coreboot's SMMSTORE reader.
-//!
-//! # Storage Strategy
-//!
-//! - **BootActive**: the audited runtime-image bridge updates the bounded backend
-//!   before the image store commits a non-volatile variable.
-//! - **After ExitBootServices**: the bridge is erased and the runtime image
-//!   commits nonvolatile writes to its retained deferred journal. The next boot
-//!   replays those records through the bridge before completing variable import.
-//!
-//! # Persistent Config Region
-//!
-//! The location of the variable store region is determined by a
-//! platform-provided bounded [`crate::platform::StorageBackend`], or an explicit
-//! standalone [`crate::platform::VariableStoreLocator`] SPI adapter. This keeps
-//! coreboot-specific concepts such as SMMSTORE table records and FMAP out of
-//! the library persistence path.
-
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 #[cfg(feature = "spi-flash")]
@@ -53,28 +23,15 @@ use super::edk2;
 use super::storage::SpiStorageBackend;
 use super::storage::{StorageBackend, validate_range};
 
-/// An open variable store.
 enum VarStore {
     Log(VariableLog<Medium>),
-    /// Records with the older headers, which have no timestamps. They stay
-    /// readable but are never written.
-    Unauthenticated {
-        medium: Medium,
-        data_size: u32,
-    },
-    /// Rewriting the only copy failed: what is in flash is not complete.
+    Unauthenticated { medium: Medium, data_size: u32 },
     Lost(Option<Medium>),
 }
 
-/// The store's flash region.
-///
-/// Dropped only when [`init`] replaces a store, not when opening one fails: SPI
-/// controller destructors write chipset registers, and after ExitBootServices
-/// the boot allocator is sealed.
 struct Medium(ManuallyDrop<Storage>);
 
 impl Medium {
-    /// Read back what was written and check each byte.
     fn verify(
         &mut self,
         offset: u32,
@@ -136,7 +93,6 @@ impl From<varlog::Error<StorageError>> for VarStoreError {
     }
 }
 
-/// Boot-lifetime backend, never callable from the sealed runtime image.
 #[cfg_attr(
     feature = "spi-flash",
     expect(
@@ -190,16 +146,10 @@ impl Storage {
     }
 }
 
-// Dropping a store must not run a backend destructor; see [`Medium`].
 const _: () = assert!(!core::mem::needs_drop::<VarStore>());
 
-/// The open store. `None` before [`init`] and after ExitBootServices.
 static STORE: Local<Option<VarStore>> = Local::new(None);
 
-/// Run `f` on the open store.
-///
-/// The store stays borrowed meanwhile, also while it logs and while its
-/// backend runs. None of these may call back into this module.
 fn with_store<R>(f: impl FnOnce(&mut VarStore) -> R) -> Result<R, VarStoreError> {
     STORE
         .borrow_mut()
@@ -208,7 +158,6 @@ fn with_store<R>(f: impl FnOnce(&mut VarStore) -> R) -> Result<R, VarStoreError>
         .ok_or(VarStoreError::NotInitialized)
 }
 
-/// Standalone capsule code may explicitly use its SPI adapter, never a platform backend.
 #[cfg(feature = "spi-flash")]
 pub fn with_spi_storage_mut<R>(f: impl FnOnce(&mut SpiStorageBackend) -> R) -> Option<R> {
     with_store(|store| match store.medium()?.0.deref_mut() {
@@ -219,9 +168,7 @@ pub fn with_spi_storage_mut<R>(f: impl FnOnce(&mut SpiStorageBackend) -> R) -> O
     .flatten()
 }
 
-/// Forget the boot-owned reference before its memory can be reclaimed by the OS.
 pub(crate) fn detach_backend() {
-    // Reclaiming the boot memory is the OS's job; this only erases access.
     *STORE.borrow_mut() = None;
 }
 
@@ -236,22 +183,12 @@ fn validate_backend(backend: &dyn StorageBackend) -> Result<(), VarStoreError> {
     Ok(())
 }
 
-/// Default variable store base address in SPI flash
-/// This is typically at the end of the flash region
-/// Used only as fallback if coreboot tables don't provide config info
 #[cfg(feature = "spi-flash")]
-pub const DEFAULT_VARSTORE_BASE: u32 = 0x00F00000; // 15MB offset (for 16MB flash)
+pub const DEFAULT_VARSTORE_BASE: u32 = 0x00F00000;
 
-/// Default variable store size (256KB)
-/// Used only as fallback if coreboot tables don't provide config info
 #[cfg(feature = "spi-flash")]
 pub const DEFAULT_VARSTORE_SIZE: u32 = 256 * 1024;
 
-/// Initialize the variable store persistence layer
-///
-/// Validates a host-owned bounded region (or the explicitly selected standalone
-/// SPI adapter), reads EDK2 records, and imports them into the runtime image.
-/// The supplied backend is used only until ExitBootServices seals the bridge.
 pub fn init(source: VariableStorage<'static>) -> Result<(), VarStoreError> {
     let storage = match source {
         VariableStorage::None => return Err(VarStoreError::NotInitialized),
@@ -262,8 +199,6 @@ pub fn init(source: VariableStorage<'static>) -> Result<(), VarStoreError> {
         #[cfg(feature = "spi-flash")]
         VariableStorage::Spi(locator) => Storage::Spi(probe_spi(locator)?),
     };
-    // The new backend replaces an earlier one, even if it cannot be opened.
-    // Only here may a controller restore its registers.
     if let Some(replaced) = STORE.borrow_mut().take() {
         let medium = match replaced {
             VarStore::Log(log) => Some(log.into_media()),
@@ -277,20 +212,14 @@ pub fn init(source: VariableStorage<'static>) -> Result<(), VarStoreError> {
     let mut store = VarStore::open(storage)?;
     let (variables, complete) = store.walk();
     if !complete {
-        // Without its keys Secure Boot would stop enforcing altogether, so use
-        // what is readable. Compaction and authenticated writes still refuse.
         log::error!("Variable store is damaged: some variables could not be read");
     }
-    // The store is in place before the runtime image learns of its variables.
     *STORE.borrow_mut() = Some(store);
     import_variables(&variables).inspect_err(|_| detach_backend())
 }
 
 #[cfg(feature = "spi-flash")]
 fn probe_spi(locator: &dyn VariableStoreLocator) -> Result<SpiStorageBackend, VarStoreError> {
-    // Detect SPI controller after confirming the platform wants direct-flash
-    // variable persistence.  Library integrations without a locator should not
-    // probe platform-specific SPI hardware as a side effect.
     let controller = match spi::detect_and_init() {
         Some(c) => c,
         None => {
@@ -301,14 +230,9 @@ fn probe_spi(locator: &dyn VariableStoreLocator) -> Result<SpiStorageBackend, Va
 
     log::info!("Storage backend: {}", controller.name());
 
-    // Create storage backend with default values (will be updated after config detection)
     let mut backend =
         SpiStorageBackend::new(controller, DEFAULT_VARSTORE_BASE, DEFAULT_VARSTORE_SIZE);
 
-    // Ask the platform to locate the persistent variable store.  We keep the
-    // default offset/size disabled unless the platform explicitly identifies a
-    // safe region; using a guessed address could overwrite boot code on small
-    // flash devices.
     configure_from_locator(&mut backend, locator)?;
     validate_backend(&backend)?;
     if !backend
@@ -317,7 +241,6 @@ fn probe_spi(locator: &dyn VariableStoreLocator) -> Result<SpiStorageBackend, Va
     {
         return Err(VarStoreError::InvalidArgument);
     }
-    // Only this explicit standalone SPI adapter can change controller protection.
     if let Err(error) = backend.prepare_writes() {
         log::warn!("SPI variable region remains write-protected: {:?}", error);
     }
@@ -325,7 +248,6 @@ fn probe_spi(locator: &dyn VariableStoreLocator) -> Result<SpiStorageBackend, Va
     Ok(backend)
 }
 
-/// Configure the variable store from the platform-provided locator.
 #[cfg(feature = "spi-flash")]
 fn configure_from_locator(
     backend: &mut SpiStorageBackend,
@@ -362,7 +284,6 @@ fn configure_from_locator(
     Ok(())
 }
 
-/// Validate and narrow a located variable-store region for the current storage backend.
 #[cfg(feature = "spi-flash")]
 fn validate_variable_store_region(
     region: FirmwareStorageRegion,
@@ -421,9 +342,6 @@ fn validate_variable_store_region(
 }
 
 impl VarStore {
-    /// Open the store in the region, or format the region if it is erased.
-    ///
-    /// Other contents are preserved: selecting SPI never authorizes a reset.
     fn open(storage: Storage) -> Result<Self, VarStoreError> {
         let mut medium = Medium(ManuallyDrop::new(storage));
         let size = medium.0.size();
@@ -467,13 +385,8 @@ impl VarStore {
         }
     }
 
-    /// A store with unauthenticated headers stays readable but is never written:
-    /// report whether its records would fit the authenticated format.
     fn report_non_auth_migration(&mut self, storage_size: u32) -> Result<(), VarStoreError> {
         let records = self.records();
-        // Bounds-check every expanded authenticated record before any write could
-        // be enabled. This catches deterministic legacy->authenticated growth
-        // without risking the source generation.
         match preflight_non_auth_migration(storage_size, &live_records(&records)) {
             Ok(final_offset) => log::warn!(
                 "Legacy variable store requires authenticated migration ({:#x} bytes); preserving it read-only",
@@ -487,7 +400,6 @@ impl VarStore {
         Ok(())
     }
 
-    /// Walk the records, and tell whether all of the store could be read.
     fn walk(&mut self) -> (Vec<edk2::FvVariable>, bool) {
         let log = match self {
             Self::Log(log) => log,
@@ -503,8 +415,6 @@ impl VarStore {
             if record.is_added {
                 match read_record(log, &record) {
                     Some(variable) => records.push(variable),
-                    // The header says where the next record starts, so only this
-                    // one is lost.
                     None => complete = false,
                 }
             }
@@ -513,19 +423,15 @@ impl VarStore {
         (records, complete && next.is_ok())
     }
 
-    /// Every record in the store, as far as it can be read.
     fn records(&mut self) -> Vec<edk2::FvVariable> {
         self.walk().0
     }
 
-    /// Every record in the store, or `None` if any part of it is unreadable or
-    /// malformed.
     fn records_checked(&mut self) -> Option<Vec<edk2::FvVariable>> {
         let (records, complete) = self.walk();
         complete.then_some(records)
     }
 
-    /// The log, unless this store takes no writes.
     fn log(&mut self) -> Result<&mut VariableLog<Medium>, VarStoreError> {
         match self {
             Self::Log(log) => Ok(log),
@@ -534,10 +440,6 @@ impl VarStore {
         }
     }
 
-    /// Commit a new value.
-    ///
-    /// Losing power at any point leaves the old or the new value, with one
-    /// exception: [`Overflow::Allow`] on a store too full for its spare copy.
     fn write(
         &mut self,
         guid: &r_efi::efi::Guid,
@@ -569,12 +471,7 @@ impl VarStore {
         Ok(())
     }
 
-    /// Erase the store and write its live records back, so that `new` fits behind
-    /// them. Only for a store that cannot be compacted through a spare copy:
-    /// losing power meanwhile loses it.
     fn rewrite(&mut self, new: &NewRecord) -> Result<(), VarStoreError> {
-        // This erases the only copy, so it needs the complete inventory: a read
-        // failure partway through must not drop every record after it.
         let records = self.records_checked().ok_or_else(|| {
             log::error!("Variable store inventory incomplete; refusing to rewrite it");
             VarStoreError::StorageFailure
@@ -590,7 +487,6 @@ impl VarStore {
             })
             .collect();
 
-        // Nor may it find out halfway that a record cannot be written back.
         let log = self.log()?;
         let storage = &log.media().0;
         if storage.is_write_protected() {
@@ -628,7 +524,6 @@ impl VarStore {
         Ok(result?)
     }
 
-    /// Delete a variable from storage.
     fn delete(
         &mut self,
         guid: &r_efi::efi::Guid,
@@ -637,15 +532,12 @@ impl VarStore {
         timestamp: Option<VariableTimestamp>,
     ) -> Result<(), VarStoreError> {
         if timestamp.is_some() {
-            // An active zero-length authenticated record is invisible to coreboot's
-            // variable reader but retains the verified deletion replay floor.
             return self.write(guid, name, attributes, &[], timestamp, Overflow::Allow);
         }
         Ok(self.log()?.retire(&edk2::guid_to_bytes(guid), name)?)
     }
 }
 
-/// Read the name and data of a record, unless it is damaged.
 fn read_record(log: &mut VariableLog<Medium>, record: &varlog::Record) -> Option<edk2::FvVariable> {
     if record.attributes == u32::MAX {
         return None;
@@ -653,7 +545,6 @@ fn read_record(log: &mut VariableLog<Medium>, record: &varlog::Record) -> Option
     let mut name = alloc::vec![0; record.name_size as usize];
     let mut data = alloc::vec![0; record.data_size as usize];
     log.read(record.name_offset(), &mut name).ok()?;
-    // Some flash backends reject even an empty read at the end of their mapping.
     if !data.is_empty() {
         log.read(record.data_offset(), &mut data).ok()?;
     }
@@ -678,7 +569,6 @@ fn preflight_non_auth_migration(
         .ok_or(VarStoreError::StoreFull)
 }
 
-/// Import the live variables of an opened store into the runtime image.
 fn import_variables(records: &[edk2::FvVariable]) -> Result<(), VarStoreError> {
     let active_vars = live_records(records);
 
@@ -713,9 +603,6 @@ fn import_variables(records: &[edk2::FvVariable]) -> Result<(), VarStoreError> {
     Ok(())
 }
 
-/// The visible value of each variable: the last VAR_ADDED record for each
-/// GUID and name. A write commits its new record before retiring the old one,
-/// so after a power loss between the two the newer record wins.
 fn live_records(records: &[edk2::FvVariable]) -> Vec<&edk2::FvVariable> {
     let mut live: Vec<&edk2::FvVariable> = Vec::new();
     for record in records {
@@ -727,14 +614,10 @@ fn live_records(records: &[edk2::FvVariable]) -> Vec<&edk2::FvVariable> {
     live
 }
 
-/// Get the latest durable authenticated timestamp, including deletion floors.
 pub fn get_variable_timestamp(guid: &r_efi::efi::Guid, name: &[u16]) -> Option<VariableTimestamp> {
     try_get_variable_timestamp(guid, name).ok().flatten()
 }
 
-/// Unlike the compatibility accessor, distinguish absent authentication
-/// history from an unreadable store. Consent preflight must fail closed.
-/// Without an open store, as after ExitBootServices, this is an error.
 pub fn try_get_variable_timestamp(
     guid: &r_efi::efi::Guid,
     name: &[u16],
@@ -743,8 +626,6 @@ pub fn try_get_variable_timestamp(
         if matches!(store, VarStore::Unauthenticated { .. }) {
             return Ok(None);
         }
-        // The checked walk covers read failures and malformed records alike:
-        // a truncated history is a storage failure, never "no history".
         let variables = store
             .records_checked()
             .ok_or(VarStoreError::StorageFailure)?;
@@ -758,9 +639,6 @@ fn latest_matching_timestamp(
     guid: &[u8; 16],
     name: &[u16],
 ) -> Option<VariableTimestamp> {
-    // The floor is the maximum, not the last record: append order is only
-    // chronological while every writer behaved, and an out-of-order record
-    // must never lower the replay floor.
     variables
         .iter()
         .filter(|variable| variable.guid == *guid && edk2::name_matches(&variable.name, name))
@@ -781,7 +659,6 @@ fn variable_name_for_log(name: &[u16]) -> alloc::string::String {
         .collect()
 }
 
-/// Write a variable. See [`VarStore::write`].
 pub(crate) fn write_variable_to_storage_internal(
     guid: &r_efi::efi::Guid,
     name: &[u16],
@@ -792,7 +669,6 @@ pub(crate) fn write_variable_to_storage_internal(
     with_store(|store| store.write(guid, name, attributes, data, timestamp, Overflow::Allow))?
 }
 
-/// Delete a variable. See [`VarStore::delete`].
 pub(crate) fn write_variable_deletion_internal(
     guid: &r_efi::efi::Guid,
     name: &[u16],
@@ -802,17 +678,10 @@ pub(crate) fn write_variable_deletion_internal(
     with_store(|store| store.delete(guid, name, attributes, timestamp))?
 }
 
-/// Check whether the initialized store accepts durable authenticated writes.
 pub fn is_varstore_writable() -> bool {
     with_store(|store| store.is_writable()).unwrap_or(false)
 }
 
-/// Durably write a firmware-private value, then import it through the
-/// privileged pre-boot runtime-image interface.
-///
-/// Pass [`Overflow::Refuse`] for data that may be dropped: the write then fails
-/// with `StoreFull` rather than fill the store so far that it has no room for
-/// its spare copy.
 pub(crate) fn persist_firmware_variable(
     guid: &r_efi::efi::Guid,
     name: &[u16],
@@ -880,8 +749,6 @@ mod tests {
 
     #[test]
     fn timestamp_floor_is_the_maximum_not_the_last_record() {
-        // An out-of-order append (e.g. a write issued while the floor was
-        // misread) must not lower the floor for later preflight checks.
         let variables = vec![variable(2030, vec![1]), variable(2025, vec![])];
         assert_eq!(
             latest_matching_timestamp(&variables, &[0x5a; 16], &[b'T' as u16]).map(|t| t.year),
@@ -904,8 +771,6 @@ mod tests {
         let storage_size = 256;
         let data_size = storage_size - edk2::VARIABLE_DATA_OFFSET;
         let variable = variable(0, vec![0xa5; 100]);
-        // The legacy 32-byte header fits, while the 60-byte authenticated
-        // record does not. Preflight fails before migration has any write path.
         let legacy_size = 32 + variable.name.len() * 2 + variable.data.len();
         assert!(legacy_size <= data_size as usize);
         assert_eq!(

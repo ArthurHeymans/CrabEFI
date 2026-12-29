@@ -1,13 +1,7 @@
-//! Resource-bounded entry point to the allocating HID descriptor parser.
-
 use alloc::vec::Vec;
 use hidreport::hid::{GlobalItem, Item, ItemType, LocalItem, MainItem, ReportDescriptorItems};
 use hidreport::{Report, ReportDescriptor};
 
-/// The parser eagerly expands report counts and usage ranges and clones
-/// collection metadata into every field. Bound that work *before* parsing,
-/// including output/feature reports that our input drivers do not consume.
-/// Itemization itself is bounded by the descriptor's byte length.
 pub fn parse(bytes: &[u8]) -> Option<ReportDescriptor> {
     if !(1..=4096).contains(&bytes.len()) {
         return None;
@@ -37,12 +31,10 @@ pub fn parse(bytes: &[u8]) -> Option<ReportDescriptor> {
                 if stack.len() >= 16 {
                     return None;
                 }
-                // Mirror the parser's local-state cloning on Push/Pop as well.
                 stack.push(state);
             }
             ItemType::Global(GlobalItem::Pop) => state = stack.pop()?,
             ItemType::Local(LocalItem::UsageId(_)) => {
-                // compile_usages otherwise panics on a missing global page.
                 if !state.page {
                     return None;
                 }
@@ -76,8 +68,6 @@ pub fn parse(bytes: &[u8]) -> Option<ReportDescriptor> {
                         collections.pop()?;
                     }
                     MainItem::Input(_) | MainItem::Output(_) | MainItem::Feature(_) => {
-                        // Conservative: charge arrays and padding as if each
-                        // element were an individually allocated variable.
                         fields = fields.checked_add(state.count)?;
                         bits = bits.checked_add(state.count.checked_mul(state.size)?)?;
                         let collection_cost = collections.iter().map(|n| n + 1).sum::<usize>();

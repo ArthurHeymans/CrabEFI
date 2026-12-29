@@ -1,11 +1,3 @@
-//! Build script for CrabEFI core library
-//!
-//! Records the build's `SOURCE_DATE_EPOCH` (0 when unset) for the timestamps
-//! the firmware puts on key databases it writes itself, the build identifier
-//! measured as the S-CRTM version, and embeds the build's Secure Boot key set
-//! (see [`embed_secure_boot_keys`]). Linker scripts and PAYLOAD_BASE are
-//! handled by crabefi-coreboot/build.rs.
-
 use std::{env, fs, path::PathBuf};
 
 fn main() {
@@ -23,7 +15,6 @@ fn main() {
     )
     .expect("write source_date_epoch.rs");
 
-    // CRABEFI_BUILD_ID (set by the build), else the crate version.
     println!("cargo:rerun-if-env-changed=CRABEFI_BUILD_ID");
     let build_id = env::var("CRABEFI_BUILD_ID")
         .ok()
@@ -37,7 +28,6 @@ fn main() {
     embed_secure_boot_keys(&out_dir);
 }
 
-/// DER certificates named by `var` (':'-separated paths).
 fn certificates(var: &str) -> Vec<String> {
     println!("cargo:rerun-if-env-changed={var}");
     env::var(var)
@@ -47,8 +37,6 @@ fn certificates(var: &str) -> Vec<String> {
         .map(|path| {
             let path = fs::canonicalize(path).unwrap_or_else(|_| panic!("{var}: {path} not found"));
             let der = fs::read(&path).expect("read certificate");
-            // A key the verifier cannot use would be enrolled anyway and, as
-            // PK, leave User Mode unable to authenticate any PK update.
             let certificate =
                 crabefi_pkcs7::x509::Certificate::parse(&der).unwrap_or_else(|error| {
                     panic!(
@@ -56,8 +44,6 @@ fn certificates(var: &str) -> Vec<String> {
                         path.display()
                     )
                 });
-            // The same limits the runtime verifier's parse_certificate()
-            // applies: sha256WithRSAEncryption, at most 4096-bit RSA.
             let usable =
                 crabefi_pkcs7::x509::AlgorithmIdentifier::parse(certificate.signature_algorithm)
                     .is_ok_and(|algorithm| {
@@ -86,10 +72,6 @@ fn certificates(var: &str) -> Vec<String> {
         .collect()
 }
 
-/// Secure Boot keys enrolled on a store without keys: `CRABEFI_SB_PK` replaces
-/// the placeholder PK; `CRABEFI_SB_KEK`/`CRABEFI_SB_DB` (platform owner) and
-/// `CRABEFI_SB_MS_KEK`/`CRABEFI_SB_MS_DB` (Microsoft, e.g. the 2023 CAs) are
-/// enrolled in addition to the Microsoft 2011 defaults.
 fn embed_secure_boot_keys(out_dir: &std::path::Path) {
     let pk = certificates("CRABEFI_SB_PK");
     assert!(pk.len() <= 1, "CRABEFI_SB_PK takes one certificate");

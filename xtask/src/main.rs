@@ -1,21 +1,3 @@
-//! CrabEFI Build and Test Automation
-//!
-//! This xtask provides commands for building, testing, and running CrabEFI.
-//! Similar to cargo-xtask pattern used by uefi-rs and other OS projects.
-//!
-//! # Usage
-//!
-//! ```bash
-//! ./crabefi build                    # Build CrabEFI
-//! ./crabefi run                      # Run in QEMU with USB storage  
-//! ./crabefi run --ahci               # Run in QEMU with AHCI storage
-//! ./crabefi run --nvme               # Run in QEMU with NVMe storage
-//! ./crabefi run --app hello          # Run with specific test app
-//! ./crabefi test                     # Run integration tests in QEMU
-//! ./crabefi build-test-app hello     # Build a test EFI application
-//! ./crabefi list-test-apps           # List available test apps
-//! ```
-
 mod capsule;
 mod checks;
 mod disk;
@@ -36,18 +18,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Global project directory, set via --project-dir or derived from CARGO_MANIFEST_DIR
 static PROJECT_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-/// Get the project root directory
 fn project_root() -> &'static Path {
     PROJECT_DIR.get().expect("PROJECT_DIR not initialized")
 }
 
-/// The Rust toolchain pinned by the workspace `rust-toolchain.toml`
-/// (e.g. `"nightly-2026-11-26"`). Subprocesses that run outside the project tree —
-/// where rustup cannot discover the file — pass it explicitly as
-/// `+<channel>` so every firmware build uses the same compiler.
 fn pinned_toolchain() -> Result<String> {
     let path = project_root().join("rust-toolchain.toml");
     let contents = fs::read_to_string(&path)
@@ -80,7 +56,6 @@ pub enum Arch {
 }
 
 impl Arch {
-    /// Short directory/file-name component for this architecture.
     pub fn dir_name(self) -> &'static str {
         match self {
             Arch::X86_64 => "x86_64",
@@ -330,9 +305,7 @@ enum Commands {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Initialize project directory
     let project_dir = cli.project_dir.unwrap_or_else(|| {
-        // Fall back to deriving from CARGO_MANIFEST_DIR (works when built in-tree)
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
@@ -422,7 +395,6 @@ fn main() -> Result<()> {
     }
 }
 
-// Native coreboot run/test/screenshot commands always use the default entry.
 fn boot_features(native_only: bool, ext4: bool) -> &'static [&'static str] {
     match (native_only, ext4) {
         (false, false) => &[],
@@ -445,7 +417,6 @@ fn ext_linux_filesystem(app: &str) -> Option<&'static str> {
     }
 }
 
-/// Payload Cargo features a test app needs beyond the default build.
 fn test_payload_features(app: &str) -> Vec<&'static str> {
     let mut features = match app {
         "ab-update-test" => vec!["ab-test-slots"],
@@ -465,13 +436,10 @@ fn test_payload_features(app: &str) -> Vec<&'static str> {
     features
 }
 
-/// CRABEFI_CAPSULE_ON_DISK_ONLY=1: test a payload that accepts capsules only
-/// from the ESP; capsule-test, built with the same variable, then checks it.
 pub(crate) fn capsule_on_disk_only() -> bool {
     std::env::var_os("CRABEFI_CAPSULE_ON_DISK_ONLY").is_some()
 }
 
-/// Target directory of a payload build; variants never overwrite the default.
 fn payload_target_dir(entry64: bool, features: &[&str]) -> String {
     let mut variants = Vec::new();
     if entry64 {
@@ -532,16 +500,11 @@ fn cmd_build_payload(
         "build-std-features=compiler-builtins-mem",
         "build",
     ]);
-    // Build the coreboot payload binary (the binary target lives in the
-    // crabefi-coreboot workspace member, not in the root library crate).
     cmd.arg("-p").arg("crabefi-coreboot");
     cmd.arg("--no-default-features");
     if release {
         cmd.arg("--release");
     }
-    // CRABEFI_DEBUG_ASSERTIONS=1: keep the payload's debug assertions, such as
-    // the check that no firmware borrow is live across a foreign call, in a
-    // release build. Only the payload: the runtime image must stay panic-free.
     if std::env::var_os("CRABEFI_DEBUG_ASSERTIONS").is_some() {
         cmd.args(["--config", "profile.release.debug-assertions=true"]);
     }
@@ -555,15 +518,10 @@ fn cmd_build_payload(
     if entry64 {
         features.push("entry64");
     }
-    // Do not overwrite the default coreboot payload with an incompatible
-    // entry or feature set: regular run/test commands must still find it.
     let target_dir = payload_target_dir(entry64, extra_features);
     if target_dir != "target" {
         cmd.arg("--target-dir").arg(&target_dir);
     }
-    // CRABEFI_PAYLOAD_MM=1: also build the runtime image as payload MM and load it into coreboot's
-    // payload MM SMRAM (needs a coreboot base ROM with PAYLOAD_MM_INTERFACE,
-    // see CRABEFI_Q35_ROM).
     if std::env::var_os("CRABEFI_PAYLOAD_MM").is_some() && matches!(arch, Arch::X86_64) {
         let output =
             std::process::Command::new(project_root.join("crabefi-runtime-image/mm-build.sh"))
@@ -578,8 +536,6 @@ fn cmd_build_payload(
             .last()
             .unwrap_or_default()
             .to_string();
-        // crabefi-coreboot audits the ELF it actually embeds, including when
-        // CRABEFI_MM_ELF is supplied directly to Cargo.
         cmd.env("CRABEFI_MM_ELF", elf);
         features.push("payload-mm");
     }
@@ -599,7 +555,6 @@ fn cmd_build_payload(
         );
     }
 
-    // Architecture-specific: set PAYLOAD_BASE for the linker script.
     match arch {
         Arch::Aarch64 => {
             let payload_base = match machine {
@@ -615,8 +570,6 @@ fn cmd_build_payload(
         _ => {}
     }
 
-    // Key-database timestamps are floored at the build's source date; derive
-    // it from the checked-out commit unless the caller already set one.
     if std::env::var_os("SOURCE_DATE_EPOCH").is_none()
         && let Some(epoch) = commit_epoch(project_root)
     {
@@ -624,7 +577,6 @@ fn cmd_build_payload(
     }
 
     cmd.current_dir(project_root);
-    // Remove RUSTUP_TOOLCHAIN to let CrabEFI use its own rust-toolchain.toml
     cmd.env_remove("RUSTUP_TOOLCHAIN");
 
     let status = cmd.status()?;
@@ -637,7 +589,6 @@ fn cmd_build_payload(
     Ok(())
 }
 
-/// Committer date of `HEAD` as Unix seconds, if the tree is a git checkout.
 fn commit_epoch(project_root: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
         .args(["log", "-1", "--format=%ct"])
@@ -679,20 +630,16 @@ fn cmd_run(
     if runtime_replay && arch != Arch::X86_64 {
         bail!("--runtime-replay is only supported on x86-64");
     }
-    // Create temp dir for ROM and disk (needs to live for duration of QEMU run)
     let temp_dir = tempfile::tempdir()?;
 
-    // Prepare the ROM
     let firmware = if let Some(rom) = coreboot_rom {
         rom::PreparedFirmware {
             coreboot_rom: PathBuf::from(rom),
             tfa_flash: None,
         }
     } else {
-        // Build CrabEFI first
         cmd_build_payload(true, ui, arch, machine, false, extra_features)?;
 
-        // Prepare ROM with CrabEFI payload
         let crabefi_elf = rom::get_crabefi_elf_in(&payload_target_dir(false, extra_features), arch);
         rom::prepare_rom(&crabefi_elf, temp_dir.path(), arch, machine)?
     };
@@ -710,14 +657,11 @@ fn cmd_run(
         enable_tpm: app.as_deref() == Some("tcg-test") && matches!(arch, Arch::X86_64),
     };
 
-    // Add USB keyboard for UI testing.
     // NOTE: We do NOT add -device usb-mouse because QEMU routes ALL window
     // mouse events to the USB mouse exclusively, starving the PS/2 mouse.
     // The PS/2 mouse (built into Q35's i8042) receives window mouse events
     // by default when no USB pointing device is present.
     if ui {
-        // USB storage already brings the xHCI controller; a second `xhci`
-        // ID would clash.
         if !matches!(storage, qemu::StorageType::Usb) {
             config.extra_devices.push("-device".to_string());
             config.extra_devices.push("qemu-xhci,id=xhci".to_string());
@@ -726,28 +670,22 @@ fn cmd_run(
         config.extra_devices.push("usb-kbd,bus=xhci.0".to_string());
     }
 
-    // If a disk is specified, use it directly
     if let Some(disk_path) = disk {
         return qemu::run_qemu(&config, Some(Path::new(&disk_path)), runtime_replay);
     }
 
-    // If an app is specified, build it and create a disk with it
     if let Some(app_name) = app {
-        // Build the app
         println!("Building test app: {}", app_name);
         cmd_build_test_app(&app_name, arch)?;
 
-        // Find the EFI file
         let efi_path = find_test_app_efi(&app_name, arch)?;
 
-        // Create a temporary disk with this app
         let disk_path = temp_dir.path().join("test.img");
         disk::create_test_disk(disk_path.to_string_lossy().as_ref(), Some(&efi_path), arch)?;
 
         return qemu::run_qemu(&config, Some(&disk_path), false);
     }
 
-    // Otherwise just run with a minimal disk
     qemu::run_qemu(&config, None, false)
 }
 
@@ -760,7 +698,6 @@ fn cmd_screenshot(
     arch: Arch,
     machine: Machine,
 ) -> Result<()> {
-    // Screenshot always wants the UI build
     cmd_build(true, true, arch, machine)?;
 
     let temp_dir = tempfile::tempdir()?;
@@ -837,18 +774,13 @@ fn build_test_app(name: &str, arch: Arch, feature: Option<&str>) -> Result<()> {
             cmd.arg("--target").arg("aarch64-unknown-uefi");
         }
         Arch::Riscv64 => {
-            // No riscv64gc-unknown-uefi target in Rust — build as ELF, convert later.
             cmd.arg("--target").arg("riscv64gc-unknown-none-elf");
-            // Use a linker script that sets ENTRY(efi_main) so the PE entry
-            // point survives the ELF-to-PE/COFF objcopy conversion.
             let lds = project_root().join("test-apps/riscv64-uefi.lds");
             cmd.env("RUSTFLAGS", format!("-C link-arg=-T{}", lds.display()));
         }
     }
 
-    cmd.current_dir(&app_dir)
-        // Let the test app inherit the workspace rust-toolchain.toml pin.
-        .env_remove("RUSTUP_TOOLCHAIN");
+    cmd.current_dir(&app_dir).env_remove("RUSTUP_TOOLCHAIN");
 
     let status = cmd.status()?;
 
@@ -856,9 +788,6 @@ fn build_test_app(name: &str, arch: Arch, feature: Option<&str>) -> Result<()> {
         anyhow::bail!("Build failed");
     }
 
-    // RISC-V: convert ELF to PE/COFF since there is no riscv64gc-unknown-uefi target.
-    // Uses riscv64 cross-binutils objcopy (riscv64-unknown-linux-gnu-objcopy or
-    // riscv64-linux-gnu-objcopy from binutils-riscv64-linux-gnu on Ubuntu).
     if matches!(arch, Arch::Riscv64) {
         let elf_dir = app_dir.join("target/riscv64gc-unknown-none-elf/release");
         convert_elf_to_pe(&elf_dir)?;
@@ -880,7 +809,6 @@ fn cmd_list_test_apps() -> Result<()> {
         let path = entry.path();
         if path.is_dir() {
             let name = path.file_name().unwrap().to_string_lossy();
-            // Check if it has a Cargo.toml
             if path.join("Cargo.toml").exists() {
                 println!("  {}", name);
             }
@@ -899,21 +827,7 @@ fn cmd_create_disk(output: &str, efi_app: Option<&str>, arch: Arch) -> Result<()
     disk::create_test_disk(output, efi_app, arch)
 }
 
-/// Find the .efi file for a test app
-/// Convert RISC-V ELF binaries to PE/COFF (.efi) using cross-binutils objcopy.
-///
-/// Rust has no `riscv64gc-unknown-uefi` target, so test apps are built as ELF
-/// and post-processed into PE/COFF.  The objcopy binary is found by searching
-/// for common names: `riscv64-unknown-linux-gnu-objcopy` (Nix) and
-/// `riscv64-linux-gnu-objcopy` (Ubuntu binutils-riscv64-linux-gnu).
-/// Convert all RISC-V ELF binaries in a release directory to PE/COFF (.efi).
-///
-/// Rust has no `riscv64gc-unknown-uefi` target, so test apps are built as ELF
-/// and post-processed into PE/COFF.  The objcopy binary is found by searching
-/// for common names: `riscv64-unknown-linux-gnu-objcopy` (Nix) and
-/// `riscv64-linux-gnu-objcopy` (Ubuntu binutils-riscv64-linux-gnu).
 fn convert_elf_to_pe(elf_dir: &Path) -> Result<()> {
-    // Find the riscv64 objcopy
     let objcopy = [
         "riscv64-unknown-linux-gnu-objcopy",
         "riscv64-linux-gnu-objcopy",
@@ -935,18 +849,15 @@ fn convert_elf_to_pe(elf_dir: &Path) -> Result<()> {
         )
     })?;
 
-    // Find ELF executables (no extension, executable, not .d/.efi/directories)
     for entry in std::fs::read_dir(elf_dir)? {
         let entry = entry?;
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        // Skip files with extensions (.d, .efi, etc.)
         if path.extension().is_some() {
             continue;
         }
-        // Skip directories and dep-info
         let name = path.file_name().unwrap().to_string_lossy();
         if name.starts_with('.')
             || name == "build"
@@ -957,7 +868,6 @@ fn convert_elf_to_pe(elf_dir: &Path) -> Result<()> {
             continue;
         }
 
-        // Check it's actually an ELF
         let mut magic = [0u8; 4];
         if let Ok(mut f) = std::fs::File::open(&path) {
             use std::io::Read;
@@ -994,7 +904,6 @@ fn find_test_app_efi(name: &str, arch: Arch) -> Result<String> {
     let target_triple = match arch {
         Arch::X86_64 => "x86_64-unknown-uefi",
         Arch::Aarch64 => "aarch64-unknown-uefi",
-        // riscv64: ELF built to this target, then converted to .efi
         Arch::Riscv64 => "riscv64gc-unknown-none-elf",
     };
     let target_dir = app_dir.join(format!("target/{}/release", target_triple));
@@ -1003,7 +912,6 @@ fn find_test_app_efi(name: &str, arch: Arch) -> Result<String> {
         anyhow::bail!("Test app not built. Run: ./x build-test-app {}", name);
     }
 
-    // Find .efi files
     for entry in std::fs::read_dir(&target_dir)? {
         let entry = entry?;
         let path = entry.path();

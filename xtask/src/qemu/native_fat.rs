@@ -1,4 +1,3 @@
-//! Exercise recovery to a native FAT boot without publishing EFI to Linux.
 use super::*;
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -44,8 +43,6 @@ pub(super) fn run(config: &QemuConfig, disk: &Path) -> Result<()> {
                 anyhow::ensure!(text.contains("Direct Linux boot: Broken native BLS default"));
                 anyhow::ensure!(text.contains("Direct Linux boot failed"));
                 anyhow::ensure!(text.matches("Found 2 boot entries").count() == 2);
-                // The two native entries are BLS first and GRUB second. The
-                // serial keyboard can select the second entry and press Enter.
                 let input = child.stdin.as_mut().context("missing QEMU stdin")?;
                 input.write_all(b"2\r")?;
                 input.flush()?;

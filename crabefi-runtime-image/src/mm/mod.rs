@@ -1,13 +1,3 @@
-//! Payload MM build of the runtime image (feature `mm`).
-//!
-//! coreboot owns SMM and loads this image once into the SMRAM area it reserves
-//! for the payload (coreboot `drivers/payload_mm_interface`). Here the image is
-//! the only variable authority: it imports the flash store at init, verifies
-//! every write (authenticated variables, PK/KEK/db/dbx policy) and persists it
-//! to flash from SMM. Ring 0 only forwards requests through a communication
-//! buffer, so it can neither bypass verification nor write the flash itself
-//! (AMD ROM Armor 3, QEMU secure pflash).
-
 mod flash;
 mod store;
 
@@ -31,7 +21,6 @@ use crate::state::{self, MM_RUNTIME_LATCH, Phase};
 use flash::Flash;
 use store::Store;
 
-/// coreboot `struct payload_mm_core_call_context`.
 #[repr(C, packed)]
 struct CallContext {
     arg1: u64,
@@ -40,7 +29,6 @@ struct CallContext {
     implementation_private_data: u64,
 }
 
-/// coreboot `struct payload_mm_shared_info`, at the start of the payload MM area.
 #[repr(C, packed)]
 struct SharedInfo {
     header_magic: u64,
@@ -50,9 +38,8 @@ struct SharedInfo {
     mm_entrypoint_address: u32,
 }
 
-const SHARED_INFO_MAGIC: u64 = 0x5f4d_4d5f_444c_505f; // "_PLD_MM_"
+const SHARED_INFO_MAGIC: u64 = 0x5f4d_4d5f_444c_505f;
 
-/// Boot-time configuration from the trusted payload (`arg1`), copied once.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct InitConfig {
@@ -69,7 +56,7 @@ struct InitConfig {
     store_size: u64,
 }
 
-const INIT_MAGIC: u64 = 0x4749_4643_4d4d_4243; // "CBMMCFIG"
+const INIT_MAGIC: u64 = 0x4749_4643_4d4d_4243;
 const INIT_VERSION: u32 = 2;
 
 const DATA_CAPACITY: usize = crabefi_runtime_abi::mm::DATA_MAX;
@@ -96,12 +83,9 @@ static mut CONTEXT: Context = Context {
     },
     ready: false,
 };
-/// The variable store, once [`init`] opened it.
 static mut STORE: Option<Store> = None;
-/// Flash access chosen at init (coreboot services or QEMU pflash commands).
 static mut FLASH: Flash = Flash::empty();
 static READY_TO_BOOT: AtomicBool = AtomicBool::new(false);
-/// Setup authorization opened by the firmware (bridge operation), 0 if none.
 static SETUP_AUTHORIZATION: AtomicU32 = AtomicU32::new(0);
 
 /// Full reset through the PCH/FCH reset control register (0xCF9), from the
@@ -118,7 +102,6 @@ pub fn reset_after_panic() -> ! {
     }
 }
 
-/// Firmware-only commands are refused once third-party code may have run.
 fn firmware_phase() -> bool {
     !READY_TO_BOOT.load(Ordering::Acquire)
 }
@@ -128,7 +111,6 @@ fn end_firmware_phase() {
     SETUP_AUTHORIZATION.store(0, Ordering::Release);
 }
 
-// Requests are copied here before they are checked or used (no TOCTOU on ring-0 memory).
 static mut NAME: [u16; NAME_CAPACITY / 2] = [0; NAME_CAPACITY / 2];
 static mut DATA: [u8; DATA_CAPACITY] = [0; DATA_CAPACITY];
 
@@ -177,7 +159,6 @@ fn ranges_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
     a < b_end && b < a_end
 }
 
-/// First and only entry from coreboot's LOAD_AND_CALL_CORE. Returns 0 on success.
 extern "sysv64" fn mm_init(context: *const CallContext) -> u8 {
     match init(context) {
         Ok(()) => 0,
@@ -258,7 +239,6 @@ fn init(context: *const CallContext) -> Result<(), ()> {
     Ok(())
 }
 
-/// Read one variable from flash into the image's store.
 fn import(
     store: &mut Store,
     record: &Record,
@@ -299,8 +279,6 @@ fn import(
         .map_err(drop)
 }
 
-/// Persistence for the variable services: the image calls this "boot bridge"
-/// after verifying and staging a write, before committing it to its store.
 unsafe extern "C" fn bridge(request: *const BridgeRequest) -> usize {
     // SAFETY: the image passes a request whose buffers live in SMRAM.
     let request = unsafe { &*request };
@@ -345,7 +323,6 @@ fn persist(request: &BridgeRequest) -> Result<(), efi::Status> {
             data,
             timestamp,
         ),
-        // An empty authenticated record keeps the deletion replay floor.
         bridge_operation::PERSIST_DELETE if timestamp.is_some() => store::write(
             store,
             &request.guid,
@@ -355,8 +332,6 @@ fn persist(request: &BridgeRequest) -> Result<(), efi::Status> {
             timestamp,
         ),
         bridge_operation::PERSIST_DELETE => store.retire(&request.guid, name),
-        // Physical-presence setup actions, opened by the firmware before any
-        // boot option ran (SETUP_AUTHORIZE).
         bridge_operation::AUTHORIZE_SETUP_PK_DELETE
         | bridge_operation::AUTHORIZE_SETUP_SECURE_BOOT_ENABLE => {
             return if firmware_phase()
@@ -377,7 +352,6 @@ fn persist(request: &BridgeRequest) -> Result<(), efi::Status> {
     })
 }
 
-/// Called by coreboot on every software SMI once registered.
 extern "sysv64" fn mm_runtime(_argument: *mut u8) {
     // SAFETY: single-threaded SMM.
     let context = unsafe { &*addr_of!(CONTEXT) };
@@ -397,9 +371,8 @@ extern "sysv64" fn mm_runtime(_argument: *mut u8) {
         )
         .is_err()
     {
-        return; // Not addressed to us.
+        return;
     }
-    // Ring 0 owns this memory, so read it once and work on the copy.
     let mut header = [0u8; REQUEST_SIZE];
     comm.read(0, &mut header);
     let request = Request::from_bytes(&header);
@@ -421,11 +394,9 @@ extern "sysv64" fn mm_runtime(_argument: *mut u8) {
     status.store(answer.as_usize() as u64, Ordering::Release);
 }
 
-/// Bytes of [`Request`] MM answers in: `guid` through `maximum_variable`.
 const REPLY: Range<usize> =
     core::mem::offset_of!(Request, guid)..core::mem::offset_of!(Request, offset);
 
-/// The communication buffer `init` accepted.
 fn comm_buffer(config: &InitConfig) -> CommBuffer {
     // SAFETY: init checked that comm_base..comm_base + comm_size does not
     // overlap SMRAM we own and holds more than the request header; coreboot
@@ -433,19 +404,14 @@ fn comm_buffer(config: &InitConfig) -> CommBuffer {
     unsafe { CommBuffer::new(config.comm_base, config.comm_size) }
 }
 
-/// Copy from `offset` in the communication buffer; callers keep the range
-/// inside it.
 fn copy_in(config: &InitConfig, offset: u64, target: &mut [u8]) {
     comm_buffer(config).read(offset, target);
 }
 
-/// Copy to `offset` in the communication buffer; callers keep the range
-/// inside it.
 fn copy_out(config: &InitConfig, source: &[u8], offset: u64) {
     comm_buffer(config).write(offset, source);
 }
 
-/// Copy the request name (terminated, at most NAME_CAPACITY bytes) into SMRAM.
 fn load_name(config: &InitConfig, request: &Request, name: &mut [u16]) -> Result<(), efi::Status> {
     let size = request.name_size as usize;
     if size < 2 || !size.is_multiple_of(2) || size > NAME_CAPACITY {
@@ -460,15 +426,12 @@ fn load_name(config: &InitConfig, request: &Request, name: &mut [u16]) -> Result
     for (unit, b) in name.iter_mut().zip(bytes.as_chunks::<2>().0) {
         *unit = u16::from_le_bytes(*b);
     }
-    // Always terminated inside the buffer, whatever ring 0 sent.
     if let Some(last) = name.last_mut() {
         *last = 0;
     }
     Ok(())
 }
 
-/// Firmware update writes, anywhere in flash except the variable store, which
-/// only changes through the verified variable services.
 fn firmware_flash(
     config: &InitConfig,
     request: &Request,
@@ -488,7 +451,7 @@ fn firmware_flash(
         return efi::Status::ACCESS_DENIED;
     }
     if flash.uses_coreboot_services() && !flash.firmware_writable() {
-        return efi::Status::WRITE_PROTECTED; // Not a firmware-update boot.
+        return efi::Status::WRITE_PROTECTED;
     }
     let done = if request.command == command::FIRMWARE_ERASE {
         flash.erase(offset, length)
@@ -509,19 +472,12 @@ fn firmware_flash(
     }
 }
 
-/// Variables the boot firmware writes through SET_FIRMWARE_VARIABLE: status
-/// it owns that SetVariable refuses (the ESRT last attempt, the boot event
-/// log), and its capsule staging reservation.
-/// Everything else, Secure Boot keys and signer bindings included, only
-/// changes through the verified variable services.
 fn firmware_owned(guid: &[u8; 16], name: &[u16]) -> bool {
     crabefi_runtime_abi::capsule::is_esrt_last_attempt_variable(guid, name)
         || crabefi_runtime_abi::event_log::is_event_log_variable(guid, name)
         || services::is_capsule_staging_variable(guid, name)
 }
 
-/// Persist and publish a firmware-owned variable ([`firmware_owned`]) that
-/// SetVariable protects, for example the ESRT last-attempt status.
 fn set_firmware_variable(request: &Request, name: &[u16], data: &[u8]) -> efi::Status {
     let length = name
         .iter()
@@ -575,8 +531,6 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
     let mut guid = efi::Guid::from_bytes(&request.guid);
     match request.command {
         command::PING => {
-            // Report the flash path: bit 0 = coreboot's flash services,
-            // bit 1 = firmware writable through them in this boot.
             // SAFETY: single-threaded SMM; set once at init.
             let flash = unsafe { *addr_of!(FLASH) };
             request.attributes = u32::from(flash.uses_coreboot_services())
@@ -601,8 +555,6 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
         {
             efi::Status::ACCESS_DENIED
         }
-        // Setup can still enroll keys after a boot option returned, so only
-        // ExitBootServices closes this read.
         command::AUTH_TIMESTAMP if MM_RUNTIME_LATCH.load(Ordering::Acquire) => {
             efi::Status::ACCESS_DENIED
         }

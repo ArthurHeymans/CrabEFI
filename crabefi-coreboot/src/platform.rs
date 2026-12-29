@@ -1,10 +1,7 @@
-//! Coreboot policy, clock, reset and EFI lifecycle callbacks.
-
 use crate::tables;
 #[cfg(feature = "efi")]
 use crate::{cbmem_console, framebuffer};
 
-/// Boot device policy selected by Cargo features.
 #[cfg(any(feature = "native-only", feature = "firmware"))]
 pub(crate) fn boot_policy() -> crabefi::BootPolicy {
     crabefi::BootPolicy {
@@ -29,11 +26,6 @@ pub(crate) fn boot_policy() -> crabefi::BootPolicy {
     }
 }
 
-/// Timer backed by the architecture's monotonic counter.
-///
-/// On x86_64 this wraps the TSC (calibrated via ACPI PM timer before
-/// `init_platform()` is called). On aarch64 this reads the ARM Generic
-/// Timer directly. On riscv64 this reads the `rdtime` counter.
 pub(crate) struct CorebootTimer {
     pub(crate) freq_hz: u64,
 }
@@ -48,11 +40,8 @@ impl crabefi::Timer for CorebootTimer {
     }
 }
 
-/// Reset handler using architecture-specific reset mechanisms.
 pub(crate) struct CorebootReset;
 
-/// Release coreboot handoff state the OS must not inherit, at
-/// `ExitBootServices()` in every EFI profile.
 #[cfg(feature = "efi")]
 fn release_coreboot_handoff() {
     // Invalidate the coreboot framebuffer record to prevent a race between
@@ -62,12 +51,9 @@ fn release_coreboot_handoff() {
         framebuffer::invalidate_framebuffer_record();
     }
 
-    // CBMEM console is not runtime mapped; disable it before runtime use.
     cbmem_console::disable();
 }
 
-/// Lifecycle callbacks of the memory-only profile, which has no TPM and no
-/// firmware settings.
 #[cfg(feature = "memory-boot")]
 pub(crate) struct MemoryBootHooks;
 
@@ -78,7 +64,6 @@ impl crabefi::PlatformHooks for MemoryBootHooks {
     }
 }
 
-/// Coreboot-specific lifecycle callbacks injected into the generic core.
 #[cfg(feature = "firmware")]
 pub(crate) struct CorebootHooks {
     #[cfg(target_arch = "x86_64")]
@@ -139,7 +124,6 @@ impl crabefi::ResetHandler for CorebootReset {
     fn reset(&self, reset_type: crabefi::ResetType) -> ! {
         #[cfg(target_arch = "x86_64")]
         {
-            // Try keyboard controller reset, then triple fault as fallback.
             let _ = reset_type;
             crabefi::arch::x86_64::reset::keyboard_controller_reset();
             crabefi::time::delay_ms(100);
@@ -183,8 +167,6 @@ pub(crate) fn start_timestamps(
     entry_counter: u64,
 ) -> Option<crate::timestamps::CorebootTimestampRecorder> {
     cb_info.timestamps.and_then(|table_addr| {
-        // Only touch memory coreboot reserved for tables, never RAM the
-        // allocator hands out or ranges outside the map.
         let fbpt = cb_info
             .acpi_rsdp
             // SAFETY: coreboot's ACPI tables are identity mapped.

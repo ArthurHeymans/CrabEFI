@@ -1,11 +1,3 @@
-//! Load the payload MM build of the runtime image into the SMRAM area coreboot
-//! reserves for the payload (coreboot `drivers/payload_mm_interface`,
-//! `PAYLOAD_MM_CMD_LOAD_AND_CALL_CORE`). It then owns the variable store and
-//! the ring-0 runtime image forwards variable services to it.
-//!
-//! coreboot accepts exactly one load per boot. This runs before any third-party
-//! code, so nothing else can claim the payload MM area first.
-
 use core::ptr::{addr_of, addr_of_mut};
 
 use crabefi::drivers::mmio::MmioRegion;
@@ -51,7 +43,7 @@ struct InitConfig {
     store_size: u64,
 }
 
-const INIT_MAGIC: u64 = 0x4749_4643_4d4d_4243; // "CBMMCFIG"
+const INIT_MAGIC: u64 = 0x4749_4643_4d4d_4243;
 
 const STAGING_SIZE: usize = 1024 * 1024;
 
@@ -66,27 +58,20 @@ unsafe extern "C" {
     static _mm_comm_end: u8;
 }
 
-/// Request buffer shared with MM (linker region, see x86_64-coreboot.ld).
 fn comm_buffer() -> (u64, u64) {
     let start = core::ptr::addr_of!(_mm_comm_start) as u64;
     let end = core::ptr::addr_of!(_mm_comm_end) as u64;
     (start, end - start)
 }
 
-/// APM command used for variable requests; coreboot enters payload MM on any
-/// software SMI and 0 is its no-op command.
 const REQUEST_APM_CMD: u8 = 0;
 
 static LOADED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// Host address of flash offset 0 once loaded (see `flash_mapping`).
 static MAPPED_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// Size of the window at [`MAPPED_BASE`].
 static MAPPED_SIZE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Host address of flash offset 0 and the size mapped from there: the SPI
 /// mmap window that starts at flash offset 0 and holds the FMAP (AMD maps the
 /// first 16 MiB of a larger flash below 4 GiB), else the whole boot media
-/// ending at 4 GiB.
 fn flash_mapping(
     boot_media: BootMediaInfo,
     spi_flash: Option<&SpiFlashInfo>,
@@ -119,7 +104,6 @@ fn fmap_signature_at(address: u64) -> bool {
     flash.read_bytes(0, &mut signature);
     &signature == b"__FMAP__"
 }
-/// Keep the request buffer across ExitBootServices (after allocator init).
 pub fn reserve_buffer() {
     if !LOADED.load(core::sync::atomic::Ordering::Acquire) {
         return;
@@ -132,13 +116,10 @@ pub fn reserve_buffer() {
     )
     .is_err()
     {
-        // MM writes its replies there: memory the OS could get would be
-        // corrupted, and requests could not be kept apart from it.
         panic!("payload MM: cannot reserve the request buffer at {base:#x}");
     }
 }
 
-/// Proxy configuration for the ring-0 runtime image.
 pub fn runtime_config() -> crabefi::MmProxyConfig {
     if !LOADED.load(core::sync::atomic::Ordering::Acquire) {
         return Default::default();
@@ -180,8 +161,6 @@ static mut INIT_CONFIG: InitConfig = InitConfig {
     store_size: 0,
 };
 
-/// Start of the image `build/payload_mm.rs` makes. The offsets of 64-bit words
-/// to relocate follow, then the file contents.
 #[repr(C)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
 struct ImageHeader {
@@ -192,11 +171,8 @@ struct ImageHeader {
     relocation_count: U32,
 }
 
-/// Most FMAP areas `walk_fmap` visits.
 const FMAP_MAX_AREAS: usize = 64;
 
-/// Visit every FMAP area (name, offset, size) of the FMAP at `fmap` in the
-/// memory-mapped flash.
 fn walk_fmap(fmap: u64, mut f: impl FnMut(&[u8], u32, u32)) -> Option<()> {
     // SAFETY: the FMAP header lies in the memory-mapped flash coreboot
     // described.
@@ -222,7 +198,6 @@ fn walk_fmap(fmap: u64, mut f: impl FnMut(&[u8], u32, u32)) -> Option<()> {
     Some(())
 }
 
-/// Visit every FMAP area (name, offset, size) in the memory-mapped flash.
 pub fn for_each_fmap_area(
     boot_media: BootMediaInfo,
     mut f: impl FnMut(&str, u32, u32),
@@ -238,10 +213,7 @@ pub fn for_each_fmap_area(
     })
 }
 
-/// Read `buf.len()` bytes at flash `offset` from the memory-mapped flash.
 pub fn read_flash(boot_media: BootMediaInfo, offset: u32, buf: &mut [u8]) -> bool {
-    // The window MM was loaded through (from coreboot's SPI flash table),
-    // else the default one.
     let mapped = match MAPPED_BASE.load(core::sync::atomic::Ordering::Acquire) {
         0 => flash_mapping(boot_media, None),
         base => Some((
@@ -266,7 +238,6 @@ pub fn read_flash(boot_media: BootMediaInfo, offset: u32, buf: &mut [u8]) -> boo
     true
 }
 
-/// Find an FMAP area (offset, size) in the memory-mapped flash.
 fn fmap_area(flash_base: u64, fmap_offset: u64, name: &[u8]) -> Option<(u64, u64)> {
     let mut found = None;
     walk_fmap(flash_base + fmap_offset, |area, offset, size| {
@@ -277,9 +248,6 @@ fn fmap_area(flash_base: u64, fmap_offset: u64, name: &[u8]) -> Option<(u64, u64
     found
 }
 
-/// Load the MM image into SMRAM; it then owns the variable store. Returns an
-/// error string when payload MM is not available or the load fails; variables
-/// then stay with the boot-time store (read-only if writes are locked to SMM).
 pub fn load(
     mm: &PayloadMmInfo,
     boot_media: Option<BootMediaInfo>,
@@ -395,7 +363,6 @@ pub fn load(
     Ok(())
 }
 
-/// Require exclusive MM variable authority before booting.
 pub(crate) fn load_or_halt(cb_info: &crate::tables::CorebootInfo) {
     // Before any flash access: from here on the flash may only be writable from SMM.
     // Fail closed: without the MM variable authority (or with a corrupt store)

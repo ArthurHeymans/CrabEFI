@@ -1,5 +1,3 @@
-//! `smoltcp::phy::Device` adapter over CrabEFI's polled [`NetDevice`].
-
 use alloc::boxed::Box;
 use core::mem::MaybeUninit;
 
@@ -7,19 +5,12 @@ use crabefi_drivers::drivers::net::{ETHERNET_MAX_FRAME_LEN, NetDevice, NetError}
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 
-/// Standard untagged Ethernet frame MTU (14-byte header + 1500-byte IP payload).
 const ETHERNET_FRAME_MTU: usize = 1514;
 /// Hardware RX scratch size (matches 2 KiB DMA receive buffers so oversize
 /// frames are drained and discarded rather than wedging the RX ring).
 const RX_SCRATCH_LEN: usize = 2048;
-/// Maximum RX frames drained per `Interface::poll()` call so sustained LAN
-/// floods cannot starve timeout checks.
 const MAX_RX_PER_POLL: usize = 64;
 
-/// Polled `smoltcp` physical device backed by a CrabEFI [`NetDevice`].
-///
-/// Owns reusable RX/TX scratch buffers allocated once per session so packet
-/// polling never allocates per frame on small firmware heaps.
 pub struct NetDevicePhy<'a> {
     dev: &'a mut dyn NetDevice,
     rx_budget: usize,
@@ -37,12 +28,10 @@ impl<'a> NetDevicePhy<'a> {
         }
     }
 
-    /// Reset the per-poll ingress frame budget before calling `Interface::poll()`.
     pub fn reset_rx_budget(&mut self) {
         self.rx_budget = MAX_RX_PER_POLL;
     }
 
-    /// Borrow the underlying [`NetDevice`] mutably (e.g. for teardown).
     pub(crate) fn device_mut(&mut self) -> &mut dyn NetDevice {
         self.dev
     }
@@ -114,7 +103,6 @@ impl<'a> Device for NetDevicePhy<'a> {
                         },
                     ));
                 }
-                // Oversize frame drained and discarded; continue to next slot.
                 Ok(_) => continue,
                 Err(NetError::NotReady) | Err(_) => return None,
             }

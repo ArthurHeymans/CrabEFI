@@ -1,5 +1,3 @@
-//! Boot a real GRUB twice. Only the backing image survives the first machine.
-
 use super::{
     Clock, IncrementalScanner, LoadedElf, SerialWatcher, TestBoard,
     build_coreboot_machine_with_config,

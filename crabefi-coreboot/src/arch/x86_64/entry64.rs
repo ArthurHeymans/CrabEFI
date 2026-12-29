@@ -8,7 +8,6 @@
 
 use core::arch::global_asm;
 
-// Advertise the optional handoff capability without changing entry ABI v1.
 #[cfg(feature = "memory-boot")]
 global_asm!(
     r#"

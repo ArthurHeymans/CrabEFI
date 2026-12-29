@@ -1,25 +1,15 @@
-//! EFI Boot Services helper functions
-//!
-//! This module provides wrappers around common Boot Services operations.
-
 use core::ffi::c_void;
 use r_efi::efi::{Guid, Handle, Status};
 use r_efi::protocols::device_path;
 
 use crate::boot_services;
 
-/// Locate handles that support a given protocol
-///
-/// Returns zero only when the protocol is absent; enumeration errors propagate.
-/// The caller supplies bounded storage (currently 16 handles per probe).
-/// Exceeding it fails rather than silently claiming an incomplete probe passed.
 pub fn locate_handle_buffer(protocol: &Guid, handles: &mut [Handle]) -> Result<usize, Status> {
     let bs = boot_services();
     if bs.is_null() {
         return Err(Status::DEVICE_ERROR);
     }
 
-    // First, get the buffer size needed
     let mut buffer_size = (handles.len() * core::mem::size_of::<Handle>()) as usize;
 
     let status = unsafe {
@@ -45,9 +35,6 @@ pub fn locate_handle_buffer(protocol: &Guid, handles: &mut [Handle]) -> Result<u
     Ok(buffer_size / handle_size)
 }
 
-/// Open a protocol on a handle
-///
-/// Returns a pointer to the protocol interface, or null on failure.
 pub fn open_protocol<T>(handle: Handle, protocol: &Guid) -> *mut T {
     let bs = boot_services();
     if bs.is_null() {
@@ -61,9 +48,9 @@ pub fn open_protocol<T>(handle: Handle, protocol: &Guid) -> *mut T {
             handle,
             protocol as *const Guid as *mut Guid,
             &mut interface,
-            core::ptr::null_mut(), // Agent handle - not needed for GET_PROTOCOL
-            core::ptr::null_mut(), // Controller handle
-            0x00000002,            // EFI_OPEN_PROTOCOL_GET_PROTOCOL
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            0x00000002,
         )
     };
 
@@ -74,9 +61,6 @@ pub fn open_protocol<T>(handle: Handle, protocol: &Guid) -> *mut T {
     }
 }
 
-/// The media ID for Storage Security calls on `handle`.
-///
-/// Block I/O reports it. Like EDK2, use 0 on a handle without Block I/O.
 #[cfg(feature = "hardware-security-probes")]
 pub fn media_id(handle: Handle) -> Result<u32, Status> {
     use r_efi::protocols::block_io;
@@ -95,7 +79,6 @@ pub fn media_id(handle: Handle) -> Result<u32, Status> {
     result
 }
 
-/// Close a protocol on a handle
 pub fn close_protocol(handle: Handle, protocol: &Guid) {
     let bs = boot_services();
     if bs.is_null() {
@@ -106,13 +89,12 @@ pub fn close_protocol(handle: Handle, protocol: &Guid) {
         ((*bs).close_protocol)(
             handle,
             protocol as *const Guid as *mut Guid,
-            core::ptr::null_mut(), // Agent handle
-            core::ptr::null_mut(), // Controller handle
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
         );
     }
 }
 
-/// Allocate pool memory
 pub fn allocate_pool(size: usize) -> *mut u8 {
     let bs = boot_services();
     if bs.is_null() {
@@ -130,7 +112,6 @@ pub fn allocate_pool(size: usize) -> *mut u8 {
     }
 }
 
-/// Free pool memory
 pub fn free_pool(buffer: *mut u8) {
     let bs = boot_services();
     if bs.is_null() || buffer.is_null() {
@@ -142,8 +123,6 @@ pub fn free_pool(buffer: *mut u8) {
     }
 }
 
-/// Take a node that BuildDevicePath returned to `lookup`, then free it. It must
-/// be one messaging node of this subtype and length, not a whole device path.
 pub fn with_built_node<R>(
     node: *mut device_path::Protocol,
     sub_type: u8,

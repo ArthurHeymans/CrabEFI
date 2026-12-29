@@ -1,9 +1,3 @@
-//! PCI Driver Model
-//!
-//! A static table lists every PCI driver with its match criteria (class and
-//! subclass, or vendor and device) and its probe, init and shutdown functions.
-//! Binding looks each discovered device up in the table.
-
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -11,14 +5,8 @@ use super::PciDevice;
 use crate::drivers::RegisterError;
 use crate::exec::{self, BoxFuture};
 
-/// Publishes an initialized controller so the rest of the firmware can use it.
-///
-/// Returned by a driver's `init` so that hardware bring-up of all devices can
-/// run concurrently while registration (which assigns controller indices)
-/// still happens in PCI enumeration order.
 pub type Registration = Box<dyn FnOnce() -> Result<(), RegisterError>>;
 
-/// Defer `register` of a successfully initialized controller.
 fn registration<C: 'static, E: Into<InitError>>(
     device: &PciDevice,
     controller: Result<C, E>,
@@ -29,10 +17,6 @@ fn registration<C: 'static, E: Into<InitError>>(
     Ok(Box::new(move || register(address, controller)))
 }
 
-/// Why a driver could not bring up a device, in the driver's own terms.
-///
-/// The variants hold the errors inline: a full heap is one of the failures
-/// reported here, so reporting must not allocate.
 #[derive(Debug)]
 pub enum InitError {
     Nvme(nvme::NvmeError),
@@ -88,7 +72,6 @@ impl core::fmt::Display for InitError {
     }
 }
 
-/// A driver could not quiesce its devices.
 #[derive(Debug)]
 pub struct ShutdownError;
 
@@ -98,20 +81,17 @@ impl core::fmt::Display for ShutdownError {
     }
 }
 
-/// Match criteria for PCI driver binding
 #[derive(Debug, Clone, Copy)]
 pub enum PciDriverMatch {
-    /// A device class, for drivers of standard controller interfaces.
     Class {
-        /// PCI class code (e.g., 0x01 for storage, 0x0C for serial bus)
         class: u8,
-        /// PCI subclass code (e.g., 0x08 for NVMe, 0x06 for AHCI)
         subclass: u8,
-        /// Optional programming interface filter (None = match any prog_if)
         prog_if: Option<u8>,
     },
-    /// One vendor and device ID, for devices whose class code varies.
-    Id { vendor: u16, device: u16 },
+    Id {
+        vendor: u16,
+        device: u16,
+    },
 }
 
 impl PciDriverMatch {
@@ -133,36 +113,13 @@ impl PciDriverMatch {
 
 type Init = for<'a> fn(&'a PciDevice) -> BoxFuture<'a, Result<Registration, InitError>>;
 
-/// A PCI driver: what it binds to and how its devices start and stop.
 struct PciDriver {
-    /// Name for the log
     name: &'static str,
-
-    /// Devices the driver is considered for: any that matches one entry
     matches: &'static [PciDriverMatch],
-
-    /// Whether the driver claims a matching device, for checks a class or ID
-    /// match cannot express
     probe: fn(&PciDevice) -> bool,
-
-    /// Bring up a claimed device: enable it, configure the hardware and
-    /// discover its namespaces, ports and so on.
-    ///
-    /// Hardware waits must be awaited (see [`crate::exec`]) so other devices
-    /// initialize meanwhile. Publishing the controller (anything that assigns
-    /// it an index or makes it visible to other code) is left to the returned
-    /// [`Registration`]; short synchronous global accesses such as PCI config
-    /// or allocations are fine.
     init: Init,
-
-    /// Stop all I/O, interrupts and DMA of the driver's devices before the OS
-    /// takes over
     shutdown: fn() -> Result<(), ShutdownError>,
 }
-
-// ============================================================================
-// Driver Registry
-// ============================================================================
 
 #[cfg(feature = "net")]
 use crate::drivers::net;
@@ -189,17 +146,12 @@ fn claim_usb(device: &PciDevice) -> bool {
         );
         return false;
     }
-    // Do not claim a controller whose implementation was not selected.
     matches!(controller_type, super::UsbType::Ohci | super::UsbType::Ehci)
         || (cfg!(any(target_arch = "x86", target_arch = "x86_64"))
             && controller_type == super::UsbType::Uhci)
         || (cfg!(feature = "xhci") && controller_type == super::UsbType::Xhci)
 }
 
-/// Static table of all PCI drivers
-///
-/// Drivers are probed in order. The first driver that matches and successfully
-/// probes a device gets to initialize it.
 static PCI_DRIVERS: &[PciDriver] = &[
     PciDriver {
         name: "NVMe",
@@ -309,25 +261,16 @@ static PCI_DRIVERS: &[PciDriver] = &[
 static BOUND_DRIVERS: AtomicU8 = AtomicU8::new(0);
 const _: () = assert!(PCI_DRIVERS.len() <= u8::BITS as usize);
 
-/// Bring up a discovered PCI device with the first matching driver.
-///
-/// Iterates the driver table and calls probe/init for the first matching
-/// driver whose initialization succeeds.
-///
-/// # Returns
-/// The claiming driver's table index and its pending registration, or None
 async fn init_device(device: &PciDevice) -> Option<(usize, Registration)> {
     for (driver_index, driver) in PCI_DRIVERS.iter().enumerate() {
         if !driver.matches.iter().any(|m| m.matches(device)) {
             continue;
         }
 
-        // Probe the device
         if !(driver.probe)(device) {
             continue;
         }
 
-        // Initialize
         log::info!(
             "PCI {}: binding {} driver to {:04x}:{:04x}",
             device.address,
@@ -345,7 +288,6 @@ async fn init_device(device: &PciDevice) -> Option<(usize, Registration)> {
                     driver.name,
                     e
                 );
-                // Continue to try other drivers
             }
         }
     }
@@ -353,14 +295,6 @@ async fn init_device(device: &PciDevice) -> Option<(usize, Registration)> {
     None
 }
 
-/// Bind drivers to the given PCI devices.
-///
-/// Hardware bring-up of all devices runs concurrently, since it is dominated
-/// by waiting on the hardware. Controllers are then registered in device
-/// order so controller indices do not depend on which device was fastest.
-///
-/// # Returns
-/// The number of devices bound to a driver
 pub fn bind_all(devices: &[&PciDevice]) -> usize {
     let initialized = exec::block_on(exec::join_all(
         devices
@@ -397,9 +331,6 @@ pub fn bind_all(devices: &[&PciDevice]) -> usize {
         .count()
 }
 
-/// Shutdown all PCI drivers
-///
-/// Called during ExitBootServices to cleanly stop all hardware.
 pub fn shutdown_all() {
     let bound = BOUND_DRIVERS.load(Ordering::Relaxed);
     for (driver_index, driver) in PCI_DRIVERS.iter().enumerate() {

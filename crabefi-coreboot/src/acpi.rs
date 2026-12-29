@@ -1,11 +1,3 @@
-//! ACPI tables coreboot hands to the payload.
-//!
-//! - [`devices`]: platform discovery (MADT, MCFG, SPCR and the AML
-//!   namespace) for profiles that drive hardware.
-//! - [`tpm`]: TPM tables and event logs for measured boot.
-//! - Here: table lookup and the FBPT that every x86 profile records
-//!   timestamps into.
-
 #[cfg(feature = "discovery")]
 pub(crate) mod devices;
 #[cfg(all(target_arch = "x86_64", feature = "firmware"))]
@@ -19,8 +11,6 @@ use zerocopy::{
     little_endian::{U16, U32, U64},
 };
 
-/// Locate the first ACPI table with `signature`, returning its address and length.
-///
 /// # Safety
 /// The RSDP, root table, and each referenced SDT header must be readable and
 /// identity mapped. The root table must be readable for its advertised length.
@@ -52,7 +42,6 @@ struct FbptPointerRecord {
     fbpt_address: U64,
 }
 
-/// Header of the Firmware Basic Boot Performance Table.
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
 #[derive(FromBytes, Immutable, KnownLayout, Unaligned)]
@@ -79,13 +68,6 @@ struct BasicBootRecord {
 #[cfg(target_arch = "x86_64")]
 const BASIC_BOOT_RECORD_TYPE: u16 = 2;
 
-/// The Firmware Basic Boot Performance Table that the FPDT points to, with
-/// the bytes it spans. Its basic boot record is checked, so its fields lie at
-/// the offsets the timestamp recorder writes.
-///
-/// `owned(start, length)` must say whether a span lies in memory the
-/// producer reserved for tables; the FBPT is only read and returned if so.
-///
 /// # Safety
 /// `rsdp_addr` and the tables it references must be identity mapped.
 #[cfg(target_arch = "x86_64")]
@@ -141,7 +123,6 @@ pub mod fbpt_offsets {
         RECORD + offset_of!(BasicBootRecord, exit_boot_services_entry);
     pub const EXIT_BOOT_SERVICES_EXIT: usize =
         RECORD + offset_of!(BasicBootRecord, exit_boot_services_exit);
-    // timestamps.rs is also compiled alone, so it repeats these offsets.
     const _: () = assert!(
         OS_LOADER_LOAD_IMAGE_START == 24
             && OS_LOADER_START_IMAGE_START == 32

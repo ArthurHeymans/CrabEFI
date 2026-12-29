@@ -1,90 +1,48 @@
-//! bzImage Loader
-//!
-//! This module handles loading and validating Linux bzImage kernels.
-//! It parses the setup header, loads the protected-mode kernel code,
-//! and prepares for direct boot or EFI handover.
-//!
 //! Reference: https://www.kernel.org/doc/html/latest/arch/x86/boot.html
 
 use super::params::{BootParams, E820MapError, HEADER_OFFSET, SetupHeader};
 
-/// Errors that can occur during bzImage loading
 #[derive(Debug)]
 pub enum BzImageError {
-    /// File is too small to contain a valid header
     FileTooSmall,
-    /// Invalid magic number in boot sector
     InvalidMagic,
-    /// Boot protocol version too old
     UnsupportedVersion,
-    /// Kernel is not relocatable
     NotRelocatable,
-    /// Kernel does not advertise the required 64-bit entry point
     Missing64BitEntry,
-    /// The advertised entry point is outside the loaded image
     EntryOutsideImage,
-    /// `kernel_alignment` is not a power of two
     InvalidAlignment,
-    /// Failed to read from disk
     ReadError,
-    /// Kernel too large to fit in memory
     KernelTooLarge,
-    /// No suitable memory region for initrd
     NoInitrdMemory,
-    /// Command line too long
     CmdLineTooLong,
 }
 
-/// Boot parameters address (zero page)
-///
-/// This must be at a fixed, low memory address that won't be overwritten.
-/// Traditional location is around 0x10000 (64KB).
 pub const BOOT_PARAMS_ADDR: u64 = 0x10000;
 
-/// Default command line address
 pub const CMDLINE_ADDR: u32 = 0x4b000;
 
-/// Maximum command line size (64 KB)
 pub const CMDLINE_MAX_SIZE: usize = 0x10000;
 
-/// bzImage kernel information
 #[derive(Debug)]
 pub struct BzImage {
-    /// Setup header from the kernel
     pub header: SetupHeader,
-    /// Size of setup code (boot sector + setup sectors)
     pub setup_size: u32,
-    /// Size of protected-mode kernel code
     pub kernel_size: u32,
-    /// Total file size
     pub file_size: u32,
 }
 
 impl BzImage {
-    /// Parse bzImage header from the first 1KB of the kernel file
-    ///
-    /// # Arguments
-    ///
-    /// * `data` - First 1024 bytes of the bzImage file
-    /// * `total_size` - Total size of the bzImage file
-    ///
-    /// # Returns
-    ///
-    /// `BzImage` containing parsed header and size information
     pub fn parse_header(data: &[u8], total_size: u32) -> Result<Self, BzImageError> {
         if data.len() < 1024 {
             return Err(BzImageError::FileTooSmall);
         }
 
-        // Read the setup header at offset 0x1f1
         let header = unsafe {
             let ptr = data.as_ptr().add(HEADER_OFFSET) as *const SetupHeader;
             ptr.read_unaligned()
         };
 
-        // Validate magic numbers
         if !header.is_valid() {
-            // Copy packed fields to local variables to avoid unaligned access
             let boot_flag = header.boot_flag;
             let hdr = header.header;
             log::error!(
@@ -95,9 +53,7 @@ impl BzImage {
             return Err(BzImageError::InvalidMagic);
         }
 
-        // Check protocol version
         if !header.is_version_supported() {
-            // Copy packed field to local variable
             let version = header.version;
             log::error!(
                 "Unsupported boot protocol version: {:#x} (need >= {:#x})",
@@ -107,7 +63,6 @@ impl BzImage {
             return Err(BzImageError::UnsupportedVersion);
         }
 
-        // Check if kernel is relocatable
         if !header.is_relocatable() {
             log::error!("Kernel is not relocatable");
             return Err(BzImageError::NotRelocatable);
@@ -120,9 +75,6 @@ impl BzImage {
         }
 
         let setup_size = header.setup_size();
-        // setup_sects is file-controlled: a claimed setup that covers (or
-        // exceeds) the whole file would otherwise saturate to a zero-byte
-        // kernel and jump into uninitialized memory.
         let Some(kernel_size) = total_size.checked_sub(setup_size).filter(|size| *size > 0) else {
             log::error!(
                 "bzImage setup ({}B) leaves no kernel in {}B file",
@@ -143,7 +95,6 @@ impl BzImage {
             return Err(BzImageError::InvalidAlignment);
         }
 
-        // Copy packed fields to local variables
         let version = header.version;
         let relocatable = header.is_relocatable();
         log::info!(
@@ -162,26 +113,15 @@ impl BzImage {
         })
     }
 
-    /// Get the 64-bit entry point address
-    ///
-    /// # Arguments
-    ///
-    /// * `kernel_addr` - Address where kernel was loaded
     pub fn entry_point_64(&self, kernel_addr: u64) -> u64 {
         kernel_addr + self.header.entry64_offset()
     }
 
-    /// Get the EFI handover entry point address (64-bit)
-    ///
-    /// # Arguments
-    ///
-    /// * `kernel_addr` - Address where kernel was loaded
     pub fn efi_handover_entry(&self, kernel_addr: u64) -> Option<u64> {
         self.efi_handover_offset()
             .map(|offset| kernel_addr + offset)
     }
 
-    /// Whether the kernel has a 64-bit EFI handover entry inside its image.
     pub fn has_efi_handover(&self) -> bool {
         self.efi_handover_offset().is_some()
     }
@@ -195,13 +135,6 @@ impl BzImage {
     }
 }
 
-/// Copy command line to low memory
-///
-/// # Arguments
-///
-/// * `cmdline` - Command line string (will be null-terminated)
-/// * `addr` - Destination address (default: CMDLINE_ADDR)
-///
 /// # Safety
 ///
 /// Caller must ensure the destination address is valid and writable.
@@ -211,19 +144,14 @@ pub unsafe fn set_cmdline(cmdline: &str, addr: u32) -> Result<(), BzImageError> 
         return Err(BzImageError::CmdLineTooLong);
     }
 
-    // Note: Memory validation should be done by the caller with the full memory map
-    // We can't easily validate here without access to boot_params
-
     let dst = addr as *mut u8;
     let bytes = cmdline.as_bytes();
 
     // SAFETY: Caller ensures the destination address is valid and writable,
     // and that the address is in usable RAM.
     unsafe {
-        // Copy command line
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
 
-        // Null terminate
         *dst.add(bytes.len()) = 0;
     }
 
@@ -232,23 +160,6 @@ pub unsafe fn set_cmdline(cmdline: &str, addr: u32) -> Result<(), BzImageError> 
     Ok(())
 }
 
-/// Prepare boot parameters for direct Linux boot
-///
-/// # Arguments
-///
-/// * `backend` - Firmware backend supplying the E820 memory map
-/// * `bzimage` - Parsed bzImage information
-/// * `acpi_rsdp` - ACPI RSDP address (optional)
-/// * `framebuffer` - Framebuffer info (optional)
-/// * `cmdline_addr` - Address of command line
-///
-/// # Returns
-///
-/// Initialized boot parameters structure.
-///
-/// # Errors
-/// Returns [`E820MapError::TooManyEntries`] when the complete effective EFI map
-/// cannot be represented by the Linux boot protocol's E820 table.
 pub fn prepare_boot_params(
     backend: &dyn super::LinuxMemoryBackend,
     bzimage: &BzImage,
@@ -258,26 +169,21 @@ pub fn prepare_boot_params(
 ) -> Result<BootParams, E820MapError> {
     let mut params = BootParams::new();
 
-    // Copy the setup header from the bzImage
     params.hdr = bzimage.header;
 
     let e820_count = backend.populate_e820(&mut params)?;
     log::info!("Direct Linux E820 map built ({} entries)", e820_count);
 
-    // Set ACPI RSDP if available
     if let Some(rsdp) = acpi_rsdp {
         params.set_acpi_rsdp(rsdp);
     }
 
-    // Set framebuffer info if available
     if let Some(fb) = framebuffer {
         params.set_framebuffer(fb);
     }
 
-    // Set loader type (unknown)
     params.set_loader_type();
 
-    // Set command line pointer
     params.set_cmdline(cmdline_addr);
 
     Ok(params)

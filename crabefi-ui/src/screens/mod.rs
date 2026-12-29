@@ -1,7 +1,3 @@
-//! Keyboard-first, native firmware setup UI ("Ledger" design). Shared focus and
-//! physical geometry; domain state and authentication remain owned by their
-//! existing backends.
-
 #[cfg(feature = "cfr")]
 pub mod cfr_settings;
 pub mod controls;
@@ -32,7 +28,6 @@ pub enum NavItem {
     Security,
     Firmware,
 }
-/// Where a page goes next. `Reset` asks the host to restart the machine.
 #[non_exhaustive]
 pub enum ScreenNav {
     Back,
@@ -61,7 +56,6 @@ pub fn clear(fb: &FramebufferInfo) {
     render::fill_rect(fb, 0, 0, fb.width, fb.height, theme::SHEET);
 }
 
-/// Header band with brand and the Secure Boot state chip.
 pub fn draw_header(fb: &FramebufferInfo) {
     let tabs_end = nav_rects(fb).last().map_or(0, |r| r.0 + r.2 as i32);
     #[cfg(feature = "secure-boot")]
@@ -122,22 +116,17 @@ pub fn navigation_hit(fb: &FramebufferInfo, x: i32, y: i32) -> Option<NavItem> {
         .map(|(_, (nav, _))| *nav)
 }
 
-/// Pointer hover shared by every page: tabs and buttons highlight the same
-/// way everywhere. Rows are highlighted by each page's own list painter.
 #[derive(Default)]
 pub struct Hover {
     tab: Option<NavItem>,
     button: Option<usize>,
 }
 impl Hover {
-    /// A full repaint drew everything unhighlighted.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
 }
 
-/// Call once per poll. `tabs` is the active page and focus when the tab row
-/// is live; dialogs and editors pass `None`.
 pub fn track_hover(
     fb: &FramebufferInfo,
     cursor: &mut CursorRenderer,
@@ -173,7 +162,6 @@ pub fn track_hover(
     }
 }
 
-/// Handle common focus/navigation only. Callers still gate leaving unsaved forms.
 pub fn chrome_key(
     fb: &FramebufferInfo,
     key: KeyPress,
@@ -243,7 +231,6 @@ pub async fn confirm_reset(fb: &FramebufferInfo, backdrop: dialog::Backdrop<'_>)
         fb.request_reset();
     }
 }
-/// Draw the pointer where the host reports it; (-1, -1) means no pointer.
 pub fn poll_and_render_cursor(fb: &FramebufferInfo, cursor: &mut CursorRenderer) {
     match fb.poll_pointer() {
         (x, y) if x < 0 || y < 0 => cursor.hide(fb),
@@ -251,9 +238,6 @@ pub fn poll_and_render_cursor(fb: &FramebufferInfo, cursor: &mut CursorRenderer)
     }
 }
 
-/// Show the graphical boot menu and return what the user chose. Boot
-/// [`BootMenu::entry_for_boot`] for a chosen index so a one-shot
-/// command-line edit made in the menu applies to this boot attempt.
 pub async fn show_graphical_menu<E: MenuEntry>(
     fb: &FramebufferInfo,
     menu: &mut BootMenu<E>,
@@ -418,7 +402,6 @@ pub async fn empty_screen(
                         break;
                     }
                     Some(FocusEvent::Moved) => {
-                        // Static explanatory text is not a keyboard stop.
                         if focus.group == Group::Content {
                             focus.group = if key == KeyPress::BackTab {
                                 Group::Navigation
@@ -461,8 +444,6 @@ pub async fn empty_screen(
     }
 }
 
-// ─── Boot page ──────────────────────────────────────────────────────────
-
 struct BState {
     sel: usize,
     hovered: Option<usize>,
@@ -473,7 +454,6 @@ struct BState {
     count: usize,
     focus: Focus,
     default: usize,
-    /// One-shot command line editor, owned by the details pane.
     edit: Option<dialog::Editor>,
 }
 impl BState {
@@ -537,14 +517,12 @@ fn disk_count<E: MenuEntry>(menu: &BootMenu<E>) -> usize {
         .count()
 }
 
-/// Boot page geometry, shared by painting, hit-testing and tests.
 struct BootLayout {
     strip: Option<Rect>,
     list: Rect,
     rows_y: i32,
     slots: usize,
     side: Option<Rect>,
-    /// Narrow screens: action buttons under the list.
     bar: Option<Rect>,
     kind_x: i32,
     disk_x: Option<i32>,
@@ -630,8 +608,6 @@ fn paint_boot<E: MenuEntry>(fb: &FramebufferInfo, menu: &BootMenu<E>, state: &BS
     draw_shell(fb, NavItem::Boot, &state.focus, None);
     let m = Metrics::for_fb(fb);
     let mut l = boot_layout(fb, state.countdown > 0);
-    // F8 can remove the side pane mid-edit. Keep the same editor and action
-    // order visible in a full-canvas details pane instead of hiding the draft.
     if state.edit.is_some() && l.side.is_none() {
         l.side = Some(canvas(fb));
         return paint_boot_details(fb, menu, state, &l);
@@ -799,8 +775,6 @@ fn paint_boot_row<E: MenuEntry>(
     );
 }
 
-/// Details pane (or narrow action bar). Returns action button rectangles in
-/// focus order.
 fn paint_boot_details<E: MenuEntry>(
     fb: &FramebufferInfo,
     menu: &BootMenu<E>,
@@ -814,7 +788,6 @@ fn paint_boot_details<E: MenuEntry>(
     let action_focus = |i: usize| state.focus.group == Group::Actions && state.focus.action == i;
     let has_cmdline = entry.has_cmdline();
     let Some(side) = l.side else {
-        // Narrow screens: actions below the list; details stay in the editor.
         let (bx, by, bw, bh) = l.bar.unwrap_or((0, 0, 0, 0));
         let half = (bw - 12) / 2;
         let mut rects = Vec::new();
@@ -868,8 +841,6 @@ fn paint_boot_details<E: MenuEntry>(
         }
         _ => facts.push(Fact::new("Path", entry.path.as_str())),
     }
-    // Reserve a visible field, its labels and the entire action stack before
-    // metadata wraps. Long paths must not push the editor under its buttons.
     let field = if state.edit.is_some() {
         m.line + 16 + m.small_line * 2 + 8 + m.gap / 2
     } else if has_cmdline {
@@ -959,7 +930,6 @@ fn paint_code_box(fb: &FramebufferInfo, area: (i32, i32, u32), text: &str, max_y
     render::draw_border(fb, x, y, w, h, theme::RULE);
     for (i, line) in lines.iter().take(shown).enumerate() {
         let line = if i + 1 == shown && lines.len() > shown {
-            // Character columns, never byte offsets: BLS options are arbitrary UTF-8.
             let kept: String = line.chars().take(cols.saturating_sub(3)).collect();
             alloc::format!("{kept}...")
         } else {
@@ -978,7 +948,6 @@ fn paint_code_box(fb: &FramebufferInfo, area: (i32, i32, u32), text: &str, max_y
     y + h as i32
 }
 
-/// Character-wrapped editor with a block caret; the caret line stays visible.
 fn paint_cmdline_editor(
     fb: &FramebufferInfo,
     area: (i32, i32, u32),
@@ -1061,14 +1030,11 @@ async fn run_boot<E: MenuEntry>(
     let mut hover = Hover::default();
     let origin = fb.position();
     loop {
-        // A background poll during the previous frame may have removed the
-        // selected disk. Refresh before accepting input or expiring the timer.
         if fb.boot_entries_stale() {
             cursor.hide(fb);
             return BootResult::Break(Outcome::Refresh);
         }
         poll_and_render_cursor(fb, &mut cursor);
-        // Tabs are not live while the command-line editor owns the keys.
         let tabs = state
             .edit
             .is_none()
@@ -1115,7 +1081,6 @@ async fn run_boot<E: MenuEntry>(
                     cursor.hide(fb);
                     return BootResult::Continue(nav_at(i));
                 }
-                // Space activates buttons, but never the one that boots.
                 Some(FocusEvent::Action(i)) if !(i == 0 && key == KeyPress::Char(' ')) => {
                     activate = Some(i)
                 }
@@ -1257,8 +1222,6 @@ fn apply_cmdline_and_boot<E: MenuEntry>(
     index: usize,
     text: &str,
 ) -> BootResult {
-    // Record the edit as the menu's one-shot override; the entry keeps its
-    // discovered command line and the boot path applies this to a clone.
     if menu.entries.get(index).is_some_and(|e| e.has_cmdline()) {
         let mut edited = alloc::string::String::new();
         for ch in text.chars() {
@@ -1272,7 +1235,6 @@ fn apply_cmdline_and_boot<E: MenuEntry>(
     BootResult::Break(Outcome::Boot(index))
 }
 
-/// Keys while the details pane owns the one-shot command-line editor.
 fn boot_edit_key<E: MenuEntry>(
     fb: &FramebufferInfo,
     menu: &mut BootMenu<E>,
@@ -1301,8 +1263,6 @@ fn boot_edit_key<E: MenuEntry>(
                 dialog::EditEvent::Changed
             }
         }
-        // Buttons are drawn Boot-then-Cancel; the editor's stops are field,
-        // Cancel, Apply. Map Tab order to the visual order.
         KeyPress::Tab => {
             edit.focus = match edit.focus {
                 0 => 2,
@@ -1441,12 +1401,10 @@ mod tests {
                 Poll::Ready(())
             }
             fn boot_entries_stale(&self) -> bool {
-                // Becomes stale after the modal opens (step >= 1).
                 self.step.get() >= 1
             }
         }
 
-        // 640x480 is narrow (no side pane), so 'e' opens the modal editor.
         let mut mem = std::vec![0u32; 640 * 480];
         let fb = framebuffer(&mut mem, 640, 480);
         let surface = crate::Surface::new(

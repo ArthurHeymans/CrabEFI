@@ -1,13 +1,3 @@
-//! Runtime image entry points shared by the image, the normalizer and the boot
-//! client.
-
-/// Invoke `$callback!` with every runtime image export in manifest order.
-///
-/// Each export is passed as `field: symbol => signature;`, where `symbol` is
-/// the image's unmangled function and `signature` its function pointer type.
-/// The image checks its definitions against this list, the normalizer writes
-/// the export table in this order, and the boot client resolves typed entry
-/// points from it.
 #[macro_export]
 macro_rules! runtime_exports {
     ($callback:ident) => {
@@ -42,20 +32,16 @@ macro_rules! runtime_exports {
 
 macro_rules! define_export_offsets {
     ($($field:ident: $symbol:ident => $signature:ty;)*) => {
-        /// Number of runtime image exports.
         pub const EXPORT_COUNT: usize = [$(stringify!($symbol)),*].len();
 
-        /// Image-relative offset of every runtime image export.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct ExportOffsets {
             $(pub $field: u32,)*
         }
 
         impl ExportOffsets {
-            /// Linked symbol names in manifest order.
             pub const SYMBOLS: [&'static str; EXPORT_COUNT] = [$(stringify!($symbol)),*];
 
-            /// Build the offsets from values in manifest order.
             pub const fn from_array(offsets: [u32; EXPORT_COUNT]) -> Self {
                 let [$($field),*] = offsets;
                 Self { $($field),* }

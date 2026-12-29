@@ -1,24 +1,3 @@
-//! Authenticated-variable CMS policy over the shared `crabefi-pkcs7` views.
-//!
-//! # Accepted limitations
-//!
-//! This verifier is deliberately minimal and every gap below fails closed
-//! (unparsable or unverifiable input is rejected):
-//! - No certificate validity-period or revocation checking.
-//! - Issuer/subject chaining compares the DER name bytes exactly instead of
-//!   normalizing alternative encodings; a differently-encoded name simply
-//!   fails to chain.
-//! - The direct-issuance path does not require the trusted (db/PK)
-//!   certificate to be a CA. With intermediates below it, it must be one.
-//!   This grants no escalation: a trusted certificate's key can always sign
-//!   the PKCS#7 directly anyway.
-//! - The SignerInfo `signatureAlgorithm` OID is accepted but ignored;
-//!   verification treats every signature as RSA-SHA256 regardless of the
-//!   declared algorithm.
-//! - A certificate not signed with sha256WithRSAEncryption or without a
-//!   supported RSA key is unusable: it neither anchors, signs nor issues,
-//!   but does not void an envelope that verifies through other certificates.
-
 use crabefi_efi_types::constant_time_eq;
 use crabefi_pkcs7::cms::{SignedAttributes, SignedData, SignerIdentifier};
 use crabefi_pkcs7::der::{DecodeError, Tlv, tag};
@@ -33,11 +12,8 @@ const MAX_CERTIFICATES: usize = 16;
 const MAX_SIGNERS: usize = 8;
 const MAX_CERTIFICATE_SIZE: usize = 16 * 1024;
 const MAX_CHAIN_DEPTH: usize = 5;
-/// 4096-bit RSA arithmetic width.
 const RSA_LIMBS: usize = 64;
 const MAX_RSA_BYTES: usize = RSA_LIMBS * 8;
-// Match the 32-bit publicExponent accepted by Windows certificate tooling and
-// cap attacker-controlled exponentiation work during runtime verification.
 const MAX_RSA_EXPONENT: u64 = u32::MAX as u64;
 
 impl From<DecodeError> for AuthError {
@@ -46,19 +22,15 @@ impl From<DecodeError> for AuthError {
     }
 }
 
-/// A certificate accepted by the runtime algorithm and size policy.
 #[derive(Clone, Copy)]
 struct PolicyCertificate<'a> {
     certificate: Certificate<'a>,
     key: RsaPublicKey<'a>,
     subject_key_identifier: Option<&'a [u8]>,
-    /// The constraints of a certificate that may sign others.
     ca: Option<BasicConstraints>,
 }
 
 impl PolicyCertificate<'_> {
-    /// Whether it is a CA that may have `intermediates` CA certificates
-    /// between itself and the signer.
     fn permits_intermediates(&self, intermediates: usize) -> bool {
         self.ca
             .is_some_and(|constraints| constraints.permits_intermediates(intermediates))
@@ -77,9 +49,6 @@ pub fn verify_pkcs7_signature_hash(
     }
     let signed = SignedData::parse(pkcs7_data)?;
     validate_digest_algorithms(signed.digest_algorithms)?;
-    // UEFI authenticated-variable updates use detached CMS. Accepting eContent
-    // would authenticate attacker-selected attached bytes instead of the
-    // variable name/GUID/attributes/timestamp/payload assembled by the caller.
     if signed.encapsulated_content.content_type != oid::DATA
         || signed.encapsulated_content.content.is_some()
     {
@@ -123,7 +92,6 @@ pub fn verify_pkcs7_signature_hash(
     Ok(false)
 }
 
-/// The certificates of `signed`, at most [`MAX_CERTIFICATES`].
 fn collect_certificates<'a, 'b>(
     signed: &SignedData<'a>,
     slots: &'b mut [&'a [u8]; MAX_CERTIFICATES],
@@ -140,20 +108,11 @@ fn collect_certificates<'a, 'b>(
     slots.get(..count).ok_or(AuthError::CertificateParseError)
 }
 
-/// Signer identity a private authenticated variable is bound to (UEFI 2.10
-/// 8.2, SetVariable): the CN of the signing certificate and the tbsCertificate
-/// of the top-level issuer certificate in SignedData.certificates (the signer
-/// itself without one). `digest` hashes both like EDK2's certdb.
 pub struct PrivateSigner<'a> {
-    /// SHA-256 over the CN as EDK2's X509GetCommonName returns it and the
-    /// complete top-level TBSCertificate.
     pub digest: [u8; 32],
-    /// The top-level certificate the signature has to verify up to.
     pub top_level: &'a [u8],
 }
 
-/// Find the [`PrivateSigner`] of a detached CMS signature. Only finds it; the
-/// caller still verifies the signature up to `top_level`.
 pub fn private_signer(pkcs7_data: &[u8]) -> Result<PrivateSigner<'_>, AuthError> {
     if pkcs7_data.len() > super::MAX_AUTHENTICATED_ENVELOPE_SIZE {
         return Err(AuthError::OutOfResources);
@@ -161,18 +120,12 @@ pub fn private_signer(pkcs7_data: &[u8]) -> Result<PrivateSigner<'_>, AuthError>
     let signed = SignedData::parse(pkcs7_data)?;
     let mut slots = [&[][..]; MAX_CERTIFICATES];
     let certificates = collect_certificates(&signed, &mut slots)?;
-    // One SignerInfo, so the binding names a single identity.
     let mut signers = signed.signers();
     let signer = signers.next().ok_or(AuthError::InvalidHeader)??;
     if signers.next().is_some() {
         return Err(AuthError::NoSuitableKey);
     }
     let signer = find_signer(signer.identifier, certificates)?.ok_or(AuthError::NoSuitableKey)?;
-    // UEFI 2.10 8.2.2 binds the signer's CN and the top-level issuer of the
-    // chain in the envelope. OpenSSL-backed EDK2 (Pkcs7GetSigners) picks the
-    // top certificate from the signer certificates it is given, so for a
-    // chain the two digests can differ: a certdb written by EDK2 is not
-    // interchangeable with this one for such variables.
     let mut top = signer;
     let mut depth = 0usize;
     while top.certificate.issuer != top.certificate.subject {
@@ -195,7 +148,6 @@ pub fn private_signer(pkcs7_data: &[u8]) -> Result<PrivateSigner<'_>, AuthError>
     })
 }
 
-/// A certificate in `certificates` that issued and signed `certificate`.
 fn find_issuer<'a>(
     certificate: &PolicyCertificate<'_>,
     certificates: &[&'a [u8]],
@@ -214,12 +166,9 @@ fn find_issuer<'a>(
     Ok(None)
 }
 
-/// EDK2's CN buffer holds 127 bytes and a terminator.
 const MAX_COMMON_NAME: usize = 127;
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
 
-/// The first commonName of the DER `name` as EDK2's X509GetCommonName returns
-/// it: converted to UTF-8, cut to 127 bytes, then at the first NUL.
 fn common_name<'b>(
     name: &[u8],
     buffer: &'b mut [u8; MAX_COMMON_NAME],
@@ -243,8 +192,6 @@ fn common_name<'b>(
     Err(AuthError::NoSuitableKey)
 }
 
-/// Convert a directory string to UTF-8 like OpenSSL's ASN1_STRING_to_UTF8
-/// (one-byte strings as Latin-1), keeping the bytes that fit in `buffer`.
 fn utf8(value: Tlv<'_>, buffer: &mut [u8; MAX_COMMON_NAME]) -> Result<usize, AuthError> {
     const UTF8_STRING: u8 = 0x0c;
     const NUMERIC_STRING: u8 = 0x12;
@@ -317,7 +264,6 @@ fn utf8(value: Tlv<'_>, buffer: &mut [u8; MAX_COMMON_NAME]) -> Result<usize, Aut
     Ok(length)
 }
 
-/// `digestAlgorithms` must be exactly SHA-256.
 fn validate_digest_algorithms(set: Tlv<'_>) -> Result<(), AuthError> {
     validate_sha256_algorithm(set.inner()?)
 }
@@ -355,7 +301,6 @@ fn signed_attributes_digest(
     Ok(attributes.digest())
 }
 
-/// `None` for a well-formed certificate this policy cannot use.
 fn parse_certificate(der: &[u8]) -> Result<Option<PolicyCertificate<'_>>, AuthError> {
     let certificate = Certificate::parse(der).map_err(|_| AuthError::CertificateParseError)?;
     let signature_algorithm = AlgorithmIdentifier::parse(certificate.signature_algorithm)
@@ -366,7 +311,6 @@ fn parse_certificate(der: &[u8]) -> Result<Option<PolicyCertificate<'_>>, AuthEr
     if !signature_algorithm.is(oid::SHA256_WITH_RSA_ENCRYPTION) {
         return Err(AuthError::CertificateParseError);
     }
-    // The parser keeps no SPKI algorithm: a non-RSA key fails to decode.
     let Ok(key) = certificate.rsa_public_key() else {
         return Ok(None);
     };
@@ -409,10 +353,6 @@ fn find_signer<'a>(
     Ok(None)
 }
 
-/// Accept `cert_raw` if it equals or is directly signed by `trusted_raw`,
-/// reject an over-deep chain, or return `None` to search for its issuers.
-/// `depth` CA certificates lie below `trusted_raw`; without any, it need not
-/// be a CA itself.
 #[inline(never)]
 fn decide_direct_trust(
     cert_raw: &[u8],
@@ -440,8 +380,6 @@ fn decide_direct_trust(
     Ok(None)
 }
 
-/// Validate `issuer_raw` as a CA certificate that issued and signed `cert_raw`
-/// and may have `intermediates` CA certificates below it.
 #[inline(never)]
 fn verify_issuer_link(
     cert_raw: &[u8],
@@ -467,20 +405,12 @@ fn certificate_authorized(
     trusted_raw: &[u8],
     certificates: &[&[u8]],
 ) -> Result<bool, AuthError> {
-    /// One certificate on the current issuer path (`None` = `signer_raw`,
-    /// `Some(index)` = `certificates[index]`) and the next candidate issuer
-    /// index to try for it. Keeping only indices here and parsing inside the
-    /// non-nested leaf helpers keeps `SetVariable` well within the 8 KiB
-    /// AArch64/RISC-V UEFI caller stack floor.
     #[derive(Clone, Copy)]
     struct Step {
         certificate: Option<usize>,
         next: usize,
     }
 
-    // Depth-first search over issuer links, in the order a recursive search
-    // would try them. The explicit path keeps the stack depth static, so the
-    // link-time audit can bound SetVariable.
     let mut path = heapless::Vec::<Step, MAX_CHAIN_DEPTH>::new();
     if let Some(accepted) = decide_direct_trust(signer_raw, trusted_raw, 0)? {
         return Ok(accepted);
@@ -550,7 +480,6 @@ mod tests {
 
     #[test]
     fn chain_constraints_of_intermediates_are_enforced() {
-        // From gen_constraints.sh next to them.
         macro_rules! certificate {
             ($name:literal) => {
                 include_bytes!(concat!(
@@ -573,7 +502,6 @@ mod tests {
             verify(pk, &[certificate!("constraint-unknown.der"), limited_1]),
             Ok(false)
         );
-        // The limit also holds for an enrolled CA.
         assert_eq!(verify(limited_1, &[sub]), Ok(true));
         assert_eq!(verify(limited_0, &[sub]), Ok(false));
     }

@@ -1,15 +1,3 @@
-//! UEFI Simple Network Protocol end-to-end test application.
-//!
-//! Verifies:
-//! 1. Lazy SNP state (`STOPPED` -> `STARTED` -> `INITIALIZED`) and non-blocking
-//!    `Initialize()` with link-up polling via `GetStatus()`.
-//! 2. `Transmit(header_size=14)` (GRUB mode), hardware-writeback TX recycling,
-//!    `WaitForPacket` event signaling, and live ARP reply from QEMU SLIRP (`10.0.2.2`).
-//! 3. `Transmit(header_size=0)` (iPXE mode) across 70 round trips (> 64 slots)
-//!    to verify TX wraparound never wedges.
-//! 4. `ReceiveFilters`, `Shutdown -> Initialize`, `Reset`, and strict
-//!    `Shutdown -> Stop` state enforcement.
-
 #![no_std]
 #![no_main]
 
@@ -167,7 +155,6 @@ pub unsafe extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTab
 
     let src_mac: [u8; 6] = mode.current_address.addr[..6].try_into().unwrap();
 
-    // Start -> Initialize (non-blocking).
     if unsafe { ((*proto).start)(proto) } != Status::SUCCESS
         || unsafe { (*(*proto).mode).state } != snp::STARTED
     {
@@ -211,7 +198,6 @@ pub unsafe extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTab
     }
     print_line(st, "NET-TEST: SNP initialized and link up");
 
-    // Verify ReceiveFilters accepts supported filters and rejects unsupported RECEIVE_MULTICAST.
     let st_bad_filter = unsafe {
         ((*proto).receive_filters)(
             proto,
@@ -244,7 +230,6 @@ pub unsafe extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTab
         return st_ok_filter;
     }
 
-    // Test 1: header_size = 14 (GRUB mode).
     let mut tx_frame = [0u8; 60];
     let mut arp_payload = [0u8; 28];
     build_arp_request(&mut arp_payload, &src_mac);
@@ -288,7 +273,6 @@ pub unsafe extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTab
     }
     print_line(st, "NET-TEST: header_size=14 ARP round-trip OK");
 
-    // Consume every reply, crossing both 64-entry i40e rings before restart.
     let mut raw_frame = [0u8; 60];
     raw_frame[0..6].fill(0xff);
     raw_frame[6..12].copy_from_slice(&src_mac);
@@ -325,7 +309,6 @@ pub unsafe extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTab
     }
     print_line(st, "NET-TEST: 70-frame TX/RX wraparound OK");
 
-    // Test 3: Shutdown -> Initialize cycle, Reset, and strict Stop().
     if unsafe { ((*proto).stop)(proto) } != Status::DEVICE_ERROR {
         print_line(st, "NET-TEST FAIL: Stop() while INITIALIZED should fail");
         return Status::DEVICE_ERROR;
@@ -345,7 +328,6 @@ pub unsafe extern "efiapi" fn efi_main(_image_handle: Handle, st: *mut SystemTab
         print_line(st, "NET-TEST FAIL: re-Initialize() after Shutdown() failed");
         return Status::DEVICE_ERROR;
     }
-    // Exercise live TX/RX after Shutdown -> Initialize before calling Reset().
     let restart_status = unsafe {
         ((*proto).transmit)(
             proto,

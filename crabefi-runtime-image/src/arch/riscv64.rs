@@ -1,5 +1,3 @@
-//! RISC-V goldfish RTC and SBI SRST mechanisms.
-
 use crabefi_runtime_abi::{ResetMechanism, TimeMechanism};
 
 use crate::{

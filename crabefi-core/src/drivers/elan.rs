@@ -1,8 +1,3 @@
-//! Native ELAN I2C touchpads (34-byte and high-precision 39-byte reports).
-//!
-//! Bound to `ELAN0000` peripherals that the platform describes with a bus,
-//! a seven-bit address and a data-ready interrupt line. Only relative motion
-//! and physical buttons are supported, not gestures.
 use super::pointer::{PointerDevice, PointerReport};
 use crate::peripheral::{I2cBus, I2cPeripheral, Interrupt};
 use alloc::boxed::Box;
@@ -165,8 +160,6 @@ fn report(bytes: &[u8], maximum: (u16, u16)) -> Result<Option<(Option<Contact>, 
     }
     let fingers = header.touch >> 3;
     let buttons = header.touch & 7;
-    // Byte 30 also carries a hover flag, which some pads set while touched;
-    // like Linux, track contacts regardless of it.
     if fingers == 0 {
         return Ok(Some((None, buttons)));
     }
@@ -180,7 +173,6 @@ fn report(bytes: &[u8], maximum: (u16, u16)) -> Result<Option<(Option<Contact>, 
             (u16::from(contact.high & 0x0f) << 8) | u16::from(contact.y),
         )
     };
-    // Like Linux, drop an out-of-range contact but keep the buttons.
     if x > maximum.0 || y > maximum.1 {
         return Ok(Some((None, buttons)));
     }
@@ -206,8 +198,6 @@ pub struct ElanTouchpad<I> {
     enabled: bool,
 }
 impl<I: I2c> ElanTouchpad<I> {
-    /// Initialize a native ELAN touchpad. `interrupt` is asserted only when an
-    /// input report can be read without waiting.
     pub fn new(
         mut bus: I,
         mut delay: impl DelayNs,
@@ -277,8 +267,6 @@ impl<I: I2c> ElanTouchpad<I> {
             enabled: true,
         })
     }
-    /// Read at most one report. Malformed data or transfer errors disable the source so
-    /// an absent/broken device cannot stall every UI or EFI input poll.
     pub fn read(&mut self) -> Result<Option<PointerReport>, Error<I::Error>> {
         if !self.enabled || !self.interrupt.is_pending() {
             return Ok(None);
@@ -304,7 +292,7 @@ impl<I: I2c> PointerDevice for ElanTouchpad<I> {
             Err(error) => {
                 self.tracking.previous = None;
                 log::warn!("ELAN I2C touchpad input error: {:?}", error);
-                Some(PointerReport::default()) // release any previously held buttons
+                Some(PointerReport::default())
             }
         }
     }
@@ -317,10 +305,8 @@ impl<I: I2c> PointerDevice for ElanTouchpad<I> {
     }
 }
 
-/// ACPI identifiers of native ELAN touchpads.
 pub(crate) const IDS: &[&str] = &["ELAN0000"];
 
-/// Bind a platform-described ELAN touchpad as a pointing device.
 pub(crate) fn bind(device: I2cPeripheral) {
     let Some(interrupt) = device.interrupt else {
         log::warn!(

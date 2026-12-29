@@ -1,7 +1,3 @@
-//! Boot event log (`CrabEFIEventLog`): one record per boot, the oldest boot
-//! dropped after 32, and only firmware writes it. Every boot runs this app
-//! and resets, all in one QEMU process so CMOS survives the resets.
-//! Driven by `./crabefi test --app boot-events-test` on x86-64 QEMU.
 #![no_std]
 #![no_main]
 #![expect(
@@ -36,7 +32,6 @@ const TEST: Guid = Guid::from_fields(0x6d2a7f1e, 0x40c3, 0x4b8e, 0x9d, 0x21, &[1
 const NV_BS_RT: u32 = 7;
 const LOG: &str = "CrabEFIEventLog";
 const STATE: &str = "BootEventsTestState";
-/// Boots CrabEFI keeps (`boot_event_log::MAX_BOOTS`).
 const MAX_BOOTS: u32 = 32;
 const TYPE_BOOT: u8 = 0x17;
 const TYPE_LAST_POST_CODE: u8 = 0xa3;
@@ -79,8 +74,6 @@ fn set(rt: *mut RuntimeServices, guid: &Guid, key: &str, attrs: u32, data: &[u8]
     }
 }
 
-/// Boot this app straight away on the next boots: Boot0001 + BootOrder,
-/// no menu timeout.
 fn boot_without_menu(rt: *mut RuntimeServices) {
     let path = "\\EFI\\BOOT\\BOOTX64.EFI";
     let mut option = [0u8; 128];
@@ -138,13 +131,11 @@ struct Summary {
     records: u32,
     first: u32,
     last: u32,
-    /// Event types of the last boot, after its boot event.
     events: [u8; 16],
     event_count: usize,
     last_post_code: Option<u16>,
 }
 
-/// Check the ELOG image and summarize its boots.
 fn parse(log: &[u8]) -> Summary {
     check(log.len() >= 9 && &log[..6] == b"ELOG\x01\x08", "log header");
     check(log[log.len() - 1] == 0xff, "log does not end with 0xff");
@@ -189,7 +180,6 @@ fn parse(log: &[u8]) -> Summary {
     summary
 }
 
-/// The firmware-phase and OS-phase write attempts that must all fail.
 fn writes_refused(rt: *mut RuntimeServices, log: &Log) -> bool {
     let forged = [0xffu8; 16];
     [
@@ -229,8 +219,6 @@ fn cmos_write(index: u8, value: u8) {
     }
 }
 
-/// Pretend this boot stopped at an unexpected POST code: write it to the
-/// active coreboot CMOS_POST bank. False without CMOS_POST at the offset.
 fn inject_post_code() -> bool {
     let code = match cmos_read(CMOS_POST_OFFSET) {
         0x80 => CMOS_POST_OFFSET + 1,
@@ -283,7 +271,6 @@ pub extern "efiapi" fn efi_main(image: Handle, system: *mut SystemTable) -> Stat
     let rt = unsafe { (*system).runtime_services };
     let bs = unsafe { &*(*system).boot_services };
 
-    // phase, records, first, last boot, post code injected
     let mut state = [0u8; 20];
     let (status, _, _) = get(rt, &TEST, STATE, &mut state);
     let word = |state: &[u8; 20], i: usize| {

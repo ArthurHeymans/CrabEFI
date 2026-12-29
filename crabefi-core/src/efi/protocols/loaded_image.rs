@@ -1,26 +1,9 @@
-//! EFI Loaded Image Protocol
-//!
-//! This module provides the EFI_LOADED_IMAGE_PROTOCOL which allows loaded images
-//! to query information about themselves (base address, size, etc.).
-
 use core::ffi::c_void;
 use r_efi::efi::{Guid, Handle, SystemTable};
 use r_efi::protocols::loaded_image;
 
-/// Re-export the GUID for external use
 pub const LOADED_IMAGE_PROTOCOL_GUID: Guid = loaded_image::PROTOCOL_GUID;
 
-/// Create a new Loaded Image Protocol instance for a loaded EFI application
-///
-/// # Arguments
-/// * `parent_handle` - Handle of the image that loaded this image (firmware image handle)
-/// * `system_table` - Pointer to the EFI system table
-/// * `device_handle` - Handle of the device the image was loaded from
-/// * `image_base` - Base address where the image is loaded
-/// * `image_size` - Size of the loaded image in bytes
-///
-/// # Returns
-/// A boxed LoadedImageProtocol instance (leaked for static lifetime)
 pub fn create_loaded_image_protocol(
     parent_handle: Handle,
     system_table: *mut SystemTable,
@@ -28,8 +11,6 @@ pub fn create_loaded_image_protocol(
     image_base: u64,
     image_size: u64,
 ) -> *mut loaded_image::Protocol {
-    // We allocate this using the EFI allocator and leak it
-    // In a real implementation, this would be freed when the image is unloaded
     use crate::efi::utils::allocate_protocol_value_with_log;
 
     let ptr = allocate_protocol_value_with_log(
@@ -39,7 +20,7 @@ pub fn create_loaded_image_protocol(
             parent_handle,
             system_table,
             device_handle,
-            file_path: core::ptr::null_mut(), // TODO: Create device path
+            file_path: core::ptr::null_mut(),
             reserved: core::ptr::null_mut(),
             load_options_size: 0,
             load_options: core::ptr::null_mut(),
@@ -47,9 +28,6 @@ pub fn create_loaded_image_protocol(
             image_size,
             image_code_type: r_efi::efi::LOADER_CODE,
             image_data_type: r_efi::efi::LOADER_DATA,
-            // Images are resident unless they explicitly install their own unload
-            // handler. A successful firmware-provided default would let callers
-            // free driver code that never opted into unloading.
             unload: None,
         },
     );
@@ -67,11 +45,6 @@ pub fn create_loaded_image_protocol(
     ptr
 }
 
-/// Set the code/data memory types from the PE/COFF subsystem.
-///
-/// `pe::load_image` has already finalized the image's code/data memory map;
-/// this only mirrors those types in the protocol before publication.
-///
 /// # Safety
 /// The protocol pointer must be valid and describe an image loaded with the
 /// supplied subsystem's memory types.

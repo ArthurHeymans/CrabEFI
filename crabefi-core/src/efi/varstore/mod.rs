@@ -1,8 +1,3 @@
-//! Boot-only EDK2 variable persistence and runtime-image importer.
-//!
-//! Persistent records are imported directly into the authoritative runtime
-//! image store. The boot image retains no variable copy or EBS snapshot.
-
 pub mod edk2;
 #[cfg(feature = "variable-store")]
 pub mod persistence;

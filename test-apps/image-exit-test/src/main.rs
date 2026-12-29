@@ -1,9 +1,3 @@
-//! Reload this application from the same disk as a child and grandchild.
-//! Each child exits from a helper; its parent checks status, copied UTF-16 data,
-//! and removal of the child's Loaded Image protocol before continuing.
-//! On x86-64 the parent then exits Boot Services with a notify function that
-//! writes to the console, reports on COM1 and resets, which ends the run.
-
 #![no_std]
 #![no_main]
 
@@ -51,7 +45,6 @@ fn loaded(bs: &BootServices, handle: Handle) -> Result<*mut loaded_image::Protoc
     }
 }
 
-/// Size of a firmware-owned device path, including its end node.
 unsafe fn path_size(path: *const device_path::Protocol) -> Option<usize> {
     if path.is_null() {
         return None;
@@ -81,15 +74,11 @@ unsafe fn path_size(path: *const device_path::Protocol) -> Option<usize> {
 #[repr(C, align(8))]
 struct PathBuffer([u8; 8192]);
 
-/// Build an absolute path to this image using its own boot device, not whichever
-/// filesystem happens to be enumerated first.
 fn self_path(bs: &BootServices, image: &loaded_image::Protocol) -> Option<PathBuffer> {
     let path = image.file_path;
     // SAFETY: file_path is owned by the installed Loaded Image protocol.
     let file_size = unsafe { path_size(path) }?;
     let mut result = PathBuffer([0; 8192]);
-    // A file-only path needs the device handle's path prepended. CrabEFI also
-    // supplies complete paths, which must not have their device prefix doubled.
     let file_only = unsafe { (*path).r#type == 4 && (*path).sub_type == 4 };
     let prefix = if file_only {
         let mut device: *mut c_void = ptr::null_mut();
@@ -140,7 +129,6 @@ fn run_child(handle: Handle, st: *mut SystemTable, depth: u32) -> Result<(), &'s
             return Err("child protocol missing before StartImage");
         }
     };
-    // The load-option storage and full path live until StartImage finishes.
     unsafe {
         (*child_protocol).load_options = ptr::from_ref(&depth).cast_mut().cast();
         (*child_protocol).load_options_size = size_of::<u32>() as u32;
@@ -153,7 +141,6 @@ fn run_child(handle: Handle, st: *mut SystemTable, depth: u32) -> Result<(), &'s
         && size == size_of_val(expected_data)
         && !data.is_null()
         && unsafe { core::slice::from_raw_parts(data, expected_data.len()) == expected_data };
-    // FreePool is the caller's responsibility, even when assertions fail.
     let free_status = if data.is_null() {
         Status::SUCCESS
     } else {
@@ -181,8 +168,6 @@ fn expected(depth: u32) -> (Status, &'static [u16]) {
     }
 }
 
-// Force a real helper call. The code after Exit is a failure, never a success
-// return path: an implementation that merely returns the requested status fails.
 #[inline(never)]
 fn exit_from_helper(handle: Handle, st: *mut SystemTable, depth: u32) -> Status {
     let (status, data) = expected(depth);
@@ -191,12 +176,6 @@ fn exit_from_helper(handle: Handle, st: *mut SystemTable, depth: u32) -> Status 
     fail(st, "Exit returned to its helper")
 }
 
-/// EFI entry point.
-///
-/// # Arguments
-/// Firmware supplies the image handle and system table.
-/// # Returns
-/// SUCCESS only after all parent-side assertions pass; children use Exit.
 /// # Safety
 /// The firmware must provide a valid system table and installed image handle.
 #[unsafe(no_mangle)]
@@ -220,7 +199,6 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, st: *mut SystemTable) -> 
                 return fail(st, reason);
             }
         }
-        // On x86-64 the exit test reports the result itself and resets.
         #[cfg(target_arch = "x86_64")]
         {
             fail(st, exit_boot_services(handle, st))
@@ -243,8 +221,6 @@ pub unsafe extern "efiapi" fn efi_main(handle: Handle, st: *mut SystemTable) -> 
 #[cfg(target_arch = "x86_64")]
 static EXIT_NOTIFIED: AtomicBool = AtomicBool::new(false);
 
-/// Runs inside ExitBootServices. Console output from here re-enters the
-/// firmware while it is signalling the exit event group.
 #[cfg(target_arch = "x86_64")]
 extern "efiapi" fn on_exit_boot_services(_event: efi::Event, context: *mut c_void) {
     print(
@@ -286,9 +262,6 @@ fn serial(text: &str) {
     wait(TRANSMITTER_EMPTY);
 }
 
-/// Report on COM1 and reset. QEMU runs with `-no-reboot`, so the reset ends
-/// the run. Used once ExitBootServices has been attempted: the firmware may
-/// have torn down Boot Services, so returning to it is not an option.
 #[cfg(target_arch = "x86_64")]
 fn report_and_reset(st: *mut SystemTable, message: &str) -> ! {
     serial(message);
@@ -299,9 +272,6 @@ fn report_and_reset(st: *mut SystemTable, message: &str) -> ! {
     }
 }
 
-/// Exit Boot Services with an image-owned notify function registered, report
-/// the result on COM1, then reset. Returns the reason only on a failure before
-/// the first exit attempt, with the notify event closed again.
 #[cfg(target_arch = "x86_64")]
 fn exit_boot_services(handle: Handle, st: *mut SystemTable) -> &'static str {
     let bs = unsafe { &*(*st).boot_services };
@@ -322,7 +292,6 @@ fn exit_boot_services(handle: Handle, st: *mut SystemTable) -> &'static str {
     struct MapBuffer([u8; 64 * 1024]);
     static mut MAP: MapBuffer = MapBuffer([0; 64 * 1024]);
     let mut attempted = false;
-    // The map key changes once the notify function runs, so retry once.
     for _ in 0..2 {
         let mut size = size_of::<MapBuffer>();
         let (mut key, mut descriptor_size, mut version) = (0, 0, 0);
@@ -342,8 +311,6 @@ fn exit_boot_services(handle: Handle, st: *mut SystemTable) -> &'static str {
                     "[FAIL] image_exit: GetMemoryMap failed after ExitBootServices\r\n",
                 );
             }
-            // The firmware frees this image when it returns: never leave its
-            // notify function registered.
             unsafe { (bs.close_event)(event) };
             return "GetMemoryMap failed";
         }

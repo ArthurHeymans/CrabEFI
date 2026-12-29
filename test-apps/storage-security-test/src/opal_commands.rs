@@ -1,9 +1,3 @@
-//! Commands with every length and route that Opal software uses.
-//!
-//! For emulated drives only: TPER_RESET can lock a real one. On every route the
-//! drive first has to answer as an emulated one. It logs what it receives, and the
-//! femu suite `opal` compares that with this list.
-
 use core::ffi::c_void;
 use r_efi::efi::{Guid, Handle, Status};
 use r_efi::protocols::device_path;
@@ -22,8 +16,6 @@ use crate::scsi_passthru::{
 use crate::storage_security::{StorageSecurityCommandProtocol, STORAGE_SECURITY_COMMAND_GUID};
 use crate::{console, efi_helpers};
 
-/// The session ComID of the emulated drives. Its two bytes differ, so a swapped
-/// or lost byte shows.
 const SESSION_COM_ID: u16 = 0x1234;
 const TPER_RESET_COM_ID: u16 = 0x0004;
 const LEVEL_0_DISCOVERY: u16 = 0x0001;
@@ -59,7 +51,6 @@ pub fn test_opal_commands() -> Result<bool, Status> {
     Ok(true)
 }
 
-/// The device path on a handle, without its end node.
 fn path(handle: Handle) -> &'static [u8] {
     let path: *mut u8 = efi_helpers::open_protocol(handle, &device_path::PROTOCOL_GUID);
     if path.is_null() {
@@ -79,22 +70,17 @@ fn path(handle: Handle) -> &'static [u8] {
     }
 }
 
-/// Aligned for every pass-through protocol.
 #[repr(align(4096))]
 struct Buffer([u8; 4096]);
 
 impl Buffer {
-    /// Bytes that show a lost, moved or repeated block.
     fn pattern() -> Self {
         Self(core::array::from_fn(|i| (i % 251) as u8))
     }
 
-    /// Check a reply that Security Protocol 1 gave to `com_id`.
     fn check_reply(&self, com_id: u16) -> Result<(), Status> {
         let genuine = match com_id {
             LEVEL_0_DISCOVERY => self.session_com_id() == Some(SESSION_COM_ID),
-            // A ComPacket header: reserved, ComID, and an extension that is not
-            // zero when the drive has no such ComID.
             _ => self.0[..8] == [0, 0, 0, 0, 0x12, 0x34, 0, 0],
         };
         if genuine {
@@ -105,14 +91,11 @@ impl Buffer {
         }
     }
 
-    /// The base ComID in a Level 0 Discovery reply of an Opal 2 drive.
     fn session_com_id(&self) -> Option<u16> {
         const HEADER_LEN: usize = 48;
         let reply = &self.0[..512];
-        // The length does not count its own four bytes.
         let len = u32::from_be_bytes(reply[..4].try_into().ok()?) as usize + 4;
         let mut features = reply.get(HEADER_LEN..len)?;
-        // Each feature has a code, a version, and the length of its data.
         while let [c0, c1, _, len, rest @ ..] = features {
             let data = rest.get(..usize::from(*len))?;
             if [*c0, *c1] == FEATURE_OPAL_V2 {
@@ -140,7 +123,6 @@ fn check(status: Status) -> Result<(), Status> {
     }
 }
 
-/// Receive 512 bytes with Security Protocol 1, and check them.
 fn receive(
     protocol: *mut StorageSecurityCommandProtocol,
     media_id: u32,
@@ -187,7 +169,6 @@ fn through_storage_security(disk: Handle) -> Result<(), Status> {
             )
         })?;
     }
-    // Without data, the buffers may be null. The drives refuse such commands.
     let com_id = SESSION_COM_ID.swap_bytes();
     // SAFETY: the protocol is live.
     let without_data = unsafe {
@@ -229,7 +210,6 @@ fn through_nvme(controller: Handle) -> Result<(), Status> {
         command.cdw10 = protocol_id << 24 | u32::from(com_id) << 8;
         command.cdw11 = 512;
         packet.transfer_buffer = data.0.as_mut_ptr().cast::<c_void>();
-        // More than the command uses.
         packet.transfer_length = 1024;
         packet.nvme_cmd = &mut command;
         packet.nvme_completion = &mut completion;
@@ -245,7 +225,6 @@ fn through_nvme(controller: Handle) -> Result<(), Status> {
     Ok(())
 }
 
-/// How the drive moves data for an ATA command, as `packet.protocol` has it.
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u8)]
 enum Transfer {
@@ -258,7 +237,6 @@ enum Transfer {
 
 fn through_ata(controller: Handle) -> Result<(), Status> {
     use Transfer::{NonData, PioIn, PioOut, UdmaIn, UdmaOut};
-    // Transfer lengths are in bytes, and the sector count register has them.
     const LENGTH_BYTES_IN_SECTOR_COUNT: u8 = 0x80 | 0x20;
     const ATA_STATUS_ERROR: u8 = 0x01;
 
@@ -266,8 +244,6 @@ fn through_ata(controller: Handle) -> Result<(), Status> {
     let mut port = 0xffff;
     // SAFETY: the protocol is live.
     check(unsafe { ((*protocol).get_next_port)(protocol, &mut port) })?;
-    // The drive refuses a TCG command without data, and must then still accept
-    // the last command.
     for (command, transfer, com_id) in [
         (0x5c, PioIn, LEVEL_0_DISCOVERY),
         (0x5c, PioIn, SESSION_COM_ID),
@@ -333,12 +309,10 @@ fn through_ata(controller: Handle) -> Result<(), Status> {
 fn through_scsi(disk: Handle) -> Result<(), Status> {
     const SECURITY_PROTOCOL_IN: u8 = 0xa2;
     const SECURITY_PROTOCOL_OUT: u8 = 0xb5;
-    /// The length counts 512-byte blocks. The TCG protocols require it.
     const INC_512: u8 = 0x80;
     const READ: u8 = 0;
     const WRITE: u8 = 1;
     const CHECK_CONDITION: u8 = 2;
-    // Sense key ILLEGAL REQUEST, additional sense code INVALID FIELD IN CDB.
     const INVALID_FIELD: (u8, u8) = (0x05, 0x24);
 
     let protocol: *mut ExtScsiPassThruProtocol = open(disk, &EXT_SCSI_PASS_THRU_GUID)?;
@@ -354,9 +328,8 @@ fn through_scsi(disk: Handle) -> Result<(), Status> {
         console().print_line("    Success for a SCSI reset that did not happen");
         return Err(Status::DEVICE_ERROR);
     }
-    // Only target 0 is this drive.
-    let mut cdb = [0u8; 6]; // TEST UNIT READY
-                            // SAFETY: all-zero is valid for this plain structure.
+    let mut cdb = [0u8; 6];
+    // SAFETY: all-zero is valid for this plain structure.
     let mut packet: ExtScsiPassThruScsiRequestPacket = unsafe { core::mem::zeroed() };
     packet.cdb = cdb.as_mut_ptr().cast();
     packet.cdb_length = cdb.len() as u8;
@@ -380,8 +353,6 @@ fn through_scsi(disk: Handle) -> Result<(), Status> {
     }
 
     let mut target = [0u8; 16];
-    // The drive refuses a length in bytes, and must then still accept the last
-    // command.
     for (opcode, protocol_id, com_id, flags) in [
         (SECURITY_PROTOCOL_IN, 1, LEVEL_0_DISCOVERY, INC_512),
         (SECURITY_PROTOCOL_IN, 1, SESSION_COM_ID, INC_512),
@@ -410,7 +381,6 @@ fn through_scsi(disk: Handle) -> Result<(), Status> {
         } else {
             packet.data_direction = WRITE;
             packet.out_data_buffer = data.0.as_mut_ptr().cast();
-            // More than the command uses.
             packet.out_transfer_length = 1024;
         }
         // SAFETY: the packet points at live and large enough buffers.

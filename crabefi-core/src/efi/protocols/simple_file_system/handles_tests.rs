@@ -15,8 +15,6 @@ fn reservations_grow_past_32_without_moving_protocol_addresses() {
     }
 }
 
-/// Under Miri this checks that published protocol pointers stay valid for
-/// reads after handle bookkeeping changes and the pool grows new slabs.
 #[test]
 fn published_protocols_stay_readable_across_mutation_and_growth() {
     let mut pool = FilePool::new();
@@ -78,19 +76,14 @@ fn denied_growth_preserves_existing_storage_and_can_reuse_a_freed_slot() {
 fn allocator_failures_do_not_publish_partial_slabs_or_consume_reservations() {
     use crate::test_allocator::with_budget;
 
-    // Growing reserves the handle slab, the protocol slab, both outer
-    // vectors and the node vector.
     const GROWTH_ALLOCATIONS: usize = 5;
     {
-        // Exactly that many: a new allocation site must join the sweep below.
         let mut pool = FilePool::new();
         let (result, attempts) = with_budget(GROWTH_ALLOCATIONS, || pool.reserve());
         assert!(result.is_ok());
         assert_eq!(attempts, GROWTH_ALLOCATIONS);
     }
     for occupied in [0, SLOTS_PER_SLAB] {
-        // Fail each growth allocation in turn. Each case starts fresh so
-        // retained capacity cannot skip a failure.
         for allowed in 0..GROWTH_ALLOCATIONS {
             let mut pool = FilePool::new();
             let pointers: Vec<_> = (0..occupied)
@@ -118,8 +111,6 @@ fn allocator_failures_do_not_publish_partial_slabs_or_consume_reservations() {
                 assert_eq!(result.unwrap().0, 0);
                 assert_eq!(attempts, 0, "reuse must not require an allocation");
             }
-            // Retry must start at the first new slot, not skip a reservation
-            // consumed by a failed grow, even if it retained vector capacity.
             assert_eq!(pool.reserve().unwrap().0, occupied);
             assert_eq!(pool.handles.len(), occupied + SLOTS_PER_SLAB);
         }
@@ -130,8 +121,6 @@ fn allocator_failures_do_not_publish_partial_slabs_or_consume_reservations() {
 fn payload_budget_bounds_growth_without_imposing_a_fixed_32_slot_limit() {
     let mut pool = FilePool::new();
     let budget = if cfg!(miri) {
-        // Keep > 32 slots to exercise multi-slab growth and the exact budget cap
-        // without allocating hundreds of slabs under Miri.
         3 * SLOTS_PER_SLAB * SLOT_COST
     } else {
         POOL_BUDGET

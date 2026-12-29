@@ -16,8 +16,6 @@ use crate::settings::{
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Status messages describe the selected row; drop them when the selection
-/// moves. Save results stay until the draft changes.
 pub(super) fn clear_row_notice(state: &mut GraphicalState, selected_before: usize) {
     if state.selected != selected_before {
         state.status_message = None;
@@ -37,7 +35,6 @@ pub(super) fn save_graphical_changes(
     state.status_message = None;
 }
 
-/// Restore only unsaved drafts; successful writes in a partial save remain saved.
 pub(super) fn discard_graphical_changes(items: &mut [MenuItem]) {
     for item in items {
         match item {
@@ -72,7 +69,6 @@ pub(super) fn destination(nav: NavItem) -> Destination {
     })
 }
 
-/// Changes listed name by name, capped so instructions always stay visible.
 pub(super) fn change_blocks(cfr: &CfrInfo<'_>, items: &[MenuItem], cap: usize) -> Vec<Block> {
     let changes = changed_items(cfr, items);
     let mut blocks: Vec<Block> = changes
@@ -333,7 +329,6 @@ pub(super) fn restore_graphical_default(
     );
 }
 
-/// Numeric editors accept an explicit decimal or 0x-prefixed hexadecimal value.
 pub(super) fn parse_graphical_number(
     text: &str,
     min: u32,
@@ -351,7 +346,6 @@ pub(super) fn parse_graphical_number(
     Ok(n)
 }
 
-/// The selected row, as the anchor for pickers and field editors.
 fn selected_anchor(
     cfr: &CfrInfo<'_>,
     items: &[MenuItem],
@@ -401,7 +395,6 @@ pub(super) async fn edit_graphical_item(
         return;
     }
     let anchor = selected_anchor(cfr, items, state, fb);
-    // Painting the backdrop needs an immutable view; edit afterwards.
     let result: Option<SettingEdit> = {
         let snapshot: &[MenuItem] = items;
         let st: &GraphicalState = state;
@@ -564,7 +557,6 @@ pub(super) fn apply_graphical_edit(
     state: &mut GraphicalState,
     edit: SettingEdit,
 ) -> Option<bool> {
-    // Only a changed draft supersedes the previous save attempt.
     let changed = apply_edit(cfr, items, state.selected, edit)?;
     if changed {
         state.save_result = None;

@@ -1,13 +1,3 @@
-//! Retained deferred region: reservation capsule, staged capsule descriptors
-//! and the deferred variable journal.
-//!
-//! The journal is a crash-consistency mechanism, not an authenticity boundary:
-//! its CRC32 guards against torn writes and unrelated memory damage, but any
-//! attacker who can rewrite the journal can already issue runtime service
-//! calls directly. Writes are queued only after the in-image policy checks
-//! (including signature verification for authenticated variables) have
-//! accepted them.
-
 use crabefi_efi_types::crc32;
 use crabefi_runtime_abi::{
     VariableTimestamp,
@@ -24,20 +14,12 @@ use crate::auth::MAX_AUTHENTICATED_ENVELOPE_SIZE;
 use crate::efi::{self, VariableAttributes};
 
 pub const MAX_NAME_LEN: usize = 64;
-/// Records carry the complete authenticated input envelope so a full-width
-/// envelope always fits a single journal entry.
 #[cfg(feature = "secure-boot")]
 pub const MAX_DATA_SIZE: usize = MAX_AUTHENTICATED_ENVELOPE_SIZE;
 #[cfg(not(feature = "secure-boot"))]
 pub const MAX_DATA_SIZE: usize = crabefi_runtime_abi::MAX_VARIABLE_DATA_SIZE;
 pub const MAX_ENTRY_SIZE: usize =
     core::mem::size_of::<VariableRecordHeader>() + (MAX_NAME_LEN + 1) * 2 + MAX_DATA_SIZE;
-
-// Capacity note: the retained deferred buffer reserved by the payload linker
-// scripts is 128 KiB, of which [`JOURNAL_OFFSET`] is reserved for the private
-// reservation capsule. That leaves room for two full-width entries plus the
-// journal header; smaller entries pack more densely. If `MAX_DATA_SIZE` or
-// `MAX_ENTRY_SIZE` grows, grow the linker reservation to match.
 
 const RECORD_MAGIC: u16 = 0xaa55;
 const STATE_VALID: u8 = 0x7f;
@@ -56,8 +38,6 @@ mod entry_flags {
     pub const ACKNOWLEDGED: u8 = 0x80;
 }
 
-/// `EFI_CAPSULE_BLOCK_DESCRIPTOR`: a data block, or a continuation pointer
-/// when `length` is zero.
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub struct CapsuleBlockDescriptor {
@@ -74,7 +54,6 @@ impl CapsuleBlockDescriptor {
     }
 }
 
-/// `EFI_CAPSULE_HEADER`.
 #[repr(C)]
 #[derive(Clone, Copy, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct CapsuleHeader {
@@ -95,9 +74,6 @@ impl CapsuleHeader {
     }
 }
 
-/// Block descriptors at the start of the region: the reservation capsule,
-/// then either the list terminator or a continuation to the staged
-/// capsule's scatter-gather list.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct Descriptors {
@@ -150,7 +126,6 @@ impl DeferredHeader {
         header
     }
 
-    /// CRC over magic, version, flags, entry count, total size and features.
     fn header_crc(&self) -> u32 {
         const COUNTED: usize = core::mem::offset_of!(DeferredHeader, header_crc);
         let mut bytes = [0u8; COUNTED + 8];
@@ -243,8 +218,6 @@ struct VariableRecordHeader {
     name_len: U16,
     reserved2: U16,
     data_len: U32,
-    /// Was an unused, always-zero monotonic count; see
-    /// [`VariableRecord::result_digest`].
     result_digest: U64,
     timestamp: VariableTimestampWire,
     crc: U32,
@@ -259,11 +232,6 @@ pub struct VariableRecord<'a> {
     pub name: [u16; MAX_NAME_LEN + 1],
     pub data: &'a [u8],
     pub timestamp: VariableTimestamp,
-    /// Authenticated appends carry a digest of the data they leave behind.
-    /// Replay persists a record before acknowledging it, so after a reset in
-    /// between, a variable that already holds this digest has the append and
-    /// must not get it twice. 0 when the record has none (other writes, or
-    /// records from older images).
     pub result_digest: u64,
     pub crc: u32,
 }
@@ -278,7 +246,6 @@ impl VariableRecord<'_> {
     }
 }
 
-/// Scratch space for serializing one journal record.
 #[repr(C)]
 pub struct DeferredTransaction {
     bytes: [u8; MAX_ENTRY_SIZE],
@@ -300,16 +267,9 @@ pub struct DeferredWrite<'a> {
     pub timestamp: VariableTimestamp,
     pub authenticated: bool,
     pub deletion: bool,
-    /// For an authenticated append: a nonzero digest of the variable's data
-    /// once the append is applied (see [`VariableRecord::result_digest`]);
-    /// 0 for every other write.
     pub result_digest: u64,
 }
 
-/// The retained buffer shared with the next boot.
-///
-/// Layout: capsule block [`Descriptors`] at offset 0, the reservation capsule
-/// at [`RESERVATION_CAPSULE_OFFSET`] and the journal at [`JOURNAL_OFFSET`].
 pub struct DeferredRegion<'a> {
     bytes: &'a mut [u8],
 }
@@ -343,15 +303,6 @@ impl<'a> DeferredRegion<'a> {
             .map_err(|_| efi::Status::DEVICE_ERROR)
     }
 
-    /// Prepare the reservation capsule and deferred journal.
-    ///
-    /// The reservation capsule makes coreboot reserve this range before
-    /// optional DRAM clearing. Its descriptor address is published
-    /// persistently during the preceding boot, while the staged capsule
-    /// descriptors are filled only by a successful post-EBS `UpdateCapsule()`.
-    ///
-    /// # Returns
-    /// The address of the descriptor list.
     pub fn prepare_retained(&mut self) -> Result<u64, efi::Status> {
         self.open_journal()?;
         self.write_reservation_capsule()?;
@@ -359,8 +310,6 @@ impl<'a> DeferredRegion<'a> {
         Ok(self.bytes.as_ptr() as u64)
     }
 
-    // A platform that reserves the buffer itself goes straight to replay,
-    // without publishing capsule descriptors or a CapsuleUpdateData variable.
     fn open_journal(&mut self) -> Result<(&mut [u8], DeferredHeader), efi::Status> {
         if !self.has_journal() || u32::try_from(self.bytes.len()).is_err() {
             return Err(efi::Status::OUT_OF_RESOURCES);
@@ -369,9 +318,6 @@ impl<'a> DeferredRegion<'a> {
         let mut header = read_header(journal)?;
         reject_profile_mismatch(&header)?;
         if !header.same_format() {
-            // Journal wire formats are not replay-compatible. Discard entries
-            // from other formats rather than permanently rejecting retained
-            // memory that still carries our magic with a different version.
             header = initialize_journal(journal)?;
         } else if !valid_journal(journal, &header) {
             return Err(efi::Status::DEVICE_ERROR);
@@ -387,8 +333,6 @@ impl<'a> DeferredRegion<'a> {
             .checked_sub(RESERVATION_CAPSULE_OFFSET)
             .and_then(|size| u32::try_from(size).ok())
             .ok_or(efi::Status::OUT_OF_RESOURCES)?;
-        // The recognized outer wrapper lets coreboot reserve and coalesce the
-        // range; the nested private GUID and marker remain its identity.
         self.descriptors()?.reservation = CapsuleBlockDescriptor::new(
             capsule_size.into(),
             base + RESERVATION_CAPSULE_OFFSET as u64,
@@ -412,14 +356,6 @@ impl<'a> DeferredRegion<'a> {
         Ok(())
     }
 
-    /// Stage one caller-provided capsule behind the reservation capsule.
-    ///
-    /// The caller's scatter-gather list is linked in as a continuation
-    /// descriptor and never read here: its address is physical, so after
-    /// `SetVirtualAddressMap` it is not a dereferenceable pointer, and the
-    /// OS allocates it in ordinary memory no runtime mapping covers.
-    /// coreboot validates every block when it coalesces capsules on the
-    /// next boot (as EDK2 does, which also only records the address).
     pub fn stage_capsule(&mut self, scatter_gather_list: u64) -> Result<(), efi::Status> {
         if !self.has_journal() || scatter_gather_list == 0 {
             return Err(efi::Status::INVALID_PARAMETER);
@@ -429,7 +365,6 @@ impl<'a> DeferredRegion<'a> {
         Ok(())
     }
 
-    /// Check compatibility before the caller stages any live variable transaction.
     pub fn validate_profile(&self) -> Result<(), efi::Status> {
         let header = read_header(self.journal()?)?;
         reject_profile_mismatch(&header)?;
@@ -440,8 +375,6 @@ impl<'a> DeferredRegion<'a> {
         }
     }
 
-    /// Append one record to the journal, recycling it when every entry has
-    /// been acknowledged and the record does not fit.
     pub fn queue_write(
         &mut self,
         transaction: &mut DeferredTransaction,
@@ -499,11 +432,6 @@ impl<'a> DeferredRegion<'a> {
             .map_err(|_| efi::Status::DEVICE_ERROR)
     }
 
-    /// Hand every unacknowledged record to `apply` in order, acknowledging
-    /// each one once `apply` has durably persisted it.
-    ///
-    /// # Returns
-    /// The number of records applied.
     pub fn replay(
         &mut self,
         mut apply: impl FnMut(&VariableRecord, bool, bool) -> Result<(), efi::Status>,
@@ -527,11 +455,6 @@ impl<'a> DeferredRegion<'a> {
                     entry.header.flags & entry_flags::IS_AUTHENTICATED != 0,
                     entry.header.flags & entry_flags::IS_DELETION != 0,
                 )?;
-                // The callback completed durable persistence. Journal CRC
-                // calculation masks the acknowledgement bit, so this one-byte
-                // consume marker does not invalidate later records. Retention
-                // across a reset is provided by the platform's deferred-buffer
-                // contract.
                 *journal
                     .get_mut(HEADER_SIZE + offset)
                     .ok_or(efi::Status::DEVICE_ERROR)? = acknowledged;
@@ -543,7 +466,6 @@ impl<'a> DeferredRegion<'a> {
     }
 }
 
-/// Copy `source` into `destination`, which must have the same length.
 fn copy(destination: &mut [u8], source: &[u8]) -> Result<(), efi::Status> {
     if destination.len() != source.len() {
         return Err(efi::Status::DEVICE_ERROR);
@@ -558,7 +480,6 @@ fn read_header(journal: &[u8]) -> Result<DeferredHeader, efi::Status> {
         .map_err(|_| efi::Status::DEVICE_ERROR)
 }
 
-/// Zero the journal and write an empty header.
 fn initialize_journal(journal: &mut [u8]) -> Result<DeferredHeader, efi::Status> {
     journal.fill(0);
     let header = DeferredHeader::empty();
@@ -568,8 +489,6 @@ fn initialize_journal(journal: &mut [u8]) -> Result<DeferredHeader, efi::Status>
     Ok(header)
 }
 
-// CRC is local integrity, not authentication. Refuse a different profile before
-// parsing its differently bounded entries or modifying any retained bytes.
 fn reject_profile_mismatch(header: &DeferredHeader) -> Result<(), efi::Status> {
     if header.same_format()
         && u64::from_le_bytes(header.features) != crate::RUNTIME_IMAGE_FEATURE_BITS
@@ -580,7 +499,6 @@ fn reject_profile_mismatch(header: &DeferredHeader) -> Result<(), efi::Status> {
     }
 }
 
-/// The `total_size` entry bytes following the journal header.
 fn journal_body<'j>(journal: &'j [u8], header: &DeferredHeader) -> Option<&'j [u8]> {
     journal.get(HEADER_SIZE..HEADER_SIZE.checked_add(header.total_size())?)
 }
@@ -592,11 +510,9 @@ fn valid_journal(journal: &[u8], header: &DeferredHeader) -> bool {
             .is_some_and(|crc| crc == header.data_crc.get())
 }
 
-/// One journal entry within the journal body.
 struct Entry<'a> {
     header: EntryHeader,
     record: &'a [u8],
-    /// Body offset just past this entry.
     end: usize,
 }
 
@@ -613,7 +529,6 @@ fn entry_at(body: &[u8], offset: usize) -> Option<Entry<'_>> {
     })
 }
 
-/// Walk `count` entries of `body`, yielding `None` at the first malformed one.
 fn entries(body: &[u8], count: u16) -> impl Iterator<Item = Option<Entry<'_>>> {
     let mut offset = Some(0);
     (0..count).map_while(move |_| {
@@ -623,14 +538,12 @@ fn entries(body: &[u8], count: u16) -> impl Iterator<Item = Option<Entry<'_>>> {
     })
 }
 
-/// Whether `count` well-formed entries exactly fill `body`.
 fn layout_valid(body: &[u8], count: u16) -> bool {
     entries(body, count)
         .try_fold(0, |_, entry| entry.map(|entry| entry.end))
         .is_some_and(|end| end == body.len())
 }
 
-/// CRC of a well-formed body with every acknowledgement bit masked.
 fn body_crc(body: &[u8], count: u16) -> Option<u32> {
     if !layout_valid(body, count) {
         return None;
@@ -655,7 +568,6 @@ fn all_acknowledged(journal: &[u8], header: &DeferredHeader) -> bool {
     })
 }
 
-/// Serialize `write` into the transaction scratch space.
 fn serialize_record<'t>(
     transaction: &'t mut DeferredTransaction,
     write: &DeferredWrite<'_>,
@@ -812,7 +724,6 @@ mod tests {
 
     #[test]
     fn full_journal_recycles_only_when_every_entry_is_acknowledged() {
-        // Room for exactly two entries with a one-unit name and one data byte.
         const ENTRY_SIZE: usize =
             ENTRY_HEADER_SIZE + core::mem::size_of::<VariableRecordHeader>() + 2 * 2 + 1;
         let mut buffer = vec![0u8; JOURNAL_OFFSET + HEADER_SIZE + 2 * ENTRY_SIZE];

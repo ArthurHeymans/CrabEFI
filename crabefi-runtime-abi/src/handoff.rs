@@ -1,12 +1,7 @@
-//! Fixed-width initialization, platform, and bridge records.
-
 use crate::format::{EFI_PAGE_SIZE, MAX_SECTIONS, architecture};
 
-/// Two pages precede the journal, even when the platform retains it directly.
 pub const JOURNAL_OFFSET: usize = 2 * EFI_PAGE_SIZE as usize;
 
-/// Leave at least one page for the journal. Both capsule and journal lengths
-/// are represented by 32-bit fields on the wire.
 pub const fn valid_deferred_size(size: u64) -> bool {
     size > JOURNAL_OFFSET as u64
         && size <= u32::MAX as u64
@@ -16,11 +11,8 @@ pub const fn valid_deferred_size(size: u64) -> bool {
 pub const MAX_EXTERNAL_RANGES: usize = 8;
 pub const MAX_VARIABLES: usize = 64;
 pub const MAX_VARIABLE_NAME_LEN: usize = 64;
-/// Largest single variable. Microsoft's dbx alone is over 21 KiB, and it
-/// only grows as revocations are appended.
 pub const MAX_VARIABLE_DATA_SIZE: usize = 32 * 1024;
 pub const MAX_CONFIGURATION_TABLES: usize = 24;
-/// Maximum runtime memory descriptors passed to `runtime_image_prepare_ebs`.
 pub const MAX_RUNTIME_DESCRIPTORS: usize = 32;
 
 pub mod time_mechanism {
@@ -42,7 +34,6 @@ pub mod reset_mechanism {
     pub const X86_CF9_INIT: u32 = 5;
 }
 
-/// Parsed [`RuntimeTimeConfig::mechanism`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimeMechanism {
     Unsupported,
@@ -76,7 +67,6 @@ impl TryFrom<u32> for TimeMechanism {
     }
 }
 
-/// Parsed [`RuntimeResetConfig::mechanism`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResetMechanism {
     X86Legacy,
@@ -122,16 +112,10 @@ pub mod configuration_policy {
 pub mod bridge_operation {
     pub const PERSIST_WRITE: u32 = 1;
     pub const PERSIST_DELETE: u32 = 2;
-    /// Ask boot firmware whether its physical-presence setup action is
-    /// currently authorizing an unsigned PK deletion. This never writes media.
     pub const AUTHORIZE_SETUP_PK_DELETE: u32 = 3;
-    /// Ask boot firmware whether its physical-presence setup action is
-    /// currently writing exactly this SecureBootEnable value. This never
-    /// writes media.
     pub const AUTHORIZE_SETUP_SECURE_BOOT_ENABLE: u32 = 4;
 }
 
-/// UEFI memory descriptor shared by the boot allocator and runtime-image ABI.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryDescriptor {
@@ -203,12 +187,9 @@ pub struct RuntimeResetConfig {
     pub io_or_mmio_base: u64,
 }
 
-/// Variable services owned by a payload MM image in SMM; the ring-0 image
-/// forwards them through a communication buffer instead of using its own store.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MmProxyConfig {
-    /// Physical communication buffer in RuntimeServicesData memory.
     pub comm_base: u64,
     pub comm_size: u64,
     /// Value written to the APM control port to enter SMM.
@@ -226,9 +207,6 @@ pub struct RuntimeHandoff {
     pub reserved0: u16,
     pub image_base: u64,
     pub image_size: u32,
-    /// [`crate::format::ABI_VERSION`] the boot image stamps and the runtime
-    /// image requires; occupies the former `reserved1` slot, so a handoff
-    /// from a pre-versioning boot image reads as version 0.
     pub abi_version: u32,
     pub boot_bridge: u64,
     pub deferred_buffer_base: u64,
@@ -285,14 +263,12 @@ impl RuntimeHandoff {
         }
     }
 
-    /// The populated prefix of `sections`.
     pub fn sections(&self) -> Result<&[LoadedSection], HandoffError> {
         self.sections
             .get(..usize::from(self.section_count))
             .ok_or(HandoffError::Count)
     }
 
-    /// The populated prefix of `ranges`.
     pub fn ranges(&self) -> Result<&[RuntimeExternalRange], HandoffError> {
         self.ranges
             .get(..usize::from(self.range_count))
@@ -469,7 +445,6 @@ pub struct RelocationImport {
     pub reserved: [u8; 12],
 }
 
-/// Pointer-free serialized EFI timestamp used by boot variable import.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VariableTimestamp {
