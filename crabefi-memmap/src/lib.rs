@@ -1281,6 +1281,35 @@ impl<const ENTRIES: usize, const OWNERS: usize, const ADDRESS_LIMIT: u64>
         Ok(())
     }
 
+    /// Add device memory that the runtime services use, so that the OS maps it
+    /// for them.
+    pub fn add_runtime_mmio(&mut self, base: u64, size: u64) -> Result<(), efi::Status> {
+        self.require_active()?;
+        let range = PageRange::from_bytes(base, PageCount::covering_bytes(size).get())
+            .ok_or(efi::Status::INVALID_PARAMETER)?;
+        let end = range.end_bytes();
+        let attribute = attributes::EFI_MEMORY_UC | attributes::EFI_MEMORY_RUNTIME;
+        let known = [MemoryType::MemoryMappedIo, MemoryType::ReservedMemoryType];
+        if let Some(index) = self.find_descriptor(range, &known) {
+            self.retype_range(index, range, MemoryType::MemoryMappedIo, attribute)?;
+        } else if self
+            .entries
+            .iter()
+            .any(|entry| entry.physical_start < end && entry.end() > range.start_bytes())
+        {
+            // Part of it is something else, such as RAM.
+            return Err(efi::Status::INVALID_PARAMETER);
+        } else {
+            self.insert_descriptor(descriptor_for_range(
+                MemoryType::MemoryMappedIo,
+                range,
+                attribute,
+            ))?;
+        }
+        self.map_key_offset += 1;
+        Ok(())
+    }
+
     pub fn memory_type_at(&self, address: u64) -> Option<MemoryType> {
         self.entries
             .iter()

@@ -63,6 +63,10 @@ pub(super) fn add_unmapped_mmio(base: u64, size: u64) -> Result<(), efi::Status>
     ALLOCATOR.with_mut(|alloc| alloc.add_unmapped_mmio(base, size))
 }
 
+pub(super) fn add_runtime_mmio(base: u64, size: u64) -> Result<(), efi::Status> {
+    ALLOCATOR.with_mut(|alloc| alloc.add_runtime_mmio(base, size))
+}
+
 pub fn force_add_region(
     physical_start: u64,
     num_pages: u64,

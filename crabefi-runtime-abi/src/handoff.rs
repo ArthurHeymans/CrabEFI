@@ -171,6 +171,18 @@ pub struct RuntimeExternalRange {
     pub attributes: u64,
 }
 
+impl RuntimeExternalRange {
+    /// Device memory that stays mapped for the runtime services.
+    pub const fn mmio(physical_base: u64, byte_len: u64) -> Self {
+        Self {
+            physical_base,
+            byte_len,
+            // EFI_MEMORY_RUNTIME
+            attributes: 1 << 63,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeTimeConfig {
