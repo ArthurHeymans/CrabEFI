@@ -235,9 +235,11 @@ impl super::XhciController {
                 core::ptr::write_bytes(input, 0, Self::input_context_len(context_size));
             }
             Self::copy_device_ep_context(input, slot.device_ctx_ptr(), context_size, 0);
-            let ep0 = Self::input_ep_context(input, context_size, 0);
+            // SAFETY: this is the slot's aligned input context, not yet published.
+            let input = unsafe { Self::input_context(input, context_size) };
+            let ep0 = input.device_mut().endpoint_mut(1);
             ep0.set_max_packet_size(max_packet);
-            Self::input_control_context(input, context_size).set_add_context_flag(1);
+            input.control_mut().set_add_context_flag(1);
             slot.sync_input_ctx_for_device()?;
             slot.input_ctx_dma()
         };

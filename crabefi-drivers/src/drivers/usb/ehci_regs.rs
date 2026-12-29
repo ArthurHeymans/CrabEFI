@@ -386,16 +386,14 @@ pub mod qtd_token {
     pub const CPAGE_SHIFT: u32 = 12;
     /// Interrupt On Complete
     pub const IOC: u32 = 1 << 15;
-    /// Total Bytes to Transfer shift
-    pub const BYTES_SHIFT: u32 = 16;
-    /// Total Bytes to Transfer mask
-    pub const BYTES_MASK: u32 = 0x7FFF << 16;
     /// Data Toggle
     pub const TOGGLE: u32 = 1 << 31;
 
     /// Error bits mask (for checking transfer errors)
     pub const ERROR_MASK: u32 = STATUS_HALTED | STATUS_BUFFER_ERR | STATUS_BABBLE | STATUS_XACT_ERR;
 }
+
+tock_registers::register_bitfields![u32, pub QTD_TOKEN [BYTES OFFSET(16) NUMBITS(15) []]];
 
 /// qTD/QH terminate bit
 pub const QTD_TERMINATE: u32 = 1;
