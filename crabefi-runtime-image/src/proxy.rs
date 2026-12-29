@@ -151,10 +151,12 @@ pub fn get_variable(
             // SAFETY: optional output pointer supplied by the caller.
             unsafe { attributes.write(request.attributes) };
         }
-        // SAFETY: the caller's buffer holds `capacity >= size` bytes.
-        read_reply(DATA_OFFSET, unsafe {
-            core::slice::from_raw_parts_mut(data.cast::<u8>(), size)
-        });
+        if size != 0 {
+            // SAFETY: the caller's buffer is non-null and holds `capacity >= size` bytes.
+            read_reply(DATA_OFFSET, unsafe {
+                core::slice::from_raw_parts_mut(data.cast::<u8>(), size)
+            });
+        }
     }
     status
 }

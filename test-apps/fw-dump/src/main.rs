@@ -231,6 +231,11 @@ fn dump_memory_map(con: &Console, system_table: *mut SystemTable) {
         return;
     }
 
+    if desc_size < core::mem::size_of::<MemoryDescriptor>() {
+        con.print_str("ERROR: invalid memory descriptor size\r\n");
+        unsafe { ((*bs).free_pool)(buffer) };
+        return;
+    }
     let num_entries = map_size / desc_size;
     con.print_str("DescriptorSize=");
     con.print_dec(desc_size as u64);
@@ -244,8 +249,14 @@ fn dump_memory_map(con: &Console, system_table: *mut SystemTable) {
     );
 
     for i in 0..num_entries {
-        let entry =
-            unsafe { &*((buffer as *const u8).add(i * desc_size) as *const MemoryDescriptor) };
+        // SAFETY: the map contains this complete descriptor at the reported stride.
+        let entry = unsafe {
+            buffer
+                .cast::<u8>()
+                .add(i * desc_size)
+                .cast::<MemoryDescriptor>()
+                .read_unaligned()
+        };
 
         // Index
         if (i as u64) < 10 {
@@ -296,7 +307,7 @@ fn dump_memory_map(con: &Console, system_table: *mut SystemTable) {
 // ACPI dump (acpidump-compatible format)
 // ============================================================================
 
-/// RSDP structure (ACPI 2.0+)
+/// RSDP prefix present in every ACPI revision.
 #[repr(C, packed)]
 struct Rsdp {
     signature: [u8; 8], // "RSD PTR "
@@ -304,6 +315,12 @@ struct Rsdp {
     oem_id: [u8; 6],
     revision: u8,
     rsdt_address: u32,
+}
+
+/// RSDP layout for ACPI 2.0 and later.
+#[repr(C, packed)]
+struct ExtendedRsdp {
+    base: Rsdp,
     length: u32,
     xsdt_address: u64,
     extended_checksum: u8,
@@ -413,14 +430,21 @@ fn dump_acpi(con: &Console, system_table: *mut SystemTable) {
     con.print_dec(rsdp_ver as u64);
     con.print_str(")\r\n");
 
-    // Dump RSDP itself
-    let rsdp = unsafe { &*(rsdp_addr as *const Rsdp) };
-    let rsdp_len = if rsdp.revision >= 2 { rsdp.length } else { 20 };
+    let rsdp_ptr = rsdp_addr as *const Rsdp;
+    // SAFETY: the firmware configuration table points to the common RSDP prefix.
+    let rsdp = unsafe { rsdp_ptr.read_unaligned() };
+    let (rsdp_len, xsdt_addr) = if rsdp.revision >= 2 {
+        // SAFETY: RSDP revision 2 and later include the extended fields.
+        let extended = unsafe { rsdp_ptr.cast::<ExtendedRsdp>().read_unaligned() };
+        (extended.length, extended.xsdt_address)
+    } else {
+        (core::mem::size_of::<Rsdp>() as u32, 0)
+    };
     dump_acpi_table_hex(con, rsdp_addr, rsdp_len, b"RSDP");
 
     // Get XSDT or RSDT
-    let (sdt_addr, is_xsdt) = if rsdp.revision >= 2 && rsdp.xsdt_address != 0 {
-        (rsdp.xsdt_address, true)
+    let (sdt_addr, is_xsdt) = if xsdt_addr != 0 {
+        (xsdt_addr, true)
     } else {
         (rsdp.rsdt_address as u64, false)
     };
@@ -431,7 +455,7 @@ fn dump_acpi(con: &Console, system_table: *mut SystemTable) {
     }
 
     // Read and dump XSDT/RSDT header
-    let sdt_hdr = unsafe { &*(sdt_addr as *const AcpiHeader) };
+    let sdt_hdr = unsafe { (sdt_addr as *const AcpiHeader).read_unaligned() };
     let sdt_len = sdt_hdr.length;
     let sdt_sig = sdt_hdr.signature;
     dump_acpi_table_hex(con, sdt_addr, sdt_len, &sdt_sig);
@@ -463,7 +487,7 @@ fn dump_acpi(con: &Console, system_table: *mut SystemTable) {
             continue;
         }
 
-        let hdr = unsafe { &*(table_addr as *const AcpiHeader) };
+        let hdr = unsafe { (table_addr as *const AcpiHeader).read_unaligned() };
         let sig = hdr.signature;
         let len = hdr.length;
 
@@ -494,7 +518,7 @@ fn dump_acpi(con: &Console, system_table: *mut SystemTable) {
         if table_addr == 0 {
             continue;
         }
-        let hdr = unsafe { &*(table_addr as *const AcpiHeader) };
+        let hdr = unsafe { (table_addr as *const AcpiHeader).read_unaligned() };
         if &hdr.signature == b"FACP" && hdr.length >= 148 {
             // FADT: X_DSDT at offset 140 (8 bytes), DSDT at offset 40 (4 bytes)
             let dsdt_addr = unsafe {
@@ -508,7 +532,7 @@ fn dump_acpi(con: &Console, system_table: *mut SystemTable) {
                 }
             };
             if dsdt_addr != 0 {
-                let dsdt_hdr = unsafe { &*(dsdt_addr as *const AcpiHeader) };
+                let dsdt_hdr = unsafe { (dsdt_addr as *const AcpiHeader).read_unaligned() };
                 if dsdt_hdr.length >= 36 && dsdt_hdr.length < 0x100000 {
                     dump_acpi_table_hex(con, dsdt_addr, dsdt_hdr.length, &dsdt_hdr.signature);
                 }

@@ -94,14 +94,13 @@ fn println(s: &str) {
     print("\n");
 }
 
-/// Convert a null-terminated CHAR16 string to a UTF-8 byte slice (ASCII only)
-/// stored in the global NAME_BUF. Returns the length used.
-unsafe fn char16_to_ascii(ptr: *const Char16) -> usize {
+/// Convert up to `units` CHAR16s to ASCII in NAME_BUF, stopping at NUL.
+unsafe fn char16_to_ascii(ptr: *const Char16, units: usize) -> usize {
     let buf = name_buf_ptr();
     let mut i = 0;
-    loop {
-        let ch = *ptr.add(i);
-        if ch == 0 || i >= 511 {
+    while i < units.min(511) {
+        let ch = ptr.add(i).read_unaligned();
+        if ch == 0 {
             break;
         }
         *buf.add(i) = if ch < 128 { ch as u8 } else { b'?' };
@@ -418,11 +417,24 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
 
         entry_count += 1;
 
-        // Extract filename from EFI_FILE_INFO
-        let info = unsafe { &*(info_buf_ptr() as *const FileInfo) };
-        let name_ptr =
-            unsafe { info_buf_ptr().add(core::mem::size_of::<FileInfo>()) as *const Char16 };
-        let name_len = unsafe { char16_to_ascii(name_ptr) };
+        // Extract filename from EFI_FILE_INFO without reading past File.Read's reply.
+        let header_len = core::mem::size_of::<FileInfo>();
+        let unit_len = core::mem::size_of::<Char16>();
+        if !(header_len + unit_len..=info_buf_len()).contains(&read_size) {
+            println("[FAIL] File.Read returned an invalid EFI_FILE_INFO size");
+            all_ok = false;
+            break;
+        }
+        // SAFETY: the fixed header and indicated number of CHAR16s fit in the reply.
+        let (info, name_len) = unsafe {
+            let buf = info_buf_ptr();
+            let info = buf.cast::<FileInfo>().read_unaligned();
+            let name_len = char16_to_ascii(
+                buf.add(header_len).cast::<Char16>(),
+                (read_size - header_len) / unit_len,
+            );
+            (info, name_len)
+        };
         let name_str = unsafe {
             core::str::from_utf8_unchecked(core::slice::from_raw_parts(name_buf_ptr(), name_len))
         };
