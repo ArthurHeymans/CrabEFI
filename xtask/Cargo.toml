@@ -44,3 +44,8 @@ femu-storage = { git = "https://github.com/ArthurHeymans/femu.git", rev = "eb436
 femu-usb = { git = "https://github.com/ArthurHeymans/femu.git", rev = "eb436b4c5016a7dbe467fbee97df7861c1755d6e", optional = true, version = "0.1.0" }
 femu-nvme = { git = "https://github.com/ArthurHeymans/femu.git", rev = "eb436b4c5016a7dbe467fbee97df7861c1755d6e", version = "0.1.0", optional = true }
 femu-x86 = { git = "https://github.com/ArthurHeymans/femu.git", rev = "eb436b4c5016a7dbe467fbee97df7861c1755d6e", version = "0.1.0", optional = true }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+fn_params_excessive_bools = "deny"

@@ -12,3 +12,8 @@ path = "src/lib.rs"
 
 [dependencies]
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+fn_params_excessive_bools = "deny"

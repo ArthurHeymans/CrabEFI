@@ -506,7 +506,10 @@ fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
 }
 
 /// Whether bits 63 down to `top` of `address` all equal bit `top`.
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "used by x86-64 and riscv64 paging checks")
+)]
 fn sign_extended(address: u64, top: u32) -> bool {
     let shift = 63 - top;
     (((address << shift) as i64) >> shift) as u64 == address
