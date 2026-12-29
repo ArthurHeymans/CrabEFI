@@ -153,6 +153,11 @@ impl VariableTransaction {
     pub fn data(&self, len: usize) -> Option<&[u8]> {
         self.bytes.get(..len)
     }
+
+    #[cfg(all(feature = "mm", target_arch = "x86_64", target_os = "none"))]
+    pub fn data_mut(&mut self, len: usize) -> Option<&mut [u8]> {
+        self.bytes.get_mut(..len)
+    }
 }
 
 fn contains_signature(database: &[u8], signature_type: &[u8; 16], signature: &[u8]) -> bool {
@@ -206,11 +211,24 @@ impl VariableStore {
         data: &[u8],
         timestamp: Option<VariableTimestamp>,
     ) -> Result<(), Status> {
+        transaction.push(0, data)?;
+        self.import_staged(transaction, guid, name, attributes, data.len(), timestamp)
+    }
+
+    pub fn import_staged(
+        &mut self,
+        transaction: &VariableTransaction,
+        guid: [u8; 16],
+        name: &[u16],
+        attributes: VariableAttributes,
+        len: usize,
+        timestamp: Option<VariableTimestamp>,
+    ) -> Result<(), Status> {
         if is_status_variable(&guid, name) {
             return Ok(());
         }
         let secure_variable = identify_key_database(&guid, name);
-        if data.is_empty()
+        if len == 0
             && let Some(timestamp) = timestamp
             && attributes.contains(VariableAttributes::TIME_BASED_AUTHENTICATED_WRITE_ACCESS)
         {
@@ -220,9 +238,9 @@ impl VariableStore {
             }
             return Ok(());
         }
-        let mut prepared = self.prepare(guid, name, attributes, data.len())?;
+        let mut prepared = self.prepare(guid, name, attributes, len)?;
         prepared.timestamp = timestamp.unwrap_or_default();
-        self.stage(transaction, &mut prepared, data, false)?;
+        self.accept_staged(&mut prepared, len)?;
         self.commit(transaction, prepared, name)?;
         if let (Some(variable), Some(timestamp)) = (secure_variable, timestamp) {
             self.auth_timestamps[variable.index()] = timestamp;
@@ -427,7 +445,6 @@ impl VariableStore {
         Ok(staged)
     }
 
-    #[cfg(feature = "secure-boot")]
     pub fn accept_staged(&self, prepared: &mut PreparedWrite, len: usize) -> Result<(), Status> {
         if len > MAX_VARIABLE_DATA_SIZE || len > self.available_after_replacing(prepared.slot) {
             return Err(Status::OUT_OF_RESOURCES);

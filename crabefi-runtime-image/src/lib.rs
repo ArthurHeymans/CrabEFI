@@ -8,6 +8,8 @@ mod deferred;
 mod efi;
 mod entry;
 #[cfg(all(feature = "mm", target_arch = "x86_64", target_os = "none"))]
+mod flash_store;
+#[cfg(all(feature = "mm", target_arch = "x86_64", target_os = "none"))]
 mod mm;
 mod mm_protocol;
 mod mmio;

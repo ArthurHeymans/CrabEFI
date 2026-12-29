@@ -1,12 +1,10 @@
-use crabefi_efi_types::varstore::log::{self, Media, NewRecord, Overflow, VariableLog};
-use crabefi_runtime_abi::VariableTimestamp;
+use crabefi_efi_types::varstore::log::Media;
 use crabefi_runtime_abi::mm::MIN_STORE_SIZE;
 
 use super::flash::{ERASE_BLOCK, Flash};
-use crate::auth::efi_time_from_timestamp;
+use crate::{efi, flash_store::FlashStore};
 
-pub type Store = VariableLog<StoreFlash>;
-pub type Error = log::Error<FlashError>;
+pub type Store = FlashStore<StoreFlash>;
 
 const MAX_STORE_SIZE: u64 = 256 * 1024;
 
@@ -48,30 +46,13 @@ impl Media for StoreFlash {
     }
 }
 
-pub fn open(flash: Flash, region: u64, size: u64) -> Result<Store, Error> {
+pub fn open(flash: Flash, region: u64, size: u64) -> Result<Store, efi::Status> {
     if !(MIN_STORE_SIZE..=MAX_STORE_SIZE).contains(&size) || !size.is_multiple_of(ERASE_BLOCK) {
-        return Err(Error::Invalid);
+        return Err(efi::Status::INVALID_PARAMETER);
     }
-    let media = StoreFlash { flash, region };
-    let mut store = VariableLog::open(media, size as u32, ERASE_BLOCK as u32)?;
-    store.check()?;
-    Ok(store)
-}
-
-pub fn write(
-    store: &mut Store,
-    guid: &[u8; 16],
-    name: &[u16],
-    attributes: u32,
-    data: &[u8],
-    timestamp: Option<VariableTimestamp>,
-) -> Result<(), Error> {
-    let new = NewRecord {
-        guid,
-        name,
-        attributes,
-        data,
-        timestamp: efi_time_from_timestamp(timestamp.unwrap_or_default()),
-    };
-    store.append(&new, Overflow::Refuse)
+    FlashStore::open(
+        StoreFlash { flash, region },
+        size as u32,
+        ERASE_BLOCK as u32,
+    )
 }

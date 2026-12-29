@@ -1,3 +1,7 @@
+#[cfg(feature = "secure-boot")]
+use crabefi_efi_types::authentication::EfiTime;
+#[cfg(feature = "secure-boot")]
+use crabefi_runtime_abi::VariableTimestamp;
 pub use r_efi::efi::*;
 
 bitflags::bitflags! {
@@ -18,5 +22,39 @@ pub fn status(result: Result<(), Status>) -> Status {
     match result {
         Ok(()) => Status::SUCCESS,
         Err(status) => status,
+    }
+}
+
+#[cfg(feature = "secure-boot")]
+pub fn efi_time_from_timestamp(value: VariableTimestamp) -> EfiTime {
+    EfiTime {
+        year: value.year,
+        month: value.month,
+        day: value.day,
+        hour: value.hour,
+        minute: value.minute,
+        second: value.second,
+        pad1: value.pad1,
+        nanosecond: value.nanosecond,
+        timezone: value.timezone,
+        daylight: value.daylight,
+        pad2: value.pad2,
+    }
+}
+
+#[cfg(feature = "secure-boot")]
+pub fn timestamp_from_efi_time(value: EfiTime) -> VariableTimestamp {
+    VariableTimestamp {
+        year: value.year,
+        month: value.month,
+        day: value.day,
+        hour: value.hour,
+        minute: value.minute,
+        second: value.second,
+        pad1: value.pad1,
+        nanosecond: value.nanosecond,
+        timezone: value.timezone,
+        daylight: value.daylight,
+        pad2: value.pad2,
     }
 }

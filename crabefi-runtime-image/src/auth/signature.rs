@@ -62,13 +62,13 @@ pub fn verify_authenticated_variable<'a>(
 
     if attributes & efi::VARIABLE_APPEND_WRITE == 0 {
         if let Some(variable) = secure_variable {
-            let previous = super::efi_time_from_timestamp(store.auth_timestamp(variable));
+            let previous = crate::efi::efi_time_from_timestamp(store.auth_timestamp(variable));
             if !authentication.time_stamp.is_after(&previous) {
                 return Err(AuthError::InvalidTimestamp);
             }
         }
         if let Some(previous) = store.auth_history_timestamp(vendor_guid, variable_name) {
-            let previous = super::efi_time_from_timestamp(previous);
+            let previous = crate::efi::efi_time_from_timestamp(previous);
             if !authentication.time_stamp.is_after(&previous) {
                 return Err(AuthError::InvalidTimestamp);
             }

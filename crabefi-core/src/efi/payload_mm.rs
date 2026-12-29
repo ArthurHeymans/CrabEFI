@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crabefi_runtime_abi::mm::{self, DATA_MAX, DATA_OFFSET, NAME_CAPACITY, Request, command};
 use r_efi::efi::{Guid, Status};
 
-use crate::efi::utils::TerminatedName;
+use crabefi_runtime_abi::TerminatedName;
 
 pub use crabefi_runtime_abi::mm::MIN_STORE_SIZE;
 

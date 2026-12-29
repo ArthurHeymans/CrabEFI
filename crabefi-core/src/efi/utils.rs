@@ -1,39 +1,8 @@
-#[cfg(any(feature = "variable-store", target_arch = "x86_64"))]
-use crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN;
-
 use crate::efi::allocator::{MemoryType, allocate_pool};
 
 #[inline]
 pub fn ucs2_len(s: &[u16]) -> usize {
     s.iter().position(|&c| c == 0).unwrap_or(s.len())
-}
-
-#[cfg(any(feature = "variable-store", target_arch = "x86_64"))]
-pub(crate) struct TerminatedName {
-    units: [u16; MAX_VARIABLE_NAME_LEN + 1],
-    len: usize,
-}
-
-#[cfg(any(feature = "variable-store", target_arch = "x86_64"))]
-impl TerminatedName {
-    pub(crate) fn new(name: &[u16]) -> Option<Self> {
-        let len = ucs2_len(name);
-        if len == 0 || len > MAX_VARIABLE_NAME_LEN {
-            return None;
-        }
-        let mut units = [0; MAX_VARIABLE_NAME_LEN + 1];
-        units[..len].copy_from_slice(&name[..len]);
-        Some(Self { units, len })
-    }
-
-    pub(crate) fn with_nul(&self) -> &[u16] {
-        &self.units[..=self.len]
-    }
-
-    #[cfg(feature = "variable-store")]
-    pub(crate) fn as_units(&self) -> &[u16] {
-        &self.units[..self.len]
-    }
 }
 
 pub fn allocate_protocol_value<T>(value: T) -> *mut T {
