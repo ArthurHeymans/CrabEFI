@@ -84,6 +84,30 @@ pub struct TransferDescriptor {
     pub reserved: [u32; 4],
 }
 
+enum TransferDirection {
+    In { short_packet_detect: bool },
+    Out,
+}
+
+#[derive(Clone, Copy)]
+enum DataToggle {
+    Data0,
+    Data1,
+}
+
+impl From<bool> for DataToggle {
+    fn from(data1: bool) -> Self {
+        if data1 { Self::Data1 } else { Self::Data0 }
+    }
+}
+
+struct DataPacket {
+    length: usize,
+    direction: TransferDirection,
+    toggle: DataToggle,
+    speed: UsbSpeed,
+}
+
 impl TransferDescriptor {
     // Link Pointer bits
     pub const LP_TERMINATE: u32 = 1 << 0;
@@ -150,25 +174,17 @@ impl TransferDescriptor {
     }
 
     /// Create a DATA TD
-    // TD fields mirror the UHCI packet layout; a parameter struct would add
-    // indirection at every call site, and sequential setup reads clearer
-    // than one large struct literal here.
     #[expect(
-        clippy::too_many_arguments,
         clippy::field_reassign_with_default,
-        reason = "existing test/driver setup helper"
+        reason = "set up descriptor fields in hardware order"
     )]
-    pub fn data(
-        device: u8,
-        endpoint: u8,
-        buffer: u32,
-        length: usize,
-        is_in: bool,
-        toggle: bool,
-        short_packet_detect: bool,
-        next: u32,
-        is_low_speed: bool,
-    ) -> Self {
+    fn data(device: u8, endpoint: u8, buffer: u32, next: u32, packet: DataPacket) -> Self {
+        let DataPacket {
+            length,
+            direction,
+            toggle,
+            speed,
+        } = packet;
         let mut td = Self::default();
         td.link_ptr = if next != 0 {
             next | Self::LP_DEPTH_FIRST
@@ -176,16 +192,20 @@ impl TransferDescriptor {
             Self::LP_TERMINATE
         };
         td.ctrl_sts = Self::CS_ACTIVE | (3 << Self::CS_CERR_SHIFT);
-        if is_low_speed {
+        if speed == UsbSpeed::Low {
             td.ctrl_sts |= Self::CS_LOWSPEED;
         }
-        if short_packet_detect {
+        if matches!(
+            direction,
+            TransferDirection::In {
+                short_packet_detect: true
+            }
+        ) {
             td.ctrl_sts |= Self::CS_SPD;
         }
-        td.token = if is_in {
-            Self::TK_PID_IN
-        } else {
-            Self::TK_PID_OUT
+        td.token = match direction {
+            TransferDirection::In { .. } => Self::TK_PID_IN,
+            TransferDirection::Out => Self::TK_PID_OUT,
         } | ((device as u32) << Self::TK_DEVADDR_SHIFT)
             | ((endpoint as u32) << Self::TK_ENDPOINT_SHIFT);
         if length > 0 {
@@ -193,7 +213,7 @@ impl TransferDescriptor {
         } else {
             td.token |= 0x7FF << Self::TK_MAXLEN_SHIFT; // Null packet
         }
-        if toggle {
+        if matches!(toggle, DataToggle::Data1) {
             td.token |= Self::TK_TOGGLE;
         }
         td.buffer_ptr = buffer;
@@ -579,12 +599,19 @@ impl UhciController {
                 device.address,
                 0,
                 (data_buffer + buf_offset as u64) as u32,
-                chunk,
-                is_in,
-                toggle,
-                is_in && i + 1 < num_data_tds,
                 next_td,
-                is_low_speed,
+                DataPacket {
+                    length: chunk,
+                    direction: if is_in {
+                        TransferDirection::In {
+                            short_packet_detect: i + 1 < num_data_tds,
+                        }
+                    } else {
+                        TransferDirection::Out
+                    },
+                    toggle: toggle.into(),
+                    speed: device.speed,
+                },
             );
             toggle = !toggle;
             remaining -= chunk;
@@ -821,7 +848,7 @@ impl UsbController for UhciController {
         let pipe = dev.bulk(endpoint, is_in)?;
         let ep_info = pipe.info;
 
-        let is_low_speed = dev.speed == UsbSpeed::Low;
+        let speed = dev.speed;
         let address = dev.address;
         // UHCI TDs can encode up to 2048 bytes (11-bit MaxLen field), but we
         // limit to max_packet_size to stay within spec and avoid crossing page
@@ -859,12 +886,19 @@ impl UsbController for UhciController {
                 address,
                 endpoint,
                 data_buffer as u32,
-                chunk,
-                is_in,
-                toggle,
-                false,
                 0,
-                is_low_speed,
+                DataPacket {
+                    length: chunk,
+                    direction: if is_in {
+                        TransferDirection::In {
+                            short_packet_detect: false,
+                        }
+                    } else {
+                        TransferDirection::Out
+                    },
+                    toggle: toggle.into(),
+                    speed,
+                },
             );
             transfer.ctrl_sts |= TransferDescriptor::CS_IOC;
             let td = td_addr as *mut TransferDescriptor;

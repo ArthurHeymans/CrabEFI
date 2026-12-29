@@ -2,23 +2,27 @@
 
 pub(crate) const BOOT_TO_FW_UI: u64 = 1;
 
+pub(crate) struct FirmwareUiAvailability {
+    pub writable_persistence: bool,
+    pub runtime_persistence_ready: bool,
+    pub framebuffer: bool,
+    pub keyboard: bool,
+    pub graphical_pointer: bool,
+    pub serial_console: bool,
+}
+
 /// The text menu is always built, including settings without boot media.
 /// A framebuffer needs a ready keyboard, or a pointer with the graphical UI.
 /// A bidirectional native serial console supplies both input and output.
 /// An output-only platform DebugOutput is not sufficient.
-/// The retained journal is also required so OS runtime NV writes can survive
-/// reset, not just writes from pre-ExitBootServices tools such as GRUB.
-pub(crate) const fn firmware_ui_supported(
-    writable_persistence: bool,
-    retained_staging_ready: bool,
-    framebuffer: bool,
-    keyboard: bool,
-    graphical_pointer: bool,
-    serial_console: bool,
-) -> bool {
-    writable_persistence
-        && retained_staging_ready
-        && (serial_console || (framebuffer && (keyboard || graphical_pointer)))
+/// OS runtime NV writes must survive reset, not just writes from
+/// pre-ExitBootServices tools such as GRUB.
+pub(crate) const fn firmware_ui_supported(availability: FirmwareUiAvailability) -> bool {
+    availability.writable_persistence
+        && availability.runtime_persistence_ready
+        && (availability.serial_console
+            || (availability.framebuffer
+                && (availability.keyboard || availability.graphical_pointer)))
 }
 
 /// Return the request with only FW_UI cleared, rejecting malformed values.
@@ -87,7 +91,14 @@ mod tests {
 
     #[test]
     fn output_only_setup_does_not_consume_a_request() {
-        let available = firmware_ui_supported(true, true, true, false, false, false);
+        let available = firmware_ui_supported(FirmwareUiAvailability {
+            writable_persistence: true,
+            runtime_persistence_ready: true,
+            framebuffer: true,
+            keyboard: false,
+            graphical_pointer: false,
+            serial_console: false,
+        });
         assert!(!available);
         // No runtime access is needed or allowed when setup has no input.
         assert!(!take_firmware_ui_request(available));

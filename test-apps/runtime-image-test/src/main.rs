@@ -3,7 +3,10 @@
 #![no_std]
 #![no_main]
 // The UEFI ABI declares efi_main safe while passing firmware-owned raw tables.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "UEFI passes a valid system table to the application entry point"
+)]
 
 use core::panic::PanicInfo;
 

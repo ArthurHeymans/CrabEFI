@@ -66,7 +66,6 @@ pub(crate) enum Build {
 
 /// Stop condition governing when a profile has reached its target state.
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) enum Milestone {
     /// Stop once CrabEFI reaches the boot menu (`"Showing boot menu"` or `"No bootable"`).
     BootMenu,
@@ -76,6 +75,10 @@ pub(crate) enum Milestone {
         fail: &'static [&'static str],
     },
     /// Stop once `isa-debug-exit` (`0xf4`) is written, requiring an exact code match.
+    #[expect(
+        dead_code,
+        reason = "no current FEMU profile stops on debug exit alone"
+    )]
     DebugExit { expected: u32 },
     /// Boot an EFI app through `ExitBootServices`, stopping on exact `isa-debug-exit`
     /// or pass/fail serial markers, then run the post-handoff DMA/quiesce audit.

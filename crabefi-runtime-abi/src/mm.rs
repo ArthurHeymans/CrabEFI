@@ -269,7 +269,10 @@ pub struct CommBuffer {
 }
 
 #[cfg(target_has_atomic = "64")]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "volatile and atomic access to the shared MM buffer"
+)]
 #[expect(
     clippy::disallowed_methods,
     reason = "the MM communication buffer accessor: byte-wise volatile copies"
@@ -360,7 +363,10 @@ pub struct SharedBuffer<'a> {
 impl<'a> SharedBuffer<'a> {
     /// # Safety
     /// As for [`CommBuffer::new`].
-    #[allow(unsafe_code)]
+    #[expect(
+        unsafe_code,
+        reason = "the caller supplies the mapped shared MM buffer"
+    )]
     pub unsafe fn new(
         base: u64,
         size: u64,

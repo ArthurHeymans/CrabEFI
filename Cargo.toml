@@ -60,6 +60,7 @@ allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 # Enforce clippy.toml's volatile-access bans on local `cargo clippy`, not only CI.
 disallowed_methods = "deny"
+fn_params_excessive_bools = "deny"
 
 [workspace.dependencies]
 crabefi-efi-types = { path = "crabefi-efi-types" }

@@ -3,9 +3,6 @@
 #![cfg_attr(all(not(test), target_os = "none"), no_std)]
 #![cfg_attr(all(not(test), target_os = "none"), no_main)]
 #![deny(unsafe_op_in_unsafe_fn)]
-// Exported C ABI entry points validate every pointer and copy all retained
-// fields immediately; keeping them safe matches firmware caller conventions.
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 mod arch;
 #[cfg(feature = "secure-boot")]
@@ -63,7 +60,7 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
     // In SMM a spin would hold every CPU forever; reset the machine instead.
     #[cfg(all(feature = "mm", target_arch = "x86_64"))]
     mm::reset_after_panic();
-    #[allow(unreachable_code)]
+    #[cfg(not(all(feature = "mm", target_arch = "x86_64")))]
     loop {
         core::hint::spin_loop();
     }
