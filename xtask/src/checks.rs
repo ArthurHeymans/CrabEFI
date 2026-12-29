@@ -1,3 +1,4 @@
+pub(crate) mod c_style;
 pub(crate) mod capabilities;
 pub(crate) mod test_fixtures;
 

@@ -215,6 +215,9 @@ enum Commands {
     /// Reject tests that assert memory layout or feed hand-built bytes
     CheckTestFixtures,
 
+    /// Reject high-signal C-style Rust constructs in production code
+    CheckCStyle,
+
     /// Run host, Miri, Kani, fuzzing, and composite verification suites
     Verify {
         #[command(subcommand)]
@@ -376,6 +379,7 @@ fn main() -> Result<()> {
         }
         Commands::CheckCapabilities => checks::capabilities::check(project_root()),
         Commands::CheckTestFixtures => checks::test_fixtures::check(project_root()),
+        Commands::CheckCStyle => checks::c_style::check(project_root()),
         Commands::Verify { command } => verify::run(project_root(), command),
         Commands::Run {
             coreboot_rom,

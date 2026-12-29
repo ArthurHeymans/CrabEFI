@@ -328,6 +328,8 @@ jobs:
         run: cargo build --locked --release --manifest-path xtask/Cargo.toml
       - name: Reject layout and hand-built test fixtures
         run: xtask/target/release/crabefi-xtask check-test-fixtures
+      - name: Reject C-style Rust constructs
+        run: xtask/target/release/crabefi-xtask check-c-style
       - name: Build coreboot payload with Cargo-only runtime
         shell: bash
         run: |

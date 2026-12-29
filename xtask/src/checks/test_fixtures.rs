@@ -100,7 +100,7 @@ pub(crate) fn check(root: &Path) -> Result<()> {
 }
 
 /// Tracked Rust files, as CI checks them out.
-fn rust_files(root: &Path) -> Result<Vec<PathBuf>> {
+pub(super) fn rust_files(root: &Path) -> Result<Vec<PathBuf>> {
     let output = std::process::Command::new("git")
         .current_dir(root)
         .args(["ls-files", "-z", "--", "*.rs"])
@@ -122,7 +122,7 @@ fn rust_files(root: &Path) -> Result<Vec<PathBuf>> {
 /// Integration tests, test-named files, files with `#![cfg(test)]`, and files
 /// declared only from test code. A production file that an integration test
 /// also includes with `#[path]` stays production code.
-fn test_only_files(root: &Path, parsed: &[(PathBuf, syn::File)]) -> BTreeSet<PathBuf> {
+pub(super) fn test_only_files(root: &Path, parsed: &[(PathBuf, syn::File)]) -> BTreeSet<PathBuf> {
     let mut test_files: BTreeSet<PathBuf> = parsed
         .iter()
         .filter(|(file, syntax)| {
@@ -213,7 +213,7 @@ fn path_attr(attrs: &[Attribute]) -> Option<String> {
 }
 
 /// `#[test]`, or a `#[cfg(..)]` that requires `test`.
-fn is_test_only(attrs: &[Attribute]) -> bool {
+pub(super) fn is_test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("test")
             || (attr.path().is_ident("cfg")
