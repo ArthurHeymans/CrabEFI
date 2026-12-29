@@ -223,6 +223,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabefi-runtime-build"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "capstone",
+ "clap",
+ "crabefi-runtime-abi",
+ "object",
+ "rustc-demangle",
+ "serde_json",
+ "sha2 0.11.0",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1041,10 +1055,10 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "capstone",
  "clap",
  "crabefi-efi-types",
  "crabefi-runtime-abi",
+ "crabefi-runtime-build",
  "femu-ahci",
  "femu-amd",
  "femu-bus",

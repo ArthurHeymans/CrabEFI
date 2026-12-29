@@ -20,9 +20,9 @@ femu-i40e = { optional = true, git = "https://github.com/ArthurHeymans/femu.git"
 anyhow = "1"
 proc-macro2 = { version = "1", features = ["span-locations"] }
 syn = { version = "2", features = ["full", "visit"] }
-capstone = { version = "0.14", default-features = false, features = ["std", "full", "arch_x86", "arch_arm64", "arch_riscv"] }
 crabefi-efi-types = { path = "../crabefi-efi-types" }
 crabefi-runtime-abi = { path = "../crabefi-runtime-abi" }
+crabefi-runtime-build = { path = "../crabefi-runtime-build", features = ["clap"] }
 clap = { version = "4", features = ["derive"] }
 regex = "1"
 rustc-demangle = "0.1"
