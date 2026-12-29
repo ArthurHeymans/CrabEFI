@@ -4,26 +4,34 @@
     <mask id="drill" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="136">
       <rect width="128" height="136" fill="white" />
       <g fill="black">
-        <circle cx="10" cy="106" r="3.02" />
-        <circle cx="118" cy="106" r="3.02" />
-        <circle cx="35" cy="125" r="3.02" />
-        <circle cx="93" cy="125" r="3.02" />
+        <circle cx="8" cy="84" r="3.02" />
+        <circle cx="11" cy="108.6" r="3.02" />
+        <circle cx="29" cy="120" r="3.02" />
+        <circle cx="120" cy="84" r="3.02" />
+        <circle cx="117" cy="108.6" r="3.02" />
+        <circle cx="99" cy="120" r="3.02" />
+        <circle cx="48" cy="125" r="3.02" />
+        <circle cx="80" cy="125" r="3.02" />
       </g>
     </mask>
     <g fill="#cc4726" stroke-linejoin="round" stroke-linecap="round" mask="url(#drill)">
       <!-- Cube body -->
       <path d="M64 34L100.4 55V97L64 118L27.6 97V55ZM64 76L27.6 55M64 76L100.4 55M64 76V118" fill="none" stroke="#cc4726" stroke-width="6" />
       <!-- Eye stalks, arms, legs and pincers -->
-      <path d="M48 42.6V28M27.6 55.6L16 44M27.6 97L18 106H10M45.5 108V115L35 125M16 44L6 34L6 20L14 12M16 44L26 34L26 27M80 42.6V28M100.4 55.6L112 44M100.4 97L110 106H118M82.5 108V115L93 125M112 44L122 34L122 20L114 12M112 44L102 34L102 27" fill="none" stroke="#cc4726" stroke-width="6" />
+      <path d="M48 42.6V28M27.6 55.6L16 44M27.6 73H19L8 84M27.6 97L12 108M40 104.2V109L29 120M48 108.8V125M16 44L6 34L6 20L14 12M16 44L26 34L26 27M80 42.6V28M100.4 55.6L112 44M100.4 73H109L120 84M100.4 97L116 108M88 104.2V109L99 120M80 108.8V125M112 44L122 34L122 20L114 12M112 44L102 34L102 27" fill="none" stroke="#cc4726" stroke-width="6" />
       <!-- U, E and FI on the cube faces -->
       <path d="M65.46 45.76L53.08 52.9L53.08 57.94L58.9 61.3L67.64 61.3L80.02 54.16M53.81 81.46L38.52 72.64L38.52 91.96L53.81 100.78M38.52 82.3L51.26 89.65M83.66 76L73.1 82.09L73.1 101.41M73.1 91.75L81.47 86.92M92.03 71.17L92.03 90.49" fill="none" stroke="#cc4726" stroke-width="5.2" />
       <!-- Eyes and solder pads -->
       <circle cx="48" cy="26" r="5" />
       <circle cx="80" cy="26" r="5" />
-      <circle cx="10" cy="106" r="6.9" />
-      <circle cx="118" cy="106" r="6.9" />
-      <circle cx="35" cy="125" r="6.9" />
-      <circle cx="93" cy="125" r="6.9" />
+      <circle cx="8" cy="84" r="6.9" />
+      <circle cx="11" cy="108.6" r="6.9" />
+      <circle cx="29" cy="120" r="6.9" />
+      <circle cx="120" cy="84" r="6.9" />
+      <circle cx="117" cy="108.6" r="6.9" />
+      <circle cx="99" cy="120" r="6.9" />
+      <circle cx="48" cy="125" r="6.9" />
+      <circle cx="80" cy="125" r="6.9" />
     </g>
   </g>
 </svg>
