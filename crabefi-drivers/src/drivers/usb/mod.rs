@@ -43,6 +43,12 @@ use crate::drivers::pci;
 use crate::drivers::{ControllerRegistry, RegisterError};
 use alloc::boxed::Box;
 
+/// The allocator keeps the entire span below 4 GiB, including descriptor offsets.
+fn allocate_dma32(pages: u64) -> Result<u32, UsbError> {
+    let memory = crate::dma::allocate_pages_below_4g(pages).ok_or(UsbError::AllocationFailed)?;
+    u32::try_from(memory.as_mut_ptr().expose_provenance()).map_err(|_| UsbError::AllocationFailed)
+}
+
 // ============================================================================
 // Controller Type Abstraction
 // ============================================================================

@@ -327,17 +327,19 @@ impl super::XhciController {
 
         // Copy slot context from device context
         Self::copy_device_slot_context(input, slot.device_ctx_ptr(), context_size);
-        let slot_ctx = Self::input_slot_context(input, context_size);
+        // SAFETY: this is the slot's aligned input context, not yet published.
+        let input = unsafe { Self::input_context(input, context_size) };
+        let slot_ctx = input.device_mut().slot_mut();
         slot_ctx.set_context_entries(slot_ctx.context_entries().max(in_dci.max(out_dci) as u8));
 
         // Set up endpoint contexts
-        let control = Self::input_control_context(input, context_size);
+        let control = input.control_mut();
         control.set_add_context_flag(0);
         control.set_add_context_flag(in_dci);
         control.set_add_context_flag(out_dci);
 
         // Bulk IN endpoint
-        let in_ep_ctx = Self::input_ep_context(input, context_size, in_dci - 1);
+        let in_ep_ctx = input.device_mut().endpoint_mut(in_dci);
         in_ep_ctx.set_endpoint_type(EndpointType::BulkIn);
         in_ep_ctx.set_max_packet_size(in_max_packet);
         in_ep_ctx.set_max_burst_size(0);
@@ -347,7 +349,7 @@ impl super::XhciController {
         in_ep_ctx.set_average_trb_length(in_max_packet);
 
         // Bulk OUT endpoint
-        let out_ep_ctx = Self::input_ep_context(input, context_size, out_dci - 1);
+        let out_ep_ctx = input.device_mut().endpoint_mut(out_dci);
         out_ep_ctx.set_endpoint_type(EndpointType::BulkOut);
         out_ep_ctx.set_max_packet_size(out_max_packet);
         out_ep_ctx.set_max_burst_size(0);

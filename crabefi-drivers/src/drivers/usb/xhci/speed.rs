@@ -9,6 +9,21 @@ use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 pub(super) const BOS_DESCRIPTOR_TYPE: u8 = 0x0f;
 
 register_bitfields![u32,
+    /// USB 3.2 Extended Port Status (GET_PORT_STATUS).
+    EXTENDED_PORT_STATUS [
+        RX_ID OFFSET(0) NUMBITS(4) [],
+        TX_ID OFFSET(4) NUMBITS(4) [],
+        RX_LANES OFFSET(8) NUMBITS(4) [],
+        TX_LANES OFFSET(12) NUMBITS(4) [],
+    ],
+    /// USB 3.2 SuperSpeedPlus sublink speed attribute.
+    SUBLINK_SPEED [
+        ID OFFSET(0) NUMBITS(4) [],
+        EXPONENT OFFSET(4) NUMBITS(2) [],
+        TRANSMIT OFFSET(7) NUMBITS(1) [],
+        PROTOCOL OFFSET(14) NUMBITS(2) [],
+        MANTISSA OFFSET(16) NUMBITS(16) [],
+    ],
     /// Protocol Speed ID (xHCI 1.2, 7.2.1). `ProtocolSpeedId` of the `xhci`
     /// crate cannot be made from a dword, and panics on the reserved type.
     SPEED_ID [
@@ -125,23 +140,26 @@ impl SublinkSpeeds {
     }
 
     pub fn port_speed(&self, status: u32) -> Option<LinkSpeed> {
-        let rate = |id: u8, transmit: bool| {
+        let rate = |id: u32, transmit: bool| {
             self.0.iter().find_map(|&attribute| {
-                let direction = attribute & (1 << 7) != 0;
-                if attribute as u8 & 0xf != id || direction != transmit {
+                let attribute = LocalRegisterCopy::<u32, SUBLINK_SPEED::Register>::new(attribute);
+                if attribute.read(SUBLINK_SPEED::ID) != id
+                    || attribute.is_set(SUBLINK_SPEED::TRANSMIT) != transmit
+                {
                     return None;
                 }
-                let exponent = (attribute >> 4) & 3;
-                let mantissa = attribute >> 16;
+                let exponent = attribute.read(SUBLINK_SPEED::EXPONENT);
+                let mantissa = attribute.read(SUBLINK_SPEED::MANTISSA);
                 let rate = u64::from(mantissa) * 1000u64.pow(exponent);
-                (rate != 0 && (attribute >> 14) & 3 <= 1).then_some(rate)
+                (rate != 0 && attribute.read(SUBLINK_SPEED::PROTOCOL) <= 1).then_some(rate)
             })
         };
+        let status = LocalRegisterCopy::<u32, EXTENDED_PORT_STATUS::Register>::new(status);
         Some(LinkSpeed {
-            rx_lane_bps: rate((status & 0xf) as u8, false)?,
-            tx_lane_bps: rate(((status >> 4) & 0xf) as u8, true)?,
-            rx_lanes: ((status >> 8) & 0xf) as u8 + 1,
-            tx_lanes: ((status >> 12) & 0xf) as u8 + 1,
+            rx_lane_bps: rate(status.read(EXTENDED_PORT_STATUS::RX_ID), false)?,
+            tx_lane_bps: rate(status.read(EXTENDED_PORT_STATUS::TX_ID), true)?,
+            rx_lanes: status.read(EXTENDED_PORT_STATUS::RX_LANES) as u8 + 1,
+            tx_lanes: status.read(EXTENDED_PORT_STATUS::TX_LANES) as u8 + 1,
         })
     }
 }

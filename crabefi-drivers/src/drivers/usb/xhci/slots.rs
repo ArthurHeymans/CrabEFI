@@ -425,12 +425,14 @@ impl super::XhciController {
         let input_ptr = input_ctx_cpu as *mut u8;
 
         // Set up input control context: add slot and EP0.
-        let control = Self::input_control_context(input_ptr, self.context_size);
+        // SAFETY: the aligned input context allocation is zeroed and unpublished.
+        let input = unsafe { Self::input_context(input_ptr, self.context_size) };
+        let control = input.control_mut();
         control.set_add_context_flag(0);
         control.set_add_context_flag(1);
 
         // Set up slot context
-        let slot_ctx = Self::input_slot_context(input_ptr, self.context_size);
+        let slot_ctx = input.device_mut().slot_mut();
         slot_ctx.set_context_entries(1);
         slot_ctx.set_speed(speed);
         slot_ctx.set_root_hub_port_number(route.root_port + 1);
@@ -443,7 +445,7 @@ impl super::XhciController {
         // All SuperSpeed generations use a 512-byte EP0, including custom PSI IDs.
         let max_packet = ep0_max_packet(speed, is_superspeed);
 
-        let ep0_ctx = Self::input_ep_context(input_ptr, self.context_size, 0);
+        let ep0_ctx = input.device_mut().endpoint_mut(1);
         ep0_ctx.set_endpoint_type(EndpointType::Control);
         ep0_ctx.set_max_packet_size(max_packet);
         ep0_ctx.set_max_burst_size(0);

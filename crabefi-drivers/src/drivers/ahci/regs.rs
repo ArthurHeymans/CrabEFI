@@ -22,6 +22,14 @@ register_bitfields! [
 
 register_bitfields! [
     u32,
+    /// Command list header, DWORD 0 (AHCI 1.3.1 §4.2.2).
+    pub COMMAND_HEADER [
+        CFL OFFSET(0) NUMBITS(5) [],
+        ATAPI OFFSET(5) NUMBITS(1) [],
+        WRITE OFFSET(6) NUMBITS(1) [],
+        PRDTL OFFSET(16) NUMBITS(16) []
+    ],
+
     /// Host Capabilities (CAP) Register
     pub CAP [
         /// Number of Ports (0's based)

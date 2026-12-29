@@ -47,21 +47,17 @@ pub struct CommandHeader {
 impl CommandHeader {
     /// Set command FIS length (in DWORDs)
     fn set_cfl(&mut self, len: u8) {
-        self.dw0 = (self.dw0 & !0x1F) | ((len as u32) & 0x1F);
+        self.dw0 = COMMAND_HEADER::CFL.val(u32::from(len)).modify(self.dw0);
     }
 
     /// Set write bit
     fn set_write(&mut self, write: bool) {
-        if write {
-            self.dw0 |= 1 << 6;
-        } else {
-            self.dw0 &= !(1 << 6);
-        }
+        self.dw0 = COMMAND_HEADER::WRITE.val(u32::from(write)).modify(self.dw0);
     }
 
     /// Set PRDT length (stored in upper 16 bits of DW0)
     fn set_prdtl(&mut self, len: u16) {
-        self.dw0 = (self.dw0 & 0xFFFF) | ((len as u32) << 16);
+        self.dw0 = COMMAND_HEADER::PRDTL.val(u32::from(len)).modify(self.dw0);
     }
 
     /// Set command table address
@@ -72,11 +68,10 @@ impl CommandHeader {
 
     /// Initialise a command header for an ATAPI command
     fn init_atapi(&mut self) {
-        self.dw0 = 0;
-        self.set_cfl(5);
-        self.set_write(false);
-        self.set_prdtl(1);
-        self.dw0 |= 1 << 5; // ATAPI bit
+        self.dw0 = (COMMAND_HEADER::CFL.val(5)
+            + COMMAND_HEADER::ATAPI::SET
+            + COMMAND_HEADER::PRDTL.val(1))
+        .value;
         self.prdbc = 0;
     }
 }

@@ -268,9 +268,11 @@ impl super::XhciController {
                 core::ptr::write_bytes(input, 0, Self::input_context_len(context_size));
             }
             Self::copy_device_slot_context(input, slot.device_ctx_ptr(), context_size);
-            let slot_ctx = Self::input_slot_context(input, context_size);
+            // SAFETY: this is the slot's aligned input context, not yet published.
+            let input = unsafe { Self::input_context(input, context_size) };
+            let slot_ctx = input.device_mut().slot_mut();
             slot_ctx.set_context_entries(slot_ctx.context_entries().max(in_dci as u8));
-            let control = Self::input_control_context(input, context_size);
+            let control = input.control_mut();
             control.set_add_context_flag(0);
             control.set_add_context_flag(in_dci);
             let xhci_interval = hid_interval(
@@ -279,7 +281,7 @@ impl super::XhciController {
             );
             let payload = max_packet * (max_burst as u16 + 1);
 
-            let ep_ctx = Self::input_ep_context(input, context_size, in_dci - 1);
+            let ep_ctx = input.device_mut().endpoint_mut(in_dci);
             ep_ctx.set_endpoint_type(EndpointType::InterruptIn);
             ep_ctx.set_max_packet_size(max_packet);
             ep_ctx.set_max_burst_size(max_burst);

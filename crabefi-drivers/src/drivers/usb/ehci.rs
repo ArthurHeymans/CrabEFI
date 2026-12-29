@@ -46,6 +46,7 @@ use super::ehci_regs::{
     HCSPARAMS,
     PORTSC,
     QTD_TERMINATE,
+    QTD_TOKEN,
     USBCMD,
     USBLEGSUP_CAP_ID,
     USBSTS,
@@ -128,7 +129,7 @@ impl Qtd {
     ///
     /// `addr` must be the address of a live qTD, and the cell must be used
     /// under the rules of [`DmaCell::from_ptr`].
-    unsafe fn token_at<'a>(addr: u64) -> &'a DmaCell<u32> {
+    unsafe fn token_at<'a>(addr: u32) -> &'a DmaCell<u32> {
         // SAFETY: the caller guarantees `addr` is a live, aligned qTD.
         unsafe { DmaCell::from_ptr(&raw mut (*(addr as *mut Qtd)).token) }
     }
@@ -153,8 +154,6 @@ impl Qtd {
     // Token field positions
     pub const TOKEN_CERR_SHIFT: u32 = qtd_token::CERR_SHIFT;
     pub const TOKEN_IOC: u32 = qtd_token::IOC;
-    pub const TOKEN_BYTES_SHIFT: u32 = qtd_token::BYTES_SHIFT;
-    pub const TOKEN_BYTES_MASK: u32 = qtd_token::BYTES_MASK;
     pub const TOKEN_TOGGLE: u32 = qtd_token::TOGGLE;
 
     /// Create a new qTD
@@ -163,57 +162,33 @@ impl Qtd {
     }
 
     /// Set up buffers for a transfer
-    pub fn max_transfer_len(addr: u64) -> usize {
+    pub fn max_transfer_len(addr: u32) -> usize {
         let page_window = 5 * 0x1000 - (addr as usize & 0x0fff);
         page_window.min(0x7fff)
     }
 
-    pub fn set_buffers(&mut self, addr: u64, len: usize) -> Result<(), UsbError> {
-        if len > Self::max_transfer_len(addr) || addr.checked_add(len as u64).is_none() {
+    pub fn set_buffers(&mut self, addr: u32, len: usize) -> Result<(), UsbError> {
+        let len_u32 = u32::try_from(len).map_err(|_| UsbError::InvalidParameter)?;
+        if len > Self::max_transfer_len(addr) || addr.checked_add(len_u32).is_none() {
             return Err(UsbError::InvalidParameter);
         }
 
         self.buffer = [0; 5];
         self.buffer_hi = [0; 5];
-        self.buffer[0] = addr as u32;
-        self.buffer_hi[0] = (addr >> 32) as u32;
+        self.buffer[0] = addr;
 
         let pages = ((addr as usize & 0x0fff) + len).div_ceil(0x1000).max(1);
         let first_page = addr & !0x0fff;
-        for index in 1..pages {
-            let page = first_page
-                .checked_add((index * 0x1000) as u64)
+        for (index, slot) in self.buffer.iter_mut().enumerate().take(pages).skip(1) {
+            *slot = first_page
+                .checked_add((index * 0x1000) as u32)
                 .ok_or(UsbError::InvalidParameter)?;
-            self.buffer[index] = page as u32;
-            self.buffer_hi[index] = (page >> 32) as u32;
         }
         Ok(())
     }
 
-    /// Check if qTD is active
-    pub fn is_active(&self) -> bool {
-        (self.token & Self::TOKEN_STATUS_ACTIVE) != 0
-    }
-
-    /// Check if qTD has error
-    pub fn has_error(&self) -> bool {
-        (self.token
-            & (Self::TOKEN_STATUS_HALTED
-                | Self::TOKEN_STATUS_BUFFER_ERR
-                | Self::TOKEN_STATUS_BABBLE
-                | Self::TOKEN_STATUS_XACT_ERR))
-            != 0
-    }
-
-    /// Check if qTD is halted (stalled)
-    pub fn is_halted(&self) -> bool {
-        (self.token & Self::TOKEN_STATUS_HALTED) != 0
-    }
-
-    /// Get actual bytes transferred
-    pub fn bytes_transferred(&self, total: usize) -> usize {
-        let remaining = ((self.token & Self::TOKEN_BYTES_MASK) >> Self::TOKEN_BYTES_SHIFT) as usize;
-        total.saturating_sub(remaining)
+    fn remaining_bytes(token: u32) -> usize {
+        QTD_TOKEN::BYTES.read(token) as usize
     }
 }
 
@@ -252,6 +227,14 @@ impl Default for Qh {
 }
 
 impl Qh {
+    /// # Safety
+    /// `addr` must identify a live, aligned QH with no CPU alias to its link word.
+    unsafe fn link_at<'a>(addr: u32) -> &'a DmaCell<u32> {
+        let qh = addr as *mut Self;
+        // SAFETY: the link is a live DMA word, and no Rust reference aliases it.
+        unsafe { DmaCell::from_ptr(&raw mut (*qh).qh_link) }
+    }
+
     // Re-export link pointer constants from ehci_regs
     pub const TERMINATE: u32 = qh_link::TERMINATE;
     pub const TYPE_QH: u32 = qh_link::TYPE_QH;
@@ -482,10 +465,10 @@ pub(crate) fn debug_port_in_use(device: &PciDevice) -> bool {
 struct PeriodicInterrupt {
     device: u8,
     endpoint: u8,
-    qh_addr: u64,
-    qtd_addrs: [u64; 2],
+    qh_addr: u32,
+    qtd_addrs: [u32; 2],
     active_idx: usize,
-    buf_addr: u64,
+    buf_addr: u32,
     len: usize,
     toggle: bool,
     is_split: bool,
@@ -493,16 +476,16 @@ struct PeriodicInterrupt {
 }
 
 impl PeriodicInterrupt {
-    const QTD0_OFFSET: u64 = 0x80;
-    const QTD1_OFFSET: u64 = 0xC0;
-    const BUF_OFFSET: u64 = 0x100;
+    const QTD0_OFFSET: u32 = 0x80;
+    const QTD1_OFFSET: u32 = 0xC0;
+    const BUF_OFFSET: u32 = 0x100;
     const MAX_BUF_LEN: usize = 4096 - Self::BUF_OFFSET as usize;
 
-    fn active_qtd(&self) -> u64 {
+    fn active_qtd(&self) -> u32 {
         self.qtd_addrs[self.active_idx]
     }
 
-    fn dummy_qtd(&self) -> u64 {
+    fn dummy_qtd(&self) -> u32 {
         self.qtd_addrs[self.active_idx ^ 1]
     }
 
@@ -583,25 +566,25 @@ pub struct EhciController {
     /// Next device address
     next_address: u8,
     /// Async schedule list head QH
-    async_qh: u64,
+    async_qh: u32,
     /// Periodic frame list
-    periodic_list: u64,
+    periodic_list: u32,
     /// DMA buffer for transfers
-    dma_buffer: u64,
+    dma_buffer: u32,
     /// QH pool
-    qh_pool: u64,
+    qh_pool: u32,
     /// qTD pool
-    qtd_pool: u64,
+    qtd_pool: u32,
     /// Bulk transfer QH (kept linked for performance)
-    bulk_qh: u64,
+    bulk_qh: u32,
     /// Bulk transfer qTD
-    bulk_qtd: u64,
+    bulk_qtd: u32,
     /// Retirement state of the persistent bulk QH
     bulk_qh_state: BulkQhState,
     /// Active periodic Interrupt IN endpoints
     interrupt_polls: alloc::vec::Vec<PeriodicInterrupt>,
     /// Retired periodic QH pages awaiting confirmed schedule stop or reset
-    retired_interrupt_pages: alloc::vec::Vec<u64>,
+    retired_interrupt_pages: alloc::vec::Vec<u32>,
     /// Pending periodic schedule rebuild/restart after a stop or start timeout
     periodic_schedule_dirty: bool,
 }
@@ -667,30 +650,20 @@ impl EhciController {
 
         // Allocate memory structures below 4GB for DMA (EHCI uses 32-bit addresses)
         // Async QH (32-byte aligned)
-        let async_qh_mem = dma::allocate_pages_below_4g(1).ok_or(UsbError::AllocationFailed)?;
-        async_qh_mem.fill(0);
-        let async_qh = async_qh_mem.as_ptr() as u64;
+        let async_qh = super::allocate_dma32(1)?;
 
         // Periodic frame list (4KB aligned, 4KB)
-        let periodic_list_mem =
-            dma::allocate_pages_below_4g(1).ok_or(UsbError::AllocationFailed)?;
-        let periodic_list = periodic_list_mem.as_ptr() as u64;
+        let periodic_list = super::allocate_dma32(1)?;
 
         // DMA buffer
         let dma_pages = Self::DMA_BUFFER_SIZE.div_ceil(4096);
-        let dma_buffer_mem =
-            dma::allocate_pages_below_4g(dma_pages as u64).ok_or(UsbError::AllocationFailed)?;
-        let dma_buffer = dma_buffer_mem.as_ptr() as u64;
+        let dma_buffer = super::allocate_dma32(dma_pages as u64)?;
 
         // QH pool (enough for multiple QHs)
-        let qh_pool_mem = dma::allocate_pages_below_4g(1).ok_or(UsbError::AllocationFailed)?;
-        qh_pool_mem.fill(0);
-        let qh_pool = qh_pool_mem.as_ptr() as u64;
+        let qh_pool = super::allocate_dma32(1)?;
 
         // qTD pool (enough for multiple qTDs)
-        let qtd_pool_mem = dma::allocate_pages_below_4g(2).ok_or(UsbError::AllocationFailed)?;
-        qtd_pool_mem.fill(0);
-        let qtd_pool = qtd_pool_mem.as_ptr() as u64;
+        let qtd_pool = super::allocate_dma32(2)?;
 
         // Dedicated bulk transfer structures (kept linked for performance)
         // Use offsets within the pools: bulk_qh at qh_pool+256, bulk_qtd at qtd_pool+512
@@ -814,7 +787,7 @@ impl EhciController {
         // Initialize async schedule list head (reclaim list head)
         let qh = unsafe { &mut *(self.async_qh as *mut Qh) };
         // Point to self (circular list with just the head)
-        qh.qh_link = (self.async_qh as u32) | Qh::TYPE_QH;
+        qh.qh_link = self.async_qh | Qh::TYPE_QH;
         // Head of reclaim list, high speed
         qh.ep_chars = Qh::EP_HEAD | Qh::EP_EPS_HIGH;
         qh.ep_caps = 1 << Qh::CAP_MULT_SHIFT;
@@ -826,10 +799,10 @@ impl EhciController {
         barrier::dma_write();
 
         // Flush async head to main memory for DMA
-        flush_cache_range(self.async_qh, 96);
+        flush_cache_range(u64::from(self.async_qh), 96);
 
         // Set async list address
-        self.op().asynclistaddr.set(self.async_qh as u32);
+        self.op().asynclistaddr.set(self.async_qh);
 
         // Initialize periodic frame list (all terminate)
         let frame_list = unsafe {
@@ -839,10 +812,10 @@ impl EhciController {
         barrier::dma_write();
 
         // Flush periodic list to main memory
-        flush_cache_range(self.periodic_list, Self::FRAME_LIST_SIZE * 4);
+        flush_cache_range(u64::from(self.periodic_list), Self::FRAME_LIST_SIZE * 4);
 
         // Set periodic frame list base
-        self.op().periodiclistbase.set(self.periodic_list as u32);
+        self.op().periodiclistbase.set(self.periodic_list);
 
         // Clear status bits (write 1 to clear)
         self.op().usbsts.set(0x3F);
@@ -903,28 +876,28 @@ impl EhciController {
 
         let mut unlinked_now = false;
         if self.bulk_qh_state == BulkQhState::Linked {
-            let target_addr = (self.bulk_qh as u32) & !0x1f;
+            let target_addr = self.bulk_qh;
             let mut current_addr = self.async_qh;
 
             for _ in 0..16 {
-                invalidate_cache_range(current_addr, 64);
+                invalidate_cache_range(u64::from(current_addr), 64);
                 // SAFETY: current_addr walks the EHCI async QH list, which is made
                 // only from controller-owned QHs allocated below 4 GiB.
-                let current = unsafe { &mut *(current_addr as *mut Qh) };
-                let next_link = current.qh_link;
+                let current_link = unsafe { Qh::link_at(current_addr) };
+                let next_link = current_link.get();
                 if (next_link & Qh::TERMINATE) != 0 {
                     break;
                 }
 
-                let next_addr = (next_link & !0x1f) as u64;
-                if next_addr == target_addr as u64 {
-                    invalidate_cache_range(self.bulk_qh, 64);
+                let next_addr = next_link & !0x1f;
+                if next_addr == target_addr {
+                    invalidate_cache_range(u64::from(self.bulk_qh), 64);
                     // SAFETY: self.bulk_qh is the persistent bulk QH allocated by
                     // this controller and linked into the async schedule.
-                    let bulk_qh = unsafe { &*(self.bulk_qh as *const Qh) };
-                    current.qh_link = bulk_qh.qh_link;
+                    let bulk_link = unsafe { Qh::link_at(self.bulk_qh) };
+                    current_link.set(bulk_link.get());
                     barrier::dma_write();
-                    flush_cache_range(current_addr, 4);
+                    flush_cache_range(u64::from(current_addr), 4);
                     unlinked_now = true;
                     break;
                 }
@@ -1022,11 +995,6 @@ impl EhciController {
         let qtd_data_addr = qtd_setup_addr + 64;
         let qtd_status_addr = qtd_data_addr + 64;
 
-        // Validate addresses are below 4GB (EHCI uses 32-bit addresses)
-        debug_assert!(setup_addr < 0x1_0000_0000, "setup_addr above 4GB");
-        debug_assert!(qh_addr < 0x1_0000_0000, "qh_addr above 4GB");
-        debug_assert!(qtd_setup_addr < 0x1_0000_0000, "qtd_setup_addr above 4GB");
-
         // Clear the memory regions first
         unsafe {
             core::slice::from_raw_parts_mut(qh_addr as *mut u8, 64).fill(0);
@@ -1069,7 +1037,7 @@ impl EhciController {
         // Data qTD (if needed)
         if data_len > 0 {
             let qtd_data = unsafe { &mut *(qtd_data_addr as *mut Qtd) };
-            qtd_data.next_qtd = qtd_status_addr as u32;
+            qtd_data.next_qtd = qtd_status_addr;
             qtd_data.alt_next_qtd = Qtd::TERMINATE;
             qtd_data.token = Qtd::TOKEN_STATUS_ACTIVE
                 | (if is_in {
@@ -1079,23 +1047,24 @@ impl EhciController {
                 })
                 | Qtd::TOKEN_TOGGLE
                 | (3 << Qtd::TOKEN_CERR_SHIFT)
-                | ((data_len as u32) << Qtd::TOKEN_BYTES_SHIFT);
+                | QTD_TOKEN::BYTES.val(data_len as u32).value;
             qtd_data.set_buffers(data_addr, data_len)?;
         }
 
         // Setup qTD (first in chain)
         let setup_next = if data_len > 0 {
-            qtd_data_addr as u32
+            qtd_data_addr
         } else {
-            qtd_status_addr as u32
+            qtd_status_addr
         };
+        // SAFETY: the aligned qTD pool is unpublished while ASE and ASS are clear.
         let qtd_setup = unsafe { &mut *(qtd_setup_addr as *mut Qtd) };
         qtd_setup.next_qtd = setup_next;
         qtd_setup.alt_next_qtd = Qtd::TERMINATE;
         qtd_setup.token = Qtd::TOKEN_STATUS_ACTIVE
             | Qtd::TOKEN_PID_SETUP
             | (3 << Qtd::TOKEN_CERR_SHIFT)
-            | (8 << Qtd::TOKEN_BYTES_SHIFT); // Setup is always 8 bytes
+            | QTD_TOKEN::BYTES.val(8).value; // Setup is always 8 bytes
         qtd_setup.set_buffers(setup_addr, 8)?;
 
         // Build QH for this transfer
@@ -1141,7 +1110,7 @@ impl EhciController {
         // Match libpayload/U-Boot: leave Current qTD clear for a freshly
         // linked QH. The controller owns this field once the QH is scheduled.
         qh.current_qtd = 0;
-        qh.overlay.next_qtd = qtd_setup_addr as u32;
+        qh.overlay.next_qtd = qtd_setup_addr;
         qh.overlay.alt_next_qtd = Qtd::TERMINATE;
         qh.overlay.token = 0; // ACTIVE=0, HALTED=0 -> fetch qTD
         qh.overlay.buffer.fill(0);
@@ -1150,42 +1119,43 @@ impl EhciController {
         barrier::dma_write();
 
         // Flush setup packet data to main memory
-        flush_cache_range(setup_addr, 8);
+        flush_cache_range(u64::from(setup_addr), 8);
         if data_len > 0 {
             if is_in {
-                invalidate_cache_range(data_addr, data_len);
+                invalidate_cache_range(u64::from(data_addr), data_len);
             } else {
-                flush_cache_range(data_addr, data_len);
+                flush_cache_range(u64::from(data_addr), data_len);
             }
         }
 
         // Flush qTDs to main memory so EHCI can see them
-        flush_cache_range(qtd_setup_addr, 64);
+        flush_cache_range(u64::from(qtd_setup_addr), 64);
         if data_len > 0 {
-            flush_cache_range(qtd_data_addr, 64);
+            flush_cache_range(u64::from(qtd_data_addr), 64);
         }
-        flush_cache_range(qtd_status_addr, 64);
+        flush_cache_range(u64::from(qtd_status_addr), 64);
 
         // Flush QH to main memory
-        flush_cache_range(qh_addr, 96);
+        flush_cache_range(u64::from(qh_addr), 96);
 
         // Link QH into async schedule (insert after async head)
-        let async_qh = unsafe { &mut *(self.async_qh as *mut Qh) };
-        let old_link = async_qh.qh_link;
+        // SAFETY: the async head is live; use its link cell also while the schedule runs.
+        let async_link = unsafe { Qh::link_at(self.async_qh) };
+        let old_link = async_link.get();
         qh.qh_link = old_link;
         barrier::dma_write();
-        flush_cache_range(qh_addr, 4);
+        flush_cache_range(u64::from(qh_addr), 4);
 
         // Now link our QH into the schedule
-        async_qh.qh_link = (qh_addr as u32) | Qh::TYPE_QH;
+        async_link.set(qh_addr | Qh::TYPE_QH);
         barrier::dma_write();
-        flush_cache_range(self.async_qh, 4);
+        flush_cache_range(u64::from(self.async_qh), 4);
 
         // Read back for debug
-        invalidate_cache_range(self.async_qh, 64);
-        invalidate_cache_range(qh_addr, 64);
-        invalidate_cache_range(qtd_setup_addr, 64);
-        let async_link = async_qh.qh_link;
+        invalidate_cache_range(u64::from(self.async_qh), 64);
+        invalidate_cache_range(u64::from(qh_addr), 64);
+        invalidate_cache_range(u64::from(qtd_setup_addr), 64);
+        let async_link_readback = async_link.get();
         let qh_ep_chars = qh.ep_chars;
         let qh_current = qh.current_qtd;
         let qh_overlay_next = qh.overlay.next_qtd;
@@ -1196,7 +1166,7 @@ impl EhciController {
             "EHCI: QH@{:#x} async_head@{:#x} async_head.link={:#x}",
             qh_addr,
             self.async_qh,
-            async_link
+            async_link_readback
         );
         log::trace!(
             "EHCI: QH.ep_chars={:#x} current_qtd={:#x} overlay.next={:#x} overlay.token={:#x}",
@@ -1221,9 +1191,9 @@ impl EhciController {
         if !self.wait_async_schedule(true, &timeout) {
             log::error!("EHCI: Async schedule failed to start");
             self.op().usbcmd.modify(USBCMD::ASE::CLEAR);
-            async_qh.qh_link = old_link;
+            async_link.set(old_link);
             barrier::dma_write();
-            flush_cache_range(self.async_qh, 4);
+            flush_cache_range(u64::from(self.async_qh), 4);
             return Err(UsbError::Timeout);
         }
 
@@ -1235,10 +1205,10 @@ impl EhciController {
         let mut poll_count = 0u32;
         while !timeout.is_expired() {
             // Invalidate cache to see updates from EHCI DMA
-            invalidate_cache_range(qtd_setup_addr, 64);
-            invalidate_cache_range(qtd_status_addr, 64);
+            invalidate_cache_range(u64::from(qtd_setup_addr), 64);
+            invalidate_cache_range(u64::from(qtd_status_addr), 64);
             if data_len > 0 {
-                invalidate_cache_range(qtd_data_addr, 64);
+                invalidate_cache_range(u64::from(qtd_data_addr), 64);
             }
             barrier::dma_read();
 
@@ -1285,8 +1255,8 @@ impl EhciController {
         }
 
         // Unlink QH before stopping the schedule through MMIO.
-        async_qh.qh_link = old_link;
-        flush_cache_range(self.async_qh, 64);
+        async_link.set(old_link);
+        flush_cache_range(u64::from(self.async_qh), 64);
         barrier::mmio_write();
 
         // Stop the async schedule after the one-shot transfer. This avoids
@@ -1298,12 +1268,12 @@ impl EhciController {
         }
 
         // Invalidate caches one more time to get final state
-        invalidate_cache_range(qtd_setup_addr, 64);
-        invalidate_cache_range(qtd_status_addr, 64);
+        invalidate_cache_range(u64::from(qtd_setup_addr), 64);
+        invalidate_cache_range(u64::from(qtd_status_addr), 64);
         if data_len > 0 {
-            invalidate_cache_range(qtd_data_addr, 64);
+            invalidate_cache_range(u64::from(qtd_data_addr), 64);
             if is_in {
-                invalidate_cache_range(data_addr, data_len);
+                invalidate_cache_range(u64::from(data_addr), data_len);
             }
         }
         barrier::dma_read();
@@ -1355,8 +1325,7 @@ impl EhciController {
                 && is_in
             {
                 // Calculate bytes transferred: original - remaining
-                let remaining =
-                    ((final_data_token & Qtd::TOKEN_BYTES_MASK) >> Qtd::TOKEN_BYTES_SHIFT) as usize;
+                let remaining = Qtd::remaining_bytes(final_data_token);
                 let transferred = data_len.saturating_sub(remaining);
                 unsafe {
                     ptr::copy_nonoverlapping(
@@ -1422,12 +1391,12 @@ impl EhciController {
         // Prepare the bounce buffer before device ownership. IN must discard
         // any dirty CPU lines before DMA starts, not only after completion.
         if is_in {
-            invalidate_cache_range(data_addr, data.len());
+            invalidate_cache_range(u64::from(data_addr), data.len());
         } else {
             unsafe {
                 ptr::copy_nonoverlapping(data.as_ptr(), data_addr as *mut u8, data.len());
             }
-            flush_cache_range(data_addr, data.len());
+            flush_cache_range(u64::from(data_addr), data.len());
         }
 
         // Build qTD
@@ -1443,14 +1412,14 @@ impl EhciController {
             | (if toggle { Qtd::TOKEN_TOGGLE } else { 0 })
             | Qtd::TOKEN_IOC
             | (3 << Qtd::TOKEN_CERR_SHIFT)
-            | ((data.len() as u32) << Qtd::TOKEN_BYTES_SHIFT);
+            | QTD_TOKEN::BYTES.val(data.len() as u32).value;
         qtd.set_buffers(data_addr, data.len())?;
 
-        flush_cache_range(qtd_addr, 64);
+        flush_cache_range(u64::from(qtd_addr), 64);
         barrier::dma_write();
 
         // Invalidate hardware-updated QH cache lines after !ASS before rewriting.
-        invalidate_cache_range(qh_addr, 96);
+        invalidate_cache_range(u64::from(qh_addr), 96);
         // Configure QH - always update for correct device/endpoint
         let qh = unsafe { &mut *(qh_addr as *mut Qh) };
 
@@ -1460,10 +1429,11 @@ impl EhciController {
             *qh = Qh::new();
 
             // Link QH into async schedule (keep it linked)
-            invalidate_cache_range(self.async_qh, 64);
-            let async_qh = unsafe { &mut *(self.async_qh as *mut Qh) };
-            qh.qh_link = async_qh.qh_link;
-            async_qh.qh_link = (qh_addr as u32) | Qh::TYPE_QH;
+            invalidate_cache_range(u64::from(self.async_qh), 64);
+            // SAFETY: the stopped schedule still owns this live, aligned head.
+            let async_link = unsafe { Qh::link_at(self.async_qh) };
+            qh.qh_link = async_link.get();
+            async_link.set(qh_addr | Qh::TYPE_QH);
             self.bulk_qh_state = BulkQhState::Linked;
         }
 
@@ -1480,14 +1450,14 @@ impl EhciController {
         );
 
         // Update QH overlay to point to new qTD
-        qh.overlay.next_qtd = qtd_addr as u32;
+        qh.overlay.next_qtd = qtd_addr;
         qh.overlay.alt_next_qtd = Qtd::TERMINATE;
         qh.overlay.token = 0; // Clear ACTIVE to let HC fetch new qTD
 
         // Flush QH first so the HC sees valid fields before following async_qh.qh_link
-        flush_cache_range(qh_addr, 96);
+        flush_cache_range(u64::from(qh_addr), 96);
         if newly_linked {
-            flush_cache_range(self.async_qh, 64);
+            flush_cache_range(u64::from(self.async_qh), 64);
         }
         barrier::mmio_write();
 
@@ -1504,7 +1474,7 @@ impl EhciController {
         // SAFETY: the qTD stays allocated for this transfer.
         let qtd_token = unsafe { Qtd::token_at(qtd_addr) };
         while !timeout.is_expired() {
-            invalidate_cache_range(qtd_addr, 64);
+            invalidate_cache_range(u64::from(qtd_addr), 64);
             barrier::dma_read();
             if (qtd_token.get() & Qtd::TOKEN_STATUS_ACTIVE) == 0 {
                 break;
@@ -1513,7 +1483,7 @@ impl EhciController {
         }
 
         // Check results
-        invalidate_cache_range(qtd_addr, 64);
+        invalidate_cache_range(u64::from(qtd_addr), 64);
         barrier::dma_read();
         let token = qtd_token.get();
 
@@ -1537,7 +1507,7 @@ impl EhciController {
         }
 
         // Calculate bytes transferred
-        let remaining = ((token >> Qtd::TOKEN_BYTES_SHIFT) & 0x7FFF) as usize;
+        let remaining = Qtd::remaining_bytes(token);
         let transferred = data.len().saturating_sub(remaining);
 
         // The controller counts the packets, also an empty one at the end.
@@ -1545,7 +1515,7 @@ impl EhciController {
 
         // Copy IN data from DMA buffer
         if is_in && transferred > 0 {
-            invalidate_cache_range(data_addr, transferred);
+            invalidate_cache_range(u64::from(data_addr), transferred);
             unsafe {
                 ptr::copy_nonoverlapping(data_addr as *const u8, data.as_mut_ptr(), transferred);
             }
@@ -1579,7 +1549,7 @@ impl EhciController {
     /// Prepare the initial active qTD + dummy qTD pair and point the QH overlay
     /// at the active qTD before linking the QH into the periodic schedule.
     fn init_periodic_interrupt(poll: &PeriodicInterrupt) -> Result<(), UsbError> {
-        invalidate_cache_range(poll.buf_addr, poll.len);
+        invalidate_cache_range(u64::from(poll.buf_addr), poll.len);
 
         // SAFETY: `poll.qtd_addrs` and `poll.qh_addr` lie in a controller-owned
         // 4 KiB DMA page below 4 GiB.
@@ -1587,27 +1557,27 @@ impl EhciController {
         *dummy = Qtd::default();
         dummy.next_qtd = Qtd::TERMINATE;
         dummy.alt_next_qtd = Qtd::TERMINATE;
-        flush_cache_range(poll.dummy_qtd(), 64);
+        flush_cache_range(u64::from(poll.dummy_qtd()), 64);
 
         let active = unsafe { &mut *(poll.active_qtd() as *mut Qtd) };
         *active = Qtd::default();
-        active.next_qtd = poll.dummy_qtd() as u32;
+        active.next_qtd = poll.dummy_qtd();
         active.alt_next_qtd = Qtd::TERMINATE;
         active.set_buffers(poll.buf_addr, poll.len)?;
         active.token = Qtd::TOKEN_STATUS_ACTIVE
             | Qtd::TOKEN_PID_IN
             | if poll.toggle { Qtd::TOKEN_TOGGLE } else { 0 }
             | (3 << Qtd::TOKEN_CERR_SHIFT)
-            | ((poll.len as u32) << Qtd::TOKEN_BYTES_SHIFT);
-        flush_cache_range(poll.active_qtd(), 64);
+            | QTD_TOKEN::BYTES.val(poll.len as u32).value;
+        flush_cache_range(u64::from(poll.active_qtd()), 64);
 
         let qh = unsafe { &mut *(poll.qh_addr as *mut Qh) };
         qh.current_qtd = 0;
-        qh.overlay.next_qtd = poll.active_qtd() as u32;
+        qh.overlay.next_qtd = poll.active_qtd();
         qh.overlay.alt_next_qtd = Qtd::TERMINATE;
         qh.overlay.token = 0;
         barrier::dma_write();
-        flush_cache_range(poll.qh_addr, 96);
+        flush_cache_range(u64::from(poll.qh_addr), 96);
         Ok(())
     }
 
@@ -1621,32 +1591,39 @@ impl EhciController {
         let new_dummy_addr = poll.active_qtd();
         let new_active_addr = poll.dummy_qtd();
 
-        invalidate_cache_range(poll.buf_addr, poll.len);
+        invalidate_cache_range(u64::from(poll.buf_addr), poll.len);
 
-        // SAFETY: controller-owned 4 KiB DMA page below 4 GiB.
-        let new_dummy = unsafe { &mut *(new_dummy_addr as *mut Qtd) };
-        *new_dummy = Qtd::default();
-        new_dummy.next_qtd = Qtd::TERMINATE;
-        new_dummy.alt_next_qtd = Qtd::TERMINATE;
-        flush_cache_range(new_dummy_addr, 64);
+        // SAFETY: the controller retired this qTD, so the CPU can reuse it.
+        unsafe { (new_dummy_addr as *mut Qtd).write(Qtd::default()) };
+        flush_cache_range(u64::from(new_dummy_addr), 64);
 
-        let new_active = unsafe { &mut *(new_active_addr as *mut Qtd) };
-        new_active.next_qtd = new_dummy_addr as u32;
-        new_active.alt_next_qtd = Qtd::TERMINATE;
-        new_active.set_buffers(poll.buf_addr, poll.len)?;
+        let mut prepared = Qtd {
+            next_qtd: new_dummy_addr,
+            ..Qtd::default()
+        };
+        prepared.set_buffers(poll.buf_addr, poll.len)?;
+        let new_active = new_active_addr as *mut Qtd;
+        // SAFETY: the aligned dummy slots are in the live DMA page. The HC can
+        // poll the token, but it does not consume these fields until ACTIVE.
+        unsafe {
+            DmaCell::from_ptr(&raw mut (*new_active).next_qtd).set(prepared.next_qtd);
+            DmaCell::from_ptr(&raw mut (*new_active).alt_next_qtd).set(prepared.alt_next_qtd);
+            DmaCell::from_ptr(&raw mut (*new_active).buffer).set(prepared.buffer);
+            DmaCell::from_ptr(&raw mut (*new_active).buffer_hi).set(prepared.buffer_hi);
+        }
         barrier::dma_write();
-        flush_cache_range(new_active_addr, 64);
+        flush_cache_range(u64::from(new_active_addr), 64);
 
         let token = Qtd::TOKEN_STATUS_ACTIVE
             | Qtd::TOKEN_PID_IN
             | if poll.toggle { Qtd::TOKEN_TOGGLE } else { 0 }
             | (3 << Qtd::TOKEN_CERR_SHIFT)
-            | ((poll.len as u32) << Qtd::TOKEN_BYTES_SHIFT);
+            | QTD_TOKEN::BYTES.val(poll.len as u32).value;
         // Publishing `ACTIVE` last makes the prepared qTD live.
-        // SAFETY: `new_active` is not used after this store.
-        unsafe { DmaCell::from_ptr(&raw mut new_active.token) }.set(token);
+        // SAFETY: the dummy qTD remains allocated; publication is through its token cell.
+        unsafe { Qtd::token_at(new_active_addr) }.set(token);
         barrier::dma_write();
-        flush_cache_range(new_active_addr, 64);
+        flush_cache_range(u64::from(new_active_addr), 64);
 
         poll.active_idx ^= 1;
         Ok(())
@@ -1673,21 +1650,21 @@ impl EhciController {
             let next_link = self
                 .interrupt_polls
                 .get(i + 1)
-                .map_or(Qh::TERMINATE, |next| (next.qh_addr as u32) | Qh::TYPE_QH);
+                .map_or(Qh::TERMINATE, |next| next.qh_addr | Qh::TYPE_QH);
             let qh_addr = self.interrupt_polls[i].qh_addr;
-            invalidate_cache_range(qh_addr, 96);
+            invalidate_cache_range(u64::from(qh_addr), 96);
             barrier::dma_read();
             // SAFETY: controller-owned QH page below 4 GiB; periodic schedule is stopped.
             let qh = unsafe { &mut *(qh_addr as *mut Qh) };
             qh.qh_link = next_link;
             barrier::dma_write();
-            flush_cache_range(qh_addr, 96);
+            flush_cache_range(u64::from(qh_addr), 96);
         }
 
         let head_link = self
             .interrupt_polls
             .first()
-            .map_or(Qh::TERMINATE, |head| (head.qh_addr as u32) | Qh::TYPE_QH);
+            .map_or(Qh::TERMINATE, |head| head.qh_addr | Qh::TYPE_QH);
         let stride = self
             .interrupt_polls
             .iter()
@@ -1707,14 +1684,14 @@ impl EhciController {
             };
         }
         barrier::dma_write();
-        flush_cache_range(self.periodic_list, Self::FRAME_LIST_SIZE * 4);
+        flush_cache_range(u64::from(self.periodic_list), Self::FRAME_LIST_SIZE * 4);
         barrier::mmio_write();
 
         // Schedule is confirmed stopped and the frame list no longer references
         // any retired QH pages, so their DMA pages can be safely reclaimed.
         for page in self.retired_interrupt_pages.drain(..) {
             // SAFETY: each page was allocated via `dma::allocate_pages_below_4g(1)`.
-            unsafe { dma::free_pages_raw(page, 1) };
+            unsafe { dma::free_pages_raw(u64::from(page), 1) };
         }
 
         if !self.interrupt_polls.is_empty() {
@@ -1781,7 +1758,7 @@ impl EhciController {
             }
 
             let active_addr = poll.active_qtd();
-            invalidate_cache_range(active_addr, 64);
+            invalidate_cache_range(u64::from(active_addr), 64);
             barrier::dma_read();
             // SAFETY: controller-owned qTD in the periodic poll page.
             let token = unsafe { Qtd::token_at(active_addr) }.get();
@@ -1800,10 +1777,10 @@ impl EhciController {
                 return Err(halted_periodic_error(token, removed.is_split));
             }
 
-            let remaining = ((token >> Qtd::TOKEN_BYTES_SHIFT) & 0x7FFF) as usize;
+            let remaining = Qtd::remaining_bytes(token);
             let transferred = poll.len.saturating_sub(remaining).min(data.len());
             if transferred > 0 {
-                invalidate_cache_range(poll.buf_addr, transferred);
+                invalidate_cache_range(u64::from(poll.buf_addr), transferred);
                 barrier::dma_read();
                 // SAFETY: `poll.buf_addr` holds `transferred <= data.len()` bytes.
                 unsafe {
@@ -1842,9 +1819,7 @@ impl EhciController {
         });
         let is_split = dev.hub_addr != 0 && dev.speed != UsbSpeed::High;
 
-        let page = dma::allocate_pages_below_4g(1).ok_or(UsbError::AllocationFailed)?;
-        page.fill(0);
-        let qh_addr = page.as_ptr() as u64;
+        let qh_addr = super::allocate_dma32(1)?;
         let poll = PeriodicInterrupt {
             device: device_addr,
             endpoint,
@@ -1881,7 +1856,7 @@ impl EhciController {
                 // Schedule never stopped, so this QH was never linked into the
                 // frame list and its page is safe to reclaim immediately.
                 if let Some(unlinked) = self.interrupt_polls.pop() {
-                    unsafe { dma::free_pages_raw(unlinked.qh_addr, 1) };
+                    unsafe { dma::free_pages_raw(u64::from(unlinked.qh_addr), 1) };
                 }
                 Err(UsbError::Timeout)
             }
@@ -1917,10 +1892,10 @@ impl EhciController {
             for poll in self.interrupt_polls.drain(..) {
                 // SAFETY: controller reset completed, so DMA has stopped and
                 // each page was allocated via `dma::allocate_pages_below_4g(1)`.
-                unsafe { dma::free_pages_raw(poll.qh_addr, 1) };
+                unsafe { dma::free_pages_raw(u64::from(poll.qh_addr), 1) };
             }
             for page in self.retired_interrupt_pages.drain(..) {
-                unsafe { dma::free_pages_raw(page, 1) };
+                unsafe { dma::free_pages_raw(u64::from(page), 1) };
             }
         } else {
             self.interrupt_polls.clear();

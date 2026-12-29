@@ -1,7 +1,7 @@
 //! xHCI input-context builders.
 
 use core::ptr;
-use xhci::context::{self, EndpointHandler, InputControlHandler, InputHandler, SlotHandler};
+use xhci::context::{self, InputHandler};
 
 impl super::XhciController {
     #[inline]
@@ -9,59 +9,21 @@ impl super::XhciController {
         context_size as usize * 33 // input control + slot + 31 endpoint contexts
     }
 
-    #[inline]
-    pub(super) fn input_control_context<'a>(
+    /// Borrow the controller-selected input context layout.
+    ///
+    /// # Safety
+    /// `input` must point to an initialized, page-aligned input context of the
+    /// selected size, exclusively available to the CPU for the returned lifetime.
+    pub(super) unsafe fn input_context<'a>(
         input: *mut u8,
         context_size: u8,
-    ) -> &'a mut dyn InputControlHandler {
-        // SAFETY: input points to a page-aligned, zeroed context allocation of
-        // the controller-selected upstream 32- or 64-byte Input layout.
+    ) -> &'a mut dyn InputHandler {
+        // SAFETY: the caller guarantees layout, alignment, and exclusive access.
         unsafe {
-            if context_size == 64 {
-                (&mut *(input as *mut context::Input64Byte)).control_mut()
-            } else {
-                (&mut *(input as *mut context::Input32Byte)).control_mut()
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn input_slot_context<'a>(
-        input: *mut u8,
-        context_size: u8,
-    ) -> &'a mut dyn SlotHandler {
-        // SAFETY: same allocation and layout invariant as input_control_context.
-        unsafe {
-            if context_size == 64 {
-                (&mut *(input as *mut context::Input64Byte))
-                    .device_mut()
-                    .slot_mut()
-            } else {
-                (&mut *(input as *mut context::Input32Byte))
-                    .device_mut()
-                    .slot_mut()
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn input_ep_context<'a>(
-        input: *mut u8,
-        context_size: u8,
-        ep_index: usize,
-    ) -> &'a mut dyn EndpointHandler {
-        let dci = ep_index + 1;
-        // SAFETY: callers use endpoint indices in 0..31 and the allocation is
-        // an upstream Input32Byte or Input64Byte selected by HCCPARAMS1.CSZ.
-        unsafe {
-            if context_size == 64 {
-                (&mut *(input as *mut context::Input64Byte))
-                    .device_mut()
-                    .endpoint_mut(dci)
-            } else {
-                (&mut *(input as *mut context::Input32Byte))
-                    .device_mut()
-                    .endpoint_mut(dci)
+            match context_size {
+                32 => &mut *input.cast::<context::Input32Byte>(),
+                64 => &mut *input.cast::<context::Input64Byte>(),
+                _ => unreachable!("invalid xHCI context size"),
             }
         }
     }
