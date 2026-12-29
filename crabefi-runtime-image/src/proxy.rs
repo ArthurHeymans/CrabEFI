@@ -3,7 +3,7 @@
 //! is the only variable authority (verification and flash writes).
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::efi;
 use crate::mm_protocol::{self as mm, DATA_OFFSET, NAME_CAPACITY, NAME_OFFSET, Request, command};
@@ -13,12 +13,12 @@ use crate::mm_protocol::{self as mm, DATA_OFFSET, NAME_CAPACITY, NAME_OFFSET, Re
 static COMM: AtomicU64 = AtomicU64::new(0);
 static COMM_PHYSICAL: AtomicU64 = AtomicU64::new(0);
 static COMM_SIZE: AtomicU64 = AtomicU64::new(0);
-static APM_CMD: AtomicU64 = AtomicU64::new(0);
+static APM_CMD: AtomicU8 = AtomicU8::new(0);
 
 pub fn configure(physical: u64, size: u64, apm_cmd: u8) {
     COMM_PHYSICAL.store(physical, Ordering::Relaxed);
     COMM_SIZE.store(size, Ordering::Relaxed);
-    APM_CMD.store(u64::from(apm_cmd), Ordering::Relaxed);
+    APM_CMD.store(apm_cmd, Ordering::Relaxed);
     COMM.store(physical, Ordering::Release);
 }
 
@@ -37,9 +37,12 @@ pub fn active() -> bool {
 }
 
 fn data_capacity() -> usize {
-    COMM_SIZE
-        .load(Ordering::Relaxed)
-        .saturating_sub(DATA_OFFSET) as usize
+    usize::try_from(
+        COMM_SIZE
+            .load(Ordering::Relaxed)
+            .saturating_sub(DATA_OFFSET),
+    )
+    .unwrap_or(usize::MAX)
 }
 
 /// One request/reply round trip through [`mm::exchange`], with the same
@@ -47,10 +50,15 @@ fn data_capacity() -> usize {
 /// are copied into the buffer first; `request` receives the reply.
 fn call(request: &mut Request, name: &[u16], data: &[u8]) -> efi::Status {
     let base = COMM.load(Ordering::Acquire);
-    if base == 0 || name.len() * 2 > NAME_CAPACITY || data.len() > data_capacity() {
+    let name_bytes = core::mem::size_of_val(name);
+    if base == 0 || name_bytes > NAME_CAPACITY || data.len() > data_capacity() {
         return efi::Status::INVALID_PARAMETER;
     }
-    let apm = APM_CMD.load(Ordering::Relaxed) as u8;
+    let Ok(name_size) = u32::try_from(name_bytes) else {
+        return efi::Status::INVALID_PARAMETER;
+    };
+    request.name_size = name_size;
+    let apm = APM_CMD.load(Ordering::Relaxed);
     let mut raise_smi = || {
         // SAFETY: writing the APM control port only raises a software SMI.
         unsafe { core::arch::asm!("out 0xb2, al", in("al") apm, options(nostack, preserves_flags)) }
@@ -73,7 +81,8 @@ fn call(request: &mut Request, name: &[u16], data: &[u8]) -> efi::Status {
     match mm::exchange(&mut buffer, *request, name, data) {
         mm::Outcome::Answered { reply, .. } => {
             *request = reply;
-            efi::Status::from_usize(request.status as usize)
+            usize::try_from(request.status)
+                .map_or(efi::Status::DEVICE_ERROR, efi::Status::from_usize)
         }
         mm::Outcome::Lost => efi::Status::DEVICE_ERROR,
     }
@@ -135,12 +144,13 @@ pub fn get_variable(
         command: command::GET_VARIABLE,
         // SAFETY: checked non-null above.
         guid: *unsafe { guid.read() }.as_bytes(),
-        name_size: (length * 2) as u32,
         data_size: capacity.min(data_capacity()) as u64,
         ..empty()
     };
     let status = call(&mut request, &units[..length], &[]);
-    let size = request.data_size as usize;
+    let Ok(size) = usize::try_from(request.data_size) else {
+        return efi::Status::DEVICE_ERROR;
+    };
     // SAFETY: caller pointers checked above.
     unsafe { data_size.write(size) };
     if status == efi::Status::SUCCESS {
@@ -151,10 +161,12 @@ pub fn get_variable(
             // SAFETY: optional output pointer supplied by the caller.
             unsafe { attributes.write(request.attributes) };
         }
-        // SAFETY: the caller's buffer holds `capacity >= size` bytes.
-        read_reply(DATA_OFFSET, unsafe {
-            core::slice::from_raw_parts_mut(data.cast::<u8>(), size)
-        });
+        if size != 0 {
+            // SAFETY: the buffer is non-null and holds `capacity >= size` bytes.
+            read_reply(DATA_OFFSET, unsafe {
+                core::slice::from_raw_parts_mut(data.cast::<u8>(), size)
+            });
+        }
     }
     status
 }
@@ -177,7 +189,6 @@ pub fn get_next_variable_name(
         command: command::GET_NEXT_VARIABLE_NAME,
         // SAFETY: checked non-null above.
         guid: *unsafe { guid.read() }.as_bytes(),
-        name_size: (length * 2) as u32,
         // The caller's name buffer capacity travels in data_size.
         data_size: capacity.min(NAME_CAPACITY) as u64,
         ..empty()
@@ -230,7 +241,6 @@ pub fn set_variable(
         // SAFETY: checked non-null above.
         guid: *unsafe { guid.read() }.as_bytes(),
         attributes,
-        name_size: (length * 2) as u32,
         data_size: data_size as u64,
         ..empty()
     };

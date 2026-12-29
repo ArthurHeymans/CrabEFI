@@ -38,11 +38,11 @@ where
         }
         visited |= bit;
 
-        let value = read(offset as u16)?;
-        if value as u8 == target_id {
+        let [id, next, ..] = read(u16::from(offset))?.to_le_bytes();
+        if id == target_id {
             return Ok(Some(offset));
         }
-        let next = ((value >> 8) as u8) & !0x3;
+        let next = next & !0x3;
         if next == 0 || next == offset {
             return Ok(None);
         }

@@ -35,7 +35,9 @@ pub(crate) const SUITE: Suite = Suite {
     profiles: PROFILES,
 };
 
-fn build_tis_dsdt(base: u32, len: u32) -> Vec<u8> {
+fn build_tis_dsdt() -> Vec<u8> {
+    let base = u32::try_from(Tpm2Tis::BASE).expect("TPM2 TIS MMIO base fits u32");
+    let len = u32::try_from(Tpm2Tis::LEN).expect("TPM2 TIS MMIO length fits u32");
     let tpm = aml::device(
         b"TPM0",
         &aml::concat(&[
@@ -47,13 +49,9 @@ fn build_tis_dsdt(base: u32, len: u32) -> Vec<u8> {
     aml::scope("\\_SB", &tpm)
 }
 
-fn build_gsc_i2c_dsdt(
-    i2c_base: u32,
-    i2c_len: u32,
-    i2c_addr: u16,
-    speed_hz: u32,
-    gpio_pin: Option<u16>,
-) -> Vec<u8> {
+fn build_gsc_i2c_dsdt(i2c_addr: u16, speed_hz: u32, gpio_pin: Option<u16>) -> Vec<u8> {
+    let i2c_base = u32::try_from(I2C_BASE).expect("DesignWare MMIO base fits u32");
+    let i2c_len = u32::try_from(DESIGNWARE_MMIO_LEN).expect("DesignWare MMIO length fits u32");
     let mut sb_body = Vec::new();
     let i2c_dev = aml::device(
         b"I2C2",
@@ -77,8 +75,8 @@ fn build_gsc_i2c_dsdt(
                 &aml::name(
                     b"_CRS",
                     &aml::crs(&[&aml::memory32_fixed(
-                        GPIO_BASE as u32,
-                        AMD_GPIO_MMIO_LEN as u32,
+                        u32::try_from(GPIO_BASE).expect("AMD GPIO MMIO base fits u32"),
+                        u32::try_from(AMD_GPIO_MMIO_LEN).expect("AMD GPIO MMIO length fits u32"),
                     )]),
                 ),
             ]),
@@ -154,14 +152,13 @@ fn finish_tpm(
                                 "ACPI TPM2 table LASA/LAML missing or checksum invalid".to_owned(),
                             ),
                             Some((lasa, laml)) => {
-                                let start = lasa as usize;
-                                let end = start.saturating_add(laml as usize);
-                                if end > ram_bytes.len() {
-                                    errors.push(format!(
-                                        "ACPI TPM2 log area {lasa:#x}+{laml:#x} out of RAM bounds"
-                                    ));
-                                } else {
-                                    match replay_tcg2_event_log(&ram_bytes[start..end]) {
+                                let log = lasa.checked_add(u64::from(laml)).and_then(|end| {
+                                    ram_bytes.get(
+                                        usize::try_from(lasa).ok()?..usize::try_from(end).ok()?,
+                                    )
+                                });
+                                if let Some(log) = log {
+                                    match replay_tcg2_event_log(log) {
                                         Err(e) => {
                                             errors.push(format!("event log replay failed: {e}"))
                                         }
@@ -183,6 +180,10 @@ fn finish_tpm(
                                             }
                                         }
                                     }
+                                } else {
+                                    errors.push(format!(
+                                        "ACPI TPM2 log area {lasa:#x}+{laml:#x} out of RAM bounds"
+                                    ));
                                 }
                             }
                         }
@@ -224,7 +225,7 @@ fn build_tis_strict_quirks(clock: Clock, _esp: &[u8]) -> BuiltProfile {
         .expect("TPM2 TIS MMIO range");
 
     let installed = AcpiTables::new()
-        .with_dsdt_aml(build_tis_dsdt(Tpm2Tis::BASE as u32, Tpm2Tis::LEN as u32))
+        .with_dsdt_aml(build_tis_dsdt())
         .with_tpm2(AcpiTpm2Config {
             platform_class: 0,
             control_area: 0,
@@ -290,7 +291,7 @@ fn build_tis_prepopulated_log(clock: Clock, _esp: &[u8]) -> BuiltProfile {
         .expect("TPM2 TIS MMIO range");
 
     let installed = AcpiTables::new()
-        .with_dsdt_aml(build_tis_dsdt(Tpm2Tis::BASE as u32, Tpm2Tis::LEN as u32))
+        .with_dsdt_aml(build_tis_dsdt())
         .with_tpm2(AcpiTpm2Config {
             platform_class: 0,
             control_area: 0,
@@ -303,7 +304,7 @@ fn build_tis_prepopulated_log(clock: Clock, _esp: &[u8]) -> BuiltProfile {
         acpi_rsdp: Some(installed.rsdp_addr),
         cbmem: vec![CbmemEntry {
             address: CBMEM_LOG_ADDR,
-            size: prior_log.len() as u32,
+            size: u32::try_from(prior_log.len()).expect("TPM log fits a CBMEM entry"),
             id: CBMEM_ID_TPM2_TCG_LOG,
         }],
         reserved: vec![installed.reserved, CBMEM_LOG_ADDR..CBMEM_LOG_ADDR + 0x20000],
@@ -346,7 +347,7 @@ fn build_tis_retry_and_faults(clock: Clock, _esp: &[u8]) -> BuiltProfile {
         .expect("TPM2 TIS MMIO range");
 
     let installed = AcpiTables::new()
-        .with_dsdt_aml(build_tis_dsdt(Tpm2Tis::BASE as u32, Tpm2Tis::LEN as u32))
+        .with_dsdt_aml(build_tis_dsdt())
         .with_tpm2(AcpiTpm2Config {
             platform_class: 0,
             control_area: 0,
@@ -395,7 +396,7 @@ fn build_tis_log_capacity_edge(clock: Clock, _esp: &[u8]) -> BuiltProfile {
         .expect("TPM2 TIS MMIO range");
 
     let installed = AcpiTables::new()
-        .with_dsdt_aml(build_tis_dsdt(Tpm2Tis::BASE as u32, Tpm2Tis::LEN as u32))
+        .with_dsdt_aml(build_tis_dsdt())
         .with_tpm2(AcpiTpm2Config {
             platform_class: 0,
             control_area: 0,
@@ -408,7 +409,7 @@ fn build_tis_log_capacity_edge(clock: Clock, _esp: &[u8]) -> BuiltProfile {
         acpi_rsdp: Some(installed.rsdp_addr),
         cbmem: vec![CbmemEntry {
             address: CBMEM_LOG_ADDR,
-            size: full_log.len() as u32,
+            size: u32::try_from(full_log.len()).expect("TPM log fits a CBMEM entry"),
             id: CBMEM_ID_TPM2_TCG_LOG,
         }],
         reserved: vec![installed.reserved, CBMEM_LOG_ADDR..CBMEM_LOG_ADDR + 0x20000],
@@ -595,8 +596,6 @@ fn build_gsc_i2c_cr50_irq(clock: Clock, _esp: &[u8]) -> BuiltProfile {
 
     let installed = AcpiTables::new()
         .with_dsdt_aml(build_gsc_i2c_dsdt(
-            I2C_BASE as u32,
-            DESIGNWARE_MMIO_LEN as u32,
             u16::from(GscI2cTpm::DEFAULT_ADDR),
             400_000,
             Some(3),
@@ -655,8 +654,6 @@ fn build_gsc_i2c_ti50_polled_guard(clock: Clock, _esp: &[u8]) -> BuiltProfile {
 
     let installed = AcpiTables::new()
         .with_dsdt_aml(build_gsc_i2c_dsdt(
-            I2C_BASE as u32,
-            DESIGNWARE_MMIO_LEN as u32,
             u16::from(GscI2cTpm::DEFAULT_ADDR),
             400_000,
             None,

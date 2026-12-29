@@ -11,7 +11,7 @@ const MAX_STAGES: usize = 3;
 /// setup UI leaves after "clear keys" and "enable Secure Boot". A blank store
 /// would instead auto-enroll the built-in default keys and leave Setup Mode.
 fn seed_setup_mode(flash: &Path) -> Result<()> {
-    const FV_HEADER: usize = 72;
+    const FV_HEADER: u16 = 72;
     const VS_HEADER: usize = 28;
     const AUTH_RECORD_HEADER: usize = 60;
     // gEfiSystemNvDataFvGuid and gEfiAuthenticatedVariableGuid, little-endian.
@@ -32,31 +32,38 @@ fn seed_setup_mode(flash: &Path) -> Result<()> {
     let (offset, size) = fmap_smmstore(&bytes)?
         .smmstore
         .context("test flash has no SMMSTORE")?;
+    let block_size = u32::try_from(size).context("SMMSTORE exceeds the FV block size field")?;
+    let headers_size = usize::from(FV_HEADER) + VS_HEADER;
+    let store_size = size
+        .checked_sub(headers_size)
+        .context("SMMSTORE is too small for its headers")?;
+    let store_size =
+        u32::try_from(store_size).context("SMMSTORE exceeds the variable store size field")?;
     let region = bytes
         .get_mut(offset..offset + size)
         .context("SMMSTORE outside flash")?;
     region.fill(0xff);
 
-    let fv = &mut region[..FV_HEADER];
+    let fv = &mut region[..usize::from(FV_HEADER)];
     fv[..0x10].fill(0);
     fv[0x10..0x20].copy_from_slice(&NV_DATA_FV_GUID);
     fv[0x20..0x28].copy_from_slice(&(size as u64).to_le_bytes());
     fv[0x28..0x2c].copy_from_slice(b"_FVH");
     fv[0x2c..0x30].copy_from_slice(&0x0004_feffu32.to_le_bytes());
-    fv[0x30..0x32].copy_from_slice(&(FV_HEADER as u16).to_le_bytes());
+    fv[0x30..0x32].copy_from_slice(&FV_HEADER.to_le_bytes());
     fv[0x32..0x38].fill(0);
     fv[0x37] = 2;
     fv[0x38..0x3c].copy_from_slice(&1u32.to_le_bytes());
-    fv[0x3c..0x40].copy_from_slice(&(size as u32).to_le_bytes());
+    fv[0x3c..0x40].copy_from_slice(&block_size.to_le_bytes());
     fv[0x40..0x48].fill(0);
     let sum = fv.as_chunks::<2>().0.iter().fold(0u16, |sum, word| {
         sum.wrapping_add(u16::from_le_bytes(*word))
     });
     fv[0x32..0x34].copy_from_slice(&0u16.wrapping_sub(sum).to_le_bytes());
 
-    let vs = &mut region[FV_HEADER..FV_HEADER + VS_HEADER];
+    let vs = &mut region[usize::from(FV_HEADER)..headers_size];
     vs[..16].copy_from_slice(&AUTH_VARIABLE_GUID);
-    vs[16..20].copy_from_slice(&((size - FV_HEADER - VS_HEADER) as u32).to_le_bytes());
+    vs[16..20].copy_from_slice(&store_size.to_le_bytes());
     vs[20] = 0x5a; // formatted
     vs[21] = 0xfe; // healthy
     vs[22..].fill(0);
@@ -69,13 +76,17 @@ fn seed_setup_mode(flash: &Path) -> Result<()> {
     record[..2].copy_from_slice(&0x55aau16.to_le_bytes());
     record[2] = 0x3f; // VAR_ADDED
     record[4..8].copy_from_slice(&0x7u32.to_le_bytes()); // NV | BS | RT
-    record[0x24..0x28].copy_from_slice(&(name.len() as u32).to_le_bytes());
+    let name_size =
+        u32::try_from(name.len()).context("variable name exceeds the record size field")?;
+    record[0x24..0x28].copy_from_slice(&name_size.to_le_bytes());
     record[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
     record[0x2c..0x3c].copy_from_slice(&GLOBAL_VARIABLE_GUID);
     record.extend_from_slice(&name);
     record.push(1);
-    let start = FV_HEADER + VS_HEADER;
-    region[start..start + record.len()].copy_from_slice(&record);
+    region
+        .get_mut(headers_size..headers_size + record.len())
+        .context("SMMSTORE is too small for the test variable")?
+        .copy_from_slice(&record);
     fs::write(flash, bytes)?;
     Ok(())
 }

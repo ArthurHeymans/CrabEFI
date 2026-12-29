@@ -393,14 +393,16 @@ fn main() -> Result<()> {
             ext4,
             native_only,
         } => cmd_run(
-            coreboot_rom,
-            storage.storage_type().unwrap_or(qemu::StorageType::Usb),
-            headless,
-            disable_kvm,
-            app,
-            disk,
-            runtime_replay,
-            ui,
+            RunOptions {
+                coreboot_rom,
+                storage: storage.storage_type().unwrap_or(qemu::StorageType::Usb),
+                headless,
+                disable_kvm,
+                app,
+                disk,
+                runtime_replay,
+                ui,
+            },
             arch,
             machine,
             boot_features(native_only, ext4),
@@ -651,8 +653,7 @@ fn commit_epoch(project_root: &Path) -> Option<String> {
     epoch.parse::<u64>().is_ok().then_some(epoch)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cmd_run(
+struct RunOptions {
     coreboot_rom: Option<String>,
     storage: qemu::StorageType,
     headless: bool,
@@ -661,10 +662,24 @@ fn cmd_run(
     disk: Option<String>,
     runtime_replay: bool,
     ui: bool,
+}
+
+fn cmd_run(
+    options: RunOptions,
     arch: Arch,
     machine: Machine,
     extra_features: &[&str],
 ) -> Result<()> {
+    let RunOptions {
+        coreboot_rom,
+        storage,
+        headless,
+        disable_kvm,
+        app,
+        disk,
+        runtime_replay,
+        ui,
+    } = options;
     if runtime_replay && arch != Arch::X86_64 {
         bail!("--runtime-replay is only supported on x86-64");
     }

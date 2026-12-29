@@ -401,11 +401,11 @@ pub fn scrollbar_thumb(
     if height == 0 || slots == 0 || total <= slots {
         return None;
     }
-    let thumb = ((height as u128 * slots as u128 / total as u128) as u32)
-        .max(24)
-        .min(height);
+    let scaled = u128::from(height) * slots as u128 / total as u128;
+    let thumb = u32::try_from(scaled).ok()?.max(24).min(height);
     let maximum = total - slots;
-    let top = ((height - thumb) as u128 * offset.min(maximum) as u128 / maximum as u128) as u32;
+    let top = u128::from(height - thumb) * offset.min(maximum) as u128 / maximum as u128;
+    let top = u32::try_from(top).ok()?;
     Some((top, thumb))
 }
 
@@ -441,11 +441,10 @@ pub fn scroll_track(
         return false;
     }
     let y = (point.1 - list.1) as u32;
-    let step = slots.min(i32::MAX as usize) as i32;
     if y < top {
-        scroll(offset, -step, total, slots);
+        *offset = offset.saturating_sub(slots).min(total - slots);
     } else if y >= top + thumb {
-        scroll(offset, step, total, slots);
+        *offset = offset.saturating_add(slots).min(total - slots);
     }
     true
 }

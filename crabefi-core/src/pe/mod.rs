@@ -1078,7 +1078,8 @@ fn apply_relocations(
                     } else {
                         let slot = U32::mut_from_bytes(field).expect("four bytes");
                         // HIGHLOW adds the low 32 bits of the delta.
-                        slot.set(slot.get().wrapping_add(delta as u32));
+                        let [a, b, c, d, ..] = delta.to_le_bytes();
+                        slot.set(slot.get().wrapping_add(u32::from_le_bytes([a, b, c, d])));
                     }
                 }
                 _ => {

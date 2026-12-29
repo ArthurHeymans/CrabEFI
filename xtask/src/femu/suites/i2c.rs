@@ -75,7 +75,10 @@ fn install_i2c_acpi(
             &aml::name(b"_STA", &aml::integer(0x0f)),
             &aml::name(
                 b"_CRS",
-                &aml::crs(&[&aml::memory32_fixed(I2C2_BASE, DESIGNWARE_MMIO_LEN as u32)]),
+                &aml::crs(&[&aml::memory32_fixed(
+                    I2C2_BASE,
+                    u32::try_from(DESIGNWARE_MMIO_LEN).expect("DesignWare MMIO length fits u32"),
+                )]),
             ),
         ]),
     );

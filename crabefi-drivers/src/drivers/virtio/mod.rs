@@ -17,7 +17,7 @@ use core::ptr::NonNull;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 use tock_registers::registers::{ReadOnly, ReadWrite};
 use tock_registers::{register_bitfields, register_structs};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, little_endian::U32};
 
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::{self, BarType, PciDevice};
@@ -193,13 +193,9 @@ struct Structures {
 
 fn read_cap(dev: &PciDevice, offset: u8) -> Result<VirtioPciCap, VirtioError> {
     let mut words = [0u32; size_of::<VirtioPciCap>() / 4];
-    for (index, word) in words.iter_mut().enumerate() {
-        // Capabilities end within the 256-byte header; read past the
-        // structure only as far as that.
-        let at = u16::from(offset) + 4 * index as u16;
-        if at > 0xfc {
-            break;
-        }
+    // A conventional capability ends within the 256-byte header.
+    let offsets = (u16::from(offset)..=0xfc).step_by(4);
+    for (word, at) in words.iter_mut().zip(offsets) {
         *word = pci::try_read_config_u32(dev.address, at)
             .map_err(|_| VirtioError::ConfigSpace)?
             .to_le();
@@ -372,10 +368,11 @@ impl Transport {
 
     fn set_driver_features(&self, features: u64) {
         let common = self.common();
+        let [lo, hi]: [U32; 2] = zerocopy::transmute!(features.to_le_bytes());
         common.driver_feature_select.set(0);
-        common.driver_feature.set(features as u32);
+        common.driver_feature.set(lo.get());
         common.driver_feature_select.set(1);
-        common.driver_feature.set((features >> 32) as u32);
+        common.driver_feature.set(hi.get());
     }
 
     /// Steps 2 to 6 of section 3.1.1 on a freshly reset device: accept the
@@ -522,8 +519,9 @@ impl<M> Attached<M> {
             .map_err(|_| VirtioError::BadNotifyOffset)?;
         let queue = queue(&self.memory);
         let write = |register: &[ReadWrite<u32>; 2], address: u64| {
-            register[0].set(address as u32);
-            register[1].set((address >> 32) as u32);
+            let [lo, hi]: [U32; 2] = zerocopy::transmute!(address.to_le_bytes());
+            register[0].set(lo.get());
+            register[1].set(hi.get());
         };
         common.queue_size.set(queue.size());
         write(&common.queue_desc, queue.descriptor_address());

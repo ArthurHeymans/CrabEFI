@@ -4,7 +4,10 @@
 //! Driven by `./crabefi test --app boot-events-test` on x86-64 QEMU.
 #![no_std]
 #![no_main]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "UEFI passes a valid system table to the application entry point"
+)]
 
 #[path = "../../qemu.rs"]
 mod qemu;

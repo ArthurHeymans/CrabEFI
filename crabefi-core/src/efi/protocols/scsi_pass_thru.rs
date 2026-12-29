@@ -272,7 +272,8 @@ fn execute(
     let buffer = buffer.cast::<u8>();
     let len = *length as usize;
     if len > controller.max_bulk_transfer_size() {
-        *length = controller.max_bulk_transfer_size() as u32;
+        *length = u32::try_from(controller.max_bulk_transfer_size())
+            .expect("controller limit is smaller than the u32 request length");
         return Status::BAD_BUFFER_SIZE;
     }
     if len > 0 && buffer.is_null() {
@@ -291,7 +292,11 @@ fn execute(
     let transfer = (len > 0).then_some(data.as_mut_slice());
     let result = device.execute_scsi_command(controller, cdb, transfer, is_read);
     let transferred = result.as_ref().map_or(0, |&transferred| transferred);
-    *length = transferred as u32;
+    if transferred > len {
+        *length = 0;
+        return Status::DEVICE_ERROR;
+    }
+    *length = u32::try_from(transferred).expect("transfer fits in the caller's u32 length");
     if is_read && transferred > 0 {
         // SAFETY: the caller provides a buffer of `len` bytes, and no more than
         // that was transferred.
@@ -344,7 +349,10 @@ fn request_sense(
     let cdb = [SCSI_REQUEST_SENSE, 0, 0, 0, capacity, 0];
     device
         .execute_scsi_command(controller, &cdb, Some(sense), true)
-        .map_or(0, |received| received as u8)
+        .ok()
+        .filter(|&received| received <= sense.len())
+        .and_then(|received| u8::try_from(received).ok())
+        .unwrap_or(0)
 }
 
 /// Check that `this` is one of our protocols and its disk is still attached.

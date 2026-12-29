@@ -17,6 +17,12 @@
 pub mod i40e;
 pub mod intel;
 
+/// Split a DMA address into its low and high register words.
+fn dma_address_words(address: u64) -> [u32; 2] {
+    let words: [zerocopy::little_endian::U32; 2] = zerocopy::transmute!(address.to_le_bytes());
+    words.map(|word| word.get())
+}
+
 use alloc::boxed::Box;
 use core::fmt;
 use core::mem::MaybeUninit;

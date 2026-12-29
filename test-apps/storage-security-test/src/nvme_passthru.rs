@@ -153,11 +153,11 @@ pub fn test_nvme_pass_thru() -> Result<bool, Status> {
             let mode = (*protocol).mode;
             if !mode.is_null() {
                 console().print("NVMe ver ");
-                let major = ((*mode).nvme_version >> 16) & 0xFFFF;
-                let minor = ((*mode).nvme_version >> 8) & 0xFF;
-                console().print_dec(major as u64);
+                let [major_hi, major_lo, minor, _tertiary] = (*mode).nvme_version.to_be_bytes();
+                let major = u16::from_be_bytes([major_hi, major_lo]);
+                console().print_dec(u64::from(major));
                 console().print(".");
-                console().print_dec(minor as u64);
+                console().print_dec(u64::from(minor));
                 console().print(", ");
             }
         }

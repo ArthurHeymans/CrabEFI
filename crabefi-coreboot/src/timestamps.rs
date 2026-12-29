@@ -120,10 +120,11 @@ impl CorebootTimestampRecorder {
         if hz == 0 {
             return;
         }
-        let ns = (u128::from(counter) * 1_000_000_000 / u128::from(hz)).min(u128::from(u64::MAX));
+        let ns = u128::from(counter) * 1_000_000_000 / u128::from(hz);
+        let ns = u64::try_from(ns).unwrap_or(u64::MAX);
         // SAFETY: `acpi::find_fbpt` checked the basic boot record, and the
         // caller checked the table lies in reserved memory.
-        unsafe { ((fbpt + field as u64) as *mut u64).write_unaligned(ns as u64) };
+        unsafe { ((fbpt + field as u64) as *mut u64).write_unaligned(ns) };
     }
 
     /// Append a milestone using the current architecture counter.

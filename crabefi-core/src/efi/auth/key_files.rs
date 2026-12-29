@@ -23,7 +23,7 @@ use crate::fs::gpt;
 use alloc::vec::Vec;
 
 /// Maximum certificate file size (64KB should be plenty)
-const MAX_CERT_SIZE: usize = 64 * 1024;
+const MAX_CERT_SIZE: u32 = 64 * 1024;
 
 /// Owner GUID for user-enrolled keys
 const USER_OWNER_GUID: [u8; 16] = CRABEFI_OWNER_GUID;
@@ -114,7 +114,7 @@ fn try_load_file(fat: &mut FatFilesystem<'_>, paths: &[&str]) -> Option<Vec<u8>>
     for path in paths {
         if let Ok(size) = fat.file_size(path)
             && size > 0
-            && size <= MAX_CERT_SIZE as u32
+            && size <= MAX_CERT_SIZE
         {
             let mut buffer = alloc::vec![0u8; size as usize];
             if let Ok(bytes_read) = fat.read_file_all(path, &mut buffer)

@@ -493,7 +493,8 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
     }
 
     // Parse the bzImage header
-    let bzimage = BzImage::parse_header(&header_buf, kernel_size as u32)?;
+    let kernel_size = u32::try_from(kernel_size).map_err(|_| LinuxBootError::KernelTooLarge)?;
+    let bzimage = BzImage::parse_header(&header_buf, kernel_size)?;
 
     if use_efi_handover && !bzimage.has_efi_handover() {
         log::warn!("EFI handover requested but kernel doesn't support it");
@@ -551,7 +552,8 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
         LinuxBootError::NoKernelMemory
     })?;
     let kernel_addr = kernel_pages.base;
-    boot_params.set_kernel_addr(kernel_addr as u32);
+    boot_params
+        .set_kernel_addr(u32::try_from(kernel_addr).map_err(|_| LinuxBootError::NoKernelMemory)?);
     let entry_point = bzimage.entry_point_64(kernel_addr);
     let efi_handover_entry = bzimage.efi_handover_entry(kernel_addr);
     log::info!(
@@ -613,7 +615,7 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
             }
             log::info!("Initrd {}: {} bytes", path, size);
             sizes
-                .push(size as usize)
+                .push(usize::try_from(size).map_err(|_| LinuxBootError::InitrdTooLarge)?)
                 .map_err(|_| LinuxBootError::InitrdTooLarge)?;
         }
         let total = sizes
@@ -675,9 +677,11 @@ pub fn load_linux_from_fs<'a, const NATIVE: bool>(
         }
 
         // Update boot params with initrd info
-        boot_params.set_initrd(initrd_load_addr as u32, total as u32);
+        initrd_size = u32::try_from(total).map_err(|_| LinuxBootError::InitrdTooLarge)?;
+        let initrd_base =
+            u32::try_from(initrd_load_addr).map_err(|_| LinuxBootError::MemoryError)?;
+        boot_params.set_initrd(initrd_base, initrd_size);
         initrd_addr = Some(initrd_load_addr);
-        initrd_size = total as u32;
         initrd_pages = Some(pages);
 
         log::info!("Initrd loaded successfully");

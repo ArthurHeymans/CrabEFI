@@ -105,7 +105,8 @@ pub const STATUS_IDLE: u64 = u64::MAX - 1;
 /// anything else): ring 0 must not touch the buffer until MM answers.
 pub const STATUS_BUSY: u64 = u64::MAX - 2;
 /// Byte offset of [`Request::status`] in the buffer.
-pub const STATUS_OFFSET: u64 = core::mem::offset_of!(Request, status) as u64;
+const STATUS_INDEX: usize = core::mem::offset_of!(Request, status);
+pub const STATUS_OFFSET: u64 = STATUS_INDEX as u64;
 /// Encoded size of [`Request`].
 pub const REQUEST_SIZE: usize = core::mem::size_of::<Request>();
 const _: () = assert!(REQUEST_SIZE == 88 && STATUS_OFFSET == 16);
@@ -209,7 +210,7 @@ pub fn exchange(
     }
     .to_bytes();
     // The status word is written only atomically, above and below.
-    let status = STATUS_OFFSET as usize..STATUS_OFFSET as usize + 8;
+    let status = STATUS_INDEX..STATUS_INDEX + size_of::<u64>();
     transport.write(0, &header[..status.start]);
     transport.write(status.end as u64, &header[status.end..]);
     transport.write_status(STATUS_PENDING);
@@ -269,7 +270,10 @@ pub struct CommBuffer {
 }
 
 #[cfg(target_has_atomic = "64")]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "volatile and atomic access to the shared MM buffer"
+)]
 #[expect(
     clippy::disallowed_methods,
     reason = "the MM communication buffer accessor: byte-wise volatile copies"
@@ -329,11 +333,16 @@ impl CommBuffer {
         });
         for (i, byte) in out.iter_mut().enumerate() {
             let at = offset + i as u64;
-            *byte = match status_bytes {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the range check bounds the index to the eight-byte status word"
+            )]
+            let value = match status_bytes {
                 Some(word) if status.contains(&at) => word[(at - status.start) as usize],
                 // SAFETY: inside the buffer `new` was given.
                 _ => unsafe { core::ptr::read_volatile((address + i as u64) as *const u8) },
             };
+            *byte = value;
         }
         true
     }
@@ -360,7 +369,10 @@ pub struct SharedBuffer<'a> {
 impl<'a> SharedBuffer<'a> {
     /// # Safety
     /// As for [`CommBuffer::new`].
-    #[allow(unsafe_code)]
+    #[expect(
+        unsafe_code,
+        reason = "the caller supplies the mapped shared MM buffer"
+    )]
     pub unsafe fn new(
         base: u64,
         size: u64,

@@ -79,17 +79,17 @@ pub fn log_to_framebuffer(level: Level, ts: u64, args: &core::fmt::Arguments) {
 
     // Draw timestamp (first 9 chars: "XXXXXXXX ")
     let timestamp_color = Color::new(128, 128, 128); // Gray for timestamp
-    for (i, c) in buf.as_str().chars().take(9).enumerate() {
+    for (i, c) in (0u32..).zip(buf.as_str().chars().take(9)) {
         if col < cols {
-            draw_char_at(&fb_info, c, col + i as u32, row, timestamp_color, bg);
+            draw_char_at(&fb_info, c, col + i, row, timestamp_color, bg);
         }
     }
     col += 9;
 
     // Draw level with color (skip the space after timestamp)
-    for (i, c) in level_str_fb.chars().enumerate() {
+    for (i, c) in (0u32..).zip(level_str_fb.chars()) {
         if col < cols {
-            draw_char_at(&fb_info, c, col + 1 + i as u32, row, level_color, bg);
+            draw_char_at(&fb_info, c, col + 1 + i, row, level_color, bg);
         }
     }
     col += 7; // "[LEVEL]"

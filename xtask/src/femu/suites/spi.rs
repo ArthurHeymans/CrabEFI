@@ -313,7 +313,7 @@ fn setup_standard_16m_layout(flash: &NorFlash, with_ifd: bool) -> Vec<LbRecord> 
         &[
             FmapAreaSpec {
                 name: "FMAP",
-                offset: fmap_offset as u32,
+                offset: u32::try_from(fmap_offset).expect("FMAP offset fits its area entry"),
                 size: 0x1000,
                 flags: 0,
             },
@@ -515,7 +515,7 @@ fn build_intel_pch100_32m_mmap_alias(clock: Clock, _esp: &[u8]) -> BuiltProfile 
         &[
             FmapAreaSpec {
                 name: "FMAP",
-                offset: fmap_offset as u32,
+                offset: u32::try_from(fmap_offset).expect("FMAP offset fits its area entry"),
                 size: 0x1000,
                 flags: 0,
             },
@@ -626,7 +626,7 @@ fn build_amd_spi100_psp_ab_32m(clock: Clock, _esp: &[u8]) -> BuiltProfile {
         &[
             FmapAreaSpec {
                 name: "FMAP",
-                offset: fmap_offset as u32,
+                offset: u32::try_from(fmap_offset).expect("FMAP offset fits its area entry"),
                 size: 0x1000,
                 flags: 0,
             },

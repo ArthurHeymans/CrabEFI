@@ -133,10 +133,8 @@ impl super::XhciController {
                 match event::Allowed::try_from(raw) {
                     Ok(event::Allowed::PortStatusChange(_)) => continue,
                     Ok(event::Allowed::TransferEvent(event)) => {
-                        let event_slot = (raw[3] >> 24) as u8;
-                        let event_dci = ((raw[3] >> 16) & 0x1f) as u8;
-                        if event_slot == slot
-                            && endpoint == event_dci
+                        if event.slot_id() == slot
+                            && endpoint == event.endpoint_id()
                             && let Some(result) = completion.observe(
                                 event.trb_pointer(),
                                 event.completion_code(),

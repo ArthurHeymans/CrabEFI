@@ -132,8 +132,8 @@ impl Uart16550Mmio {
     fn read(&self, reg: usize) -> u8 {
         let offset = reg as u64 * self.stride;
         match self.width {
-            Uart16550MmioWidth::Word => self.regs.read32(offset) as u8,
-            Uart16550MmioWidth::Half => self.regs.read16(offset) as u8,
+            Uart16550MmioWidth::Word => self.regs.read32(offset).to_le_bytes()[0],
+            Uart16550MmioWidth::Half => self.regs.read16(offset).to_le_bytes()[0],
             Uart16550MmioWidth::Byte => self.regs.read8(offset),
         }
     }
@@ -164,7 +164,7 @@ impl Uart16550Backend {
         match self {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => unsafe {
-                crate::arch::x86::io::inb(*base + reg as u16)
+                crate::arch::x86::io::inb(*base + u16::try_from(reg).expect("UART register offset"))
             },
             Uart16550Backend::Mmio(mmio) => mmio.read(reg),
         }
@@ -179,7 +179,10 @@ impl Uart16550Backend {
         match self {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => unsafe {
-                crate::arch::x86::io::outb(*base + reg as u16, value);
+                crate::arch::x86::io::outb(
+                    *base + u16::try_from(reg).expect("UART register offset"),
+                    value,
+                );
             },
             Uart16550Backend::Mmio(mmio) => mmio.write(reg, value),
         }
@@ -258,8 +261,8 @@ pub enum MmioInitPolicy {
     Inherit,
 }
 
-/// Compute the 16550 baud-rate divisor, returning `None` for a zero baud rate.
-fn compute_divisor(baud: u32, input_hertz: u32) -> Option<u32> {
+/// Compute the 16-bit 16550 baud-rate divisor for a representable baud rate.
+fn compute_divisor(baud: u32, input_hertz: u32) -> Option<u16> {
     if baud == 0 {
         return None;
     }
@@ -272,7 +275,7 @@ fn compute_divisor(baud: u32, input_hertz: u32) -> Option<u32> {
         // Legacy formula for the standard 1.8432 MHz crystal.
         (115200 / baud).max(1)
     };
-    Some(divisor)
+    u16::try_from(divisor).ok()
 }
 
 /// Single LSR + RBR status-and-read loop bounded to one 16550 FIFO depth.
@@ -458,8 +461,9 @@ impl SerialPort {
                 regs.lcr().write(LCR::DLAB::SET);
 
                 // Set divisor low/high bytes
-                regs.data().set((divisor & 0xFF) as u8);
-                regs.dlm().set(((divisor >> 8) & 0xFF) as u8);
+                let [dll, dlm] = divisor.to_le_bytes();
+                regs.data().set(dll);
+                regs.dlm().set(dlm);
 
                 // 8 bits, no parity, one stop bit (clears DLAB)
                 regs.lcr().write(LCR::WLS::Bits8);
@@ -525,9 +529,9 @@ impl SerialPort {
                         self.functional = false;
                         return false;
                     }
-                    self.backend.write(offsets::DATA, (divisor & 0xFF) as u8);
-                    self.backend
-                        .write(offsets::IER, ((divisor >> 8) & 0xFF) as u8);
+                    let [dll, dlm] = divisor.to_le_bytes();
+                    self.backend.write(offsets::DATA, dll);
+                    self.backend.write(offsets::IER, dlm);
                     if !self.write_mmio_lcr_verified(0x03) {
                         self.functional = false;
                         return false;
@@ -632,14 +636,17 @@ pub(crate) struct Pl011Port {
 
 #[cfg(target_arch = "aarch64")]
 impl Pl011Port {
-    fn new(base: u64) -> Self {
-        // Safety: The PL011 base address is provided by platform configuration
-        // and is valid MMIO for the UART's lifetime (the entire firmware run).
-        let regs = unsafe { &*(base as *const pl011::Pl011Registers) };
-        Self {
+    fn new(base: u64) -> Option<Self> {
+        let base = core::ptr::NonNull::new(base as *mut pl011::Pl011Registers)?;
+        if !base.is_aligned() {
+            return None;
+        }
+        // SAFETY: the platform maps this UART's registers for the firmware lifetime.
+        let regs = unsafe { base.as_ref() };
+        Some(Self {
             regs,
             functional: true, // TF-A already initialized it
-        }
+        })
     }
 
     fn write_byte(&mut self, byte: u8) {
@@ -661,7 +668,8 @@ impl Pl011Port {
 
     fn try_read_byte(&mut self) -> Option<u8> {
         if !self.regs.fr.is_set(FR::RXFE) {
-            Some(self.regs.dr.get() as u8)
+            // UARTDR stores the received byte below the error flags.
+            Some(self.regs.dr.get().to_le_bytes()[0])
         } else {
             None
         }
@@ -842,13 +850,10 @@ pub fn init_from_config(info: &SerialConfig) {
         // MMIO UART - could be 16550 or PL011
         // On aarch64 SBSA platforms, it's typically PL011
         #[cfg(target_arch = "aarch64")]
-        {
-            let mut port = Pl011Port::new(info.baseaddr);
-            if port.functional {
-                let _ = port.write_str("\r\n[CrabEFI] PL011 serial initialized\r\n");
-                SERIAL.borrow_mut().driver = Some(AnySerial::Pl011(port));
-                return;
-            }
+        if let Some(mut port) = Pl011Port::new(info.baseaddr) {
+            let _ = port.write_str("\r\n[CrabEFI] PL011 serial initialized\r\n");
+            SERIAL.borrow_mut().driver = Some(AnySerial::Pl011(port));
+            return;
         }
 
         // MMIO 16550 (or 16550-compatible).
@@ -873,10 +878,14 @@ pub fn init_from_config(info: &SerialConfig) {
         // I/O port UART (x86 only)
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
+            let Ok(base) = u16::try_from(info.baseaddr) else {
+                return;
+            };
+            if base.checked_add(7).is_none() {
+                return;
+            }
             let mut serial = SerialPort {
-                backend: Uart16550Backend::PortIo {
-                    base: info.baseaddr as u16,
-                },
+                backend: Uart16550Backend::PortIo { base },
                 functional: false,
                 peeked_byte: None,
                 saved_lsr_errors: 0,

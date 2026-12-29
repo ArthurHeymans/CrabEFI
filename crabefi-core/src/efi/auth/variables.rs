@@ -156,14 +156,16 @@ impl KeyDatabase {
 
         // Serialize SHA-256 hashes (fixed size, can be in one list)
         if !sha256_entries.is_empty() {
-            let sig_size = 16 + 32; // Owner GUID + SHA-256 hash
-            let list_size = EfiSignatureList::HEADER_SIZE + sha256_entries.len() * sig_size;
+            const SIGNATURE_SIZE: u32 = 16 + 32; // Owner GUID + SHA-256 hash
+            let list_size =
+                EfiSignatureList::HEADER_SIZE + sha256_entries.len() * SIGNATURE_SIZE as usize;
+            let list_size = u32::try_from(list_size).expect("key database is bounded");
 
             // Write EFI_SIGNATURE_LIST header
             result.extend_from_slice(&sha256_guid);
-            result.extend_from_slice(&(list_size as u32).to_le_bytes());
+            result.extend_from_slice(&list_size.to_le_bytes());
             result.extend_from_slice(&0u32.to_le_bytes()); // signature_header_size
-            result.extend_from_slice(&(sig_size as u32).to_le_bytes());
+            result.extend_from_slice(&SIGNATURE_SIZE.to_le_bytes());
 
             // Write signatures
             for entry in sha256_entries {
@@ -180,8 +182,10 @@ impl KeyDatabase {
 
         // Serialize other certificate types
         for entry in other_entries {
-            let sig_size = (16 + entry.data.len()) as u32;
-            let list_size = (EfiSignatureList::HEADER_SIZE + sig_size as usize) as u32;
+            let sig_size = 16 + entry.data.len();
+            let list_size = u32::try_from(EfiSignatureList::HEADER_SIZE + sig_size)
+                .expect("key database is bounded");
+            let sig_size = u32::try_from(sig_size).expect("key database is bounded");
 
             result.extend_from_slice(&entry.cert_type);
             result.extend_from_slice(&list_size.to_le_bytes());

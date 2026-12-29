@@ -18,8 +18,8 @@ use zerocopy::little_endian::U32;
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
 
 use super::{
-    ATTR_DIRECTORY, ATTR_READ_ONLY, DirectoryEntry, DirectoryRecord, FatError, FatFilesystem,
-    FatType, LfnEntry, MAX_BLOCK_SIZE, MAX_LFN_LENGTH,
+    ATTR_DIRECTORY, ATTR_READ_ONLY, DirectoryEntry, DirectoryRecord, FAT32_ENTRIES_PER_CHUNK,
+    FatError, FatFilesystem, FatType, LfnEntry, MAX_BLOCK_SIZE, MAX_LFN_LENGTH,
 };
 
 /// Size of one directory record.
@@ -248,35 +248,35 @@ impl FatFilesystem<'_> {
     /// Allocate a zeroed cluster and mark it end-of-chain.
     fn allocate_cluster(&mut self) -> Result<u32, FatError> {
         self.require_fat32()?;
-        let entries_per_chunk = MAX_BLOCK_SIZE / 4;
         let cluster_limit = self.data_clusters + 2;
         let mut chunk = [0u8; MAX_BLOCK_SIZE];
 
         let hint = self.state.alloc_hint.clamp(2, cluster_limit);
         // A hint is not proof that earlier clusters are occupied; wrap once.
-        let start = hint - hint % entries_per_chunk as u32;
+        let start = hint - hint % FAT32_ENTRIES_PER_CHUNK;
         for (first, low, high) in (start..cluster_limit)
-            .step_by(entries_per_chunk)
+            .step_by(FAT32_ENTRIES_PER_CHUNK as usize)
             .map(|first| (first, hint, cluster_limit))
             .chain(
                 (0..hint)
-                    .step_by(entries_per_chunk)
+                    .step_by(FAT32_ENTRIES_PER_CHUNK as usize)
                     .map(|first| (first, 2, hint)),
             )
         {
-            let entries = (cluster_limit - first).min(entries_per_chunk as u32) as usize;
+            let entries = (cluster_limit - first).min(FAT32_ENTRIES_PER_CHUNK);
             self.partition_read(
                 self.fat32_entry_offset(self.active_fat as u32, first)?,
-                &mut chunk[..entries * 4],
+                &mut chunk[..entries as usize * 4],
             )?;
-            let table =
-                <[U32]>::ref_from_bytes(&chunk[..entries * 4]).map_err(|_| FatError::ReadError)?;
-            let free = table
-                .iter()
-                .enumerate()
-                .map(|(index, value)| (first + index as u32, value.get() & 0x0fff_ffff))
-                .find(|&(cluster, value)| cluster >= low && cluster < high && value == 0);
-            if let Some((cluster, _)) = free {
+            let table = <[U32]>::ref_from_bytes(&chunk[..entries as usize * 4])
+                .map_err(|_| FatError::ReadError)?;
+            let free = (first..first + entries)
+                .zip(table)
+                .find_map(|(cluster, value)| {
+                    (cluster >= low && cluster < high && value.get() & 0x0fff_ffff == 0)
+                        .then_some(cluster)
+                });
+            if let Some(cluster) = free {
                 self.zero_cluster(cluster)?;
                 self.set_fat32_value(cluster, END_OF_CHAIN)?;
                 self.state.alloc_hint = cluster + 1;
@@ -570,7 +570,8 @@ impl FatFilesystem<'_> {
                         core::cmp::Ordering::Equal => 0,
                         core::cmp::Ordering::Greater => 0xffff,
                     });
-                let record = LfnEntry::new(sequence as u8, index == 0, checksum, &units);
+                let sequence = u8::try_from(sequence).map_err(|_| FatError::InvalidName)?;
+                let record = LfnEntry::new(sequence, index == 0, checksum, &units);
                 self.partition_write(slots.offsets[index], record.as_bytes())?;
             }
             self.device.flush().map_err(|_| FatError::WriteError)?;
@@ -805,10 +806,11 @@ impl FatFilesystem<'_> {
         if len == 0 {
             return Ok(());
         }
-        let cluster_size = self.cluster_size();
-        let mut index = offset / cluster_size as u32;
+        let cluster_size = self.cluster_size_bytes();
+        let mut index = offset / cluster_size;
         let mut cluster = self.growth_cluster(growth, index)?;
-        let mut within = offset as usize % cluster_size;
+        let mut within = (offset % cluster_size) as usize;
+        let cluster_size = cluster_size as usize;
         let zeros = [0u8; MAX_BLOCK_SIZE];
         while *done < len {
             let count = (cluster_size - within).min(len - *done).min(MAX_BLOCK_SIZE);
@@ -911,7 +913,7 @@ impl FatFilesystem<'_> {
             if let Some(tail) = &mut file.tail {
                 tail.generation = self.state.generation;
             }
-            let growth = self.ensure_clusters(file, end.div_ceil(self.cluster_size() as u32))?;
+            let growth = self.ensure_clusters(file, end.div_ceil(self.cluster_size_bytes()))?;
             let mut record_attempted = false;
             let mut link_attempted = false;
             let mut entry = file.entry;
@@ -1015,7 +1017,7 @@ impl FatFilesystem<'_> {
         let first = file.entry.first_cluster();
         self.chain_end(first)?;
         let mut last = first;
-        for _ in 1..size.div_ceil(self.cluster_size() as u32) {
+        for _ in 1..size.div_ceil(self.cluster_size_bytes()) {
             last = self.next_cluster(last)?.ok_or(FatError::InvalidCluster)?;
         }
         self.begin_mutation()?;

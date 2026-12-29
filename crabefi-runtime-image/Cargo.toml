@@ -29,6 +29,12 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_only)'] }
 
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+cast_possible_truncation = "deny"
+fn_params_excessive_bools = "deny"
+
 [[bin]]
 name = "crabefi-runtime-image"
 path = "src/main.rs"

@@ -86,11 +86,11 @@ impl CursorRenderer {
             return;
         }
 
-        for row in 0..CURSOR_H {
-            for col in 0..CURSOR_W {
+        for (row, dy) in (0..CURSOR_H).zip(0..) {
+            for (col, dx) in (0..CURSOR_W).zip(0..) {
                 if self.save_valid[row][col] {
-                    let px = self.last_x + col as i32;
-                    let py = self.last_y + row as i32;
+                    let px = self.last_x + dx;
+                    let py = self.last_y + dy;
                     // SAFETY: x,y were bounds-checked when saved; framebuffer is memory-mapped
                     unsafe { fb.write_raw(px as u32, py as u32, self.save_buffer[row][col]) };
                 }
@@ -107,14 +107,14 @@ impl CursorRenderer {
             row.fill(false);
         }
 
-        for (row, bitmap_row) in CURSOR_BITMAP.iter().enumerate() {
-            for (col, &pixel) in bitmap_row.iter().enumerate() {
+        for (row, (dy, bitmap_row)) in (0..).zip(&CURSOR_BITMAP).enumerate() {
+            for (col, (dx, &pixel)) in (0..).zip(bitmap_row).enumerate() {
                 if pixel == 0 {
                     continue; // Transparent
                 }
 
-                let px = x + col as i32;
-                let py = y + row as i32;
+                let px = x + dx;
+                let py = y + dy;
 
                 // Bounds check
                 if px < 0 || py < 0 || px >= fb.width as i32 || py >= fb.height as i32 {
@@ -197,7 +197,7 @@ mod tests {
     fn hiding_restores_the_exact_pixels_on_rgbx() {
         let mut mem = [0u32; 32 * 32];
         for (i, pixel) in mem.iter_mut().enumerate() {
-            *pixel = 0x0001_0203u32.wrapping_mul(i as u32 + 1);
+            *pixel = 0x0001_0203u32.wrapping_mul(u32::try_from(i).expect("index fits in u32") + 1);
         }
         let before = mem;
         let fb = FramebufferInfo {

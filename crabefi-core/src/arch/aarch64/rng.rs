@@ -8,6 +8,9 @@
 //! interface via HVC/SMC if RNDR is not available.
 
 use core::sync::atomic::{AtomicU8, Ordering};
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+register_bitfields![u64, Isar0 [RNDR OFFSET(60) NUMBITS(4) []]];
 
 /// SMCCC TRNG function IDs (Arm DEN0098). Only RND has a 64-bit variant.
 const SMCCC_TRNG_VERSION: u32 = 0x8400_0050;
@@ -45,8 +48,7 @@ fn has_rndr() -> bool {
             options(nomem, nostack, preserves_flags)
         );
     }
-    // RNDR field is bits [63:60]
-    ((isar0 >> 60) & 0xF) >= 1
+    LocalRegisterCopy::new(isar0).is_set(Isar0::RNDR)
 }
 
 /// Try to read a random value using the RNDR system register
@@ -91,9 +93,8 @@ fn check_smccc_trng() -> bool {
             lateout("x3") _,
         );
     }
-    // Version should be >= 1.0 (0x10000)
-    let version = ret as u32 as i32;
-    version >= 0x10000
+    // Version should be >= 1.0 (0x10000); SMCCC returns signed 32-bit in x0.
+    i32::try_from(ret).is_ok_and(|version| version >= 0x10000)
 }
 
 /// Get random value via SMCCC TRNG (SMC to EL3 / TF-A)

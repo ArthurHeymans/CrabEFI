@@ -76,7 +76,7 @@ impl StorageBackend for Disk {
         "power-loss test medium"
     }
     fn size(&self) -> u32 {
-        SIZE as u32
+        u32::try_from(SIZE).unwrap()
     }
     fn program_granularity(&self) -> u32 {
         1

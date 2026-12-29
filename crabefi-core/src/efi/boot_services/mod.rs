@@ -81,7 +81,16 @@ static BOOT_SERVICES: StaticMut<efi::BootServices> = StaticMut::new(efi::BootSer
     hdr: TableHeader {
         signature: EFI_BOOT_SERVICES_SIGNATURE,
         revision: EFI_BOOT_SERVICES_REVISION,
-        header_size: core::mem::size_of::<efi::BootServices>() as u32,
+        header_size: {
+            let size = core::mem::size_of::<efi::BootServices>();
+            assert!(size <= u32::MAX as usize);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the assertion checks the ABI table size"
+            )]
+            let size = size as u32;
+            size
+        },
         crc32: 0,
         reserved: 0,
     },

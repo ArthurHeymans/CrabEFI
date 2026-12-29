@@ -325,7 +325,8 @@ fn teardown_finds_unaddressed_child_after_its_attach_is_cancelled() {
 const SET_HUB_DEPTH: u8 = 0x0c;
 
 fn hub_depth(route: u32) -> u16 {
-    ((u32::BITS - route.leading_zeros()).div_ceil(4)) as u16
+    u16::try_from((u32::BITS - route.leading_zeros()).div_ceil(4))
+        .expect("a u32 route has at most eight nibbles")
 }
 
 #[derive(Clone, Copy)]
@@ -451,7 +452,8 @@ fn use_configure_endpoint_for_hub(hci_version: u16) -> bool {
 ///
 /// # Safety
 /// `input` must point to a zeroable input context buffer of
-/// `XhciController::input_context_len(context_size)` bytes, and
+/// `XhciController::input_context_len(context_size)` bytes, page-aligned and
+/// exclusively CPU-owned, and
 /// `device_context` must point to a valid output device context buffer.
 unsafe fn build_hub_input_context(
     input: *mut u8,
@@ -462,9 +464,11 @@ unsafe fn build_hub_input_context(
     tt_think_time: u8,
 ) {
     unsafe { core::ptr::write_bytes(input, 0, XhciController::input_context_len(context_size)) };
-    XhciController::input_control_context(input, context_size).set_add_context_flag(0);
     XhciController::copy_device_slot_context(input, device_context, context_size);
-    let slot_ctx = XhciController::input_slot_context(input, context_size);
+    // SAFETY: the caller owns this input context, which was zeroed above.
+    let input = unsafe { XhciController::input_context(input, context_size) };
+    input.control_mut().set_add_context_flag(0);
+    let slot_ctx = input.device_mut().slot_mut();
     slot_ctx.set_context_entries(slot_ctx.context_entries().max(1));
     slot_ctx.set_hub();
     slot_ctx.set_number_of_ports(count);

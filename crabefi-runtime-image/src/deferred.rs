@@ -85,10 +85,10 @@ struct CapsuleHeader {
 }
 
 impl CapsuleHeader {
-    fn persistent(guid: [u8; 16], image_size: u32) -> Self {
+    fn persistent(guid: [u8; 16], header_size: u32, image_size: u32) -> Self {
         Self {
             guid,
-            header_size: U32::new(CAPSULE_HEADER_SIZE as u32),
+            header_size: U32::new(header_size),
             flags: U32::new(CAPSULE_FLAGS_PERSIST_ACROSS_RESET),
             image_size: U32::new(image_size),
         }
@@ -381,6 +381,8 @@ impl<'a> DeferredRegion<'a> {
 
     fn write_reservation_capsule(&mut self) -> Result<(), efi::Status> {
         let base = self.bytes.as_ptr() as u64;
+        let header_size =
+            u32::try_from(CAPSULE_HEADER_SIZE).map_err(|_| efi::Status::OUT_OF_RESOURCES)?;
         let capsule_size = self
             .bytes
             .len()
@@ -399,12 +401,14 @@ impl<'a> DeferredRegion<'a> {
             .ok_or(efi::Status::OUT_OF_RESOURCES)?;
         let (wrapper, capsule) =
             CapsuleHeader::mut_from_prefix(capsule).map_err(|_| efi::Status::OUT_OF_RESOURCES)?;
-        *wrapper = CapsuleHeader::persistent(RETAINED_RESERVATION_WRAPPER_GUID, capsule_size);
+        *wrapper =
+            CapsuleHeader::persistent(RETAINED_RESERVATION_WRAPPER_GUID, header_size, capsule_size);
         let (private, capsule) =
             CapsuleHeader::mut_from_prefix(capsule).map_err(|_| efi::Status::OUT_OF_RESOURCES)?;
         *private = CapsuleHeader::persistent(
             RETAINED_RESERVATION_CAPSULE_GUID,
-            capsule_size - CAPSULE_HEADER_SIZE as u32,
+            header_size,
+            capsule_size - header_size,
         );
         let (marker, _) =
             <[u8; 4]>::mut_from_prefix(capsule).map_err(|_| efi::Status::OUT_OF_RESOURCES)?;
@@ -475,10 +479,13 @@ impl<'a> DeferredRegion<'a> {
         if write.deletion {
             flags |= entry_flags::IS_DELETION;
         }
+        let record_len = u32::try_from(record.len()).map_err(|_| efi::Status::OUT_OF_RESOURCES)?;
+        let total_size = u32::try_from(header.total_size() + entry_size)
+            .map_err(|_| efi::Status::OUT_OF_RESOURCES)?;
         let entry = EntryHeader {
             flags,
             reserved: [0; 3],
-            record_len: U32::new(record.len() as u32),
+            record_len: U32::new(record_len),
         };
         let offset = HEADER_SIZE + header.total_size();
         let destination = journal
@@ -488,7 +495,7 @@ impl<'a> DeferredRegion<'a> {
         copy(entry_bytes, entry.as_bytes())?;
         copy(record_bytes, record)?;
         header.entry_count = U16::new(header.entry_count.get() + 1);
-        header.total_size = U32::new(header.total_size.get() + entry_size as u32);
+        header.total_size = U32::new(total_size);
         header.header_crc = U32::new(header.header_crc());
         let data_crc = journal_body(journal, &header)
             .and_then(|body| body_crc(body, header.entry_count.get()))
@@ -666,8 +673,10 @@ fn serialize_record<'t>(
     if write.data.len() > MAX_DATA_SIZE {
         return Err(efi::Status::OUT_OF_RESOURCES);
     }
-    let name_len = write.name.len() + 1;
-    let name_bytes_len = name_len * core::mem::size_of::<u16>();
+    let name_len =
+        u16::try_from(write.name.len() + 1).map_err(|_| efi::Status::INVALID_PARAMETER)?;
+    let data_len = u32::try_from(write.data.len()).map_err(|_| efi::Status::OUT_OF_RESOURCES)?;
+    let name_bytes_len = usize::from(name_len) * core::mem::size_of::<u16>();
     let record_len =
         core::mem::size_of::<VariableRecordHeader>() + name_bytes_len + write.data.len();
     let record = transaction
@@ -686,9 +695,9 @@ fn serialize_record<'t>(
         reserved1: 0,
         attributes: U32::new(write.attributes.bits()),
         guid: write.guid,
-        name_len: U16::new(name_len as u16),
+        name_len: U16::new(name_len),
         reserved2: U16::new(0),
-        data_len: U32::new(write.data.len() as u32),
+        data_len: U32::new(data_len),
         result_digest: U64::new(write.result_digest),
         timestamp: write.timestamp.into(),
         crc: U32::new(0),

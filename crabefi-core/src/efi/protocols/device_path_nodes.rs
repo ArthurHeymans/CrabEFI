@@ -22,13 +22,24 @@ pub(crate) struct Header {
     pub(crate) length: U16,
 }
 
+const fn node_length<T>() -> U16 {
+    let size = size_of::<T>();
+    assert!(size <= u16::MAX as usize);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the assertion checks the node size fits u16"
+    )]
+    let size = size as u16;
+    U16::new(size)
+}
+
 impl Header {
     /// The header of a node of the fixed-size type `T`.
     const fn of<T: NodeType>() -> Self {
         Self {
             r#type: T::TYPE,
             sub_type: T::SUBTYPE,
-            length: U16::new(size_of::<T>() as u16),
+            length: node_length::<T>(),
         }
     }
 }
@@ -153,7 +164,7 @@ impl EndNode {
         Header {
             r#type: TYPE_END,
             sub_type,
-            length: U16::new(size_of::<Header>() as u16),
+            length: node_length::<Header>(),
         }
     }
 }

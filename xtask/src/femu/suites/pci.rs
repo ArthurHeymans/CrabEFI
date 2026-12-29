@@ -99,7 +99,7 @@ fn populate_large_topology(board: &mut TestBoard) {
     dgpu.set_initial_command(CMD_IO_ENABLE | CMD_MEM_ENABLE | CMD_BUS_MASTER);
 
     // Sparse multi-function device on Bus 0 dev 0x04: fn 0 (MF=1) + fn 3 + fn 7.
-    for (idx, func_no) in [0u8, 3, 7].into_iter().enumerate() {
+    for (idx, func_no) in (0u32..).zip([0u8, 3, 7]) {
         let f = board.pci.add_function(
             Bdf::new(0, 0x04, func_no),
             Identity {
@@ -116,7 +116,7 @@ fn populate_large_topology(board: &mut TestBoard) {
                 ..StrictFunctionConfig::default()
             },
         );
-        f.set_mmio32_bar(0, 0xd000_0000 + (idx as u32) * 0x1_0000, 0x1_0000);
+        f.set_mmio32_bar(0, 0xd000_0000 + idx * 0x1_0000, 0x1_0000);
         f.set_initial_command(CMD_MEM_ENABLE | CMD_BUS_MASTER);
     }
 

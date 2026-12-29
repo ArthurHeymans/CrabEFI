@@ -20,7 +20,8 @@ use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 use regs::*;
 
 /// Block size for SD cards (always 512 bytes)
-const SD_BLOCK_SIZE: u32 = 512;
+const SD_BLOCK_SIZE_BYTES: u16 = 512;
+const SD_BLOCK_SIZE: u32 = SD_BLOCK_SIZE_BYTES as u32;
 
 /// Default timeout for commands (milliseconds)
 const CMD_TIMEOUT_MS: u64 = 1000;
@@ -274,7 +275,8 @@ impl SdhciController {
         // Read version and capabilities - extract values before assigning to self
         let (version, vendor_version, capabilities, capabilities_1, base_clk) = {
             let regs = self.regs();
-            let version = regs.host_version.read(HOST_VERSION::SPEC_VERSION) as u8;
+            let version = u8::try_from(regs.host_version.read(HOST_VERSION::SPEC_VERSION))
+                .expect("eight-bit SDHCI specification version");
             let vendor_version = regs.host_version.read(HOST_VERSION::VENDOR_VERSION);
             let capabilities = regs.capabilities.get();
             let capabilities_1 = regs.capabilities_1.get();
@@ -1106,7 +1108,8 @@ impl SdhciController {
             self.dma_buffer
                 .sync_for_device(0..self.dma_buffer.len(), DmaDirection::FromDevice)
                 .map_err(|_| SdhciError::DmaError)?;
-            regs.sdma_addr.set(dma_addr as u32);
+            regs.sdma_addr
+                .set(u32::try_from(dma_addr).map_err(|_| SdhciError::DmaError)?);
 
             regs.block_size
                 .write(BLOCK_SIZE::BLOCK_SIZE.val(block_size) + BLOCK_SIZE::SDMA_BOUNDARY.val(0));
@@ -1222,7 +1225,9 @@ impl SdhciController {
             return Err(SdhciError::InvalidParameter);
         }
 
-        let limit = self.dma_buffer.len() as u32 / SD_BLOCK_SIZE;
+        let limit =
+            (self.dma_buffer.len() / usize::from(SD_BLOCK_SIZE_BYTES)).min(usize::from(u16::MAX));
+        let limit = u32::try_from(limit).map_err(|_| SdhciError::InvalidParameter)?;
         buffer.chunks(
             start_lba,
             SD_BLOCK_SIZE as usize,
@@ -1284,6 +1289,9 @@ impl SdhciController {
             .ok()
             .and_then(|lba| lba.checked_mul(address_unit))
             .ok_or(SdhciError::InvalidParameter)?;
+        let block_count = u16::try_from(count).map_err(|_| SdhciError::InvalidParameter)?;
+        let dma_addr =
+            u32::try_from(self.dma_buffer.dma_address()).map_err(|_| SdhciError::DmaError)?;
         let write = buffer.is_write();
 
         // Wait for data inhibit to clear
@@ -1298,16 +1306,15 @@ impl SdhciController {
             // Clear all pending interrupts
             regs.int_status.set(0xFFFFFFFF);
 
-            regs.sdma_addr.set(self.dma_buffer.dma_address() as u32);
+            regs.sdma_addr.set(dma_addr);
 
             // Set block size with SDMA boundary (512KB)
             regs.block_size.write(
-                BLOCK_SIZE::BLOCK_SIZE.val(SD_BLOCK_SIZE as u16)
+                BLOCK_SIZE::BLOCK_SIZE.val(SD_BLOCK_SIZE_BYTES)
                     + BLOCK_SIZE::SDMA_BOUNDARY.val(SDHCI_DEFAULT_BOUNDARY_ARG),
             );
 
-            // Set block count
-            regs.block_count.set(count as u16);
+            regs.block_count.set(block_count);
 
             let mut mode = TRANSFER_MODE::DMA_ENABLE::SET
                 + if write {

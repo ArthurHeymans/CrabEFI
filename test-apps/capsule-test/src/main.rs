@@ -17,7 +17,11 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../hex.rs"]
+mod hex;
+
 use core::panic::PanicInfo;
+use hex::hex;
 use r_efi::efi::{self, Char16, Guid, Handle, Status, SystemTable};
 
 // ============================================================================
@@ -109,29 +113,11 @@ impl TestCtx {
     }
 
     fn print_hex32(&self, val: u32) {
-        let hex = "0123456789ABCDEF".as_bytes();
-        let mut buf = [0u16; 11]; // "0x" + 8 hex digits + null
-        buf[0] = '0' as u16;
-        buf[1] = 'x' as u16;
-        for i in 0..8 {
-            let nibble = ((val >> (28 - i * 4)) & 0xF) as usize;
-            buf[2 + i] = hex[nibble] as u16;
-        }
-        buf[10] = 0;
-        self.print(&buf);
+        self.print(&hex(format_args!("0x{val:08X}")));
     }
 
     fn print_hex64(&self, val: u64) {
-        let hex = "0123456789ABCDEF".as_bytes();
-        let mut buf = [0u16; 19]; // "0x" + 16 hex digits + null
-        buf[0] = '0' as u16;
-        buf[1] = 'x' as u16;
-        for i in 0..16 {
-            let nibble = ((val >> (60 - i * 4)) & 0xF) as usize;
-            buf[2 + i] = hex[nibble] as u16;
-        }
-        buf[18] = 0;
-        self.print(&buf);
+        self.print(&hex(format_args!("0x{val:016X}")));
     }
 }
 

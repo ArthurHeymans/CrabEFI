@@ -226,12 +226,10 @@ impl TisMmio {
             return Err(TcgError::InternalError);
         }
 
-        log::info!(
-            "TPM TIS detected at {:#x}: VID={:#06x}, DID={:#06x}",
-            base,
-            did_vid & 0xFFFF,
-            (did_vid >> 16) & 0xFFFF,
-        );
+        let [v0, v1, d0, d1] = did_vid.to_le_bytes();
+        let vendor = u16::from_le_bytes([v0, v1]);
+        let device = u16::from_le_bytes([d0, d1]);
+        log::info!("TPM TIS detected at {base:#x}: VID={vendor:#06x}, DID={device:#06x}");
 
         let tpm = Self { regs };
         tpm.request_locality()?;
@@ -715,10 +713,10 @@ impl<T: TpmTransport> Tpm2<T> {
                     );
                 }
                 TPM2_PT_MAX_COMMAND_SIZE => {
-                    self.max_command_size = val as u16;
+                    self.max_command_size = u16::try_from(val).unwrap_or(u16::MAX);
                 }
                 TPM2_PT_MAX_RESPONSE_SIZE => {
-                    self.max_response_size = val as u16;
+                    self.max_response_size = u16::try_from(val).unwrap_or(u16::MAX);
                 }
                 _ => {}
             }
@@ -768,7 +766,7 @@ impl<T: TpmTransport> Tpm2<T> {
         offset += 2;
 
         // Fill in auth area size
-        let auth_size = (offset - auth_start) as u32;
+        let auth_size = u32::try_from(offset - auth_start).map_err(|_| TcgError::InternalError)?;
         cmd[auth_size_offset..auth_size_offset + 4].copy_from_slice(&auth_size.to_be_bytes());
 
         // TPML_DIGEST_VALUES. Count only digests we actually encode.
@@ -776,7 +774,8 @@ impl<T: TpmTransport> Tpm2<T> {
             .iter()
             .take(5)
             .filter(|digest| digest_size_for_algorithm(digest.algorithm).is_some())
-            .count() as u32;
+            .count();
+        let digest_count = u32::try_from(digest_count).expect("counted at most five digests");
         cmd[offset..offset + 4].copy_from_slice(&digest_count.to_be_bytes());
         offset += 4;
 
@@ -792,7 +791,8 @@ impl<T: TpmTransport> Tpm2<T> {
         }
 
         // Fill in total command size
-        cmd[2..6].copy_from_slice(&(offset as u32).to_be_bytes());
+        let command_size = u32::try_from(offset).map_err(|_| TcgError::InternalError)?;
+        cmd[2..6].copy_from_slice(&command_size.to_be_bytes());
 
         // Send command
         let mut resp = [0u8; 64];

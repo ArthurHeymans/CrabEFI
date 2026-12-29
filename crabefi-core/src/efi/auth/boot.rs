@@ -492,8 +492,9 @@ fn next_firmware_timestamp(
         .into_iter()
         .fold(issued[variable.index()], i64::max);
     let next = next_timestamp_after(previous);
+    let time = efi_time_from_unix(next).ok_or(AuthError::AccessDenied)?;
     issued[variable.index()] = next;
-    Ok(efi_time_from_unix(next))
+    Ok(time)
 }
 
 /// One second after `previous`, but at least the build date.
@@ -527,7 +528,7 @@ fn utc_seconds(time: &EfiTime) -> i64 {
 
 /// UTC `EfiTime` for Unix seconds (civil-from-days, Howard Hinnant), with
 /// TimeZone 0 like every EFI_VARIABLE_AUTHENTICATION_2 TimeStamp.
-fn efi_time_from_unix(seconds: i64) -> EfiTime {
+fn efi_time_from_unix(seconds: i64) -> Option<EfiTime> {
     let days = seconds.div_euclid(86_400);
     let second_of_day = seconds.rem_euclid(86_400);
     let days = days + 719_468;
@@ -544,15 +545,15 @@ fn efi_time_from_unix(seconds: i64) -> EfiTime {
         month_index - 9
     };
     let year = era * 400 + year_of_era + i64::from(month <= 2);
-    EfiTime {
-        year: year as u16,
-        month: month as u8,
-        day: day as u8,
-        hour: (second_of_day / 3_600) as u8,
-        minute: (second_of_day / 60 % 60) as u8,
-        second: (second_of_day % 60) as u8,
+    Some(EfiTime {
+        year: u16::try_from(year).ok()?,
+        month: u8::try_from(month).ok()?,
+        day: u8::try_from(day).ok()?,
+        hour: u8::try_from(second_of_day / 3_600).ok()?,
+        minute: u8::try_from(second_of_day / 60 % 60).ok()?,
+        second: u8::try_from(second_of_day % 60).ok()?,
         ..EfiTime::zero()
-    }
+    })
 }
 
 /// Persist a single key variable to SMMSTORE
@@ -763,7 +764,7 @@ mod tests {
             (1_790_368_857, (2026, 9, 25, 20, 40, 57)),
             (253_402_300_799, (9999, 12, 31, 23, 59, 59)),
         ] {
-            let time = efi_time_from_unix(seconds);
+            let time = efi_time_from_unix(seconds).unwrap();
             assert_eq!(date(&time), expected);
             assert!(time.is_valid());
             assert!(time.has_zero_authentication_fields());
@@ -777,9 +778,9 @@ mod tests {
             let previous = EfiTime {
                 timezone,
                 nanosecond: 999_999_999,
-                ..efi_time_from_unix(4_102_444_800) // 2100-01-01
+                ..efi_time_from_unix(4_102_444_800).unwrap() // 2100-01-01
             };
-            let next = efi_time_from_unix(next_timestamp_after(utc_seconds(&previous)));
+            let next = efi_time_from_unix(next_timestamp_after(utc_seconds(&previous))).unwrap();
             assert!(next.is_valid());
             assert!(next.is_after(&previous), "timezone {timezone}");
         }

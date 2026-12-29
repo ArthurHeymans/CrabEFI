@@ -51,7 +51,7 @@ pub fn get_us_since_boot() -> u64 {
     let current = read_counter();
     let delta = current.saturating_sub(crate::time::boot_counter());
     let freq = crate::time::counter_frequency().max(1);
-    ((delta as u128 * 1_000_000) / freq as u128) as u64
+    u64::try_from(u128::from(delta) * 1_000_000 / u128::from(freq)).unwrap_or(u64::MAX)
 }
 
 // DebugOutput may itself use drivers which log (e.g. an SPI flash console).

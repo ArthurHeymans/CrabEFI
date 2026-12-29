@@ -58,7 +58,14 @@ use pool_free_list::{
 };
 
 /// Page size as usize for convenience
-pub const PAGE_SIZE_USIZE: usize = PAGE_SIZE as usize;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the assertion checks the page size fits usize"
+)]
+pub const PAGE_SIZE_USIZE: usize = {
+    assert!(PAGE_SIZE <= usize::MAX as u64);
+    PAGE_SIZE as usize
+};
 
 /// Highest address searching allocations (AnyPages, MaxAddress) may return.
 /// On x86_64: every platform maps at least the low 64 GiB before entering
@@ -398,6 +405,10 @@ pub fn allocate_pool(memory_type: MemoryType, size: usize) -> Result<*mut u8, ef
         None => {
             let requested_pages = (total_size as u64).div_ceil(PAGE_SIZE);
             let pages = requested_pages.max(pool_chunk_pages(memory_type));
+            let chunk_size = pages
+                .checked_mul(PAGE_SIZE)
+                .and_then(|bytes| usize::try_from(bytes).ok())
+                .ok_or(efi::Status::OUT_OF_RESOURCES)?;
             let mut address = 0;
             let status = allocate_pages(
                 AllocateType::AllocateAnyPages,
@@ -409,13 +420,7 @@ pub fn allocate_pool(memory_type: MemoryType, size: usize) -> Result<*mut u8, ef
                 return Err(status);
             }
             // Safety: AllocatePages returned exclusive writable pages.
-            unsafe {
-                insert_pool_block(
-                    address as *mut u8,
-                    (pages * PAGE_SIZE) as usize,
-                    memory_type as u32,
-                )
-            };
+            unsafe { insert_pool_block(address as *mut u8, chunk_size, memory_type as u32) };
             take_pool_block(memory_type, total_size).ok_or(efi::Status::OUT_OF_RESOURCES)?
         }
     };
@@ -629,12 +634,12 @@ pub(crate) const HOST_TEST_PAGES: u64 = 2048;
 /// Otherwise a pool chunk retained by one test reduces the next test's capacity.
 #[cfg(test)]
 pub(crate) fn with_host_pages<R>(f: impl FnOnce() -> R) -> R {
-    const HOST_BYTES: usize = HOST_TEST_PAGES as usize * PAGE_SIZE_USIZE;
     static BASE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let host_bytes = usize::try_from(HOST_TEST_PAGES).unwrap() * PAGE_SIZE_USIZE;
 
     with_isolated_allocator(|| {
         let base = *BASE.get_or_init(|| {
-            let layout = std::alloc::Layout::from_size_align(HOST_BYTES, PAGE_SIZE_USIZE).unwrap();
+            let layout = std::alloc::Layout::from_size_align(host_bytes, PAGE_SIZE_USIZE).unwrap();
             // SAFETY: nonzero layout. The global EFI state lock serializes users.
             let base = unsafe { std::alloc::GlobalAlloc::alloc(&std::alloc::System, layout) };
             assert!(!base.is_null());
@@ -642,7 +647,7 @@ pub(crate) fn with_host_pages<R>(f: impl FnOnce() -> R) -> R {
         });
         init_from_platform(&[crate::platform::MemoryRegion {
             base,
-            size: HOST_BYTES as u64,
+            size: host_bytes as u64,
             region_type: crate::platform::MemoryType::Ram,
         }]);
         f()

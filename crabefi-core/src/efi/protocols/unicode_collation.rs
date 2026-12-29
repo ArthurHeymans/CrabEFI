@@ -347,19 +347,16 @@ extern "efiapi" fn str_to_fat(
                 continue;
             }
 
-            // Convert to uppercase
-            let c = if c >= b'a' as u32 && c <= b'z' as u32 {
-                c - 32
+            let ascii = u8::try_from(c)
+                .ok()
+                .filter(|c| (0x20..128).contains(c))
+                .map(|c| c.to_ascii_uppercase())
+                .filter(|c| !illegal.contains(c));
+            if let Some(ascii) = ascii {
+                *fat.add(i) = ascii;
             } else {
-                c
-            };
-
-            // Check for illegal characters or non-ASCII
-            if !(0x20..128).contains(&c) || illegal.contains(&(c as u8)) {
-                *fat.add(i) = b'_' as Char8;
+                *fat.add(i) = b'_';
                 has_illegal = Boolean::TRUE;
-            } else {
-                *fat.add(i) = c as Char8;
             }
 
             i += 1;

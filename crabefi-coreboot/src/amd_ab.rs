@@ -103,11 +103,14 @@ pub fn fletcher32(data: &[u8]) -> u32 {
 
 /// Flash offset of an L1 directory location (address modes 0 and 1).
 fn flash_offset(location: u64) -> Option<u32> {
+    const MAPPED_FLASH_BASE: u64 = 0xFF00_0000;
     match location >> 62 {
         // Mode 1: relative to the start of the flash.
         1 => u32::try_from(location & 0x3FFF_FFFF_FFFF_FFFF).ok(),
         // Mode 0: physical address of the first 16 MiB mapped below 4 GiB.
-        0 if (0xFF00_0000..0x1_0000_0000).contains(&location) => Some(location as u32 & 0xFF_FFFF),
+        0 if (MAPPED_FLASH_BASE..0x1_0000_0000).contains(&location) => {
+            u32::try_from(location - MAPPED_FLASH_BASE).ok()
+        }
         _ => None,
     }
 }
@@ -142,11 +145,11 @@ pub fn read_ishes(read: &mut impl FnMut(u32, &mut [u8]) -> bool) -> Option<[Ish;
     if header.cookie != *b"$PSP" {
         return None;
     }
-    let entries = l1 + size_of::<DirectoryHeader>() as u32;
+    let entries = l1 + u32::try_from(size_of::<DirectoryHeader>()).ok()?;
+    let entry_size = u32::try_from(size_of::<DirectoryEntry>()).ok()?;
     let (mut a, mut b) = (None, None);
     for i in 0..header.entry_count.get().min(MAX_L1_ENTRIES) {
-        let entry: DirectoryEntry =
-            read_struct(read, entries + size_of::<DirectoryEntry>() as u32 * i)?;
+        let entry: DirectoryEntry = read_struct(read, entries + entry_size * i)?;
         let slot = match entry.kind {
             ISH_TYPE_A => &mut a,
             ISH_TYPE_B => &mut b,

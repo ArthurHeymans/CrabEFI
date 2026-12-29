@@ -74,9 +74,9 @@ pub fn time_from_unix(seconds: u64, out: &mut efi::Time) -> Result<(), efi::Stat
     if !(1900..=9999).contains(&year) {
         return Err(efi::Status::DEVICE_ERROR);
     }
-    out.year = year as u16;
-    out.month = month as u8;
-    out.day = day as u8;
+    out.year = u16::try_from(year).map_err(|_| efi::Status::DEVICE_ERROR)?;
+    out.month = u8::try_from(month).map_err(|_| efi::Status::DEVICE_ERROR)?;
+    out.day = u8::try_from(day).map_err(|_| efi::Status::DEVICE_ERROR)?;
     out.hour = (day_seconds / 3_600) as u8;
     out.minute = ((day_seconds % 3_600) / 60) as u8;
     out.second = (day_seconds % 60) as u8;

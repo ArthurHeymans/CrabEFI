@@ -93,8 +93,8 @@ impl BootFilesystem for FatFilesystem<'_> {
         if offset >= u64::from(entry.file_size()) || out.is_empty() {
             return Ok(0);
         }
-        let len = out.len().min(entry.file_size() as usize - offset as usize);
-        Ok(self.read_file(&entry, offset as u32, &mut out[..len])?)
+        let offset = u32::try_from(offset).map_err(|_| ReadError::InvalidSize)?;
+        Ok(self.read_file(&entry, offset, out)?)
     }
 
     fn list_files(&mut self, directory: &str, suffix: &str) -> Result<Names, ReadError> {

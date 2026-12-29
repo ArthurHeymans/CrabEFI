@@ -444,23 +444,24 @@ fn draw_status(
 
     // Framebuffer output
     if let Some(console) = fb_console {
-        console.set_position(2, start_row as u32);
+        let start_row = u32::try_from(start_row).expect("fixed Secure Boot status row");
+        console.set_position(2, start_row);
         console.set_fg_color(Color::new(255, 255, 255));
         let _ = console.write_str("Current Status:");
 
-        console.set_position(4, (start_row + 2) as u32);
+        console.set_position(4, start_row + 2);
         console.reset_colors();
         let _ = console.write_str("Mode:        ");
         console.set_fg_color(mode_color);
         let _ = console.write_str(mode_str);
 
-        console.set_position(4, (start_row + 3) as u32);
+        console.set_position(4, start_row + 3);
         console.reset_colors();
         let _ = console.write_str("Secure Boot: ");
         console.set_fg_color(sb_color);
         let _ = console.write_str(sb_str);
 
-        console.set_position(4, (start_row + 5) as u32);
+        console.set_position(4, start_row + 5);
         console.reset_colors();
         let mut key_info: String<64> = String::new();
         let _ = write!(
@@ -504,8 +505,7 @@ fn draw_options(
         serial_driver::write_str("\x1b[K\r\n"); // Clear to EOL
 
         // Framebuffer output
-        if let Some(console) = fb_console {
-            let row = (start_row + 2 + i) as u32;
+        if let (Some(console), Ok(row)) = (fb_console.as_mut(), u32::try_from(start_row + 2 + i)) {
             console.set_position(2, row);
 
             if is_selected {

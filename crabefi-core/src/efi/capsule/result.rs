@@ -124,7 +124,10 @@ pub fn record_capsule_result(index: usize, result: &CapsuleResult) {
 
     // Build the result variable data (EFI_CAPSULE_RESULT_VARIABLE_HEADER).
     let header = RawCapsuleResultVariableHeader {
-        variable_total_size: U32::new(core::mem::size_of::<RawCapsuleResultVariableHeader>() as u32),
+        variable_total_size: U32::new(
+            u32::try_from(core::mem::size_of::<RawCapsuleResultVariableHeader>())
+                .expect("fixed capsule result header fits in u32"),
+        ),
         reserved: U32::new(0),
         capsule_guid: [0; 16],
         capsule_processed: [0; 16],

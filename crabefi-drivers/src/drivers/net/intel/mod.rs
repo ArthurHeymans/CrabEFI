@@ -23,7 +23,7 @@ use crate::dma::{DmaBuffer, DmaCoherency, DmaDomain, DmaMask};
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::net::{
     ETHERNET_HEADER_LEN, ETHERNET_MAX_FRAME_LEN, ETHERNET_MIN_FRAME_LEN, MacAddress, NetDevice,
-    NetDeviceLocation, NetError, ReceiveFilters,
+    NetDeviceLocation, NetError, ReceiveFilters, dma_address_words,
 };
 use crate::drivers::pci::{self, BarType, PciAddress, PciDevice};
 use crate::time;
@@ -44,19 +44,19 @@ use regs::{
 pub const INTEL_VENDOR_ID: u16 = 0x8086;
 
 /// Number of RX descriptors in the ring (32 * 2 KiB = 64 KiB RX buffer pool).
-const NUM_RX_DESC: usize = 32;
+const NUM_RX_DESC: u16 = 32;
 /// Number of TX descriptors in the ring (16 * 2 KiB = 32 KiB TX buffer pool).
 /// One slot is always reserved so `TDT` never wraps onto `TDH`.
-const NUM_TX_DESC: usize = 16;
+const NUM_TX_DESC: u16 = 16;
 /// Fixed per-descriptor packet buffer size in bytes (matches RCTL BSIZE=2048 / SRRCTL=2).
-const PACKET_BUF_SIZE: usize = 2048;
+const PACKET_BUF_SIZE: u16 = 2048;
 
 const RX_DESC_SIZE: usize = core::mem::size_of::<LegacyRxDesc>();
 const TX_DESC_SIZE: usize = core::mem::size_of::<LegacyTxDesc>();
-const RX_RING_BYTES: usize = NUM_RX_DESC * RX_DESC_SIZE;
-const TX_RING_BYTES: usize = NUM_TX_DESC * TX_DESC_SIZE;
-const RX_BUFS_BYTES: usize = NUM_RX_DESC * PACKET_BUF_SIZE;
-const TX_BUFS_BYTES: usize = NUM_TX_DESC * PACKET_BUF_SIZE;
+const RX_RING_BYTES: usize = NUM_RX_DESC as usize * RX_DESC_SIZE;
+const TX_RING_BYTES: usize = NUM_TX_DESC as usize * TX_DESC_SIZE;
+const RX_BUFS_BYTES: usize = NUM_RX_DESC as usize * PACKET_BUF_SIZE as usize;
+const TX_BUFS_BYTES: usize = NUM_TX_DESC as usize * PACKET_BUF_SIZE as usize;
 
 /// Minimum MMIO BAR0 size required for legacy register blocks (`0x0000..0x8000`).
 const MIN_MMIO_LEGACY: usize = 0x8000;
@@ -356,13 +356,13 @@ struct ActiveRings {
     tx_ring: DmaBuffer,
     tx_bufs: DmaBuffer,
     modern: bool,
-    rx_next: usize,
+    rx_next: u16,
     /// Set while discarding a multi-descriptor (non-EOP) RX frame so its
     /// trailing EOP descriptor is not delivered as a fresh packet.
     rx_dropping_fragment: bool,
-    tx_head: usize,
-    tx_tail: usize,
-    tx_in_flight: usize,
+    tx_head: u16,
+    tx_tail: u16,
+    tx_in_flight: u16,
 }
 
 impl ActiveRings {
@@ -373,18 +373,27 @@ impl ActiveRings {
         }
     }
 
-    fn rx_buf_cpu_ptr(&self, slot: usize) -> *const u8 {
+    fn rx_buf_cpu_ptr(&self, slot: u16) -> Result<*const u8, NetError> {
         debug_assert!(slot < NUM_RX_DESC);
-        (self.rx_bufs.cpu_address() as usize + slot * PACKET_BUF_SIZE) as *const u8
+        let base =
+            usize::try_from(self.rx_bufs.cpu_address()).map_err(|_| NetError::DeviceError)?;
+        let offset = usize::from(slot) * usize::from(PACKET_BUF_SIZE);
+        let addr = base.checked_add(offset).ok_or(NetError::DeviceError)?;
+        Ok(addr as *const u8)
     }
 
-    fn tx_buf_cpu_ptr(&self, slot: usize) -> *mut u8 {
+    fn tx_buf_cpu_ptr(&self, slot: u16) -> Result<*mut u8, NetError> {
         debug_assert!(slot < NUM_TX_DESC);
-        (self.tx_bufs.cpu_address() as usize + slot * PACKET_BUF_SIZE) as *mut u8
+        let base =
+            usize::try_from(self.tx_bufs.cpu_address()).map_err(|_| NetError::DeviceError)?;
+        let offset = usize::from(slot) * usize::from(PACKET_BUF_SIZE);
+        let addr = base.checked_add(offset).ok_or(NetError::DeviceError)?;
+        Ok(addr as *mut u8)
     }
 
-    fn write_rx_desc_arm(&self, slot: usize) {
-        let buf_dma = self.rx_bufs.dma_address() + (slot * PACKET_BUF_SIZE) as u64;
+    fn write_rx_desc_arm(&self, slot: u16) {
+        let buf_dma = self.rx_bufs.dma_address() + u64::from(slot) * u64::from(PACKET_BUF_SIZE);
+        let slot = usize::from(slot);
         if self.modern {
             let desc = AdvRxDescRead {
                 pkt_addr: buf_dma,
@@ -404,7 +413,8 @@ impl ActiveRings {
         }
     }
 
-    fn poll_rx_desc(&self, slot: usize) -> Option<RxCompletion> {
+    fn poll_rx_desc(&self, slot: u16) -> Option<RxCompletion> {
+        let slot = usize::from(slot);
         if self.modern {
             let desc = &self.rx_ring.cells::<AdvRxDescWb>()[slot];
             let status_error = desc.get().status_error;
@@ -437,8 +447,10 @@ impl ActiveRings {
         }
     }
 
-    fn is_tx_desc_done(&self, slot: usize) -> bool {
-        let status = self.tx_ring.cells::<LegacyTxDesc>()[slot].get().status;
+    fn is_tx_desc_done(&self, slot: u16) -> bool {
+        let status = self.tx_ring.cells::<LegacyTxDesc>()[usize::from(slot)]
+            .get()
+            .status;
         if (status & TXD_STAT_DD) != 0 {
             barrier::dma_read();
             true
@@ -500,14 +512,9 @@ impl IntelNic {
     fn read_mac_from_ral(&self) -> MacAddress {
         let ral = self.mmio.read32(REG_RAL0 as u64);
         let rah = self.mmio.read32(REG_RAH0 as u64);
-        MacAddress([
-            (ral & 0xff) as u8,
-            ((ral >> 8) & 0xff) as u8,
-            ((ral >> 16) & 0xff) as u8,
-            ((ral >> 24) & 0xff) as u8,
-            (rah & 0xff) as u8,
-            ((rah >> 8) & 0xff) as u8,
-        ])
+        let [a, b, c, d] = ral.to_le_bytes();
+        let [e, f, ..] = rah.to_le_bytes();
+        MacAddress([a, b, c, d, e, f])
     }
 
     fn write_mac_to_ral(&self, mac: MacAddress, valid: bool) {
@@ -723,7 +730,7 @@ impl IntelNic {
     ///
     /// The device can still write the descriptor, so the length is read only
     /// here, where it is checked.
-    fn advance_rx_to_valid_frame(&mut self) -> Option<(usize, usize)> {
+    fn advance_rx_to_valid_frame(&mut self) -> Option<(u16, usize)> {
         let rxq = self.layout.rxq_base;
         let rings = self.state.running_rings_mut()?;
 
@@ -750,7 +757,7 @@ impl IntelNic {
             rings.write_rx_desc_arm(slot);
             barrier::mmio_write();
             rings.rx_next = (slot + 1) % NUM_RX_DESC;
-            self.mmio.write32((rxq + Q_DT) as u64, slot as u32);
+            self.mmio.write32((rxq + Q_DT) as u64, u32::from(slot));
         }
         None
     }
@@ -764,7 +771,7 @@ impl IntelNic {
         let min_mmio = info.family.min_bar0_size();
         if !matches!(bar.bar_type, BarType::Memory32 | BarType::Memory64)
             || bar.address == 0
-            || (bar.size != 0 && (bar.size as usize) < min_mmio)
+            || (bar.size != 0 && bar.size < min_mmio as u64)
         {
             log::warn!(
                 "IntelNet {}: invalid BAR0 {:?} addr={:#x} size={:#x}",
@@ -778,7 +785,7 @@ impl IntelNic {
         let mmio_size = if bar.size == 0 {
             min_mmio
         } else {
-            bar.size as usize
+            usize::try_from(bar.size).map_err(|_| NetError::DeviceError)?
         };
 
         let dma_domain = pci::dma_domain(device.address).ok_or(NetError::DeviceError)?;
@@ -817,18 +824,20 @@ impl IntelNic {
                 if matches!(bar1.bar_type, BarType::Memory32 | BarType::Memory64)
                     && bar1.address != 0
                 {
-                    let len = if bar1.size == 0 {
-                        0x1000
-                    } else {
-                        bar1.size as usize
+                    let len = match bar1.size {
+                        0 => Ok(0x1000),
+                        size => usize::try_from(size),
                     };
-                    // SAFETY: PCI BAR1 is a valid 4 KiB flash register MMIO window.
-                    match unsafe { MmioRegion::try_new(bar1.address, len) } {
-                        Ok(regs) => Nvm::Flash {
+                    let flash = len.ok().and_then(|len| {
+                        // SAFETY: PCI BAR1 is the flash register MMIO window.
+                        unsafe { MmioRegion::try_new(bar1.address, len) }.ok()
+                    });
+                    match flash {
+                        Some(regs) => Nvm::Flash {
                             regs,
                             is_spt: false,
                         },
-                        Err(_) => Nvm::None,
+                        None => Nvm::None,
                     }
                 } else {
                     Nvm::None
@@ -885,6 +894,10 @@ impl IntelNic {
             return Ok(());
         }
 
+        let rx_ring_len = u32::try_from(RX_RING_BYTES).map_err(|_| NetError::DeviceError)?;
+        let tx_ring_len = u32::try_from(TX_RING_BYTES).map_err(|_| NetError::DeviceError)?;
+        let max_rx_len =
+            u32::try_from(ETHERNET_MAX_FRAME_LEN + 4).map_err(|_| NetError::DeviceError)?;
         let needs_reset =
             force_mac_reset || matches!(self.state, NicState::Unreset | NicState::Quarantined(_));
         let prev_unreset = matches!(self.state, NicState::Unreset);
@@ -995,7 +1008,7 @@ impl IntelNic {
         let tx_bufs_dma = rings.tx_bufs.dma_address();
         for i in 0..NUM_TX_DESC {
             let desc = LegacyTxDesc {
-                buffer_addr: tx_bufs_dma + (i * PACKET_BUF_SIZE) as u64,
+                buffer_addr: tx_bufs_dma + u64::from(i) * u64::from(PACKET_BUF_SIZE),
                 length: 0,
                 cso: 0,
                 cmd: 0,
@@ -1003,7 +1016,7 @@ impl IntelNic {
                 css: 0,
                 special: 0,
             };
-            rings.tx_ring.cells()[i].set(desc);
+            rings.tx_ring.cells()[usize::from(i)].set(desc);
         }
         let (rx_ring_dma, tx_ring_dma) = (rings.rx_ring.dma_address(), rings.tx_ring.dma_address());
         barrier::mmio_write();
@@ -1020,31 +1033,28 @@ impl IntelNic {
 
             pci::set_bus_master(self.pci_address, true).map_err(|_| NetError::DeviceError)?;
 
-            self.mmio.write32((rxq + Q_DBAL) as u64, rx_ring_dma as u32);
-            self.mmio
-                .write32((rxq + Q_DBAH) as u64, (rx_ring_dma >> 32) as u32);
-            self.mmio
-                .write32((rxq + Q_DLEN) as u64, RX_RING_BYTES as u32);
+            let [rx_addr_low, rx_addr_high] = dma_address_words(rx_ring_dma);
+            self.mmio.write32((rxq + Q_DBAL) as u64, rx_addr_low);
+            self.mmio.write32((rxq + Q_DBAH) as u64, rx_addr_high);
+            self.mmio.write32((rxq + Q_DLEN) as u64, rx_ring_len);
             self.mmio.write32((rxq + Q_DH) as u64, 0);
             self.mmio.write32((rxq + Q_DT) as u64, 0);
 
             if modern {
-                self.mmio
-                    .write32(REG_RLPML as u64, (ETHERNET_MAX_FRAME_LEN + 4) as u32);
+                self.mmio.write32(REG_RLPML as u64, max_rx_len);
                 write_reg(
                     &self.mmio,
                     rxq + Q_SRRCTL,
-                    SRRCTL::BSIZEPACKET.val((PACKET_BUF_SIZE / 1024) as u32)
+                    SRRCTL::BSIZEPACKET.val(u32::from(PACKET_BUF_SIZE / 1024))
                         + SRRCTL::DESCTYPE::AdvOneBuf
                         + SRRCTL::DROP_EN::SET,
                 );
             }
 
-            self.mmio.write32((txq + Q_DBAL) as u64, tx_ring_dma as u32);
-            self.mmio
-                .write32((txq + Q_DBAH) as u64, (tx_ring_dma >> 32) as u32);
-            self.mmio
-                .write32((txq + Q_DLEN) as u64, TX_RING_BYTES as u32);
+            let [tx_addr_low, tx_addr_high] = dma_address_words(tx_ring_dma);
+            self.mmio.write32((txq + Q_DBAL) as u64, tx_addr_low);
+            self.mmio.write32((txq + Q_DBAH) as u64, tx_addr_high);
+            self.mmio.write32((txq + Q_DLEN) as u64, tx_ring_len);
             self.mmio.write32((txq + Q_DH) as u64, 0);
             self.mmio.write32((txq + Q_DT) as u64, 0);
 
@@ -1062,7 +1072,7 @@ impl IntelNic {
 
             barrier::mmio_write();
             self.mmio
-                .write32((rxq + Q_DT) as u64, (NUM_RX_DESC - 1) as u32);
+                .write32((rxq + Q_DT) as u64, u32::from(NUM_RX_DESC - 1));
             Ok(())
         })();
 
@@ -1175,7 +1185,8 @@ impl NetDevice for IntelNic {
         }
 
         let send_len = frame.len().max(ETHERNET_MIN_FRAME_LEN);
-        let dst = rings.tx_buf_cpu_ptr(slot);
+        let desc_len = u16::try_from(send_len).map_err(|_| NetError::InvalidParameter)?;
+        let dst = rings.tx_buf_cpu_ptr(slot)?;
         // SAFETY: `tx_bufs` owns `PACKET_BUF_SIZE` bytes per slot and `send_len <= PACKET_BUF_SIZE`.
         unsafe {
             ptr::copy_nonoverlapping(frame.as_ptr(), dst, frame.len());
@@ -1185,8 +1196,8 @@ impl NetDevice for IntelNic {
         }
 
         let desc = LegacyTxDesc {
-            buffer_addr: rings.tx_bufs.dma_address() + (slot * PACKET_BUF_SIZE) as u64,
-            length: send_len as u16,
+            buffer_addr: rings.tx_bufs.dma_address() + u64::from(slot) * u64::from(PACKET_BUF_SIZE),
+            length: desc_len,
             cso: 0,
             cmd: TXD_CMD_EOP | TXD_CMD_IFCS | TXD_CMD_RS,
             status: 0,
@@ -1194,13 +1205,14 @@ impl NetDevice for IntelNic {
             special: 0,
         };
         // `slot` is exclusively owned by the CPU until `TDT` advances below.
-        rings.tx_ring.cells()[slot].set(desc);
+        rings.tx_ring.cells()[usize::from(slot)].set(desc);
 
         rings.tx_tail = (slot + 1) % NUM_TX_DESC;
         rings.tx_in_flight += 1;
 
         barrier::mmio_write();
-        self.mmio.write32((txq + Q_DT) as u64, rings.tx_tail as u32);
+        self.mmio
+            .write32((txq + Q_DT) as u64, u32::from(rings.tx_tail));
         Ok(())
     }
 
@@ -1217,20 +1229,15 @@ impl NetDevice for IntelNic {
             return Err(NetError::BufferTooSmall { required: len });
         }
 
+        let src = rings.rx_buf_cpu_ptr(slot)?;
         // SAFETY: `len <= buf.len()` and `len <= ETHERNET_MAX_FRAME_LEN`, which is
         // less than `PACKET_BUF_SIZE`.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                rings.rx_buf_cpu_ptr(slot),
-                buf.as_mut_ptr().cast::<u8>(),
-                len,
-            );
-        }
+        unsafe { ptr::copy_nonoverlapping(src, buf.as_mut_ptr().cast::<u8>(), len) };
 
         rings.write_rx_desc_arm(slot);
         barrier::mmio_write();
         rings.rx_next = (slot + 1) % NUM_RX_DESC;
-        self.mmio.write32((rxq + Q_DT) as u64, slot as u32);
+        self.mmio.write32((rxq + Q_DT) as u64, u32::from(slot));
         Ok(len)
     }
 

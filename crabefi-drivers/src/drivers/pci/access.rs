@@ -79,7 +79,7 @@ pub trait PciAccess: ConfigRegionAccess {
 
     /// Read a checked 16-bit value.
     fn try_read16(&self, addr: PciAddress, offset: u16) -> Result<u16, ConfigAccessError> {
-        read_lanes(self, addr, offset, 2).map(|value| value as u16)
+        read16_via_dword(self, addr, offset)
     }
 
     /// Write a checked 16-bit value.
@@ -110,7 +110,7 @@ pub trait PciAccess: ConfigRegionAccess {
 
     /// Read a checked 8-bit value.
     fn try_read8(&self, addr: PciAddress, offset: u16) -> Result<u8, ConfigAccessError> {
-        read_lanes(self, addr, offset, 1).map(|value| value as u8)
+        read8_via_dword(self, addr, offset)
     }
 
     /// Write a checked 8-bit value.
@@ -139,18 +139,36 @@ pub trait PciAccess: ConfigRegionAccess {
     }
 }
 
-/// Read the dword around a one or two byte value, shifted so that the value is
-/// in its low bits.
+fn read8_via_dword<A: PciAccess + ?Sized>(
+    access: &A,
+    addr: PciAddress,
+    offset: u16,
+) -> Result<u8, ConfigAccessError> {
+    let [value, ..] = read_lanes(access, addr, offset, 1)?;
+    Ok(value)
+}
+
+fn read16_via_dword<A: PciAccess + ?Sized>(
+    access: &A,
+    addr: PciAddress,
+    offset: u16,
+) -> Result<u16, ConfigAccessError> {
+    let [lo, hi, ..] = read_lanes(access, addr, offset, 2)?;
+    Ok(u16::from_le_bytes([lo, hi]))
+}
+
+/// Read the containing dword and move the requested PCI lanes to byte zero.
 fn read_lanes<A: PciAccess + ?Sized>(
     access: &A,
     addr: PciAddress,
     offset: u16,
     width: u16,
-) -> Result<u32, ConfigAccessError> {
+) -> Result<[u8; 4], ConfigAccessError> {
     if !valid_config_access(access.max_offset(), offset, width) || !access.contains_address(addr) {
         return Err(ConfigAccessError::OutOfRange);
     }
-    Ok(access.try_read32(addr, offset & !3)? >> ((offset & 3) * 8))
+    let lanes = access.try_read32(addr, offset & !3)? >> ((offset & 3) * 8);
+    Ok(lanes.to_le_bytes())
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -386,7 +404,7 @@ impl PciAccess for EcamAccess {
                 .register(addr, offset, 1)
                 .map(|register| register.read8(0))
                 .ok_or(ConfigAccessError::OutOfRange),
-            EcamReadWidth::Dword => read_lanes(self, addr, offset, 1).map(|value| value as u8),
+            EcamReadWidth::Dword => read8_via_dword(self, addr, offset),
         }
     }
 
@@ -397,7 +415,7 @@ impl PciAccess for EcamAccess {
                 .register(addr, offset, 2)
                 .map(|register| register.read16(0))
                 .ok_or(ConfigAccessError::OutOfRange),
-            EcamReadWidth::Dword => read_lanes(self, addr, offset, 2).map(|value| value as u16),
+            EcamReadWidth::Dword => read16_via_dword(self, addr, offset),
         }
     }
 

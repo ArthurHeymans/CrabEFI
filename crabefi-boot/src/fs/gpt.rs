@@ -9,10 +9,12 @@ use crabefi_efi_types::crc32;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 /// Maximum supported block size (4KB - handles most devices including CD-ROMs)
-const MAX_BLOCK_SIZE: usize = 4096;
+const MAX_BLOCK_BYTES: u32 = 4096;
+const MAX_BLOCK_SIZE: usize = MAX_BLOCK_BYTES as usize;
 
 /// Minimum block size for GPT calculations
-const MIN_BLOCK_SIZE: usize = 512;
+const MIN_BLOCK_BYTES: u32 = 512;
+const MIN_BLOCK_SIZE: usize = MIN_BLOCK_BYTES as usize;
 
 /// Sane upper bound for GPT entries to avoid unbounded allocation or I/O from
 /// malicious on-disk headers. 4096 entries is already much larger than normal
@@ -424,21 +426,23 @@ impl Gpt {
         header: GptHeader,
         lba_size: u64,
     ) -> Result<Self, GptError> {
-        let block_size = u64::from(info.block_size);
-        let device_size = info.num_blocks.saturating_mul(block_size);
+        let block_bytes = u64::from(info.block_size);
+        let device_size = info.num_blocks.saturating_mul(block_bytes);
         let (offset, size) = header.entry_array(device_size, lba_size)?;
 
         // The array of a hybrid image may start inside a block.
-        let first = offset / block_size;
-        let skip = (offset % block_size) as usize;
-        let count = (skip + size).div_ceil(block_size as usize);
-        let bytes = count * block_size as usize;
+        let first = offset / block_bytes;
+        let skip = usize::try_from(offset % block_bytes).map_err(|_| GptError::InvalidHeader)?;
+        let block_size = info.block_size as usize;
+        let count = (skip + size).div_ceil(block_size);
+        let bytes = count * block_size;
+        let count = u32::try_from(count).map_err(|_| GptError::InvalidHeader)?;
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(bytes)
             .map_err(|_| GptError::OutOfMemory)?;
         entries.resize(bytes, 0);
-        device.read_blocks(first, count as u32, &mut entries)?;
+        device.read_blocks(first, count, &mut entries)?;
         entries.drain(..skip);
         entries.truncate(size);
 
@@ -553,10 +557,10 @@ fn has_protective_mbr(block: &[u8]) -> bool {
 /// OS installer tools.
 pub fn read_mbr_partitions(device: &mut dyn BlockDevice) -> Result<Vec<Partition>, GptError> {
     let info = device.info();
-    let block_size = (info.block_size as usize).clamp(MIN_BLOCK_SIZE, MAX_BLOCK_SIZE);
+    let block_size = info.block_size.clamp(MIN_BLOCK_BYTES, MAX_BLOCK_BYTES);
     let mut buffer = [0u8; MAX_BLOCK_SIZE];
 
-    device.read_block(0, &mut buffer[..block_size])?;
+    device.read_block(0, &mut buffer[..block_size as usize])?;
 
     let (mbr, _) = MasterBootRecord::ref_from_prefix(&buffer).map_err(|_| GptError::InvalidMbr)?;
     if mbr.boot_signature != MBR_SIGNATURE {
@@ -566,7 +570,7 @@ pub fn read_mbr_partitions(device: &mut dyn BlockDevice) -> Result<Vec<Partition
     let disk_signature = u32::from_le(mbr.disk_signature);
 
     let mut partitions = Vec::new();
-    for (index, entry) in mbr.partitions.iter().enumerate() {
+    for (number, entry) in (1u32..).zip(&mbr.partitions) {
         if !entry.is_used() || entry.partition_type == PROTECTIVE_MBR {
             continue;
         }
@@ -593,14 +597,14 @@ pub fn read_mbr_partitions(device: &mut dyn BlockDevice) -> Result<Vec<Partition
             // types instead of the UEFI-specific 0xEF type. Treat them as
             // boot candidates and verify by mounting FAT and checking paths.
             is_esp: is_boot_candidate,
-            block_size: block_size as u32,
+            block_size,
             mbr_disk_signature: Some(disk_signature),
-            number: index as u32 + 1,
+            number,
         };
 
         log::debug!(
             "MBR partition {}: type={:#04x} LBA {}-{} ({} MB) boot_candidate={}",
-            index + 1,
+            number,
             partition_type,
             partition.first_lba,
             partition.last_lba,

@@ -19,6 +19,11 @@ type WideWord = u128;
 const WORD_BITS: usize = Word::BITS as usize;
 pub const LIMB_BYTES: usize = size_of::<Word>();
 
+fn low_word(value: WideWord) -> Word {
+    let [a, b, c, d, e, f, g, h, ..] = value.to_le_bytes();
+    Word::from_le_bytes([a, b, c, d, e, f, g, h])
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BigintError {
     /// An operand is wider than `LIMBS` words.
@@ -150,7 +155,7 @@ impl<const LIMBS: usize> Modulus<LIMBS> {
         for &left_limb in left {
             let product =
                 WideWord::from(left_limb) * WideWord::from(right[0]) + WideWord::from(output[0]);
-            let factor = (product as Word).wrapping_mul(self.neg_inverse);
+            let factor = low_word(product).wrapping_mul(self.neg_inverse);
             let (sum, overflow) =
                 (WideWord::from(factor) * WideWord::from(self.limbs[0])).overflowing_add(product);
             let mut carry = (WideWord::from(overflow) << WORD_BITS) | (sum >> WORD_BITS);
@@ -160,11 +165,11 @@ impl<const LIMBS: usize> Modulus<LIMBS> {
                     + WideWord::from(output[inner]);
                 let reduction = WideWord::from(factor) * WideWord::from(self.limbs[inner]) + carry;
                 let (sum, overflow) = product.overflowing_add(reduction);
-                output[inner - 1] = sum as Word;
+                output[inner - 1] = low_word(sum);
                 carry = (WideWord::from(overflow) << WORD_BITS) | (sum >> WORD_BITS);
             }
             carry += meta_carry;
-            output[LIMBS - 1] = carry as Word;
+            output[LIMBS - 1] = low_word(carry);
             meta_carry = carry >> WORD_BITS;
         }
         if meta_carry != 0 || compare(&output, &self.limbs) != Ordering::Less {

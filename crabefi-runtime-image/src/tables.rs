@@ -67,7 +67,17 @@ pub struct ImageTables {
 }
 
 impl ImageTables {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the compile-time size assertions bound each UEFI table-size field"
+    )]
     pub const fn new() -> Self {
+        const {
+            assert!(core::mem::size_of::<efi::RuntimeServices>() <= u32::MAX as usize);
+            assert!(core::mem::size_of::<efi::SystemTable>() <= u32::MAX as usize);
+            assert!(core::mem::size_of::<efi::RtPropertiesTable>() <= u16::MAX as usize);
+            assert!(core::mem::size_of::<efi::MemoryDescriptor>() <= u32::MAX as usize);
+        }
         const EMPTY_GUID: efi::Guid = efi::Guid::from_bytes(&[0; 16]);
         const EMPTY_DESCRIPTOR: efi::MemoryDescriptor = efi::MemoryDescriptor {
             r#type: 0,
@@ -335,7 +345,8 @@ impl ImageTables {
             *slot = descriptor;
             count += 1;
         }
-        self.memory_attributes.number_of_entries = count as u32;
+        self.memory_attributes.number_of_entries =
+            u32::try_from(count).map_err(|_| efi::Status::OUT_OF_RESOURCES)?;
         Ok(())
     }
 

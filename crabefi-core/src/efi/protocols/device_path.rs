@@ -450,10 +450,15 @@ fn create_device_path(info: &DevicePathInfo, media: &[u8]) -> *mut Protocol {
         // Loaders build file paths from their device's path (systemd-boot:
         // "Error making file device path" without one), so every platform
         // disk needs one.
-        DevicePathInfo::Platform { index } => allocate_path(&[
-            VendorHardwareNode::new(&PLATFORM_BLOCK_DEVICE_GUID, index as u32).as_bytes(),
-            media,
-        ]),
+        DevicePathInfo::Platform { index } => {
+            let Ok(index) = u32::try_from(index) else {
+                return core::ptr::null_mut();
+            };
+            allocate_path(&[
+                VendorHardwareNode::new(&PLATFORM_BLOCK_DEVICE_GUID, index).as_bytes(),
+                media,
+            ])
+        }
     }
 }
 

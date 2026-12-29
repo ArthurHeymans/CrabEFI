@@ -1,5 +1,7 @@
 //! Intel GbE PHY access and `EXTCNF_CTRL.SWFLAG` ownership guard.
 
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
 use crate::barrier;
 use crate::drivers::mmio::MmioRegion;
 
@@ -14,10 +16,15 @@ const MII_BMSR: u32 = 1;
 /// IGP / HV PHY page select register (`page << 5`), addressed at MDIO address 1.
 const IGP_PAGE_SELECT: u32 = 31;
 
-/// BMCR: Full Duplex (0x0100) | Restart AN (0x0200) | Enable AN (0x1000).
-const BMCR_AN_RESTART: u16 = 0x1300;
-const BMCR_POWER_DOWN: u16 = 1 << 11;
-const BMCR_ISOLATE: u16 = 1 << 10;
+register_bitfields![u16,
+    BMCR [
+        FULL_DUPLEX OFFSET(8) NUMBITS(1) [],
+        RESTART_AUTONEG OFFSET(9) NUMBITS(1) [],
+        ISOLATE OFFSET(10) NUMBITS(1) [],
+        POWER_DOWN OFFSET(11) NUMBITS(1) [],
+        AUTONEG_ENABLE OFFSET(12) NUMBITS(1) []
+    ]
+];
 /// BMSR: Link Status (bit 2).
 const BMSR_LINK_STATUS: u16 = 1 << 2;
 
@@ -104,7 +111,7 @@ impl<'a> SwFlagGuard<'a> {
             if cur.is_set(MDIC::E) {
                 Some(None)
             } else if cur.is_set(MDIC::R) {
-                Some(Some(cur.read(MDIC::DATA) as u16))
+                Some(u16::try_from(cur.read(MDIC::DATA)).ok())
             } else {
                 None
             }
@@ -168,8 +175,15 @@ impl<'a> SwFlagGuard<'a> {
         if bmcr == u16::MAX || bmsr == u16::MAX || bmsr & BMSR_LINK_STATUS != 0 {
             return;
         }
-        let wake = (bmcr & !(BMCR_POWER_DOWN | BMCR_ISOLATE)) | BMCR_AN_RESTART;
-        let _ = self.mdic_write(phy_addr, MII_BMCR, wake);
+        let mut wake = LocalRegisterCopy::new(bmcr);
+        wake.modify(
+            BMCR::POWER_DOWN::CLEAR
+                + BMCR::ISOLATE::CLEAR
+                + BMCR::FULL_DUPLEX::SET
+                + BMCR::RESTART_AUTONEG::SET
+                + BMCR::AUTONEG_ENABLE::SET,
+        );
+        let _ = self.mdic_write(phy_addr, MII_BMCR, wake.get());
     }
 }
 

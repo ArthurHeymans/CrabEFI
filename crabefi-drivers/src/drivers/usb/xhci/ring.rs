@@ -1,6 +1,6 @@
 //! xHCI transfer/event ring buffer.
 
-use super::{ControlDma, RawTrb, XhciError, read_event_trb};
+use super::{ControlDma, RawTrb, TRB_CONTROL, XhciError, read_event_trb};
 use crate::barrier;
 use crate::dma::{DmaCell, DmaDirection};
 use core::ptr;
@@ -176,7 +176,7 @@ impl TrbRing {
         entry[2].set(raw[2]);
         barrier::dma_write();
         // Publish ownership through the cycle-bearing control dword last.
-        entry[3].set((raw[3] & !1) | cycle_bit);
+        entry[3].set(TRB_CONTROL::CYCLE.val(cycle_bit).modify(raw[3]));
         self.sync_to_device();
 
         self.enqueue_idx += 1;
@@ -210,7 +210,8 @@ impl TrbRing {
     /// The `cycle_at_enqueue` parameter is the ring's cycle state at the time
     /// the deferred TRB was enqueued.
     pub(super) fn commit_deferred_trb(&self, trb_dma_addr: u64, cycle_at_enqueue: bool) {
-        let idx = ((trb_dma_addr - self.dma_base) / trb::BYTES as u64) as usize;
+        let idx = usize::try_from((trb_dma_addr - self.dma_base) / trb::BYTES as u64)
+            .expect("TRB index belongs to this ring");
         let control_cell = &self.trb(idx)[3];
 
         // Ensure the whole TD is visible before publishing its first TRB.

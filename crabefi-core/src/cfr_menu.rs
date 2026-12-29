@@ -514,8 +514,8 @@ fn draw_form_header(name: &str, row: usize, fb_console: &mut Option<FramebufferC
     serial_driver::write_str(" ---");
     serial_driver::write_str("\x1b[0m\x1b[K\r\n");
 
-    if let Some(console) = fb_console {
-        console.set_position(0, row as u32);
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
+        console.set_position(0, row);
         console.set_fg_color(Color::new(0, 192, 192));
         let _ = console.write_str("--- ");
         let _ = console.write_str(name);
@@ -534,8 +534,8 @@ fn draw_subform_header(name: &str, row: usize, fb_console: &mut Option<Framebuff
     serial_driver::write_str(name);
     serial_driver::write_str("\x1b[0m\x1b[K\r\n");
 
-    if let Some(console) = fb_console {
-        console.set_position(0, row as u32);
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
+        console.set_position(0, row);
         console.set_fg_color(Color::new(192, 0, 192)); // Magenta
         let _ = console.write_str("     ");
         let _ = console.write_str(name);
@@ -576,8 +576,8 @@ fn draw_crab_item(
     serial_driver::write_str(&value_str);
     serial_driver::write_str("\x1b[0m\x1b[K\r\n");
 
-    if let Some(console) = fb_console {
-        console.set_position(0, row as u32);
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
+        console.set_position(0, row);
 
         if is_selected {
             console.set_colors(HIGHLIGHT_FG, HIGHLIGHT_BG);
@@ -667,8 +667,8 @@ fn draw_option_item(
     serial_driver::write_str("\x1b[0m\x1b[K\r\n");
 
     // Framebuffer output
-    if let Some(console) = fb_console {
-        console.set_position(0, row as u32);
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
+        console.set_position(0, row);
 
         if is_selected {
             console.set_colors(HIGHLIGHT_FG, HIGHLIGHT_BG);
@@ -703,8 +703,8 @@ fn draw_comment(text: &str, row: usize, fb_console: &mut Option<FramebufferConso
     serial_driver::write_str(text);
     serial_driver::write_str("\x1b[0m\x1b[K\r\n");
 
-    if let Some(console) = fb_console {
-        console.set_position(0, row as u32);
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
+        console.set_position(0, row);
         console.set_fg_color(Color::new(128, 128, 128));
         let _ = console.write_str("   ");
         let _ = console.write_str(text);
@@ -718,9 +718,8 @@ fn draw_scroll_indicator(row: usize, indicator: &str, fb_console: &mut Option<Fr
     let ansi_row = row + 1;
     let _ = write!(SerialWriter, "\x1b[{};40H{}", ansi_row, indicator);
 
-    if let Some(console) = fb_console {
-        let cols = console.cols();
-        console.set_position(cols / 2, row as u32);
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
+        console.set_position(console.cols() / 2, row);
         console.set_fg_color(Color::new(128, 128, 128));
         let _ = console.write_str(indicator);
         console.reset_colors();

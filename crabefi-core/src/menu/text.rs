@@ -438,8 +438,8 @@ fn draw_category_separator(
     serial_driver::write_str("\x1b[0m\x1b[K\r\n");
 
     // Framebuffer output
-    if let Some(console) = fb_console {
-        console.set_position(0, row as u32);
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
+        console.set_position(0, row);
         console.set_fg_color(Color::new(128, 128, 128)); // Gray
 
         for _ in 0..dashes_left.min(40) {
@@ -495,8 +495,8 @@ fn draw_entry(
     serial_driver::write_str("\x1b[K\r\n");
 
     // Framebuffer output
-    if let Some(console) = fb_console {
-        console.set_position(3, row as u32);
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
+        console.set_position(3, row);
 
         if is_selected {
             console.set_colors(HIGHLIGHT_FG, HIGHLIGHT_BG);
@@ -517,9 +517,8 @@ fn clear_scroll_indicator(row: usize, fb_console: &mut Option<FramebufferConsole
     let ansi_row = row + 1;
     let _ = write!(SerialWriter, "\x1b[{};40H ", ansi_row);
 
-    if let Some(console) = fb_console {
-        let cols = console.cols();
-        console.set_position(cols / 2, row as u32);
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
+        console.set_position(console.cols() / 2, row);
         let _ = console.write_str(" ");
     }
 }
@@ -529,9 +528,8 @@ fn draw_scroll_indicator(row: usize, indicator: &str, fb_console: &mut Option<Fr
     let ansi_row = row + 1;
     let _ = write!(SerialWriter, "\x1b[{};40H{}", ansi_row, indicator);
 
-    if let Some(console) = fb_console {
-        let cols = console.cols();
-        console.set_position(cols / 2, row as u32);
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
+        console.set_position(console.cols() / 2, row);
         console.set_fg_color(Color::new(128, 128, 128));
         let _ = console.write_str(indicator);
         console.reset_colors();

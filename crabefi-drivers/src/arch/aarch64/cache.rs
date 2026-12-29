@@ -5,11 +5,19 @@
 
 use crate::arch::{DmaCacheOperation, DmaSyncError};
 use crabefi_bounds::dma::cache_line_range;
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+register_bitfields![u64,
+    CTR_EL0 [
+        IMINLINE OFFSET(0) NUMBITS(4) [],
+        DMINLINE OFFSET(16) NUMBITS(4) []
+    ]
+];
 
 /// Discover the minimum data-cache line size from `CTR_EL0.DminLine`.
 #[inline]
 pub fn data_cache_line_size() -> usize {
-    cache_line_sizes(read_ctr_el0()).0 as usize
+    cache_line_sizes(read_ctr_el0()).0
 }
 
 /// Read `CTR_EL0`, the cache type register.
@@ -30,10 +38,12 @@ fn read_ctr_el0() -> u64 {
 ///
 /// `DminLine` (bits 19:16) and `IminLine` (bits 3:0) each encode the line
 /// size in words as a log2, so the byte size is `4 << field`.
-pub(crate) const fn cache_line_sizes(ctr_el0: u64) -> (u64, u64) {
-    let instruction = 4u64 << (ctr_el0 & 0x0f);
-    let data = 4u64 << ((ctr_el0 >> 16) & 0x0f);
-    (data, instruction)
+pub(crate) fn cache_line_sizes(ctr_el0: u64) -> (usize, usize) {
+    let ctr = LocalRegisterCopy::new(ctr_el0);
+    (
+        4 << ctr.read(CTR_EL0::DMINLINE),
+        4 << ctr.read(CTR_EL0::IMINLINE),
+    )
 }
 
 /// Data synchronization barrier (inner shareable), sufficient for
@@ -59,22 +69,22 @@ pub fn sync_instruction_cache(addr: u64, size: usize) {
     }
     let (data_stride, instruction_stride) = cache_line_sizes(read_ctr_el0());
     let (Some(data), Some(instruction)) = (
-        cache_line_range(addr, size, data_stride as usize),
-        cache_line_range(addr, size, instruction_stride as usize),
+        cache_line_range(addr, size, data_stride),
+        cache_line_range(addr, size, instruction_stride),
     ) else {
         // Only a range wrapping the address space overflows, which no
         // loaded image does. There is no by-VA fallback for the data side.
         debug_assert!(false, "code range {addr:#x}+{size:#x} wraps");
         return;
     };
-    for line in data.step_by(data_stride as usize) {
+    for line in data.step_by(data_stride) {
         // SAFETY: cache maintenance by VA; does not dereference `line`.
         unsafe {
             core::arch::asm!("dc cvau, {}", in(reg) line, options(nostack, preserves_flags));
         }
     }
     dsb_ish();
-    for line in instruction.step_by(instruction_stride as usize) {
+    for line in instruction.step_by(instruction_stride) {
         // SAFETY: cache maintenance by VA; does not dereference `line`.
         unsafe {
             core::arch::asm!("ic ivau, {}", in(reg) line, options(nostack, preserves_flags));

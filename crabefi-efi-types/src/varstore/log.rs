@@ -28,10 +28,10 @@ use zerocopy::IntoBytes;
 use zerocopy::little_endian::{U16, U32, U64};
 
 use super::{
-    AUTH_VAR_HEADER_SIZE, AuthenticatedVariableHeader, EFI_SYSTEM_NV_DATA_FV_GUID,
-    FirmwareVolumeHeader, FvStoreHeaders, HEADER_ALIGNMENT, VAR_ADDED, VAR_DELETED,
-    VAR_HEADER_VALID_ONLY, VARIABLE_DATA, VARIABLE_DATA_OFFSET, checked_align_up, is_added,
-    validate,
+    AUTH_VAR_HEADER_BYTES, AUTH_VAR_HEADER_SIZE, AuthenticatedVariableHeader,
+    EFI_SYSTEM_NV_DATA_FV_GUID, FirmwareVolumeHeader, FvStoreHeaders, HEADER_ALIGNMENT, VAR_ADDED,
+    VAR_DELETED, VAR_HEADER_VALID_ONLY, VARIABLE_DATA, VARIABLE_DATA_OFFSET, checked_align_up,
+    is_added, validate,
 };
 use crate::authentication::EfiTime;
 
@@ -97,8 +97,8 @@ impl NewRecord<'_> {
     }
 
     /// Its header before the record gets a state.
-    fn header(&self) -> AuthenticatedVariableHeader {
-        AuthenticatedVariableHeader {
+    fn header(&self) -> Option<AuthenticatedVariableHeader> {
+        Some(AuthenticatedVariableHeader {
             start_id: U16::new(VARIABLE_DATA),
             state: 0xff,
             reserved: 0,
@@ -106,10 +106,10 @@ impl NewRecord<'_> {
             monotonic_count: U64::new(0),
             timestamp: self.timestamp,
             pub_key_index: U32::new(0),
-            name_size: U32::new(size_of_val(self.name) as u32),
-            data_size: U32::new(self.data.len() as u32),
+            name_size: U32::new(u32::try_from(size_of_val(self.name)).ok()?),
+            data_size: U32::new(u32::try_from(self.data.len()).ok()?),
             vendor_guid: *self.guid,
-        }
+        })
     }
 }
 
@@ -149,7 +149,7 @@ pub struct Record {
 
 impl Record {
     pub fn name_offset(&self) -> u32 {
-        self.offset + AUTH_VAR_HEADER_SIZE as u32
+        self.offset + AUTH_VAR_HEADER_BYTES
     }
 
     pub fn data_offset(&self) -> u32 {
@@ -392,13 +392,19 @@ impl<M: Media> VariableLog<M> {
         let Some(half) = self.half else {
             return false;
         };
-        let header = new.header();
+        let Some(header) = new.header() else {
+            return true; // An unencodable record must not be written.
+        };
         let bytes = || {
             let name = new.name.iter().flat_map(|unit| unit.to_le_bytes());
             let header = header.as_bytes().iter().copied();
             header.chain(name).chain(new.data.iter().copied())
         };
-        let guid = core::mem::offset_of!(FirmwareVolumeHeader, file_system_guid) as u32;
+        let guid = u32::try_from(core::mem::offset_of!(
+            FirmwareVolumeHeader,
+            file_system_guid
+        ))
+        .expect("firmware volume header fits in u32");
         core::iter::successors(Some(half), |start| start.checked_add(self.block))
             .take_while(|&start| start < self.size)
             .filter_map(|start| (start + guid).checked_sub(at))
@@ -433,7 +439,7 @@ impl<M: Media> VariableLog<M> {
         let offset = previous.map_or(VARIABLE_DATA_OFFSET, |record| record.next);
         let data_end = self.data_end();
         let fits = |end: u32| end <= data_end;
-        let name_offset = offset.checked_add(AUTH_VAR_HEADER_SIZE as u32);
+        let name_offset = offset.checked_add(AUTH_VAR_HEADER_BYTES);
         let Some(name_offset) = name_offset.filter(|&end| fits(end)) else {
             return Ok(None);
         };
@@ -656,22 +662,23 @@ impl<M: Media> VariableLog<M> {
     }
 
     /// Program all of a record but its state.
-    fn program_record(&mut self, at: u32, new: &NewRecord) -> Result<(), M::Error> {
-        self.media.program(at, new.header().as_bytes())?;
-        let mut offset = at + AUTH_VAR_HEADER_SIZE as u32;
-        for units in new.name.chunks(CHUNK / 2) {
+    fn program_record(&mut self, at: u32, new: &NewRecord) -> Result<(), Error<M::Error>> {
+        let header = new.header().ok_or(Error::Invalid)?;
+        self.media.program(at, header.as_bytes())?;
+        let name_offset = at + AUTH_VAR_HEADER_BYTES;
+        let name_size = header.name_size.get();
+        for ((at, _), units) in chunks(name_size).zip(new.name.chunks(CHUNK / 2)) {
             let mut buffer = [U16::ZERO; CHUNK / 2];
             for (unit, &character) in buffer.iter_mut().zip(units) {
                 unit.set(character);
             }
-            let bytes = buffer.get(..units.len()).unwrap_or_default().as_bytes();
-            self.media.program(offset, bytes)?;
-            offset += bytes.len() as u32;
+            self.media
+                .program(name_offset + at, buffer[..units.len()].as_bytes())?;
         }
-        if new.data.is_empty() {
-            return Ok(());
+        if !new.data.is_empty() {
+            self.media.program(name_offset + name_size, new.data)?;
         }
-        self.media.program(offset, new.data)
+        Ok(())
     }
 
     /// Delete a variable.
@@ -694,7 +701,9 @@ impl<M: Media> VariableLog<M> {
     /// happened anyway: the caller must not go on with the old value then. The
     /// look may fail, too, so take more than one.
     fn set_state(&mut self, record: u32, state: u8) -> Result<(), Error<M::Error>> {
-        let offset = record + core::mem::offset_of!(AuthenticatedVariableHeader, state) as u32;
+        let state_offset = u32::try_from(core::mem::offset_of!(AuthenticatedVariableHeader, state))
+            .expect("authenticated variable header fits in u32");
+        let offset = record + state_offset;
         let Err(error) = self.media.clear_bits(offset, state) else {
             return Ok(());
         };

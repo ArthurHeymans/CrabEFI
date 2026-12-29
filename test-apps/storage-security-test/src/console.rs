@@ -2,6 +2,10 @@
 //!
 //! Provides simple text output to the EFI console without requiring alloc.
 
+#[path = "../../hex.rs"]
+mod hex;
+
+use hex::hex;
 use r_efi::efi::{Char16, SystemTable};
 use r_efi::protocols::simple_text_output::Protocol as SimpleTextOutput;
 
@@ -71,34 +75,7 @@ impl Console {
 
     /// Print a hexadecimal value
     pub fn print_hex(&mut self, value: u64) {
-        let mut buffer: [Char16; 19] = [0; 19]; // "0x" + 16 hex digits + null
-        buffer[0] = '0' as Char16;
-        buffer[1] = 'x' as Char16;
-
-        let hex_chars = b"0123456789ABCDEF";
-        for i in 0..16 {
-            let nibble = ((value >> (60 - i * 4)) & 0xF) as usize;
-            buffer[2 + i] = hex_chars[nibble] as Char16;
-        }
-        buffer[18] = 0;
-
-        // Skip leading zeros (but keep at least one digit)
-        let mut start = 2;
-        while start < 17 && buffer[start] == '0' as Char16 {
-            start += 1;
-        }
-
-        // Print from start
-        let mut print_buf: [Char16; 19] = [0; 19];
-        print_buf[0] = '0' as Char16;
-        print_buf[1] = 'x' as Char16;
-        for (i, &ch) in buffer[start..].iter().enumerate() {
-            print_buf[2 + i] = ch;
-            if ch == 0 {
-                break;
-            }
-        }
-        self.output_buffer(&print_buf);
+        self.output_buffer(&hex(format_args!("0x{value:X}")));
     }
 
     /// Print a decimal value
@@ -136,53 +113,14 @@ impl Console {
         // Format: {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}
         let (time_low, time_mid, time_hi, clk_hi, clk_low, node) = guid.as_fields();
         self.print("{");
-        self.print_hex_8(time_low);
-        self.print("-");
-        self.print_hex_4(time_mid as u32);
-        self.print("-");
-        self.print_hex_4(time_hi as u32);
-        self.print("-");
-        self.print_hex_2(clk_hi);
-        self.print_hex_2(clk_low);
-        self.print("-");
+        self.output_buffer(&hex(format_args!("{time_low:08X}-{time_mid:04X}")));
+        self.output_buffer(&hex(format_args!(
+            "-{time_hi:04X}-{clk_hi:02X}{clk_low:02X}-"
+        )));
         for &b in node {
-            self.print_hex_2(b);
+            self.output_buffer(&hex(format_args!("{b:02X}")));
         }
         self.print("}");
-    }
-
-    /// Print 8 hex digits (32-bit value)
-    fn print_hex_8(&mut self, value: u32) {
-        let hex_chars = b"0123456789ABCDEF";
-        let mut buffer: [Char16; 9] = [0; 9];
-        for i in 0..8 {
-            let nibble = ((value >> (28 - i * 4)) & 0xF) as usize;
-            buffer[i] = hex_chars[nibble] as Char16;
-        }
-        buffer[8] = 0;
-        self.output_buffer(&buffer);
-    }
-
-    /// Print 4 hex digits (16-bit value)
-    fn print_hex_4(&mut self, value: u32) {
-        let hex_chars = b"0123456789ABCDEF";
-        let mut buffer: [Char16; 5] = [0; 5];
-        for i in 0..4 {
-            let nibble = ((value >> (12 - i * 4)) & 0xF) as usize;
-            buffer[i] = hex_chars[nibble] as Char16;
-        }
-        buffer[4] = 0;
-        self.output_buffer(&buffer);
-    }
-
-    /// Print 2 hex digits (8-bit value)
-    fn print_hex_2(&mut self, value: u8) {
-        let hex_chars = b"0123456789ABCDEF";
-        let mut buffer: [Char16; 3] = [0; 3];
-        buffer[0] = hex_chars[(value >> 4) as usize] as Char16;
-        buffer[1] = hex_chars[(value & 0xF) as usize] as Char16;
-        buffer[2] = 0;
-        self.output_buffer(&buffer);
     }
 
     /// Output a null-terminated UCS-2 buffer

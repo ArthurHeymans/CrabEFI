@@ -310,7 +310,7 @@ mod tests {
             operation: bridge_operation::AUTHORIZE_SETUP_PK_DELETE,
             guid: EFI_GLOBAL_VARIABLE_GUID,
             name_address: PK_NAME.as_ptr() as u64,
-            name_len: PK_NAME.len() as u32,
+            name_len: u32::try_from(PK_NAME.len()).unwrap(),
             ..BridgeRequest::default()
         };
         assert!(!setup_pk_delete_authorized(&request, PK_NAME, false));
@@ -362,7 +362,7 @@ mod tests {
             attributes: SECURE_BOOT_ENABLE_ATTRIBUTES,
             guid: EFI_GLOBAL_VARIABLE_GUID,
             name_address: SECURE_BOOT_ENABLE_NAME.as_ptr() as u64,
-            name_len: SECURE_BOOT_ENABLE_NAME.len() as u32,
+            name_len: u32::try_from(SECURE_BOOT_ENABLE_NAME.len()).unwrap(),
             data_address: value.as_ptr() as u64,
             data_len: 1,
             ..BridgeRequest::default()

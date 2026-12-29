@@ -61,7 +61,7 @@ fn log_declaring_sha256_size(size: u16) -> Vec<u8> {
 #[test]
 fn logs_declaring_a_wrong_digest_size_are_not_continued() {
     let banks = [TPM_ALG_SHA256];
-    let good = log_declaring_sha256_size(SHA256_DIGEST_SIZE as u16);
+    let good = log_declaring_sha256_size(u16::try_from(SHA256_DIGEST_SIZE).unwrap());
     let selected = hardware_log_selection(Some(&good), &banks).unwrap();
     assert_eq!(selected.2, Some(&good[..]));
     assert_eq!(
@@ -69,8 +69,8 @@ fn logs_declaring_a_wrong_digest_size_are_not_continued() {
         Some(&good[..])
     );
 
-    for size in [0, SHA1_DIGEST_SIZE as u16, SHA384_DIGEST_SIZE as u16] {
-        let bad = log_declaring_sha256_size(size);
+    for size in [0, SHA1_DIGEST_SIZE, SHA384_DIGEST_SIZE] {
+        let bad = log_declaring_sha256_size(u16::try_from(size).unwrap());
         assert_eq!(
             hardware_log_selection(Some(&bad), &banks),
             Err(TcgError::InternalError),

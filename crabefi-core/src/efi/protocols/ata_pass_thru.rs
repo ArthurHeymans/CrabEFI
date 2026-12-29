@@ -334,7 +334,10 @@ extern "efiapi" fn ata_pass_thru(
                 };
                 controller
                     .trusted_receive(port_index, protocol, security_protocol, sp_specific, buffer)
-                    .map(|bytes| packet.in_transfer_length = bytes as u32)
+                    .map(|bytes| {
+                        packet.in_transfer_length = u32::try_from(bytes)
+                            .expect("trusted_receive is bounded by the u32 transfer length");
+                    })
             }
             ATA_CMD_TRUSTED_SEND | ATA_CMD_TRUSTED_SEND_DMA => {
                 if packet.out_data_buffer.is_null() || packet.out_transfer_length == 0 {

@@ -390,18 +390,19 @@ fn take_firmware_ui_request(context: &Context) -> bool {
     {
         drivers::keyboard_common::wait_until_settled();
     }
-    let firmware_ui_supported = os_indications::firmware_ui_supported(
-        context.store == StoreAccess::Writable,
-        // Payload MM persists OS runtime writes without the retained journal.
-        context.journal == Journal::Ready || context.mm_variables,
-        handoff::framebuffer().is_some(),
-        // Deferred USB and pending PS/2 BAT settle before a requested setup session.
-        drivers::keyboard_common::is_available()
-            || drivers::keyboard_common::is_pending()
-            || boot_manager::usb_deferred(),
-        graphical_pointer,
-        drivers::serial::supports_console_input(),
-    );
+    let firmware_ui_supported =
+        os_indications::firmware_ui_supported(os_indications::FirmwareUiAvailability {
+            writable_persistence: context.store == StoreAccess::Writable,
+            // Payload MM persists OS runtime writes without the retained journal.
+            runtime_persistence_ready: context.journal == Journal::Ready || context.mm_variables,
+            framebuffer: handoff::framebuffer().is_some(),
+            // Deferred USB and pending PS/2 BAT settle before a requested setup session.
+            keyboard: drivers::keyboard_common::is_available()
+                || drivers::keyboard_common::is_pending()
+                || boot_manager::usb_deferred(),
+            graphical_pointer,
+            serial_console: drivers::serial::supports_console_input(),
+        });
     efi::capsule::disk::install_os_indications_supported(
         context.advertised.is_some(),
         firmware_ui_supported,

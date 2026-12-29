@@ -195,7 +195,9 @@ register_bitfields! [
         /// Status: Busy
         STS_BSY OFFSET(7) NUMBITS(1) [],
         /// Error Register
-        ERR OFFSET(8) NUMBITS(8) []
+        ERR OFFSET(8) NUMBITS(8) [],
+        /// ATAPI sense key in the high nibble of the error register.
+        ATAPI_SENSE_KEY OFFSET(12) NUMBITS(4) []
     ],
 
     /// Port Serial ATA Status (PxSSTS) Register

@@ -1447,10 +1447,13 @@ fn addressable_hub_ports(kind: RootKind, advertised: u8) -> u8 {
     }
 }
 
+#[cfg(feature = "xhci")]
+tock_registers::register_bitfields![u8, HUB_CHARACTERISTICS_LOW [TT_THINK_TIME OFFSET(5) NUMBITS(2) []]];
+
 /// Extract TT Think Time (`wHubCharacteristics[6:5]`, USB 2.0 §11.23.2.1).
 #[cfg(feature = "xhci")]
 fn hub_tt_think_time(descriptor: &[u8]) -> u8 {
-    ((u16::from_le_bytes([descriptor[3], descriptor[4]]) >> 5) & 0x03) as u8
+    HUB_CHARACTERISTICS_LOW::TT_THINK_TIME.read(descriptor[3])
 }
 
 async fn configure_hub(parent: &Port, pipe: Pipe) -> Result<(Rc<Hub>, u8, u64), UsbError> {

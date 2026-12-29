@@ -404,9 +404,9 @@ pub fn draw_help(
     serial_driver::write_str("\x1b[0m");
 
     // Framebuffer output
-    if let Some(console) = fb_console {
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
         console.set_fg_color(Color::new(0, 192, 192)); // Cyan
-        console.write_centered(row as u32, help_text);
+        console.write_centered(row, help_text);
         console.reset_colors();
     }
 }
@@ -434,9 +434,9 @@ pub fn draw_status_message(
     serial_driver::write_str(message);
     serial_driver::write_str("\x1b[0m");
 
-    if let Some(console) = fb_console {
+    if let (Some(console), Ok(row)) = (fb_console, u32::try_from(row)) {
         console.set_fg_color(color);
-        console.write_centered(row as u32, message);
+        console.write_centered(row, message);
         console.reset_colors();
     }
 }

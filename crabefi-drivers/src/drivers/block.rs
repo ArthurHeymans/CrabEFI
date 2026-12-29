@@ -46,7 +46,7 @@ impl Transfer<'_> {
     ) -> Result<(), E> {
         let bytes = block_size * limit as usize;
         let mut next = |chunk: Transfer<'_>| {
-            let count = (chunk.len() / block_size) as u32;
+            let count = u32::try_from(chunk.len() / block_size).expect("chunk bounded by limit");
             issue(lba, count, chunk)?;
             lba += u64::from(count);
             Ok(())

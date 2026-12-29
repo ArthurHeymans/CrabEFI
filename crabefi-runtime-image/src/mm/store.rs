@@ -60,7 +60,9 @@ pub fn open(flash: Flash, region: u64, size: u64) -> Result<Store, Error> {
         return Err(Error::Invalid);
     }
     let media = StoreFlash { flash, region };
-    let mut store = VariableLog::open(media, size as u32, ERASE_BLOCK as u32)?;
+    let size = u32::try_from(size).map_err(|_| Error::Invalid)?;
+    let erase_block = u32::try_from(ERASE_BLOCK).map_err(|_| Error::Invalid)?;
+    let mut store = VariableLog::open(media, size, erase_block)?;
     store.check()?;
     Ok(store)
 }

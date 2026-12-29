@@ -7,7 +7,7 @@
 //! authorizations, firmware (capsule) flash writes and protected status
 //! variables.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use crabefi_runtime_abi::mm::{self, DATA_MAX, DATA_OFFSET, NAME_CAPACITY, Request, command};
 use r_efi::efi::{Guid, Status};
@@ -18,7 +18,7 @@ pub use crabefi_runtime_abi::mm::MIN_STORE_SIZE;
 
 static COMM: AtomicU64 = AtomicU64::new(0);
 static COMM_SIZE: AtomicU64 = AtomicU64::new(0);
-static APM_CMD: AtomicU64 = AtomicU64::new(0);
+static APM_CMD: AtomicU8 = AtomicU8::new(0);
 static READY_TO_BOOT_SENT: AtomicBool = AtomicBool::new(false);
 
 /// Use the MM proxy buffer of the runtime platform configuration.
@@ -27,7 +27,7 @@ pub fn configure(proxy: crabefi_runtime_abi::MmProxyConfig) {
         return;
     }
     COMM_SIZE.store(proxy.comm_size, Ordering::Relaxed);
-    APM_CMD.store(u64::from(proxy.apm_cmd), Ordering::Relaxed);
+    APM_CMD.store(proxy.apm_cmd, Ordering::Relaxed);
     COMM.store(proxy.comm_base, Ordering::Release);
 }
 
@@ -37,17 +37,21 @@ pub fn active() -> bool {
 }
 
 fn data_capacity() -> usize {
-    (COMM_SIZE
+    let size = COMM_SIZE
         .load(Ordering::Relaxed)
-        .saturating_sub(DATA_OFFSET) as usize)
-        .min(DATA_MAX)
+        .saturating_sub(DATA_OFFSET);
+    usize::try_from(size.min(DATA_MAX as u64)).expect("MM data capacity is bounded by DATA_MAX")
 }
 
 fn call(request: Request, name: &[u16], data: &[u8]) -> Status {
     match call_for_reply(request, name, data) {
-        Ok(reply) => Status::from_usize(reply.status as usize),
+        Ok(reply) => reply_status(&reply),
         Err(status) => status,
     }
+}
+
+fn reply_status(reply: &Request) -> Status {
+    usize::try_from(reply.status).map_or(Status::DEVICE_ERROR, Status::from_usize)
 }
 
 /// Run `request` and return MM's reply header.
@@ -70,7 +74,7 @@ fn call_with_output(
     if name.len() * 2 > NAME_CAPACITY || data.len() > data_capacity() {
         return Err(Status::BAD_BUFFER_SIZE);
     }
-    let apm = APM_CMD.load(Ordering::Relaxed) as u8;
+    let apm = APM_CMD.load(Ordering::Relaxed);
     let mut raise_smi = || {
         // SAFETY: writing the APM control port only raises a software SMI.
         unsafe { core::arch::asm!("out 0xb2, al", in("al") apm, options(nostack, preserves_flags)) }
@@ -216,7 +220,7 @@ pub fn firmware_read(offset: u64, buffer: &mut [u8]) -> Status {
         read.offset = offset + (index * chunk) as u64;
         read.data_size = part.len() as u64;
         let status = match call_with_output(read, &[], &[], part) {
-            Ok(reply) => Status::from_usize(reply.status as usize),
+            Ok(reply) => reply_status(&reply),
             Err(status) => status,
         };
         if status != Status::SUCCESS {
@@ -247,9 +251,10 @@ pub fn auth_timestamp(guid: &Guid, name: &[u16]) -> Result<Option<[u8; 16]>, Sta
     let name = TerminatedName::new(name).ok_or(Status::INVALID_PARAMETER)?;
     let mut query = request(command::AUTH_TIMESTAMP);
     query.guid = *guid.as_bytes();
-    query.name_size = size_of_val(name.with_nul()) as u32;
+    query.name_size =
+        u32::try_from(size_of_val(name.with_nul())).map_err(|_| Status::BAD_BUFFER_SIZE)?;
     let reply = call_for_reply(query, name.with_nul(), &[])?;
-    match Status::from_usize(reply.status as usize) {
+    match reply_status(&reply) {
         Status::SUCCESS => Ok(Some(mm::unpack_timestamp(&reply))),
         Status::NOT_FOUND => Ok(None),
         status => Err(status),
@@ -264,7 +269,10 @@ pub fn set_firmware_variable(guid: &Guid, name: &[u16], attributes: u32, data: &
     let mut set = request(command::SET_FIRMWARE_VARIABLE);
     set.guid = *guid.as_bytes();
     set.attributes = attributes;
-    set.name_size = size_of_val(name.with_nul()) as u32;
+    let Ok(name_size) = u32::try_from(size_of_val(name.with_nul())) else {
+        return Status::BAD_BUFFER_SIZE;
+    };
+    set.name_size = name_size;
     set.data_size = data.len() as u64;
     call(set, name.with_nul(), data)
 }

@@ -227,7 +227,8 @@ pub async fn input(
             Some(theme::SHEET),
         );
         if editor.focus == 0 {
-            let cx = field.0 + 10 + ((before - start) as u32 * fw) as i32;
+            let col = u32::try_from(before - start).expect("caret is in a visible column");
+            let cx = field.0 + 10 + (col * fw) as i32;
             render::fill_rect(fb, cx, ty, fw, render::font_height(m.body), theme::INK);
             if let Some(ch) = editor.value[editor.caret..].chars().next() {
                 render::draw_char(fb, cx, ty, ch, m.body, theme::SHEET, Some(theme::INK));

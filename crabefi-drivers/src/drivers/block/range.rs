@@ -9,7 +9,7 @@ use super::{BlockDevice, BlockError};
 #[path = "range_tests.rs"]
 mod tests;
 
-const MAX_BLOCK_SIZE: usize = 4096;
+const MAX_BLOCK_SIZE: u32 = 4096;
 
 #[derive(Clone, Copy, Debug)]
 pub struct BlockRange {
@@ -35,8 +35,7 @@ impl BlockRange {
         {
             return Err(BlockError::OutOfRange);
         }
-        if !(512..=MAX_BLOCK_SIZE as u32).contains(&info.block_size)
-            || !info.block_size.is_power_of_two()
+        if !(512..=MAX_BLOCK_SIZE).contains(&info.block_size) || !info.block_size.is_power_of_two()
         {
             return Err(BlockError::InvalidParameter);
         }
@@ -71,15 +70,15 @@ impl BlockRange {
         output: &mut [u8],
     ) -> Result<(), BlockError> {
         let block_size = self.check(device, offset, output.len())?;
-        let mut scratch = [0; MAX_BLOCK_SIZE];
+        let mut scratch = [0; MAX_BLOCK_SIZE as usize];
         let mut done = 0;
         while done < output.len() {
             let position = offset + done as u64;
             let lba = self.start + position / block_size as u64;
-            let within = (position % block_size as u64) as usize;
+            let within = usize::try_from(position % block_size as u64).expect("within one block");
             let remaining = output.len() - done;
             if within == 0 && remaining >= block_size {
-                let count = (remaining / block_size).min(u32::MAX as usize) as u32;
+                let count = u32::try_from(remaining / block_size).unwrap_or(u32::MAX);
                 let len = count as usize * block_size;
                 device.read_blocks(lba, count, &mut output[done..done + len])?;
                 done += len;
@@ -116,14 +115,15 @@ impl BlockRange {
             if device.info().read_only {
                 return Err(BlockError::WriteProtected);
             }
-            let mut scratch = [0; MAX_BLOCK_SIZE];
+            let mut scratch = [0; MAX_BLOCK_SIZE as usize];
             while done < input.len() {
                 let position = offset + done as u64;
                 let lba = self.start + position / block_size as u64;
-                let within = (position % block_size as u64) as usize;
+                let within =
+                    usize::try_from(position % block_size as u64).expect("within one block");
                 let remaining = input.len() - done;
                 if within == 0 && remaining >= block_size {
-                    let count = (remaining / block_size).min(u32::MAX as usize) as u32;
+                    let count = u32::try_from(remaining / block_size).unwrap_or(u32::MAX);
                     let len = count as usize * block_size;
                     device.write_blocks(lba, count, &input[done..done + len])?;
                     done += len;

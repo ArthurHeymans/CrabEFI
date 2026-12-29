@@ -71,7 +71,7 @@ const TYPES: [MemoryType; 7] = [
 ];
 
 fn op() -> impl Strategy<Value = Op> {
-    let ty = 0u8..TYPES.len() as u8;
+    let ty = 0u8..u8::try_from(TYPES.len()).unwrap();
     let page = 0..WINDOW + 2;
     let pages = 1..9u64;
     prop_oneof![
@@ -287,7 +287,8 @@ fn run<const E: usize, const O: usize>(
                     assert!(address + pages * PAGE_SIZE - 1 <= limit);
                     let first = (address - BASE) / PAGE_SIZE;
                     assert!(
-                        (first..first + pages).all(|p| conventional(old[p as usize])),
+                        (first..first + pages)
+                            .all(|p| conventional(old[usize::try_from(p).unwrap()])),
                         "search took non-free pages"
                     );
                     (status, Some((first, pages, ty)))
@@ -356,7 +357,7 @@ fn run<const E: usize, const O: usize>(
                                 } else {
                                     data_ty
                                 };
-                                let index = (first + page) as usize;
+                                let index = usize::try_from(first + page).unwrap();
                                 assert_eq!(retyped[index].map(|(t, _)| t), Some(expected as u32));
                                 assert_eq!(
                                     owner_at(&map, first + page).map(|(t, _)| t),
@@ -417,7 +418,7 @@ fn run<const E: usize, const O: usize>(
                         let first = (base - BASE) / PAGE_SIZE;
                         let new = crate::pages(&map);
                         for p in first..first + pages {
-                            let (ty, attribute) = new[p as usize].unwrap();
+                            let (ty, attribute) = new[usize::try_from(p).unwrap()].unwrap();
                             let code_page = p < first + code;
                             assert_eq!(
                                 ty,
@@ -462,9 +463,10 @@ fn run<const E: usize, const O: usize>(
             continue;
         };
         for page in 0..WINDOW + 2 {
+            let index = usize::try_from(page).unwrap();
             let inside = (first..first + count).contains(&page);
             if !inside {
-                assert_eq!(old[page as usize], new[page as usize], "{op:?} page {page}");
+                assert_eq!(old[index], new[index], "{op:?} page {page}");
                 assert_eq!(
                     before.owner_at(page),
                     owner_at(&map, page),
@@ -472,10 +474,10 @@ fn run<const E: usize, const O: usize>(
                 );
             } else if ty == MemoryType::ConventionalMemory {
                 let (_, restore) = before.owner_at(page).expect("freed an unowned page");
-                assert_eq!(new[page as usize], Some((ty as u32, restore)));
+                assert_eq!(new[index], Some((ty as u32, restore)));
                 assert_eq!(owner_at(&map, page), None);
             } else {
-                assert_eq!(new[page as usize].map(|(t, _)| t), Some(ty as u32));
+                assert_eq!(new[index].map(|(t, _)| t), Some(ty as u32));
                 assert_eq!(owner_at(&map, page).map(|(t, _)| t), Some(ty));
             }
         }

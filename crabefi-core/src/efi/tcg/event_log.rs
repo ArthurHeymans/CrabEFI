@@ -280,13 +280,17 @@ impl CryptoAgileEventLog {
     fn write_spec_id_event(&mut self) -> Result<(), TcgError> {
         // Build the SpecIdEvent payload.
         let mut spec_id = SpecIdEvent {
-            num_algorithms: self.num_algorithms as u32,
+            num_algorithms: u32::try_from(self.num_algorithms)
+                .map_err(|_| TcgError::InternalError)?,
             digest_sizes: [(0, 0); 5],
         };
-        for i in 0..self.num_algorithms {
-            let alg = self.algorithms[i];
-            let size = digest_size_for_algorithm(alg).ok_or(TcgError::UnsupportedAlgorithm)?;
-            spec_id.digest_sizes[i] = (alg, size as u16);
+        for (&algorithm, digest) in self.algorithms().iter().zip(&mut spec_id.digest_sizes) {
+            let size =
+                digest_size_for_algorithm(algorithm).ok_or(TcgError::UnsupportedAlgorithm)?;
+            *digest = (
+                algorithm,
+                u16::try_from(size).map_err(|_| TcgError::InternalError)?,
+            );
         }
 
         // Serialize the spec ID event data into a temporary buffer.
@@ -300,7 +304,7 @@ impl CryptoAgileEventLog {
             pcr_index: 0,
             event_type: super::types::EV_NO_ACTION,
             digest: [0u8; SHA1_DIGEST_SIZE],
-            event_data_size: spec_len as u32,
+            event_data_size: u32::try_from(spec_len).map_err(|_| TcgError::InternalError)?,
         };
 
         let header_size = core::mem::size_of::<TcgPcrEventHdr>();
@@ -535,7 +539,7 @@ impl Sha1EventLog {
             pcr_index,
             event_type,
             digest: sha1_digest,
-            event_data_size: event_data.len() as u32,
+            event_data_size: u32::try_from(event_data.len()).map_err(|_| TcgError::LogFull)?,
         };
 
         let header_size = core::mem::size_of::<TcgPcrEventHdr>();

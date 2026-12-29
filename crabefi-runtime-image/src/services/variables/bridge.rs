@@ -17,6 +17,9 @@ pub(super) fn setup_pk_delete_authorized(
     phase: Phase,
     bridge: u64,
 ) -> bool {
+    let Ok(name_len) = u32::try_from(request.name.len()) else {
+        return false;
+    };
     cfg!(feature = "secure-boot")
         && phase == Phase::BootActive
         && !store.setup_mode()
@@ -31,7 +34,7 @@ pub(super) fn setup_pk_delete_authorized(
                 operation: bridge_operation::AUTHORIZE_SETUP_PK_DELETE,
                 guid: request.guid,
                 name_address: request.name.as_ptr() as u64,
-                name_len: request.name.len() as u32,
+                name_len,
                 ..BridgeRequest::default()
             },
         )
@@ -45,6 +48,12 @@ pub(super) fn setup_secure_boot_enable_authorized(
     phase: Phase,
     bridge: u64,
 ) -> bool {
+    let (Ok(name_len), Ok(data_len)) = (
+        u32::try_from(request.name.len()),
+        u32::try_from(request.data.len()),
+    ) else {
+        return false;
+    };
     phase == Phase::BootActive
         && !phase.runtime()
         && !request.authenticated()
@@ -55,8 +64,8 @@ pub(super) fn setup_secure_boot_enable_authorized(
                 attributes: request.attributes.bits(),
                 guid: request.guid,
                 name_address: request.name.as_ptr() as u64,
-                name_len: request.name.len() as u32,
-                data_len: request.data.len() as u32,
+                name_len,
+                data_len,
                 data_address: request.data.as_ptr() as u64,
                 ..BridgeRequest::default()
             },
@@ -82,8 +91,9 @@ pub(super) fn persist_through_bridge(
             attributes: prepared.attributes.bits(),
             guid: request.guid,
             name_address: request.name.as_ptr() as u64,
-            name_len: request.name.len() as u32,
-            data_len: staged.len() as u32,
+            name_len: u32::try_from(request.name.len())
+                .map_err(|_| efi::Status::INVALID_PARAMETER)?,
+            data_len: u32::try_from(staged.len()).map_err(|_| efi::Status::INVALID_PARAMETER)?,
             data_address: staged.as_ptr() as u64,
             timestamp_valid: u32::from(timestamp.is_some()),
             reserved: 0,
@@ -103,7 +113,8 @@ fn call_boot_bridge(address: u64, request: &BridgeRequest) -> Result<(), efi::St
     type Bridge = unsafe extern "C" fn(*const BridgeRequest) -> usize;
     // The loader passes the bridge as an integer address. Recover the provenance
     // the boot image exposed for it; a bare integer is not a callable pointer.
-    let bridge = core::ptr::with_exposed_provenance::<u8>(address as usize);
+    let address = usize::try_from(address).map_err(|_| efi::Status::INVALID_PARAMETER)?;
+    let bridge = core::ptr::with_exposed_provenance::<u8>(address);
     // SAFETY: runtime initialization receives this bridge address from the
     // boot loader. It is used only in BootActive and zeroed at seal.
     let bridge: Bridge = unsafe { core::mem::transmute(bridge) };

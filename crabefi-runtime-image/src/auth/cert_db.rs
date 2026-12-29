@@ -155,15 +155,18 @@ pub fn stage(
     }
     if let Some(digest) = digest {
         let name_units = u32::try_from(name.len()).map_err(|_| Status::INVALID_PARAMETER)?;
+        let overhead = u32::try_from(size_of::<NodeHeader>() + DIGEST_SIZE)
+            .map_err(|_| Status::INVALID_PARAMETER)?;
+        let data_size = u32::try_from(DIGEST_SIZE).map_err(|_| Status::INVALID_PARAMETER)?;
         let node_size = name_units
             .checked_mul(2)
-            .and_then(|size| size.checked_add((size_of::<NodeHeader>() + DIGEST_SIZE) as u32))
+            .and_then(|size| size.checked_add(overhead))
             .ok_or(Status::INVALID_PARAMETER)?;
         let header = NodeHeader {
             guid: *guid,
             size: node_size.into(),
             name_len: name_units.into(),
-            data_size: U32::new(DIGEST_SIZE as u32),
+            data_size: U32::new(data_size),
         };
         length = transaction.push(length, header.as_bytes())?;
         for unit in name {

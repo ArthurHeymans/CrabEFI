@@ -869,10 +869,10 @@ impl crate::drivers::keyboard_common::KeyboardDevice for UsbHidKeyboard {
 impl BootKeys {
     /// The next buffered key as an EFI key.
     pub fn read_key(&mut self) -> Option<crate::platform::Key> {
-        let key = self.get_key()?;
+        let [unicode_char, scancode] = self.get_key()?.to_le_bytes();
         Some(crate::platform::Key {
-            scancode: (key >> 8) & 0xFF,
-            unicode_char: key & 0xFF,
+            scancode: u16::from(scancode),
+            unicode_char: u16::from(unicode_char),
         })
     }
 

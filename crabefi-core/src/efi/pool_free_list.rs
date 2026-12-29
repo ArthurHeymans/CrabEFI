@@ -185,7 +185,7 @@ impl PoolState {
             // Safety: block was initialized above.
             let block_ref = unsafe { &mut *block };
             if block_ref.memory_type == current_block.memory_type
-                && address as usize + block_ref.block_size as usize == current as usize
+                && (address as u64).checked_add(block_ref.block_size) == Some(current as u64)
             {
                 block_ref.block_size += current_block.block_size;
                 block_ref.next = current_block.next;
@@ -196,7 +196,7 @@ impl PoolState {
             // Safety: block was initialized above and remains in the list.
             let block_ref = unsafe { &mut *block };
             if previous_block.memory_type == block_ref.memory_type
-                && previous as usize + previous_block.block_size as usize == block as usize
+                && (previous as u64).checked_add(previous_block.block_size) == Some(block as u64)
             {
                 previous_block.block_size += block_ref.block_size;
                 previous_block.next = block_ref.next;

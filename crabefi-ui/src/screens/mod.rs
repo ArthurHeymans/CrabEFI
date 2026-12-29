@@ -543,11 +543,17 @@ struct BootLayout {
     list: Rect,
     rows_y: i32,
     slots: usize,
+    rows_height: u32,
     side: Option<Rect>,
     /// Narrow screens: action buttons under the list.
     bar: Option<Rect>,
     kind_x: i32,
     disk_x: Option<i32>,
+}
+impl BootLayout {
+    fn scroll_area(&self) -> Rect {
+        (self.list.0, self.rows_y, self.list.2, self.rows_height)
+    }
 }
 fn boot_layout(fb: &FramebufferInfo, countdown: bool) -> BootLayout {
     let m = Metrics::for_fb(fb);
@@ -568,7 +574,7 @@ fn boot_layout(fb: &FramebufferInfo, countdown: bool) -> BootLayout {
     let title_h = render::font_height(m.title) + 8;
     let head_h = render::font_height(m.small) + 12;
     let rows_y = top + (title_h + head_h) as i32;
-    let slots = (((list_bottom - rows_y).max(0) as u32) / m.row).max(1) as usize;
+    let slots = (((list_bottom - rows_y).max(0) as u32) / m.row).max(1);
     let disk_w = if m.large { 170 } else { 110 };
     let kind_w: i32 = if m.large { 140 } else { 96 };
     let inner = list_w - controls::SCROLL_GUTTER;
@@ -578,7 +584,8 @@ fn boot_layout(fb: &FramebufferInfo, countdown: bool) -> BootLayout {
         strip,
         list: (cx, top, list_w, (list_bottom - top).max(0) as u32),
         rows_y,
-        slots,
+        slots: slots as usize,
+        rows_height: slots * m.row,
         side: side_w.map(|s| (cx + (list_w + m.gap) as i32, top, s, (bottom - top) as u32)),
         bar,
         kind_x,
@@ -594,7 +601,8 @@ fn keep_boot_selection_visible(fb: &FramebufferInfo, state: &mut BState) {
 }
 fn row_rect(fb: &FramebufferInfo, state: &BState, index: usize) -> Option<Rect> {
     let l = boot_layout(fb, state.countdown > 0);
-    if index < state.scroll_offset || index >= state.scroll_offset + l.slots {
+    let row = index.checked_sub(state.scroll_offset)?;
+    if row >= l.slots {
         return None;
     }
     let m = Metrics::for_fb(fb);
@@ -605,7 +613,7 @@ fn row_rect(fb: &FramebufferInfo, state: &BState, index: usize) -> Option<Rect> 
     };
     Some((
         l.list.0,
-        l.rows_y + ((index - state.scroll_offset) as u32 * m.row) as i32,
+        l.rows_y + (u32::try_from(row).ok()? * m.row) as i32,
         l.list.2 - gutter,
         m.row,
     ))
@@ -628,7 +636,6 @@ fn boot_actions<E: MenuEntry>(menu: &BootMenu<E>, state: &BState) -> usize {
 fn paint_boot<E: MenuEntry>(fb: &FramebufferInfo, menu: &BootMenu<E>, state: &BState) -> Vec<Rect> {
     observe_boot(fb, state);
     draw_shell(fb, NavItem::Boot, &state.focus, None);
-    let m = Metrics::for_fb(fb);
     let mut l = boot_layout(fb, state.countdown > 0);
     // F8 can remove the side pane mid-edit. Keep the same editor and action
     // order visible in a full-canvas details pane instead of hiding the draft.
@@ -659,7 +666,7 @@ fn paint_boot<E: MenuEntry>(fb: &FramebufferInfo, menu: &BootMenu<E>, state: &BS
     for i in state.scroll_offset..(state.scroll_offset + l.slots).min(menu.entry_count()) {
         paint_boot_row(fb, menu, state, i);
     }
-    let scroll_area = (lx, l.rows_y, lw, l.slots as u32 * m.row);
+    let scroll_area = l.scroll_area();
     controls::scrollbar(
         fb,
         scroll_area,
@@ -791,7 +798,7 @@ fn paint_boot_row<E: MenuEntry>(
     }
     controls::viewport_focus(
         fb,
-        (l.list.0, l.rows_y, l.list.2, l.slots as u32 * m.row),
+        l.scroll_area(),
         state.focus.group == Group::Content,
         state.sel,
         state.scroll_offset,
@@ -938,7 +945,7 @@ fn paint_boot_details<E: MenuEntry>(
             });
         }
     }
-    let needed = buttons.len() as i32 * (m.button as i32 + 10);
+    let needed: i32 = buttons.iter().map(|_| m.button as i32 + 10).sum();
     debug_assert!(
         y + needed + 4 <= max_y,
         "entry details must leave room for their actions"
@@ -952,13 +959,13 @@ fn paint_code_box(fb: &FramebufferInfo, area: (i32, i32, u32), text: &str, max_y
     let (x, y, w) = area;
     let cols = ((w - 20) / render::font_width(m.body)).max(1) as usize;
     let lines = dialog::wrap_lines(text, cols);
-    let room = ((max_y - y - 16).max(m.line as i32) as u32 / m.line) as usize;
-    let shown = lines.len().clamp(1, room.clamp(1, 5));
-    let h = shown as u32 * m.line + 16;
+    let room = ((max_y - y - 16).max(m.line as i32) as u32 / m.line).clamp(1, 5);
+    let shown = u32::try_from(lines.len()).unwrap_or(room).clamp(1, room);
+    let h = shown * m.line + 16;
     render::fill_rect(fb, x, y, w, h, theme::PAPER);
     render::draw_border(fb, x, y, w, h, theme::RULE);
-    for (i, line) in lines.iter().take(shown).enumerate() {
-        let line = if i + 1 == shown && lines.len() > shown {
+    for (i, line) in (0..shown).zip(&lines) {
+        let line = if i + 1 == shown && lines.len() > shown as usize {
             // Character columns, never byte offsets: BLS options are arbitrary UTF-8.
             let kept: String = line.chars().take(cols.saturating_sub(3)).collect();
             alloc::format!("{kept}...")
@@ -968,7 +975,7 @@ fn paint_code_box(fb: &FramebufferInfo, area: (i32, i32, u32), text: &str, max_y
         render::draw_text(
             fb,
             x + 10,
-            y + 8 + (i as u32 * m.line) as i32,
+            y + 8 + (i * m.line) as i32,
             &line,
             m.body,
             theme::INK,
@@ -991,13 +998,13 @@ fn paint_cmdline_editor(
     let chars: Vec<char> = edit.value.chars().collect();
     let caret = edit.value[..edit.caret].chars().count();
     let total_lines = chars.len() / cols + 1;
-    let room = ((max_y - y - 16).max(m.line as i32) as u32 / m.line) as usize;
-    let shown = total_lines.clamp(1, room.clamp(1, 6));
+    let room = ((max_y - y - 16).max(m.line as i32) as u32 / m.line).clamp(1, 6);
+    let shown = u32::try_from(total_lines).unwrap_or(room).clamp(1, room);
     let caret_line = caret / cols;
     let first = caret_line
-        .saturating_sub(shown - 1)
-        .min(total_lines.saturating_sub(shown));
-    let h = shown as u32 * m.line + 16;
+        .saturating_sub(shown as usize - 1)
+        .min(total_lines.saturating_sub(shown as usize));
+    let h = shown * m.line + 16;
     render::fill_rect(fb, x, y, w, h, theme::SHEET);
     render::draw_thick_border(
         fb,
@@ -1013,9 +1020,9 @@ fn paint_cmdline_editor(
         },
     );
     for line in 0..shown {
-        let start = (first + line) * cols;
+        let start = (first + line as usize) * cols;
         let text: String = chars.iter().skip(start).take(cols).collect();
-        let ly = y + 8 + (line as u32 * m.line) as i32;
+        let ly = y + 8 + (line * m.line) as i32;
         render::draw_text(
             fb,
             x + 10,
@@ -1026,10 +1033,12 @@ fn paint_cmdline_editor(
             Some(theme::SHEET),
         );
     }
-    if edit.focus == 0 && caret_line >= first && caret_line < first + shown {
-        let cx = x + 10 + ((caret % cols) as u32 * render::font_width(m.body)) as i32;
-        let cy = y + 8 + ((caret_line - first) as u32 * m.line) as i32;
+    if edit.focus == 0 && caret_line >= first && caret_line < first + shown as usize {
+        let col = u32::try_from(caret % cols).expect("caret is in a visible column");
+        let row = u32::try_from(caret_line - first).expect("caret is in a visible row");
         let fw = render::font_width(m.body);
+        let cx = x + 10 + (col * fw) as i32;
+        let cy = y + 8 + (row * m.line) as i32;
         render::fill_rect(fb, cx, cy, fw, render::font_height(m.body), theme::INK);
         if let Some(ch) = chars.get(caret) {
             render::draw_char(fb, cx, cy, *ch, m.body, theme::SHEET, Some(theme::INK));
@@ -1154,10 +1163,9 @@ async fn run_boot<E: MenuEntry>(
                     }
                     KeyPress::MouseClick { x, y } => {
                         let l = boot_layout(fb, state.countdown > 0);
-                        let m = Metrics::for_fb(fb);
                         if controls::scroll_track(
                             &mut state.scroll_offset,
-                            (l.list.0, l.rows_y, l.list.2, l.slots as u32 * m.row),
+                            l.scroll_area(),
                             (x as i32, y as i32),
                             state.count,
                             l.slots,
@@ -1235,7 +1243,7 @@ async fn run_boot<E: MenuEntry>(
         if state.countdown > 0 && elapsed > 0 {
             state.countdown = state
                 .countdown
-                .saturating_sub(elapsed.min(u32::MAX as u64) as u32);
+                .saturating_sub(u32::try_from(elapsed).unwrap_or(u32::MAX));
             state.tick = state.tick.saturating_add(elapsed.saturating_mul(1000));
             if state.countdown == 0 {
                 cursor.hide(fb);

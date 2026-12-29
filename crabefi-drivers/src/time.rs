@@ -182,8 +182,17 @@ mod x86_calibration {
         if table.length < size_of::<AcpiFadt>() {
             return None;
         }
-        let fadt = unsafe { &*(table.address as *const AcpiFadt) };
-        let port = u16::try_from(fadt.pm_tmr_blk).ok()?;
+        // SAFETY: Root::tables validated the mapped range. The length check above
+        // bounds this read to the FADT, which uses a byte-aligned layout.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(table.address as *const u8, size_of::<AcpiFadt>())
+        };
+        let Ok(fadt) = AcpiFadt::ref_from_bytes(bytes) else {
+            return None;
+        };
+        let Ok(port) = u16::try_from(fadt.pm_tmr_blk) else {
+            return None;
+        };
         (port != 0).then_some((port, fadt.flags & (1 << 8) != 0))
     }
 
@@ -355,9 +364,9 @@ pub fn init_from_platform(timer: &'static dyn crate::platform::Timer) {
 /// Round once, after scaling. Signed wrapping comparisons require intervals
 /// shorter than half the counter range.
 pub(crate) fn ticks(duration: u64, hz: u64, units_per_second: u64) -> u64 {
-    (u128::from(duration) * u128::from(hz))
-        .div_ceil(u128::from(units_per_second))
-        .min(i64::MAX as u128) as u64
+    let ticks = (u128::from(duration) * u128::from(hz)).div_ceil(u128::from(units_per_second));
+    const MAX_TICKS: u64 = i64::MAX as u64;
+    u64::try_from(ticks).map_or(MAX_TICKS, |ticks| ticks.min(MAX_TICKS))
 }
 
 /// Spin-wait for approximately `us` microseconds

@@ -162,7 +162,8 @@ pub(crate) fn smoltcp_now() -> Instant {
         return Instant::from_micros(0);
     }
     let ticks = time::read_counter().saturating_sub(time::boot_counter());
-    let micros = ((ticks as u128) * 1_000_000 / (freq as u128)) as i64;
+    let micros =
+        i64::try_from(u128::from(ticks) * 1_000_000 / u128::from(freq)).unwrap_or(i64::MAX);
     Instant::from_micros(micros)
 }
 

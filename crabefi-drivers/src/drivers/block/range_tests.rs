@@ -34,7 +34,7 @@ impl BlockDevice for RamDisk {
 
     fn read_blocks(&mut self, lba: u64, count: u32, output: &mut [u8]) -> Result<(), BlockError> {
         self.validate_read(lba, count, output)?;
-        let start = lba as usize * self.info.block_size as usize;
+        let start = usize::try_from(lba).unwrap() * self.info.block_size as usize;
         let len = count as usize * self.info.block_size as usize;
         output[..len].copy_from_slice(&self.data[start..start + len]);
         Ok(())
@@ -45,7 +45,7 @@ impl BlockDevice for RamDisk {
         if self.info.read_only {
             return Err(BlockError::WriteProtected);
         }
-        let start = lba as usize * self.info.block_size as usize;
+        let start = usize::try_from(lba).unwrap() * self.info.block_size as usize;
         let len = count as usize * self.info.block_size as usize;
         self.writes += 1;
         if self.fail_write == Some(self.writes) {

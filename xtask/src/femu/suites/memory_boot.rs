@@ -46,7 +46,8 @@ fn cefi_record(image: &[u8]) -> Vec<u8> {
     record.extend_from_slice(&1u32.to_le_bytes());
     record.extend_from_slice(&HEADER_SIZE.to_le_bytes());
     record.extend_from_slice(&(image.len() as u64).to_le_bytes());
-    record.extend_from_slice(&(options.len() as u32).to_le_bytes());
+    let options_len = u32::try_from(options.len()).expect("load options fit the CEFI length field");
+    record.extend_from_slice(&options_len.to_le_bytes());
     record.extend_from_slice(&0u32.to_le_bytes());
     record.extend_from_slice(&options);
     record.extend_from_slice(image);

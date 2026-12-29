@@ -256,7 +256,7 @@ impl VirtioBlk {
 
         let header = Segment {
             address: memory.request.dma_address(),
-            len: size_of::<RequestHeader>() as u32,
+            len: u32::try_from(size_of::<RequestHeader>()).expect("fixed request header size"),
             access: Access::DeviceReads,
         };
         let status = Segment {
@@ -270,7 +270,7 @@ impl VirtioBlk {
             Request::Data { data, .. } => {
                 data.prepare(&mut memory.staging)
                     .map_err(|_| VirtioError::DmaError)?;
-                let len = data.len() as u32;
+                let len = u32::try_from(data.len()).map_err(|_| VirtioError::InvalidParameter)?;
                 let (access, expected) = if data.is_write() {
                     (Access::DeviceReads, 1)
                 } else {
@@ -348,7 +348,8 @@ impl VirtioBlk {
         {
             return Err(VirtioError::InvalidParameter);
         }
-        let limit = (self.max_transfer / block_size) as u32;
+        let limit = u32::try_from(self.max_transfer / block_size)
+            .map_err(|_| VirtioError::InvalidParameter)?;
         let sectors_per_block = u64::from(self.block_size / SECTOR_SIZE);
         buffer.chunks(lba, block_size, limit, |lba, _, data| {
             self.request(Request::Data {

@@ -149,10 +149,13 @@ mod tests {
     #[test]
     fn contexts_have_no_fixed_limit_and_unknown_pointers_are_rejected() {
         let registry = Registry::<u32, u32>::new();
-        let mut instances: [Instance<u32, u32>; 24] = core::array::from_fn(|i| Instance {
-            protocol: i as u32,
-            ctx: (i + 100) as u32,
-            next: core::ptr::null_mut(),
+        let mut instances: [Instance<u32, u32>; 24] = core::array::from_fn(|i| {
+            let i = u32::try_from(i).unwrap();
+            Instance {
+                protocol: i,
+                ctx: i + 100,
+                next: core::ptr::null_mut(),
+            }
         });
         // The registry keeps raw pointers, so derive every access from one
         // base pointer instead of fresh `&mut` borrows that invalidate them.
@@ -163,7 +166,10 @@ mod tests {
         }
         for i in 0..count {
             let protocol = unsafe { &raw mut (*base.add(i)).protocol };
-            assert_eq!(registry.get(protocol), Some((i + 100) as u32));
+            assert_eq!(
+                registry.get(protocol),
+                Some(u32::try_from(i).unwrap() + 100)
+            );
         }
         let mut foreign = 0;
         assert_eq!(registry.get(&mut foreign), None);

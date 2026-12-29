@@ -277,7 +277,9 @@ fn rsdp(xsdt: u64) -> Rsdp {
         oem_id: OEM_ID,
         revision: 2,
         rsdt: U32::ZERO,
-        length: (size_of::<Rsdp>() as u32).into(),
+        length: u32::try_from(size_of::<Rsdp>())
+            .expect("RSDP size fits its length field")
+            .into(),
         xsdt: xsdt.into(),
         extended_checksum: 0,
         _reserved: [0; 3],
@@ -320,14 +322,14 @@ fn madt() -> Madt {
         flags: 1.into(),
         cpu: LocalApic {
             kind: 0,
-            length: size_of::<LocalApic>() as u8,
+            length: u8::try_from(size_of::<LocalApic>()).expect("LAPIC size fits its length field"),
             processor_uid: 0,
             apic_id: 0,
             enabled: 1.into(),
         },
         io_apic: IoApic {
             kind: 1,
-            length: size_of::<IoApic>() as u8,
+            length: u8::try_from(size_of::<IoApic>()).expect("I/O APIC size fits its length field"),
             id: 0,
             _reserved: 0,
             address: 0xfec0_0000.into(),
@@ -340,7 +342,9 @@ fn madt() -> Madt {
 fn table(signature: &[u8; 4], revision: u8, body: &[u8]) -> Vec<u8> {
     let mut header = Header {
         signature: *signature,
-        length: ((size_of::<Header>() + body.len()) as u32).into(),
+        length: u32::try_from(size_of::<Header>() + body.len())
+            .expect("ACPI table fits its length field")
+            .into(),
         revision,
         checksum: 0,
         oem_id: OEM_ID,

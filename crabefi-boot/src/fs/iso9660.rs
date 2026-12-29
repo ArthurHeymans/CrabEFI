@@ -149,7 +149,9 @@ fn read_iso_sector(
 
     let iso_per_block = block_size / ISO_SECTOR_SIZE;
     let device_block = iso_sector / iso_per_block as u64;
-    let offset = (iso_sector as usize % iso_per_block) * ISO_SECTOR_SIZE;
+    let offset = usize::try_from(iso_sector % iso_per_block as u64)
+        .map_err(|_| IsoError::NotIso9660)?
+        * ISO_SECTOR_SIZE;
     let mut block = [0u8; 4096];
     device.read_block(device_block, &mut block[..block_size])?;
     buffer.copy_from_slice(&block[offset..offset + ISO_SECTOR_SIZE]);
@@ -289,7 +291,7 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
 
     if validation.platform_id == PLATFORM_EFI && default_entry.boot_indicator == 0x88 {
         let load_rba = default_entry.load_rba;
-        let sector_count = default_entry.sector_count as u32;
+        let sector_count = default_entry.sector_count;
 
         log::info!(
             "El Torito: Found EFI boot image at ISO sector {}, count={}",
@@ -297,12 +299,7 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
             sector_count
         );
 
-        return Ok(build_efi_boot_image(
-            device,
-            load_rba,
-            sector_count,
-            block_size,
-        ));
+        return build_efi_boot_image(device, load_rba, sector_count, block_size);
     }
 
     // Scan section entries for EFI platform
@@ -346,7 +343,7 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
 
             if platform == PLATFORM_EFI && entry.boot_indicator == 0x88 {
                 let load_rba = entry.load_rba;
-                let sector_count = entry.sector_count as u32;
+                let sector_count = entry.sector_count;
 
                 log::info!(
                     "El Torito: Found EFI boot image at ISO sector {}, count={}",
@@ -354,12 +351,7 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
                     sector_count
                 );
 
-                return Ok(build_efi_boot_image(
-                    device,
-                    load_rba,
-                    sector_count,
-                    block_size,
-                ));
+                return build_efi_boot_image(device, load_rba, sector_count, block_size);
             }
 
             offset += 32;
@@ -383,9 +375,9 @@ pub fn find_efi_boot_image(device: &mut dyn BlockDevice) -> Result<EfiBootImage,
 fn build_efi_boot_image(
     device: &mut dyn BlockDevice,
     load_rba: u32,
-    sector_count: u32,
+    sector_count: u16,
     block_size: usize,
-) -> EfiBootImage {
+) -> Result<EfiBootImage, IsoError> {
     let start_byte = load_rba as u64 * ISO_SECTOR_SIZE as u64;
     let block_size_u64 = block_size as u64;
     let start_device_block = start_byte / block_size_u64;
@@ -395,54 +387,31 @@ fn build_efi_boot_image(
             start_byte,
             block_size
         );
-        return EfiBootImage {
+        return Ok(EfiBootImage {
             start_sector: start_device_block,
             sector_count: 0,
             size_bytes: 0,
-        };
+        });
     }
 
-    if sector_count > 1 {
-        let size_bytes = u64::from(sector_count) * CATALOG_SECTOR_SIZE;
-        // Catalog gives a trustworthy size
-        return EfiBootImage {
-            start_sector: start_device_block,
-            sector_count: size_bytes.div_ceil(block_size as u64) as u32,
-            size_bytes,
-        };
-    }
-
-    // sector_count is 0 or 1 — probe the embedded FAT image for its real size
-    if let Some(size_bytes) = probe_fat_image_size(device, start_device_block) {
-        // Round up to whole device blocks
-        let device_blocks = size_bytes.div_ceil(block_size as u64);
-        log::info!(
-            "El Torito: probed FAT image size = {} bytes ({} device blocks)",
-            size_bytes,
-            device_blocks
+    let catalog_bytes = u64::from(sector_count) * CATALOG_SECTOR_SIZE;
+    let size_bytes = if sector_count > 1 {
+        catalog_bytes
+    } else if let Some(size_bytes) = probe_fat_image_size(device, start_device_block) {
+        log::info!("El Torito: probed FAT image size = {size_bytes} bytes");
+        size_bytes
+    } else {
+        log::warn!(
+            "El Torito: could not probe FAT image size, using catalog sector_count={sector_count}"
         );
-        return EfiBootImage {
-            start_sector: start_device_block,
-            sector_count: device_blocks as u32,
-            size_bytes,
-        };
-    }
-
-    // Couldn't probe — fall back to the catalog value (best effort)
-    log::warn!(
-        "El Torito: could not probe FAT image size, using catalog sector_count={}",
-        sector_count
-    );
-    let size_bytes = u64::from(sector_count) * CATALOG_SECTOR_SIZE;
-    EfiBootImage {
+        catalog_bytes
+    };
+    Ok(EfiBootImage {
         start_sector: start_device_block,
-        sector_count: if sector_count > 0 {
-            size_bytes.div_ceil(block_size as u64) as u32
-        } else {
-            0
-        },
+        sector_count: u32::try_from(size_bytes.div_ceil(block_size_u64))
+            .map_err(|_| IsoError::InvalidCatalog)?,
         size_bytes,
-    }
+    })
 }
 
 /// Check if a device looks like an ISO9660 image
@@ -486,7 +455,7 @@ mod tests {
 
         let image = find_efi_boot_image(&mut disk).unwrap();
         assert_eq!(image.size_bytes, IMAGE_SIZE as u64);
-        let start = image.start_sector as usize * SECTOR;
+        let start = usize::try_from(image.start_sector).unwrap() * SECTOR;
         let bytes = &disk.0[start..][..image.sector_count as usize * SECTOR];
         assert_eq!(bytes, [0xa5; IMAGE_SIZE]);
     }

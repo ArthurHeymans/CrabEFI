@@ -143,10 +143,14 @@ pub const fn align_sync_prefix(
     let aligned_end = rounded_end & !mask;
     let offset = aligned_end - base;
     if offset >= byte_len as u64 {
-        Some(byte_len)
-    } else {
-        Some(offset as usize)
+        return Some(byte_len);
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "offset is below byte_len, a usize, and TryFrom is not const"
+    )]
+    let offset = offset as usize;
+    Some(offset)
 }
 
 #[cfg(test)]

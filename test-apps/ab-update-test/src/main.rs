@@ -10,7 +10,10 @@
 //! Driven by `./crabefi test --app ab-update-test` on x86-64 payload MM QEMU.
 #![no_std]
 #![no_main]
-#![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "UEFI passes a valid system table to the application entry point"
+)]
 
 #[path = "../../qemu.rs"]
 mod qemu;

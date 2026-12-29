@@ -394,10 +394,12 @@ fn init_platform_inner<T: BootTail>(config: PlatformConfig<'_>, tail: T) -> ! {
     // MMIO regions on aarch64 (GIC, PCIe windows, UART).
     if let Some(fdt_bytes) = config.fdt {
         let fdt_addr = fdt_bytes.as_ptr() as u64;
-        let fdt_size = fdt_bytes.len() as u32;
-        log::info!("FDT: {:#x} ({} bytes)", fdt_addr, fdt_size);
+        log::info!("FDT: {:#x} ({} bytes)", fdt_addr, fdt_bytes.len());
 
-        if let Some(plat) = unsafe { fdt::parse(fdt_addr, fdt_size) } {
+        if let Some(plat) = u32::try_from(fdt_bytes.len())
+            .ok()
+            .and_then(|size| unsafe { fdt::parse(fdt_addr, size) })
+        {
             log::info!(
                 "FDT parsed: ECAM regions={}, interrupt controller={:?}, UART={:?}",
                 plat.ecam_regions.len(),

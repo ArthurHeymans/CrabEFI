@@ -342,9 +342,12 @@ impl<'a> ValidatedImage<'a> {
             header,
             sections: table(bytes, header.section_offset, header.section_count.into())?,
             relocations: table(bytes, header.relocation_offset, header.relocation_count)?,
-            exports: table(bytes, header.exports_offset, EXPORT_COUNT as u32)?
-                .as_array()
-                .ok_or(AbiError::BadExports)?,
+            exports: <[U32; EXPORT_COUNT]>::ref_from_bytes(checked_range(
+                bytes,
+                header.exports_offset,
+                u32::try_from(EXPORTS_SIZE).map_err(|_| AbiError::RangeOverflow)?,
+            )?)
+            .map_err(|_| AbiError::BadExports)?,
         };
         image.validate_sections()?;
         image.validate_relocations()?;

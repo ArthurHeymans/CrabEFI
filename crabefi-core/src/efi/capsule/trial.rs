@@ -58,7 +58,7 @@ fn encode(trial: &Trial) -> Vec<u8> {
         format: FORMAT,
         attempts: trial.attempts,
         reserved: 0,
-        slot_len: trial.slot.len() as u8,
+        slot_len: u8::try_from(trial.slot.len()).expect("slot names are at most 32 bytes"),
         version: U32::new(trial.version),
     };
     [header.as_bytes(), trial.slot.as_bytes()].concat()

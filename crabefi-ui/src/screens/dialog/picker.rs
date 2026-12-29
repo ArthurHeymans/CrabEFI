@@ -147,9 +147,11 @@ pub async fn select(
         let detail_h = if long { m.line * 3 + 12 } else { 0 };
         let chrome = m.small_line + 13 + detail_h + m.button + 28;
         let max_h = fb.height.saturating_sub(m.header + m.footer + 8);
-        let slots = ((max_h.saturating_sub(chrome)) / m.row).clamp(1, labels.len() as u32) as usize;
-        let rect = popover_rect(fb, anchor, w, chrome + slots as u32 * m.row);
-        let slots = ((rect.3.saturating_sub(chrome)) / m.row).max(1) as usize;
+        let label_count = u32::try_from(labels.len()).unwrap_or(u32::MAX);
+        let slots = (max_h.saturating_sub(chrome) / m.row).clamp(1, label_count);
+        let rect = popover_rect(fb, anchor, w, chrome + slots * m.row);
+        let visible_rows = (rect.3.saturating_sub(chrome) / m.row).max(1);
+        let slots = visible_rows as usize;
         reconcile_choice_view(
             &mut offset,
             selected,
@@ -161,7 +163,7 @@ pub async fn select(
         // The page behind a popover is visible but not clickable.
         controls::clear_buttons(fb);
         let top = popover_frame(fb, rect, title);
-        let list = (rect.0 + 2, top, rect.2 - 4, slots as u32 * m.row);
+        let list = (rect.0 + 2, top, rect.2 - 4, visible_rows * m.row);
         let gutter = if labels.len() > slots {
             controls::SCROLL_GUTTER
         } else {
@@ -170,9 +172,10 @@ pub async fn select(
         // Snapshot of this paint: any change below breaks out and repaints.
         let (offset_now, selected_now, focus_now) = (offset, selected, focus);
         let row_rect = move |i: usize| {
+            let row = u32::try_from(i - offset_now).expect("picker row is in the viewport");
             (
                 list.0,
-                list.1 + ((i - offset_now) as u32 * m.row) as i32,
+                list.1 + (row * m.row) as i32,
                 list.2 - gutter,
                 m.row,
             )

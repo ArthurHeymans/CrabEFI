@@ -110,23 +110,24 @@ pub(super) fn flush_spt(
     let head = (TXQ_BASE_LEGACY + Q_DH) as u64;
     let tail = (TXQ_BASE_LEGACY + Q_DT) as u64;
     let slot = rings.tx_tail;
-    if mmio.read32(tail) != slot as u32
-        || poll_until(10, 10, || (mmio.read32(head) == slot as u32).then_some(())).is_none()
+    let tail_idx = u32::from(slot);
+    if mmio.read32(tail) != tail_idx
+        || poll_until(10, 10, || (mmio.read32(head) == tail_idx).then_some(())).is_none()
     {
         return Err(NetError::DeviceError);
     }
     modify_reg(mmio, REG_FEXTNVM11, FEXTNVM11::DISABLE_MULR_FIX::SET);
     modify_reg(mmio, REG_TCTL, TCTL::EN::SET);
     let desc = LegacyTxDesc {
-        buffer_addr: rings.tx_bufs.dma_address() + (slot * PACKET_BUF_SIZE) as u64,
+        buffer_addr: rings.tx_bufs.dma_address() + u64::from(slot) * u64::from(PACKET_BUF_SIZE),
         length: 512,
         cmd: TXD_CMD_IFCS,
         ..Default::default()
     };
     // TDH caught TDT; the reserved tail slot belongs to software.
-    rings.tx_ring.cells()[slot].set(desc);
+    rings.tx_ring.cells()[usize::from(slot)].set(desc);
     barrier::mmio_write();
-    let next = ((slot + 1) % NUM_TX_DESC) as u32;
+    let next = u32::from((slot + 1) % NUM_TX_DESC);
     mmio.write32(tail, next);
     let _ = mmio.read32(REG_STATUS as u64);
     time::delay_us(250);

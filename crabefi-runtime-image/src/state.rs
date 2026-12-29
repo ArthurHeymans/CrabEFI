@@ -401,8 +401,10 @@ pub struct RuntimeStoreCell(UnsafeCell<RuntimeStore>);
 unsafe impl Sync for RuntimeStoreCell {}
 
 impl RuntimeStoreCell {
-    // Const-evaluated for static initialization; never called on a runtime stack.
-    #[allow(clippy::large_unopt_stack_frames)]
+    #[expect(
+        clippy::large_unopt_stack_frames,
+        reason = "const-evaluated for static initialization; has no runtime stack frame"
+    )]
     const fn new() -> Self {
         Self(UnsafeCell::new(RuntimeStore::new()))
     }

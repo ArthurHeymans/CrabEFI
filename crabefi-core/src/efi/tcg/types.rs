@@ -194,7 +194,8 @@ impl CryptoAgileEvent<'_> {
         off += 4;
         buf[off..off + 4].copy_from_slice(&self.event_type.to_le_bytes());
         off += 4;
-        buf[off..off + 4].copy_from_slice(&(self.digests.len() as u32).to_le_bytes());
+        let digest_count = u32::try_from(self.digests.len()).ok()?;
+        buf[off..off + 4].copy_from_slice(&digest_count.to_le_bytes());
         off += 4;
 
         for d in self.digests {
@@ -205,7 +206,8 @@ impl CryptoAgileEvent<'_> {
             off += ds;
         }
 
-        buf[off..off + 4].copy_from_slice(&(self.event_data.len() as u32).to_le_bytes());
+        let event_data_size = u32::try_from(self.event_data.len()).ok()?;
+        buf[off..off + 4].copy_from_slice(&event_data_size.to_le_bytes());
         off += 4;
         buf[off..off + self.event_data.len()].copy_from_slice(self.event_data);
         off += self.event_data.len();
@@ -239,7 +241,10 @@ impl SpecIdEvent {
     /// Create a spec ID event for SHA-256 only.
     pub fn sha256_only() -> Self {
         let mut digest_sizes = [(0u16, 0u16); 5];
-        digest_sizes[0] = (TPM_ALG_SHA256, SHA256_DIGEST_SIZE as u16);
+        digest_sizes[0] = (
+            TPM_ALG_SHA256,
+            u16::try_from(SHA256_DIGEST_SIZE).expect("SHA-256 digest is 32 bytes"),
+        );
         Self {
             num_algorithms: 1,
             digest_sizes,

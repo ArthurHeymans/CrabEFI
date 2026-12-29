@@ -15,8 +15,8 @@ use crate::exec;
 use crate::time::{Timeout, wait_for};
 use core::ptr;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
-use tock_registers::register_bitfields;
 use tock_registers::registers::{ReadOnly, ReadWrite};
+use tock_registers::{LocalRegisterCopy, register_bitfields};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U32};
 
 use logic::{
@@ -237,6 +237,21 @@ impl SubmissionQueueEntry {
     }
 }
 
+register_bitfields![u32,
+    COMPLETION_DW3 [
+        CID OFFSET(0) NUMBITS(16) [],
+        PHASE OFFSET(16) NUMBITS(1) [],
+        STATUS_CODE OFFSET(17) NUMBITS(8) [],
+        STATUS_CODE_TYPE OFFSET(25) NUMBITS(3) [],
+        DO_NOT_RETRY OFFSET(31) NUMBITS(1) []
+    ]
+];
+
+fn split_dwords(value: u64) -> [u32; 2] {
+    let words: [U32; 2] = zerocopy::transmute!(value.to_le_bytes());
+    words.map(|word| word.get())
+}
+
 /// NVMe Completion Queue Entry (16 bytes)
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default, FromBytes, IntoBytes)]
@@ -252,23 +267,25 @@ struct CompletionQueueEntry {
 }
 
 impl CompletionQueueEntry {
+    fn dw3(&self) -> LocalRegisterCopy<u32, COMPLETION_DW3::Register> {
+        LocalRegisterCopy::new(self.status_cid)
+    }
+
     fn status_code(&self) -> u8 {
-        ((self.status_cid >> 17) & 0xFF) as u8
+        u8::try_from(self.dw3().read(COMPLETION_DW3::STATUS_CODE)).expect("eight-bit status code")
     }
 
     fn status_code_type(&self) -> u8 {
-        ((self.status_cid >> 25) & 0x7) as u8
+        u8::try_from(self.dw3().read(COMPLETION_DW3::STATUS_CODE_TYPE))
+            .expect("three-bit status code type")
     }
 
     fn phase(&self) -> bool {
-        // Phase bit is bit 16 of the status_cid field (DW3)
-        // DW3 layout: bits 0-15 = CID, bit 16 = Phase, bits 17-31 = Status
-        (self.status_cid & 0x10000) != 0
+        self.dw3().is_set(COMPLETION_DW3::PHASE)
     }
 
     fn cid(&self) -> u16 {
-        // Command ID is in bits 0-15 of DW3
-        (self.status_cid & 0xFFFF) as u16
+        u16::try_from(self.dw3().read(COMPLETION_DW3::CID)).expect("16-bit command ID")
     }
 
     fn sq_head(&self) -> u16 {
@@ -284,8 +301,7 @@ impl CompletionQueueEntry {
     }
 
     fn do_not_retry(&self) -> bool {
-        // DW3 bit 31 = DNR (Do Not Retry, NVMe Base Spec §4.6.1.2).
-        (self.status_cid & (1 << 31)) != 0
+        self.dw3().is_set(COMPLETION_DW3::DO_NOT_RETRY)
     }
 
     fn is_retryable_io_error(&self) -> bool {
@@ -332,7 +348,7 @@ struct IdentifyController {
 
 /// NVMe Identify Namespace data structure (first portion of interest)
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, FromBytes, Immutable, KnownLayout)]
 struct IdentifyNamespace {
     /// Namespace Size (in logical blocks)
     nsze: u64,
@@ -546,7 +562,7 @@ mod namespace_page_tests {
 
     #[test]
     fn walk_visits_namespaces_on_both_pages_with_the_correct_cursor() {
-        let first = core::array::from_fn(|index| (index as u32 + 1) * 2);
+        let first = core::array::from_fn(|index| (u32::try_from(index).unwrap() + 1) * 2);
         let mut second = [0; ACTIVE_NSID_LIST_ENTRIES];
         second[..2].copy_from_slice(&[2051, 2054]);
         let mut visited = alloc::vec::Vec::new();
@@ -657,11 +673,11 @@ impl NvmeController {
         let regs_ref = unsafe { &*regs };
         let cap = regs_ref.cap.get();
         let doorbell_stride = 4usize << regs_ref.cap.read(CAP::DSTRD);
-        let mqes = regs_ref.cap.read(CAP::MQES) as u16;
+        let mqes = u16::try_from(regs_ref.cap.read(CAP::MQES)).expect("16-bit CAP.MQES");
         let max_queue_entries = usize::from(mqes) + 1;
         if !supports_4k_page(
-            regs_ref.cap.read(CAP::MPSMIN) as u8,
-            regs_ref.cap.read(CAP::MPSMAX) as u8,
+            regs_ref.cap.read(CAP::MPSMIN),
+            regs_ref.cap.read(CAP::MPSMAX),
         ) {
             log::error!("NVMe: controller does not support 4 KiB memory pages");
             return Err(NvmeError::UnsupportedCapability);
@@ -791,8 +807,9 @@ impl NvmeController {
     /// 64-bit MMIO transaction for ASQ or ACQ.
     #[inline]
     fn write_queue_base(low: &ReadWrite<u32>, high: &ReadWrite<u32>, address: u64) {
-        low.set(address as u32);
-        high.set((address >> 32) as u32);
+        let [lo, hi] = split_dwords(address);
+        low.set(lo);
+        high.set(hi);
     }
 
     /// Read a 64-bit NVMe queue-base register as low/high DWORDs.
@@ -899,13 +916,12 @@ impl NvmeController {
         );
 
         let reread_cap = regs.cap.get();
-        let reread_mqes = regs.cap.read(CAP::MQES) as u16;
-        if !supports_4k_page(
-            regs.cap.read(CAP::MPSMIN) as u8,
-            regs.cap.read(CAP::MPSMAX) as u8,
-        ) || effective_queue_depth(ADMIN_QUEUE_LIMIT, reread_mqes) < self.admin_queue.depth
+        let reread_mqes = u16::try_from(regs.cap.read(CAP::MQES)).expect("16-bit CAP.MQES");
+        let initial_cap = LocalRegisterCopy::new(self.initial_cap);
+        if !supports_4k_page(regs.cap.read(CAP::MPSMIN), regs.cap.read(CAP::MPSMAX))
+            || effective_queue_depth(ADMIN_QUEUE_LIMIT, reread_mqes) < self.admin_queue.depth
             || effective_queue_depth(IO_QUEUE_LIMIT, reread_mqes) < self.io_queue.depth
-            || regs.cap.read(CAP::DSTRD) != ((self.initial_cap >> 32) & 0xf)
+            || regs.cap.read(CAP::DSTRD) != initial_cap.read(CAP::DSTRD)
         {
             log::error!(
                 "NVMe: CAP changed incompatibly while enabling ({:#018x} -> {:#018x})",
@@ -1183,7 +1199,8 @@ impl NvmeController {
             .map_err(|_| NvmeError::DmaError)?;
         let (ctrl, _) = IdentifyController::ref_from_prefix(self.identify.as_slice())
             .map_err(|_| NvmeError::DmaError)?;
-        let min_mps = ((self.initial_cap >> 48) & 0xf) as u32;
+        let cap = LocalRegisterCopy::new(self.initial_cap);
+        let min_mps = u32::try_from(cap.read(CAP::MPSMIN)).expect("four-bit CAP.MPSMIN");
         let min_page_size = CONTROLLER_PAGE_SIZE
             .checked_shl(min_mps)
             .unwrap_or(CONTROLLER_PAGE_SIZE);
@@ -1422,7 +1439,8 @@ impl NvmeController {
         self.identify
             .sync_for_cpu(0..self.identify.len(), DmaDirection::FromDevice)
             .map_err(|_| NvmeError::DmaError)?;
-        let ns = unsafe { &*(self.identify.cpu_address() as *const IdentifyNamespace) };
+        let (ns, _) = IdentifyNamespace::ref_from_prefix(self.identify.as_slice())
+            .map_err(|_| NvmeError::DmaError)?;
         if ns.nsze == 0 {
             log::warn!("NVMe namespace {} has zero size; skipping", nsid);
             return Ok(None);
@@ -1586,8 +1604,7 @@ impl NvmeController {
         cmd.nsid = nsid;
         cmd.prp1 = prp1;
         cmd.prp2 = prp2;
-        cmd.cdw10 = start_lba as u32;
-        cmd.cdw11 = (start_lba >> 32) as u32;
+        [cmd.cdw10, cmd.cdw11] = split_dwords(start_lba);
         cmd.cdw12 = num_sectors - 1;
 
         for attempt in 0..=IO_READ_MAX_RETRIES {
@@ -1669,7 +1686,7 @@ impl NvmeController {
         cmd.nsid = nsid;
         cmd.prp1 = staging.dma_address();
         cmd.cdw10 = cdw10;
-        cmd.cdw11 = buffer.len() as u32; // Allocation length in bytes per NVMe spec
+        cmd.cdw11 = u32::try_from(buffer.len()).map_err(|_| NvmeError::InvalidParameter)?;
 
         let cid = self.submit_admin_command(cmd)?;
         self.wait_admin_completion(cid)?;
@@ -1740,7 +1757,7 @@ impl NvmeController {
         cmd.nsid = nsid;
         cmd.prp1 = staging_address;
         cmd.cdw10 = cdw10;
-        cmd.cdw11 = buffer.len() as u32; // Transfer length in bytes per NVMe spec
+        cmd.cdw11 = u32::try_from(buffer.len()).map_err(|_| NvmeError::InvalidParameter)?;
 
         let cid = self.submit_admin_command(cmd)?;
         self.wait_admin_completion(cid)?;

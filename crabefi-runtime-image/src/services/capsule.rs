@@ -77,7 +77,7 @@ fn stage_capsule(
     // SAFETY: the UEFI caller supplies a readable capsule header.
     let header = unsafe { &*header };
     if header.flags & CAPSULE_FLAGS_PERSIST_ACROSS_RESET == 0
-        || header.header_size < core::mem::size_of::<efi::CapsuleHeader>() as u32
+        || u64::from(header.header_size) < core::mem::size_of::<efi::CapsuleHeader>() as u64
         || header.capsule_image_size < header.header_size
         || u64::from(header.capsule_image_size) > MAX_CAPSULE_SIZE
     {
@@ -154,7 +154,7 @@ fn capsule_capabilities(
     }
     // Match `update_capsule`'s structural header checks so a capsule cannot
     // pass the capability query and then fail the update itself.
-    if header.header_size < core::mem::size_of::<efi::CapsuleHeader>() as u32
+    if u64::from(header.header_size) < core::mem::size_of::<efi::CapsuleHeader>() as u64
         || header.capsule_image_size < header.header_size
     {
         return Err(efi::Status::INVALID_PARAMETER);

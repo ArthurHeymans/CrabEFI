@@ -162,13 +162,13 @@ fn sec_layout_with_metrics(fb: &FramebufferInfo, status: bool, m: Metrics) -> Se
     } else {
         0
     };
-    let rows_h = ACTION_COUNT as u32 * m.row;
+    let rows_h = ACTION_ORDER.iter().map(|_| m.row).sum::<u32>();
     let need = |card: bool, groups: bool| {
         (if card { card_full_h + m.gap } else { 0 })
             + (if status { strip_h + m.gap } else { 0 })
             + title_h
             + if groups {
-                group_h * GROUPS.len() as u32
+                GROUPS.iter().map(|_| group_h).sum()
             } else {
                 4
             }
@@ -321,8 +321,9 @@ fn status_card(fb: &FramebufferInfo, rect: Rect, compact: bool) {
         &[("Store", 0), ("Entries", col1 + 8), ("Purpose", col2 + 10)],
     );
     let rh = m.row - 8;
-    for (i, (name, n, purpose)) in counts.iter().enumerate() {
-        let ry = y + m.pad as i32 - 6 + head as i32 + (i as u32 * rh) as i32;
+    let mut ry = y + m.pad as i32 - 6 + head as i32;
+    let mut stores = counts.iter().peekable();
+    while let Some((name, n, purpose)) = stores.next() {
         let ty = ry + ((rh - render::font_height(m.body)) / 2) as i32;
         render::draw_text_bold(fb, tx, ty, name, m.body, theme::INK, Some(theme::SIDE));
         let count = alloc::format!("{n}");
@@ -343,8 +344,9 @@ fn status_card(fb: &FramebufferInfo, rect: Rect, compact: bool) {
             theme::INK2,
             Some(theme::SIDE),
         );
-        if i + 1 < counts.len() {
-            render::fill_rect(fb, tx, ry + rh as i32 - 1, tw, 1, theme::RULE);
+        ry += rh as i32;
+        if stores.peek().is_some() {
+            render::fill_rect(fb, tx, ry - 1, tw, 1, theme::RULE);
         }
     }
     let _ = h;

@@ -13,7 +13,7 @@ use crate::dma::{self, DmaCell};
 use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
 use crate::time::wait_for;
-use core::ptr;
+use core::ptr::{self, NonNull};
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
 
 use super::controller::{Direction, SetupPacket, UsbController, UsbDevice, UsbError, UsbSpeed};
@@ -22,6 +22,14 @@ use super::ohci_regs::{
     HCRHPORTSTATUS, HCRHSTATUS,
 };
 use super::port::{Control, PortController, RootCommand, RootKind, RootStatus};
+
+tock_registers::register_bitfields![u32,
+    OHCI_REVISION [
+        MINOR OFFSET(0) NUMBITS(4) [],
+        MAJOR OFFSET(4) NUMBITS(4) [],
+    ],
+    TD_CONTROL [CC OFFSET(28) NUMBITS(4) []],
+];
 
 // ============================================================================
 // OHCI Data Structures
@@ -119,18 +127,17 @@ impl EndpointDescriptor {
         }
     }
 
-    /// HeadP, which the controller updates after each TD.
-    fn head(&self) -> u32 {
-        // SAFETY: `self.head_td` is valid and aligned for reads.
-        unsafe { DmaCell::load(&raw const self.head_td) }
-    }
-
-    /// The controller stopped at an error or did all TDs.
-    ///
-    /// It writes HeadP after the TD, so a TD status alone does not say that.
-    fn is_done(&self) -> bool {
-        let head = self.head();
-        head & Self::HEAD_HALTED != 0 || head & !0xf == self.tail_td
+    /// # Safety
+    /// `addr` must identify a live, aligned ED with no CPU alias to these links.
+    unsafe fn links_at<'a>(addr: u64) -> (&'a DmaCell<u32>, &'a DmaCell<u32>) {
+        let ed = addr as *mut Self;
+        // SAFETY: HeadP and TailP are distinct, aligned DMA words.
+        unsafe {
+            (
+                DmaCell::from_ptr(&raw mut (*ed).head_td),
+                DmaCell::from_ptr(&raw mut (*ed).tail_td),
+            )
+        }
     }
 }
 
@@ -206,7 +213,7 @@ impl TransferDescriptor {
     }
 
     /// Create a DATA TD
-    pub fn data(buffer: u32, length: usize, is_in: bool, toggle: bool, next: u32) -> Self {
+    pub fn data(buffer: u32, length: u32, is_in: bool, toggle: bool, next: u32) -> Self {
         let mut control = if is_in {
             Self::CTRL_DP_IN
         } else {
@@ -224,11 +231,7 @@ impl TransferDescriptor {
             control,
             cbp: if length > 0 { buffer } else { 0 },
             next_td: next,
-            be: if length > 0 {
-                buffer + (length as u32) - 1
-            } else {
-                0
-            },
+            be: length.checked_sub(1).map_or(0, |last| buffer + last),
         }
     }
 
@@ -255,7 +258,7 @@ impl TransferDescriptor {
     pub fn condition_code(&self) -> u32 {
         // SAFETY: `self.control` is valid and aligned for reads.
         let control = unsafe { DmaCell::load(&raw const self.control) };
-        (control >> Self::CTRL_CC_SHIFT) & 0xF
+        TD_CONTROL::CC.read(control)
     }
 
     /// How a TD ended whose ED is done.
@@ -287,7 +290,7 @@ impl TransferDescriptor {
 const MAX_DEVICES: usize = 8;
 
 /// Maximum number of ports
-const MAX_PORTS: usize = 8;
+const MAX_PORTS: u8 = 8;
 
 /// The lists that the driver puts EDs on.
 #[derive(Clone, Copy)]
@@ -345,10 +348,15 @@ impl OhciController {
         // Read revision using typed registers
         let regs_ref = unsafe { &*regs };
         let version = regs_ref.hcrevision.read(HCREVISION::REV);
-        log::info!("OHCI version: {}.{}", (version >> 4) & 0xF, version & 0xF);
+        log::info!(
+            "OHCI version: {}.{}",
+            OHCI_REVISION::MAJOR.read(version),
+            OHCI_REVISION::MINOR.read(version)
+        );
 
         // Get number of ports from RhDescriptorA
-        let num_ports = regs_ref.hcrhdescriptora.read(HCRHDESCRIPTORA::NDP) as u8;
+        let num_ports = u8::try_from(regs_ref.hcrhdescriptora.read(HCRHDESCRIPTORA::NDP))
+            .expect("OHCI port count is an eight-bit field");
         log::info!("OHCI: {} ports", num_ports);
 
         // Allocate HCCA (256-byte aligned)
@@ -376,7 +384,7 @@ impl OhciController {
             pci_address: pci_dev.address,
             regs,
             port_regs_base,
-            num_ports: num_ports.min(MAX_PORTS as u8),
+            num_ports: num_ports.min(MAX_PORTS),
             devices: core::array::from_fn(|_| None),
             next_address: 1,
             hcca,
@@ -400,7 +408,10 @@ impl OhciController {
     /// Get port registers reference for a specific port
     #[inline]
     fn port(&self, port: u8) -> &ohci_regs::OhciPortRegs {
-        unsafe { &*((self.port_regs_base + port as u64 * 4) as *const ohci_regs::OhciPortRegs) }
+        let addr = self.port_regs_base + u64::from(port) * 4;
+        let regs = NonNull::new(addr as *mut ohci_regs::OhciPortRegs).expect("mapped OHCI port");
+        // SAFETY: the caller selects an advertised port; the mapped register is word-aligned.
+        unsafe { regs.as_ref() }
     }
 
     /// The one ED in the DMA buffer. Control and bulk transfers share it and the
@@ -430,7 +441,8 @@ impl OhciController {
         };
         let head_ed = head as *mut EndpointDescriptor;
         // SAFETY: `init` set up the dummy ED, and the cell is used only here.
-        unsafe { DmaCell::from_ptr(&raw mut (*head_ed).next_ed) }.set(ed_addr as u32);
+        unsafe { DmaCell::from_ptr(&raw mut (*head_ed).next_ed) }
+            .set(u32::try_from(ed_addr).expect("DMA address below 4 GiB"));
         flush_cache_range(head, size_of::<EndpointDescriptor>());
         barrier::mmio_write();
     }
@@ -475,11 +487,12 @@ impl OhciController {
     }
 
     /// Wait until the controller is done with the TDs of an ED.
-    fn wait_for_ed(ed: &EndpointDescriptor) -> bool {
+    fn wait_for_ed(ed_addr: u64, head: &DmaCell<u32>, tail: u32) -> bool {
         wait_for(5000, || {
-            invalidate_cache_range(ptr::from_ref(ed) as u64, size_of_val(ed));
+            invalidate_cache_range(ed_addr, size_of::<EndpointDescriptor>());
             barrier::dma_read();
-            ed.is_done()
+            let head = head.get();
+            head & EndpointDescriptor::HEAD_HALTED != 0 || head & !0xf == tail
         })
     }
 
@@ -517,11 +530,21 @@ impl OhciController {
         // Now in USB Suspend state, we have 2ms to complete setup
 
         // Set up dummy EDs for control and bulk lists
-        let control_ed = unsafe { &mut *(self.control_ed as *mut EndpointDescriptor) };
+        // SAFETY: the aligned DMA slot is CPU-owned until the ED is published.
+        let control_ed = unsafe {
+            NonNull::new(self.control_ed as *mut EndpointDescriptor)
+                .expect("allocated ED")
+                .as_mut()
+        };
         control_ed.control = EndpointDescriptor::CTRL_K; // Skip this ED
         control_ed.next_ed = 0;
 
-        let bulk_ed = unsafe { &mut *(self.bulk_ed as *mut EndpointDescriptor) };
+        // SAFETY: the aligned DMA slot is CPU-owned until the ED is published.
+        let bulk_ed = unsafe {
+            NonNull::new(self.bulk_ed as *mut EndpointDescriptor)
+                .expect("allocated ED")
+                .as_mut()
+        };
         bulk_ed.control = EndpointDescriptor::CTRL_K;
         bulk_ed.next_ed = 0;
 
@@ -533,9 +556,15 @@ impl OhciController {
         barrier::mmio_write();
 
         // Set HCCA and ED list heads
-        self.regs().hchcca.set(self.hcca as u32);
-        self.regs().hccontrolheaded.set(self.control_ed as u32);
-        self.regs().hcbulkheaded.set(self.bulk_ed as u32);
+        self.regs()
+            .hchcca
+            .set(u32::try_from(self.hcca).expect("DMA address below 4 GiB"));
+        self.regs()
+            .hccontrolheaded
+            .set(u32::try_from(self.control_ed).expect("DMA address below 4 GiB"));
+        self.regs()
+            .hcbulkheaded
+            .set(u32::try_from(self.bulk_ed).expect("DMA address below 4 GiB"));
 
         // Restore frame interval with toggle inverted
         // FSLargestDataPacket = ((FrameInterval - 210) * 6 / 7) per OHCI spec
@@ -586,7 +615,8 @@ impl OhciController {
 
         // Build setup packet
         let setup_addr = self.setup_addr();
-        let setup_packet = SetupPacket::new(request_type, request, value, index, data_len as u16);
+        let setup_len = u16::try_from(data_len).map_err(|_| UsbError::InvalidParameter)?;
+        let setup_packet = SetupPacket::new(request_type, request, value, index, setup_len);
         unsafe {
             ptr::copy_nonoverlapping(setup_packet.as_bytes().as_ptr(), setup_addr as *mut u8, 8);
         }
@@ -605,7 +635,12 @@ impl OhciController {
         }
 
         // Create ED
-        let ed = unsafe { &mut *(ed_addr as *mut EndpointDescriptor) };
+        // SAFETY: the aligned DMA slot is CPU-owned until the ED is published.
+        let ed = unsafe {
+            NonNull::new(ed_addr as *mut EndpointDescriptor)
+                .expect("allocated ED")
+                .as_mut()
+        };
         *ed = EndpointDescriptor::new(
             device.address,
             0,
@@ -616,17 +651,20 @@ impl OhciController {
 
         // Create TDs: SETUP, DATA if there is any, and STATUS
         let status_slot = if data_len > 0 { 2 } else { 1 };
-        let next = |slot| self.td_addr(slot + 1) as u32;
+        let next = |slot| u32::try_from(self.td_addr(slot + 1)).expect("DMA address below 4 GiB");
         // SAFETY: the TDs are in the DMA buffer, each in its own slot, and the
         // controller has none of them now.
         let [setup_td, data_td, status_td] =
             [0, 1, status_slot].map(|slot| self.td_addr(slot) as *mut TransferDescriptor);
         unsafe {
-            setup_td.write(TransferDescriptor::setup(setup_addr as u32, next(0)));
+            setup_td.write(TransferDescriptor::setup(
+                u32::try_from(setup_addr).expect("DMA address below 4 GiB"),
+                next(0),
+            ));
             if data_len > 0 {
                 data_td.write(TransferDescriptor::data(
-                    data_buffer as u32,
-                    data_len,
+                    u32::try_from(data_buffer).expect("DMA address below 4 GiB"),
+                    u32::from(setup_len),
                     is_in,
                     true,
                     next(1),
@@ -637,8 +675,9 @@ impl OhciController {
                 next(status_slot),
             ));
         }
-        ed.head_td = self.td_addr(0) as u32;
-        ed.tail_td = next(status_slot);
+        let tail = next(status_slot);
+        ed.head_td = u32::try_from(self.td_addr(0)).expect("DMA address below 4 GiB");
+        ed.tail_td = tail;
 
         flush_cache_range(setup_addr, 8);
         flush_cache_range(ed_addr, size_of_val(ed));
@@ -659,7 +698,9 @@ impl OhciController {
         // Tell controller list is filled
         self.regs().hccommandstatus.write(HCCOMMANDSTATUS::CLF::SET);
 
-        let completed = Self::wait_for_ed(ed);
+        // SAFETY: the ED is published, so access the hardware-written HeadP through its cell.
+        let (head, _) = unsafe { EndpointDescriptor::links_at(ed_addr) };
+        let completed = Self::wait_for_ed(ed_addr, head, tail);
         self.unlink_ed(List::Control)?;
         if !completed {
             return Err(UsbError::Timeout);
@@ -669,7 +710,12 @@ impl OhciController {
             let td_addr = self.td_addr(slot);
             invalidate_cache_range(td_addr, size_of::<TransferDescriptor>());
             // SAFETY: the TD was set up above, and the controller is done with it.
-            unsafe { &*(td_addr as *const TransferDescriptor) }.result()?;
+            unsafe {
+                NonNull::new(td_addr as *mut TransferDescriptor)
+                    .expect("allocated TD")
+                    .as_ref()
+            }
+            .result()?;
         }
 
         // Copy data for IN
@@ -678,8 +724,11 @@ impl OhciController {
         {
             // SAFETY: as above. Without data, this is the STATUS TD, which has
             // no buffer.
-            let transferred = unsafe { &*data_td }
-                .transferred(data_buffer as u32, data_len)
+            let transferred = unsafe { NonNull::new(data_td).expect("allocated TD").as_ref() }
+                .transferred(
+                    u32::try_from(data_buffer).expect("DMA address below 4 GiB"),
+                    data_len,
+                )
                 .ok_or(UsbError::TransactionError)?;
             invalidate_cache_range(data_buffer, transferred);
             // SAFETY: `transferred` is at most `data_len`, the length of both.
@@ -756,7 +805,12 @@ impl UsbController for OhciController {
         // one. It does not follow its done queue, which the driver ignores.
         // SAFETY: the DMA buffer is aligned and large enough, and no list has
         // an ED or TD in it now.
-        let ed = unsafe { &mut *(ed_addr as *mut EndpointDescriptor) };
+        // SAFETY: the aligned DMA slot is CPU-owned until the ED is published.
+        let ed = unsafe {
+            NonNull::new(ed_addr as *mut EndpointDescriptor)
+                .expect("allocated ED")
+                .as_mut()
+        };
         *ed = EndpointDescriptor::new(
             address,
             endpoint,
@@ -764,7 +818,7 @@ impl UsbController for OhciController {
             is_low_speed,
             Some(if is_in { Direction::In } else { Direction::Out }),
         );
-        ed.tail_td = self.td_addr(0) as u32;
+        ed.tail_td = u32::try_from(self.td_addr(0)).expect("DMA address below 4 GiB");
         ed.head_td = ed.tail_td
             | if pipe.toggle {
                 EndpointDescriptor::HEAD_TOGGLE
@@ -773,6 +827,8 @@ impl UsbController for OhciController {
             };
         flush_cache_range(ed_addr, size_of_val(ed));
         self.set_first_ed(List::Bulk, ed_addr);
+        // SAFETY: the ED is live and no CPU reference to the descriptor remains.
+        let (head, tail) = unsafe { EndpointDescriptor::links_at(ed_addr) };
 
         let mut done = 0;
         let mut slot = 0;
@@ -791,27 +847,41 @@ impl UsbController for OhciController {
 
             // SAFETY: both TDs are in the DMA buffer. This one is at TailP.
             let td_addr = self.td_addr(slot);
-            let td = unsafe { &mut *(td_addr as *mut TransferDescriptor) };
+            let td = NonNull::new(td_addr as *mut TransferDescriptor).expect("allocated TD slot");
             slot ^= 1;
-            let next = self.td_addr(slot) as u32;
-            let toggle = ed.head() & EndpointDescriptor::HEAD_TOGGLE != 0;
-            *td = TransferDescriptor::data(data_buffer as u32, chunk, is_in, toggle, next);
-            flush_cache_range(td_addr, size_of_val(td));
+            let next = u32::try_from(self.td_addr(slot)).expect("DMA address below 4 GiB");
+            let toggle = head.get() & EndpointDescriptor::HEAD_TOGGLE != 0;
+            let length = u32::try_from(chunk).expect("OHCI TD buffer is one page");
+            // SAFETY: this aligned TD slot is still at TailP and is not published yet.
+            unsafe {
+                td.write(TransferDescriptor::data(
+                    u32::try_from(data_buffer).expect("DMA address below 4 GiB"),
+                    length,
+                    is_in,
+                    toggle,
+                    next,
+                ))
+            };
+            flush_cache_range(td_addr, size_of::<TransferDescriptor>());
             barrier::dma_write();
-            // SAFETY: the ED stays allocated, and the cell is used only here.
-            unsafe { DmaCell::from_ptr(&raw mut ed.tail_td) }.set(next);
-            flush_cache_range(ed_addr, size_of_val(ed));
+            tail.set(next);
+            flush_cache_range(ed_addr, size_of::<EndpointDescriptor>());
             barrier::mmio_write();
             self.regs().hccommandstatus.write(HCCOMMANDSTATUS::BLF::SET);
 
-            if !Self::wait_for_ed(ed) {
+            if !Self::wait_for_ed(ed_addr, head, next) {
                 break Err(UsbError::Timeout);
             }
-            invalidate_cache_range(td_addr, size_of_val(td));
+            invalidate_cache_range(td_addr, size_of::<TransferDescriptor>());
+            // SAFETY: HeadP advanced or halted, and the controller is done with this TD.
+            let td = unsafe { td.as_ref() };
             if let Err(error) = td.result() {
                 break Err(error);
             }
-            let Some(transferred) = td.transferred(data_buffer as u32, chunk) else {
+            let Some(transferred) = td.transferred(
+                u32::try_from(data_buffer).expect("DMA address below 4 GiB"),
+                chunk,
+            ) else {
                 break Err(UsbError::TransactionError);
             };
             if is_in {
@@ -832,16 +902,21 @@ impl UsbController for OhciController {
         };
 
         self.unlink_ed(List::Bulk)?;
-        invalidate_cache_range(ed_addr, size_of_val(ed));
-        let head = ed.head();
-        let toggle = if head & !0xf == ed.tail_td {
+        invalidate_cache_range(ed_addr, size_of::<EndpointDescriptor>());
+        let head = head.get();
+        let toggle = if head & !0xf == tail.get() {
             head & EndpointDescriptor::HEAD_TOGGLE != 0
         } else {
             // The TD before TailP timed out.
             let td_addr = self.td_addr(slot ^ 1);
             invalidate_cache_range(td_addr, size_of::<TransferDescriptor>());
             // SAFETY: the loop set up this TD, and no list has it any more.
-            unsafe { &*(td_addr as *const TransferDescriptor) }.next_toggle()
+            unsafe {
+                NonNull::new(td_addr as *mut TransferDescriptor)
+                    .expect("allocated TD")
+                    .as_ref()
+            }
+            .next_toggle()
         };
         if let Some(dev) = self.get_device_mut(device) {
             dev.set_bulk_toggle(is_in, toggle);

@@ -60,8 +60,8 @@ pub(super) type StatusByte = LocalRegisterCopy<u8, Status::Register>;
 pub(super) type ConfigByte = LocalRegisterCopy<u8, Config::Register>;
 
 const POLL_US: u64 = 50;
-const CONTROLLER_TIMEOUT_US: u64 = 500_000;
-const ACK_TIMEOUT_US: u64 = 200_000;
+const CONTROLLER_TIMEOUT_US: u128 = 500_000;
+const ACK_TIMEOUT_US: u128 = 200_000;
 
 /// Small I/O boundary so command ordering and timeouts can be tested without
 /// executing privileged port instructions.
@@ -76,9 +76,9 @@ pub(super) trait Controller {
     #[cfg(feature = "ui")]
     fn on_aux_byte(&self, _byte: u8) {}
 
-    fn now_us(&self) -> u64 {
-        ((crate::time::read_counter() as u128 * 1_000_000)
-            / crate::time::counter_frequency().max(1) as u128) as u64
+    fn now_us(&self) -> u128 {
+        (u128::from(crate::time::read_counter()) * 1_000_000)
+            / u128::from(crate::time::counter_frequency().max(1))
     }
 
     fn delay(&self) {

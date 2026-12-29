@@ -546,15 +546,21 @@ extern "efiapi" fn tcg2_get_capability(
         (0, 0, 0)
     } else {
         let active = state.active_hash_bitmap();
-        (active, active, state.event_log.algorithms().len() as u32)
+        let banks = u32::try_from(state.event_log.algorithms().len())
+            .expect("the event log holds at most five algorithms");
+        (active, active, banks)
     };
 
     // SAFETY: we checked null above, and the caller owns the buffer.
     unsafe {
         let caller_size = (*protocol_capability).size;
-        let full_size = core::mem::size_of::<Tcg2BootServiceCapability>() as u8;
-        let version_1_0_size =
-            core::mem::offset_of!(Tcg2BootServiceCapability, number_of_pcr_banks) as u8;
+        let full_size = u8::try_from(core::mem::size_of::<Tcg2BootServiceCapability>())
+            .expect("fixed TCG2 capability fits in one byte");
+        let version_1_0_size = u8::try_from(core::mem::offset_of!(
+            Tcg2BootServiceCapability,
+            number_of_pcr_banks
+        ))
+        .expect("TCG2 version 1.0 capability is a prefix of the full capability");
 
         // Use hardware TPM info when available.
         let (manufacturer_id, max_cmd, max_resp) = match &state.hardware_tpm {
@@ -717,9 +723,9 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
     }
 
     let header_total_size = core::mem::size_of::<u32>() + header.header_size as usize;
-    if event_size < header_total_size as u32 {
+    let Some(event_data_size) = (event_size as usize).checked_sub(header_total_size) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
 
     if event_type != EV_NO_ACTION && data_to_hash == 0 {
         return Status::INVALID_PARAMETER;
@@ -734,7 +740,6 @@ extern "efiapi" fn tcg2_hash_log_extend_event(
     // Calculate event data offset and size after validating the caller-provided
     // event header. EV_NO_ACTION is log-only and can be accepted without an
     // attestable TPM backend.
-    let event_data_size = (event_size - header_total_size as u32) as usize;
     let event_data = if event_data_size > 0 {
         // SAFETY: the event data follows the fixed-size header in the caller's
         // EFI_TCG2_EVENT buffer. Header fields were validated above.

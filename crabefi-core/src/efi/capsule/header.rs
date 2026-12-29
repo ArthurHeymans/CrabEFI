@@ -152,7 +152,7 @@ pub fn parse_capsule_header(data: &[u8]) -> Result<CapsuleHeader, CapsuleError> 
     let flags = raw.flags.get();
     let capsule_image_size = raw.capsule_image_size.get();
 
-    if header_size < MIN_CAPSULE_HEADER_SIZE as u32 {
+    if (header_size as usize) < MIN_CAPSULE_HEADER_SIZE {
         return Err(CapsuleError::InvalidHeaderSize);
     }
 

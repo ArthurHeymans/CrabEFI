@@ -223,14 +223,15 @@ impl GateDescriptor {
     };
 
     fn new(handler: usize, selector: u16) -> Self {
+        let [a, b, c, d, e, f, g, h] = handler.to_le_bytes();
         Self {
-            offset_low: handler as u16,
+            offset_low: u16::from_le_bytes([a, b]),
             selector,
             ist: 0,
             // Present, DPL 0, 64-bit interrupt gate.
             type_attributes: 0x8E,
-            offset_middle: (handler >> 16) as u16,
-            offset_high: (handler >> 32) as u32,
+            offset_middle: u16::from_le_bytes([c, d]),
+            offset_high: u32::from_le_bytes([e, f, g, h]),
             reserved: 0,
         }
     }
@@ -251,7 +252,7 @@ pub fn init() {
         Idt(entries)
     });
     let pointer = DescriptorTablePointer {
-        limit: (size_of::<Idt>() - 1) as u16,
+        limit: u16::try_from(size_of::<Idt>() - 1).expect("IDT limit fits in 16 bits"),
         base: VirtAddr::new(idt as *const Idt as u64),
     };
     // SAFETY: `idt` lives in a `Once` cell for the rest of the firmware's
@@ -272,7 +273,7 @@ unsafe extern "C" fn exception_handler(frame: *const ExceptionFrame) -> ! {
     // SAFETY: the caller contract guarantees `frame` points at a
     // stub-normalized exception frame that stays valid while halted here.
     let frame = unsafe { &*frame };
-    let vector = frame.vector as u8;
+    let vector = u8::try_from(frame.vector).unwrap_or(u8::MAX);
     let error_code = frame.error_code;
     let name = EXCEPTION_NAMES
         .get(vector as usize)

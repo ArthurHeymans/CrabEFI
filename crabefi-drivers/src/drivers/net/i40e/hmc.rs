@@ -10,8 +10,8 @@ use core::ptr;
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDomain, DmaMask};
 use crate::drivers::mmio::MmioRegion;
-use crate::drivers::net::NetError;
 use crate::drivers::net::i40e::regs;
+use crate::drivers::net::{NetError, dma_address_words};
 
 const HMC_PAGE_SIZE: usize = 4096;
 const HMC_L2OBJ_ALIGN: usize = 512;
@@ -119,6 +119,8 @@ impl LanHmc {
             return Err(NetError::DeviceError);
         }
 
+        let rx_base_units =
+            u32::try_from(rx_base / HMC_L2OBJ_ALIGN).map_err(|_| NetError::DeviceError)?;
         let pd_table = DmaBuffer::allocate_in_domain(HMC_PAGE_SIZE, DmaMask::bits64(), dma)?;
         let backing_page = DmaBuffer::allocate_in_domain(HMC_PAGE_SIZE, DmaMask::bits64(), dma)?;
 
@@ -137,8 +139,8 @@ impl LanHmc {
         barrier::mmio_write();
 
         // Program SD 0 in paged mode (PMSDTYPE = 0, PMSDVALID = 1, PMSDBPCOUNT = 512).
-        let sd_high = (pd_phys >> 32) as u32;
-        let sd_low = (pd_phys as u32)
+        let [sd_low, sd_high] = dma_address_words(pd_phys);
+        let sd_low = sd_low
             | (HMC_MAX_BP_COUNT << regs::PFHMC_SDDATALOW_BPCOUNT_SHIFT)
             | regs::PFHMC_SDDATALOW_VALID;
         mmio.write32(regs::PFHMC_SDDATAHIGH, sd_high);
@@ -149,10 +151,7 @@ impl LanHmc {
         // Program FPM object bases (in 512-byte units) and counts for this PF.
         mmio.write32(regs::glhmc_lantxbase(pf_id), 0);
         mmio.write32(regs::glhmc_lantxcnt(pf_id), 1);
-        mmio.write32(
-            regs::glhmc_lanrxbase(pf_id),
-            (rx_base / HMC_L2OBJ_ALIGN) as u32,
-        );
+        mmio.write32(regs::glhmc_lanrxbase(pf_id), rx_base_units);
         mmio.write32(regs::glhmc_lanrxcnt(pf_id), 1);
         mmio.write32(regs::glhmc_fcoeddpbase(pf_id), 0);
         mmio.write32(regs::glhmc_fcoeddpcnt(pf_id), 0);

@@ -259,17 +259,23 @@ pub unsafe fn discover_platform(rsdp_addr: u64) -> Discovery {
     let mut connections = Vec::new();
     let mut mmio = Vec::new();
     // 1. Parse the RSDP → XSDT/RSDT table chain.
-    let tables =
-        match unsafe { AcpiTables::from_rsdp(CrabEfiHandler::default(), rsdp_addr as usize) } {
-            Ok(t) => t,
-            Err(e) => {
-                log::error!("ACPI: failed to parse tables: {:?}", e);
-                return Discovery {
-                    info,
-                    peripherals: Vec::new(),
-                };
-            }
+    let Ok(rsdp_ptr) = usize::try_from(rsdp_addr) else {
+        log::error!("ACPI: RSDP address is outside the address space: {rsdp_addr:#x}");
+        return Discovery {
+            info,
+            peripherals: Vec::new(),
         };
+    };
+    let tables = match unsafe { AcpiTables::from_rsdp(CrabEfiHandler::default(), rsdp_ptr) } {
+        Ok(t) => t,
+        Err(e) => {
+            log::error!("ACPI: failed to parse tables: {:?}", e);
+            return Discovery {
+                info,
+                peripherals: Vec::new(),
+            };
+        }
+    };
 
     // 2. Extract info from individual tables (before AcpiPlatform takes ownership).
     parse_madt(&tables, &mut info);
@@ -671,12 +677,13 @@ fn discover_namespace_devices(
 
         let mut hid_buf = [0u8; 16];
         let hid_bytes = ids[0].as_bytes();
-        let hid_len = hid_bytes.len().min(15);
-        hid_buf[..hid_len].copy_from_slice(&hid_bytes[..hid_len]);
+        let hid_len = u8::try_from(hid_bytes.len()).unwrap_or(u8::MAX).min(15);
+        let len = usize::from(hid_len);
+        hid_buf[..len].copy_from_slice(&hid_bytes[..len]);
         let name = extract_device_name(&path);
         let device = DsdtDevice {
             hid: hid_buf,
-            hid_len: hid_len as u8,
+            hid_len,
             name,
             mmio_base,
             mmio_size,
@@ -687,8 +694,8 @@ fn discover_namespace_devices(
 }
 
 /// Encode a 7-character EISA ID string (e.g., `"PNP0C31"`) into the 4-byte
-/// on-disk AML `DWordConst` byte order emitted by `iasl` (big-endian compressed
-/// EISA ID, which `decode_eisaid_into` reverses via `swap_bytes`).
+/// on-disk AML `DWordConst` byte order emitted by `iasl`: big-endian compressed
+/// EISA ID bytes stored in a little-endian AML integer.
 fn encode_eisaid(id: &str) -> Option<[u8; 4]> {
     let [c0, c1, c2, h0, h1, h2, h3] = *id.as_bytes() else {
         return None;
@@ -777,28 +784,34 @@ fn aml_tables_may_contain_supported_device(
 /// Decode an EISA ID integer (as stored in AML `_HID`) into a 7-char string
 /// like `"PNP0D10"`. Returns the number of bytes written.
 fn decode_eisaid_into(val: u64, buf: &mut [u8; 16]) -> usize {
-    let id = (val as u32).swap_bytes();
+    const LETTER_BITS: u32 = 5;
+    const LETTER_MASK: u16 = (1 << LETTER_BITS) - 1;
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
-    let c0 = ((id >> 26) & 0x1F) as u8 + 0x40;
-    let c1 = ((id >> 21) & 0x1F) as u8 + 0x40;
-    let c2 = ((id >> 16) & 0x1F) as u8 + 0x40;
-
-    fn hex(v: u8) -> u8 {
-        if v < 10 { b'0' + v } else { b'A' + v - 10 }
-    }
-
-    if c0.is_ascii_uppercase() && c1.is_ascii_uppercase() && c2.is_ascii_uppercase() {
-        buf[0] = c0;
-        buf[1] = c1;
-        buf[2] = c2;
-        buf[3] = hex((id >> 12) as u8 & 0x0F);
-        buf[4] = hex((id >> 8) as u8 & 0x0F);
-        buf[5] = hex((id >> 4) as u8 & 0x0F);
-        buf[6] = hex(id as u8 & 0x0F);
-        7
-    } else {
-        0
-    }
+    let Ok(id) = u32::try_from(val) else {
+        return 0;
+    };
+    let [vendor_hi, vendor_lo, product_hi, product_lo] = id.to_le_bytes();
+    let vendor = u16::from_be_bytes([vendor_hi, vendor_lo]);
+    let letter = |shift| {
+        let code = u8::try_from((vendor >> shift) & LETTER_MASK).ok()?;
+        (1..=26).contains(&code).then(|| b'A' + code - 1)
+    };
+    let [Some(a), Some(b), Some(c)] = [letter(2 * LETTER_BITS), letter(LETTER_BITS), letter(0)]
+    else {
+        return 0;
+    };
+    let digit = |nibble: u8| HEX[usize::from(nibble)];
+    buf[..7].copy_from_slice(&[
+        a,
+        b,
+        c,
+        digit(product_hi >> 4),
+        digit(product_hi & 0x0f),
+        digit(product_lo >> 4),
+        digit(product_lo & 0x0f),
+    ]);
+    7
 }
 
 /// Extract the last NameSeg from an AmlName as a 4-byte device name.

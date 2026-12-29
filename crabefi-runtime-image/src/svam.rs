@@ -455,6 +455,11 @@ unsafe fn write_slot_at_address(address: u64, value: u64) {
     // The destination can be in any validated runtime-image section; it is not
     // derived from RuntimeState's allocation. Reconstitute the loader-exposed
     // firmware address with explicit exposed provenance instead.
+    const { assert!(usize::BITS == u64::BITS) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the runtime image only supports 64-bit addresses"
+    )]
     let slot = core::ptr::with_exposed_provenance_mut::<u64>(address as usize);
     // SAFETY: callers validated the complete width inside a writable relocation
     // slot whose address provenance was exposed by the boot loader.
@@ -506,7 +511,10 @@ fn overlaps(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
 }
 
 /// Whether bits 63 down to `top` of `address` all equal bit `top`.
-#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "used by x86-64 and riscv64 paging checks")
+)]
 fn sign_extended(address: u64, top: u32) -> bool {
     let shift = 63 - top;
     (((address << shift) as i64) >> shift) as u64 == address
@@ -762,7 +770,7 @@ mod tests {
         use crabefi_runtime_abi::{RelocationImport, relocation_kind};
         let mut slots = std::vec![0xdead_beefu64; MAX_RELOCATIONS + 1];
         let mut runtime = state::RuntimeState::new();
-        let byte_len = (slots.len() * 8) as u32;
+        let byte_len = u32::try_from(core::mem::size_of_val(slots.as_slice())).unwrap();
         runtime.sections = Vec::from_array([
             SectionRecord {
                 physical_base: slots.as_mut_ptr() as u64,
@@ -780,9 +788,10 @@ mod tests {
             },
         ]);
         for index in 0..=MAX_RELOCATIONS {
+            let patch_offset = u32::try_from(index * core::mem::size_of::<u64>()).unwrap();
             let mut record = RelocationImport {
-                patch_offset: (index * 8) as u32,
-                target_offset: byte_len + (index * 8) as u32,
+                patch_offset,
+                target_offset: byte_len + patch_offset,
                 patch_section: 0,
                 target_section: 1,
                 kind: relocation_kind::ABSOLUTE64,

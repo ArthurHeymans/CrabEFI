@@ -187,7 +187,8 @@ fn apply_fmp_capsule(
     let mut last_result = CapsuleResult::success(0);
 
     for i in 0..fmp_hdr.payload_item_count as usize {
-        let item_offset = fmp_hdr.item_offsets[driver_count + i].get() as usize;
+        let item_offset = usize::try_from(fmp_hdr.item_offsets[driver_count + i].get())
+            .expect("items_ascend checked this offset against the capsule slice");
         let item_data = &fmp_data[item_offset..];
         last_result = apply_fmp_payload_item(item_data, i, backend, mode);
 
@@ -567,7 +568,8 @@ fn verify_region(
     let mut buffer = [0u8; 4096];
     for (index, chunk) in expected.chunks(buffer.len()).enumerate() {
         let read = &mut buffer[..chunk.len()];
-        backend.read_firmware_region(region.name.as_str(), (index * 4096) as u32, read)?;
+        let offset = u32::try_from(index * 4096).map_err(|_| StorageError::IoError)?;
+        backend.read_firmware_region(region.name.as_str(), offset, read)?;
         if read != chunk {
             return Err(StorageError::IoError);
         }

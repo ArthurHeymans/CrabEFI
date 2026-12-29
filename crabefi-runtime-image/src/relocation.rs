@@ -230,7 +230,12 @@ pub fn projected_byte(tail: &[SlotPatch], address: u64, original: u8) -> u8 {
             return original;
         };
         if slot.address <= address && address - slot.address < 8 {
-            return (slot.value >> ((address - slot.address) * 8)) as u8;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the CRC projection selects the low byte of the shifted slot, as specified by the Verus contract"
+            )]
+            let byte = (slot.value >> ((address - slot.address) * 8)) as u8;
+            return byte;
         }
         i += 1;
     }

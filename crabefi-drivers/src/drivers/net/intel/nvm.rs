@@ -1,6 +1,6 @@
 //! Intel GbE non-volatile memory readers (discrete EERD and ICH/PCH/SPT GbE flash).
 
-use tock_registers::LocalRegisterCopy;
+use tock_registers::{LocalRegisterCopy, register_bitfields};
 
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::net::MacAddress;
@@ -12,6 +12,12 @@ use super::regs::{
 
 /// Active-bank signature word offset inside each 4 KiB GbE flash bank.
 const ICH_NVM_SIG_WORD: u32 = 0x13;
+
+register_bitfields![u16,
+    ICH_NVM_SIGNATURE [
+        BANK_VALIDITY OFFSET(14) NUMBITS(2) [Valid = 2]
+    ]
+];
 
 /// Non-volatile memory transport for MAC address fallback reads.
 pub enum Nvm {
@@ -38,7 +44,7 @@ impl Nvm {
 
     fn read_mac_eerd(&self, bar0: &MmioRegion, legacy_8254x: bool) -> Option<MacAddress> {
         let read_word = |addr: u16| -> Option<u16> {
-            if legacy_8254x {
+            let data = if legacy_8254x {
                 write_reg(
                     bar0,
                     REG_EERD,
@@ -46,8 +52,7 @@ impl Nvm {
                 );
                 poll_until(10, 1, || {
                     let v = read_reg::<EERD_8254X::Register>(bar0, REG_EERD);
-                    v.is_set(EERD_8254X::DONE)
-                        .then(|| v.read(EERD_8254X::DATA) as u16)
+                    v.is_set(EERD_8254X::DONE).then(|| v.read(EERD_8254X::DATA))
                 })
             } else {
                 write_reg(
@@ -58,9 +63,10 @@ impl Nvm {
                 poll_until(10, 1, || {
                     let v = read_reg::<EERD_MODERN::Register>(bar0, REG_EERD);
                     v.is_set(EERD_MODERN::DONE)
-                        .then(|| v.read(EERD_MODERN::DATA) as u16)
+                        .then(|| v.read(EERD_MODERN::DATA))
                 })
-            }
+            }?;
+            u16::try_from(data).ok()
         };
 
         let w0 = read_word(0)?;
@@ -99,11 +105,11 @@ fn read_flash_word(flash: &MmioRegion, is_spt: bool, byte_addr: u32) -> Option<u
         ctl.write(HSFCTL::FLDBCOUNT.val(3) + HSFCTL::FLCYCLE::Read + HSFCTL::FLCGO::SET);
         flash.write32(FLASH_HSFSTS as u64, ctl.get() << 16);
     } else {
-        flash.write16(FLASH_HSFSTS as u64, clear_sts.get() as u16);
+        flash.write16(FLASH_HSFSTS as u64, u16::try_from(clear_sts.get()).ok()?);
         flash.write32(FLASH_FADDR as u64, byte_addr & 0x00FF_FFFF);
         // BAR1 uses 16-bit HSFCTL; read 2 bytes (FLDBCOUNT=1).
         ctl.write(HSFCTL::FLDBCOUNT.val(1) + HSFCTL::FLCYCLE::Read + HSFCTL::FLCGO::SET);
-        flash.write16(FLASH_HSFCTL as u64, ctl.get() as u16);
+        flash.write16(FLASH_HSFCTL as u64, u16::try_from(ctl.get()).ok()?);
     }
 
     let ok = poll_until(50, 10, || {
@@ -123,12 +129,13 @@ fn read_flash_word(flash: &MmioRegion, is_spt: bool, byte_addr: u32) -> Option<u
         return None;
     }
 
-    let dword = flash.read32(FLASH_FDATA0 as u64);
-    if is_spt && (byte_addr & 2) != 0 {
-        Some(((dword >> 16) & 0xFFFF) as u16)
+    let [a, b, c, d] = flash.read32(FLASH_FDATA0 as u64).to_le_bytes();
+    let word = if is_spt && (byte_addr & 2) != 0 {
+        [c, d]
     } else {
-        Some((dword & 0xFFFF) as u16)
-    }
+        [a, b]
+    };
+    Some(u16::from_le_bytes(word))
 }
 
 /// Fallback MAC read from the active 4 KiB GbE flash bank on ICH/PCH/SPT.
@@ -149,13 +156,14 @@ fn read_mac_from_flash(bar0: &MmioRegion, flash: &MmioRegion, is_spt: bool) -> O
 
     // Detect active bank via word 0x13 high-byte signature (bits 7:6 == 10b).
     let sig_off = ICH_NVM_SIG_WORD * 2;
-    let active_base = if let Some(w) = read_flash_word(flash, is_spt, base_bytes + sig_off)
-        && ((w >> 8) & 0xC0) == 0x80
-    {
+    let valid_bank = |base| {
+        read_flash_word(flash, is_spt, base + sig_off).is_some_and(|word| {
+            LocalRegisterCopy::new(word).matches_all(ICH_NVM_SIGNATURE::BANK_VALIDITY::Valid)
+        })
+    };
+    let active_base = if valid_bank(base_bytes) {
         base_bytes
-    } else if let Some(w) = read_flash_word(flash, is_spt, base_bytes + bank_bytes + sig_off)
-        && ((w >> 8) & 0xC0) == 0x80
-    {
+    } else if valid_bank(base_bytes + bank_bytes) {
         base_bytes + bank_bytes
     } else {
         return None;

@@ -293,6 +293,7 @@ impl VariableStore {
         if name.is_empty() || name.len() > MAX_VARIABLE_NAME_LEN {
             return Err(Status::INVALID_PARAMETER);
         }
+        let name_len = u16::try_from(name.len()).map_err(|_| Status::INVALID_PARAMETER)?;
         let index = self
             .slots
             .iter()
@@ -314,7 +315,7 @@ impl VariableStore {
         slot.data_offset = 0;
         slot.guid = guid;
         slot.attributes = attributes.difference(VariableAttributes::APPEND_WRITE);
-        slot.name_len = name.len() as u16;
+        slot.name_len = name_len;
         let (slot_name, remainder) = slot.name.split_at_mut(name.len());
         slot_name.copy_from_slice(name);
         remainder.fill(0);
@@ -506,6 +507,12 @@ impl VariableStore {
             return Ok(());
         }
 
+        if prepared.name_len != name.len() || prepared.name_len > MAX_VARIABLE_NAME_LEN {
+            return Err(Status::DEVICE_ERROR);
+        }
+        let name_len = u16::try_from(prepared.name_len).map_err(|_| Status::DEVICE_ERROR)?;
+        let data_len = u16::try_from(prepared.data_len).map_err(|_| Status::OUT_OF_RESOURCES)?;
+
         // Slot order differs from payload order after replacing a variable.
         // Compact in increasing source-offset order so every move is leftward
         // and cannot overwrite another live payload before it is read. The
@@ -534,15 +541,17 @@ impl VariableStore {
                 return Err(Status::DEVICE_ERROR);
             }
             if old != used {
+                let offset = u32::try_from(used).map_err(|_| Status::DEVICE_ERROR)?;
                 let arena = self.arena.as_mut_ptr();
                 // SAFETY: both source and destination ranges were checked
                 // against the arena above. `ptr::copy` permits overlap.
                 unsafe { core::ptr::copy(arena.add(old), arena.add(used), len) };
-                slot.data_offset = used as u32;
+                slot.data_offset = offset;
             }
             used = new_end;
         }
 
+        let data_offset = u32::try_from(used).map_err(|_| Status::DEVICE_ERROR)?;
         let data_end = used
             .checked_add(prepared.data_len)
             .ok_or(Status::OUT_OF_RESOURCES)?;
@@ -560,15 +569,12 @@ impl VariableStore {
             .slots
             .get_mut(prepared.slot)
             .ok_or(Status::DEVICE_ERROR)?;
-        if prepared.name_len != name.len() || prepared.name_len > slot.name.len() {
-            return Err(Status::DEVICE_ERROR);
-        }
         slot.in_use = 0;
         slot.guid = prepared.guid;
         slot.attributes = prepared.attributes;
-        slot.name_len = prepared.name_len as u16;
-        slot.data_len = prepared.data_len as u16;
-        slot.data_offset = used as u32;
+        slot.name_len = name_len;
+        slot.data_len = data_len;
+        slot.data_offset = data_offset;
         let (slot_name, remainder) = slot.name.split_at_mut(prepared.name_len);
         slot_name.copy_from_slice(name);
         remainder.fill(0);
@@ -625,11 +631,10 @@ mod tests {
         }
         // Updating A moves its data past B and C without changing its slot.
         // Updating C must not move A over B's still-unread source bytes.
-        for (round, (index, len)) in [(0, 1), (2, 48), (1, 3), (0, 62), (1, 5), (2, 11)]
-            .into_iter()
-            .enumerate()
+        for (round, (index, len)) in
+            (0u8..).zip([(0, 1), (2, 48), (1, 3), (0, 62), (1, 5), (2, 11)])
         {
-            expected[index] = std::vec![0xb0 + round as u8; len];
+            expected[index] = std::vec![0xb0 + round; len];
             store
                 .import(
                     &mut transaction,
@@ -658,10 +663,11 @@ mod tests {
         let guid = [0x77; 16];
         let attributes =
             VariableAttributes::BOOTSERVICE_ACCESS | VariableAttributes::RUNTIME_ACCESS;
+        let names = (*b"ABCDEFGH").map(|name| [u16::from(name)]);
         let mut expected: [std::vec::Vec<u8>; 8] = core::array::from_fn(|_| std::vec::Vec::new());
         let mut random = 0x12345678u32;
-        let steps = if cfg!(miri) { 32 } else { 256 };
-        for step in 0..steps {
+        let last_step = if cfg!(miri) { 31 } else { u8::MAX };
+        for step in 0..=last_step {
             random = random.wrapping_mul(1664525).wrapping_add(1013904223);
             let index = (random >> 24) as usize % expected.len();
             let len = if step % 5 == 0 {
@@ -672,19 +678,19 @@ mod tests {
             if len == 0 && expected[index].is_empty() {
                 continue;
             }
-            expected[index] = std::vec![step as u8; len];
+            expected[index] = std::vec![step; len];
             store
                 .import(
                     &mut transaction,
                     guid,
-                    &[b'A' as u16 + index as u16],
+                    &names[index],
                     attributes,
                     &expected[index],
                     None,
                 )
                 .unwrap();
-            for (index, expected) in expected.iter().enumerate() {
-                let actual = store.find(&guid, &[b'A' as u16 + index as u16], false);
+            for (index, (name, expected)) in names.iter().zip(&expected).enumerate() {
+                let actual = store.find(&guid, name, false);
                 if expected.is_empty() {
                     assert!(actual.is_none());
                 } else {

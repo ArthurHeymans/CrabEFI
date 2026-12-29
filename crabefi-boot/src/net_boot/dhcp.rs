@@ -204,7 +204,7 @@ pub(crate) fn mask_to_prefix_len(mask: Ipv4Addr) -> Option<u8> {
     if ones + bits.trailing_zeros() != 32 {
         return None;
     }
-    Some(ones as u8)
+    u8::try_from(ones).ok()
 }
 
 /// Build a DHCPv4 DISCOVER or REQUEST packet.
@@ -251,7 +251,7 @@ pub(crate) fn build_dhcp_packet(
     // Option 60: Vendor Class Identifier (PXEClient)
     let vendor_class = arch.vendor_class();
     pkt.push(OPT_VENDOR_CLASS);
-    pkt.push(vendor_class.len() as u8);
+    pkt.push(u8::try_from(vendor_class.len()).expect("vendor class fits in DHCP option"));
     pkt.extend_from_slice(vendor_class);
     // Option 55: Parameter Request List
     pkt.extend_from_slice(&[
@@ -434,7 +434,9 @@ fn query_proxy_dhcp_4011(
     let handle = sockets.add(socket);
 
     let b = mac.as_bytes();
-    let xid = u32::from_be_bytes([b[2], b[3], b[4], b[5]]) ^ (time::rdtsc() as u32) ^ 0x4011;
+    let xid = u32::from_be_bytes([b[2], b[3], b[4], b[5]])
+        ^ u32::try_from(time::rdtsc() & u64::from(u32::MAX)).expect("masked to u32")
+        ^ 0x4011;
     let req = build_dhcp_packet(mac, arch, xid, MSG_REQUEST, None, None, Some(client_ip));
     let target = IpEndpoint::new(IpAddress::Ipv4(proxy_ip), PROXY_DHCP_PORT);
 
@@ -507,7 +509,8 @@ pub fn acquire_lease(
     let handle = sockets.add(socket);
 
     let b = mac.as_bytes();
-    let xid = u32::from_be_bytes([b[2], b[3], b[4], b[5]]) ^ (time::rdtsc() as u32);
+    let xid = u32::from_be_bytes([b[2], b[3], b[4], b[5]])
+        ^ u32::try_from(time::rdtsc() & u64::from(u32::MAX)).expect("masked to u32");
     let bcast = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::BROADCAST), DHCP_SERVER_PORT);
 
     // Phase 1: DISCOVER -> collect IP OFFER and optional ProxyDHCP OFFER.

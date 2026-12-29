@@ -176,14 +176,22 @@ fn choice_widths(fb: &Surface, choices: &[Choice<'_>]) -> Vec<u32> {
         .collect()
 }
 
+fn choice_strip_width(widths: &[u32]) -> u32 {
+    widths
+        .iter()
+        .copied()
+        .reduce(|total, width| total.saturating_add(12).saturating_add(width))
+        .unwrap_or(0)
+}
+
 pub(super) fn choice_height(fb: &Surface, width: u32, choices: &[Choice<'_>]) -> u32 {
     let widths = choice_widths(fb, choices);
-    let total = widths.iter().sum::<u32>() + 12 * widths.len().saturating_sub(1) as u32;
     let m = Metrics::for_fb(fb);
-    if total <= width {
+    if choice_strip_width(&widths) <= width {
         m.button
     } else {
-        choices.len() as u32 * (m.button + 8) - 8
+        let extra = u32::try_from(choices.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        m.button.saturating_add(extra.saturating_mul(m.button + 8))
     }
 }
 
@@ -199,19 +207,17 @@ pub(super) fn choice_row(
 ) -> Vec<Rect> {
     let m = Metrics::for_fb(fb);
     let widths = choice_widths(fb, choices);
-    let total: u32 = widths.iter().sum::<u32>() + 12 * widths.len().saturating_sub(1) as u32;
+    let total = choice_strip_width(&widths);
     let stacked = total > available;
-    let mut x = right - total as i32;
+    let mut x = right.saturating_sub_unsigned(total);
+    let mut row_y = y;
     let mut rects = Vec::new();
     for (i, (choice, w)) in choices.iter().zip(&widths).enumerate() {
         let rect = if stacked {
             let w = (*w).min(available);
-            (
-                right - w as i32,
-                y + i as i32 * (m.button + 8) as i32,
-                w,
-                m.button,
-            )
+            let rect = (right - w as i32, row_y, w, m.button);
+            row_y = row_y.saturating_add_unsigned(m.button + 8);
+            rect
         } else {
             (x, y, *w, m.button)
         };

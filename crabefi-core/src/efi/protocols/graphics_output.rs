@@ -348,9 +348,22 @@ unsafe fn write_pixel_to_fb(fb: &FramebufferConfig, x: usize, y: usize, pixel: &
         }
         _ => return,
     };
-    // SAFETY: the caller guarantees (x, y) is inside the mapped framebuffer;
-    // Blt checked the rectangle against the u32 resolution.
-    unsafe { fb.write_raw(x as u32, y as u32, value) };
+    let x = u32::try_from(x).expect("Blt checked the framebuffer bounds");
+    let y = u32::try_from(y).expect("Blt checked the framebuffer bounds");
+    // SAFETY: the caller guarantees (x, y) is inside the mapped framebuffer.
+    unsafe { fb.write_raw(x, y, value) };
+}
+
+tock_registers::register_bitfields![u32, Rgb565 [
+    RED OFFSET(11) NUMBITS(5) [],
+    GREEN OFFSET(5) NUMBITS(6) [],
+    BLUE OFFSET(0) NUMBITS(5) []
+]];
+
+fn color_channel(value: u32, position: u8) -> u8 {
+    let channel =
+        tock_registers::fields::Field::<u32, ()>::new(u32::from(u8::MAX), usize::from(position));
+    u8::try_from(channel.read(value)).expect("pixel channel is eight bits")
 }
 
 /// Read a BltPixel from framebuffer at (x, y)
@@ -359,14 +372,15 @@ unsafe fn write_pixel_to_fb(fb: &FramebufferConfig, x: usize, y: usize, pixel: &
 ///
 /// The framebuffer must be mapped and (x, y) must be inside it.
 unsafe fn read_pixel_from_fb(fb: &FramebufferConfig, x: usize, y: usize) -> BltPixel {
-    // SAFETY: the caller guarantees (x, y) is inside the mapped framebuffer;
-    // Blt checked the rectangle against the u32 resolution.
-    let value = unsafe { fb.read_raw(x as u32, y as u32) };
+    let x = u32::try_from(x).expect("Blt checked the framebuffer bounds");
+    let y = u32::try_from(y).expect("Blt checked the framebuffer bounds");
+    // SAFETY: the caller guarantees (x, y) is inside the mapped framebuffer.
+    let value = unsafe { fb.read_raw(x, y) };
     match fb.bits_per_pixel {
         32 => BltPixel {
-            red: ((value >> fb.red_mask_pos) & 0xFF) as u8,
-            green: ((value >> fb.green_mask_pos) & 0xFF) as u8,
-            blue: ((value >> fb.blue_mask_pos) & 0xFF) as u8,
+            red: color_channel(value, fb.red_mask_pos),
+            green: color_channel(value, fb.green_mask_pos),
+            blue: color_channel(value, fb.blue_mask_pos),
             reserved: 0,
         },
         24 => {
@@ -389,12 +403,18 @@ unsafe fn read_pixel_from_fb(fb: &FramebufferConfig, x: usize, y: usize) -> BltP
                 }
             }
         }
-        16 => BltPixel {
-            red: ((value >> 11) << 3) as u8,
-            green: (((value >> 5) & 0x3F) << 2) as u8,
-            blue: ((value & 0x1F) << 3) as u8,
-            reserved: 0,
-        },
+        16 => {
+            let rgb = tock_registers::LocalRegisterCopy::new(value);
+            BltPixel {
+                red: u8::try_from(rgb.read(Rgb565::RED) << 3)
+                    .expect("scaled RGB565 red fits in a byte"),
+                green: u8::try_from(rgb.read(Rgb565::GREEN) << 2)
+                    .expect("scaled RGB565 green fits in a byte"),
+                blue: u8::try_from(rgb.read(Rgb565::BLUE) << 3)
+                    .expect("scaled RGB565 blue fits in a byte"),
+                reserved: 0,
+            }
+        }
         _ => BltPixel {
             blue: 0,
             green: 0,
@@ -409,6 +429,9 @@ unsafe fn read_pixel_from_fb(fb: &FramebufferConfig, x: usize, y: usize) -> BltP
 /// # Returns
 /// A pointer to the GraphicsOutputProtocol, or null on failure
 pub fn create_gop(framebuffer: &FramebufferConfig) -> *mut GraphicsOutputProtocol {
+    let Ok(frame_buffer_size) = usize::try_from(framebuffer.size()) else {
+        return core::ptr::null_mut();
+    };
     // Determine pixel format based on mask positions
     let (pixel_format, pixel_bitmask) = if framebuffer.bits_per_pixel == 32 {
         if framebuffer.red_mask_pos == 16
@@ -485,7 +508,7 @@ pub fn create_gop(framebuffer: &FramebufferConfig) -> *mut GraphicsOutputProtoco
             info: mode_info_ptr,
             size_of_info: core::mem::size_of::<GopModeInfo>(),
             frame_buffer_base: framebuffer.physical_address,
-            frame_buffer_size: framebuffer.size() as usize,
+            frame_buffer_size,
         },
     );
     if mode_ptr.is_null() {

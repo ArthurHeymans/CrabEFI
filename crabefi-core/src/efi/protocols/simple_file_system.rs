@@ -267,14 +267,17 @@ extern "efiapi" fn file_open(
             Ok(file) => {
                 if writable
                     && !file.entry().is_directory()
-                    && file.entry().attributes() & efi_file::READ_ONLY as u8 != 0
+                    && u64::from(file.entry().attributes()) & efi_file::READ_ONLY != 0
                 {
                     return Err(Status::ACCESS_DENIED);
                 }
                 file
             }
             Err(FatError::NotFound) if create => fat
-                .create_with_attributes(path, attributes as u8)
+                .create_with_attributes(
+                    path,
+                    u8::try_from(attributes).map_err(|_| Status::INVALID_PARAMETER)?,
+                )
                 .map_err(fat_status)?,
             Err(error) => return Err(fat_status(error)),
         };
@@ -352,30 +355,28 @@ extern "efiapi" fn file_read(
     if requested > 0 && buffer.is_null() {
         return Status::INVALID_PARAMETER;
     }
-    let size = handle.file.entry().file_size() as u64;
-    if handle.position > size {
+    let size = handle.file.entry().file_size();
+    let position = u32::try_from(handle.position)
+        .ok()
+        .filter(|&position| position <= size);
+    let Some(position) = position else {
         unsafe {
             *buffer_size = 0;
         }
         return Status::DEVICE_ERROR;
-    }
-    if handle.position == size || requested == 0 {
+    };
+    if position == size || requested == 0 {
         unsafe {
             *buffer_size = 0;
         }
         return Status::SUCCESS;
     }
-    let count = requested.min((size - handle.position) as usize);
+    let count = requested.min((size - position) as usize);
     let output = unsafe { core::slice::from_raw_parts_mut(buffer.cast::<u8>(), count) };
     let mut hint = handle.hint;
     match with_fat(handle.volume, |fat| {
-        fat.read_file_with_hint(
-            &handle.file.entry(),
-            handle.position as u32,
-            output,
-            &mut hint,
-        )
-        .map_err(fat_status)
+        fat.read_file_with_hint(&handle.file.entry(), position, output, &mut hint)
+            .map_err(fat_status)
     }) {
         Ok(read) => {
             FILES.lock().finish_read(index, read, hint);
@@ -419,7 +420,7 @@ extern "efiapi" fn file_write(
         return Status::ACCESS_DENIED;
     }
     if is_read_only(handle.volume)
-        || handle.file.entry().attributes() & efi_file::READ_ONLY as u8 != 0
+        || u64::from(handle.file.entry().attributes()) & efi_file::READ_ONLY != 0
     {
         return Status::WRITE_PROTECTED;
     }
@@ -581,6 +582,9 @@ extern "efiapi" fn file_set_info(
     if update.attributes & !efi_file::VALID_ATTR != 0 {
         return Status::INVALID_PARAMETER;
     }
+    let Ok(attributes) = u8::try_from(update.attributes) else {
+        return Status::INVALID_PARAMETER;
+    };
     if (update.attributes ^ entry.attributes() as u64) & FILE_DIRECTORY != 0 {
         return Status::ACCESS_DENIED;
     }
@@ -599,8 +603,8 @@ extern "efiapi" fn file_set_info(
         if size != entry.file_size() {
             fat.truncate_file(&mut file, size).map_err(fat_status)?;
         }
-        if update.attributes != file.entry().attributes() as u64 {
-            fat.set_attributes(&mut file, update.attributes as u8)
+        if attributes != file.entry().attributes() {
+            fat.set_attributes(&mut file, attributes)
                 .map_err(fat_status)?;
         }
         Ok(())
@@ -619,7 +623,7 @@ extern "efiapi" fn file_flush(this: *mut efi_file::Protocol) -> Status {
         return Status::ACCESS_DENIED;
     }
     if is_read_only(handle.volume)
-        || handle.file.entry().attributes() & efi_file::READ_ONLY as u8 != 0
+        || u64::from(handle.file.entry().attributes()) & efi_file::READ_ONLY != 0
     {
         return Status::WRITE_PROTECTED;
     }
@@ -746,12 +750,12 @@ fn read_directory(
     index: HandleId,
     handle: Snapshot,
 ) -> Status {
+    let Ok(position) = usize::try_from(handle.position) else {
+        return Status::DEVICE_ERROR;
+    };
     let result = with_fat(handle.volume, |fat| {
-        fat.get_directory_entry_at_position(
-            handle.file.entry().first_cluster(),
-            handle.position as usize,
-        )
-        .map_err(fat_status)
+        fat.get_directory_entry_at_position(handle.file.entry().first_cluster(), position)
+            .map_err(fat_status)
     });
     match result {
         Ok(Some((entry, name))) => {

@@ -219,6 +219,13 @@ struct ScsiTransfer {
 }
 
 /// Build a READ(10)/WRITE(10) CDB.
+// Keep the full request range within the address space of READ/WRITE(10).
+fn rw_10_range(lba: u64, count: u32) -> Option<(u32, u16)> {
+    let lba = u32::try_from(lba).ok()?;
+    lba.checked_add(count)?;
+    Some((lba, u16::try_from(count).ok()?))
+}
+
 fn rw_10_cdb(opcode: u8, lba: u32, count: u16) -> [u8; 10] {
     let [l0, l1, l2, l3] = lba.to_be_bytes();
     let [c0, c1] = count.to_be_bytes();
@@ -571,11 +578,13 @@ impl UsbMassStorage {
         let mut cbw = CommandBlockWrapper::default();
         cbw.signature = CBW_SIGNATURE;
         cbw.tag = self.next_tag();
-        cbw.data_transfer_length = data_len as u32;
+        cbw.data_transfer_length =
+            u32::try_from(data_len).map_err(|_| MassStorageError::InvalidParameter)?;
         cbw.flags = if is_read { 0x80 } else { 0x00 };
         cbw.lun = self.lun;
-        cbw.cb_length = cdb.len().min(16) as u8;
-        cbw.cb[..cdb.len().min(16)].copy_from_slice(&cdb[..cdb.len().min(16)]);
+        let cdb_len = cdb.len().min(cbw.cb.len());
+        cbw.cb_length = u8::try_from(cdb_len).expect("CBW command field is 16 bytes");
+        cbw.cb[..cdb_len].copy_from_slice(&cdb[..cdb_len]);
 
         // Save tag before logging (packed struct)
         let cbw_tag = cbw.tag;
@@ -1033,8 +1042,10 @@ impl UsbMassStorage {
         if block_size == 0 || buffer.len() < required_len {
             return Err(MassStorageError::InvalidParameter);
         }
-        let mut sectors_per_cmd =
-            (controller.max_bulk_transfer_size() / block_size).clamp(1, u16::MAX as usize) as u32;
+        let mut sectors_per_cmd = u32::try_from(
+            (controller.max_bulk_transfer_size() / block_size).clamp(1, usize::from(u16::MAX)),
+        )
+        .expect("sector count is capped at u16::MAX");
         let mut lba = start_lba;
         let mut remaining = num_sectors;
         let mut offset = 0usize;
@@ -1082,10 +1093,10 @@ impl UsbMassStorage {
     ) -> Result<(), MassStorageError> {
         let mut last_error = MassStorageError::NotReady;
 
+        let rw_10 = rw_10_range(lba, count);
         for attempt in 0..=Self::MAX_READ_RETRIES {
-            // Use READ(10) for small LBAs, READ(16) for large
-            let result = if lba + count as u64 <= 0xFFFFFFFF {
-                self.read_10(controller, lba as u32, count as u16, buffer)
+            let result = if let Some((lba, count)) = rw_10 {
+                self.read_10(controller, lba, count, buffer)
             } else {
                 self.read_16(controller, lba, count, buffer)
             };
@@ -1242,7 +1253,9 @@ impl UsbMassStorage {
         let count = chunk
             .len()
             .checked_div(self.block_size as usize)
-            .ok_or(MassStorageError::InvalidParameter)? as u32;
+            .and_then(|count| u32::try_from(count).ok())
+            .ok_or(MassStorageError::InvalidParameter)?;
+        let rw_10 = rw_10_range(lba, count);
         let mut bounce = core::mem::take(&mut self.write_buffer);
         if bounce.capacity() < chunk.len()
             && bounce
@@ -1260,8 +1273,8 @@ impl UsbMassStorage {
             let mut last_error = MassStorageError::NotReady;
             for attempt in 0..=Self::MAX_READ_RETRIES {
                 bounce.copy_from_slice(chunk);
-                let result = if lba + count as u64 <= 0xFFFFFFFF {
-                    let cdb = rw_10_cdb(scsi_cmd::WRITE_10, lba as u32, count as u16);
+                let result = if let Some((lba, count_10)) = rw_10 {
+                    let cdb = rw_10_cdb(scsi_cmd::WRITE_10, lba, count_10);
                     self.transfer_blocks(controller, &cdb, count, &mut bounce, false)
                 } else {
                     let cdb = rw_16_cdb(scsi_cmd::WRITE_16, lba, count);

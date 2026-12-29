@@ -120,7 +120,8 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Connections<'_>, &'static str> {
                 {
                     return Err("unsupported I2C connection mode");
                 }
-                let address = serial.address.get();
+                let address =
+                    u8::try_from(serial.address.get()).map_err(|_| "reserved I2C address")?;
                 if !(0x08..0x78).contains(&address) {
                     return Err("reserved I2C address");
                 }
@@ -128,7 +129,7 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Connections<'_>, &'static str> {
                 let source = name(record.get(source_offset..).ok_or("I2C type data bounds")?)?;
                 let connection = I2c {
                     source,
-                    address: address as u8,
+                    address,
                     speed_hz: serial.speed.get(),
                 };
                 if result.i2c.replace(connection).is_some() {

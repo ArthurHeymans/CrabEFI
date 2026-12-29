@@ -172,12 +172,16 @@ pub fn poll() {
 
 fn relative_pixel(position: i32, delta: i32, multiplier: u32, extent: u32) -> i32 {
     let scaled = i64::from(delta) * i64::from(multiplier) / i64::from(BASE_SPEED);
-    (i64::from(position) + scaled).clamp(0, i64::from(extent.saturating_sub(1))) as i32
+    let max = i64::from(i32::try_from(extent.saturating_sub(1)).unwrap_or(i32::MAX));
+    i32::try_from((i64::from(position) + scaled).clamp(0, max)).unwrap_or(i32::MAX)
 }
 
 pub(crate) fn absolute_pixel(value: u16, extent: u32) -> i32 {
-    ((u64::from(value) * u64::from(extent.saturating_sub(1)) + u64::from(u16::MAX / 2))
-        / u64::from(u16::MAX)) as i32
+    i32::try_from(
+        (u64::from(value) * u64::from(extent.saturating_sub(1)) + u64::from(u16::MAX / 2))
+            / u64::from(u16::MAX),
+    )
+    .unwrap_or(i32::MAX)
 }
 
 /// Get the current absolute cursor position.

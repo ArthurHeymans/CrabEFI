@@ -24,7 +24,6 @@
 use core::fmt::Write;
 
 use crabefi_efi_types::secure_boot::EFI_GLOBAL_VARIABLE_GUID;
-use crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN;
 use r_efi::efi::Guid;
 use zerocopy::little_endian::{U16, U32};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
@@ -201,7 +200,9 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
             break; // Null terminator
         }
         // Convert UCS-2 to ASCII (best-effort: non-ASCII becomes '?')
-        let ascii = if ch < 128 { ch as u8 as char } else { '?' };
+        let ascii = char::from_u32(u32::from(ch))
+            .filter(char::is_ascii)
+            .unwrap_or('?');
         let _ = desc.push(ascii);
     }
 
@@ -268,22 +269,15 @@ pub fn parse_load_option(option_number: u16, data: &[u8]) -> Option<LoadOption> 
 /// Build a "Boot####" UCS-2 name for a given option number.
 ///
 /// Returns a fixed-size buffer suitable for variable lookup.
-fn boot_option_name(option_number: u16) -> [u16; MAX_VARIABLE_NAME_LEN] {
-    let mut name = [0u16; MAX_VARIABLE_NAME_LEN];
-    // "Boot" prefix
-    name[0] = b'B' as u16;
-    name[1] = b'o' as u16;
-    name[2] = b'o' as u16;
-    name[3] = b't' as u16;
+pub(crate) fn boot_option_name(option_number: u16) -> [u16; 9] {
+    use core::fmt::Write;
 
-    // 4-digit hex number
-    let hex_chars = *b"0123456789ABCDEF";
-    name[4] = hex_chars[((option_number >> 12) & 0xF) as usize] as u16;
-    name[5] = hex_chars[((option_number >> 8) & 0xF) as usize] as u16;
-    name[6] = hex_chars[((option_number >> 4) & 0xF) as usize] as u16;
-    name[7] = hex_chars[(option_number & 0xF) as usize] as u16;
-    // name[8] = 0 already (null terminator)
-
+    let mut ascii = heapless::String::<8>::new();
+    write!(ascii, "Boot{option_number:04X}").expect("Boot#### is eight ASCII bytes");
+    let mut name = [0u16; 9];
+    for (unit, byte) in name.iter_mut().zip(ascii.bytes()) {
+        *unit = u16::from(byte);
+    }
     name
 }
 

@@ -31,6 +31,7 @@
 
 use spin::Mutex;
 use tock_registers::interfaces::{Readable, Writeable};
+use tock_registers::{LocalRegisterCopy, register_bitfields};
 
 use super::i8042::{Status, StatusByte, ports};
 use crate::arch::x86::port_regs::{PortAliased8, PortReadWrite8};
@@ -40,6 +41,22 @@ use super::i8042::{self, Controller};
 // ============================================================================
 // PS/2 Mouse Constants
 // ============================================================================
+
+register_bitfields![u8,
+    PS2_PACKET_STATUS [
+        BUTTONS OFFSET(0) NUMBITS(3) [],
+        X_SIGN OFFSET(4) NUMBITS(1) [],
+        Y_SIGN OFFSET(5) NUMBITS(1) []
+    ]
+];
+
+fn relative_motion([status, x, y]: [u8; 3]) -> (i32, i32, u32) {
+    let status = LocalRegisterCopy::new(status);
+    // The status byte supplies the sign bit of each nine-bit delta.
+    let dx = i32::from(x) - 256 * i32::from(status.is_set(PS2_PACKET_STATUS::X_SIGN));
+    let dy = i32::from(y) - 256 * i32::from(status.is_set(PS2_PACKET_STATUS::Y_SIGN));
+    (dx, dy, u32::from(status.read(PS2_PACKET_STATUS::BUTTONS)))
+}
 
 mod mouse_cmd {
     pub const SET_SAMPLE_RATE: u8 = 0xF3;
@@ -477,17 +494,11 @@ impl MouseState {
 
     /// Decode a standard 3-byte PS/2 relative-motion packet.
     fn decode_standard_packet(&mut self) {
-        let b0 = self.packet_buf[0];
-        let b1 = self.packet_buf[1];
-        let b2 = self.packet_buf[2];
-
-        let dx = b1 as i32 - (((b0 as i32) << 4) & 0x100);
+        let (dx, dy, buttons) =
+            relative_motion([self.packet_buf[0], self.packet_buf[1], self.packet_buf[2]]);
         self.rel_x += dx;
-
-        let dy = b2 as i32 - (((b0 as i32) << 3) & 0x100);
         self.rel_y -= dy; // PS/2 Y-up → screen Y-down
-
-        self.set_buttons((b0 & 0x07) as u32);
+        self.set_buttons(buttons);
     }
 
     /// Decode a 6-byte Synaptics absolute-mode packet.
@@ -518,17 +529,10 @@ impl MouseState {
             // TrackPoint 3-byte PS/2 packet is at bytes 1, 4, 5.
             // (byte 2 would carry a 4th wheel byte in 4-byte mode, but we
             //  keep TrackPoint in Standard 3-byte mode.)
-            let tp0 = buf[1]; // buttons (L/R/M) + X/Y overflow/sign bits
-            let tp1 = buf[4]; // X delta
-            let tp2 = buf[5]; // Y delta
-
-            let dx = tp1 as i32 - (((tp0 as i32) << 4) & 0x100);
+            let (dx, dy, buttons) = relative_motion([buf[1], buf[4], buf[5]]);
             self.rel_x += dx;
-
-            let dy = tp2 as i32 - (((tp0 as i32) << 3) & 0x100);
             self.rel_y -= dy;
-
-            self.stick_buttons = (tp0 & 0x07) as u32;
+            self.stick_buttons = buttons;
             self.set_buttons(self.stick_buttons | self.pad_buttons);
             return;
         }

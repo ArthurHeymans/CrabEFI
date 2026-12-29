@@ -261,9 +261,20 @@ impl PciDevice {
 // PCI Enumeration (using PciAccess trait)
 // ============================================================================
 
+tock_registers::register_bitfields![u32,
+    BAR [
+        IO_SPACE OFFSET(0) NUMBITS(1) [],
+        MEMORY_TYPE OFFSET(1) NUMBITS(2) [Width32 = 0, Width64 = 2],
+        PREFETCHABLE OFFSET(3) NUMBITS(1) []
+    ]
+];
+
 /// Probe a single BAR and return its type, address, and size
 fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBar {
-    let bar_offset = (0x10 + bar_index * 4) as u16;
+    const BAR_OFFSETS: [u16; 6] = [0x10, 0x14, 0x18, 0x1c, 0x20, 0x24];
+    let Some(&bar_offset) = BAR_OFFSETS.get(bar_index) else {
+        return PciBar::default();
+    };
     let original = access.read32(addr, bar_offset);
 
     // Empty BAR (0), or an absent/non-decoding device (reads as all ones)
@@ -276,7 +287,8 @@ fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBa
     // probing live BARs can transiently break decode or bus mastering while
     // storage/USB devices are active.  CrabEFI drivers only need the assigned
     // base address, so keep enumeration read-only.
-    if original & 1 == 1 {
+    let bar = tock_registers::LocalRegisterCopy::new(original);
+    if bar.is_set(BAR::IO_SPACE) {
         return PciBar {
             bar_type: BarType::Io,
             address: (original & 0xFFFFFFFC) as u64,
@@ -285,18 +297,16 @@ fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBa
         };
     }
 
-    // Memory BAR - check type (bits 2:1)
-    let mem_type = (original >> 1) & 0x3;
-    let prefetchable = (original & 0x8) != 0;
+    let prefetchable = bar.is_set(BAR::PREFETCHABLE);
 
-    match mem_type {
-        0 => PciBar {
+    match bar.read_as_enum(BAR::MEMORY_TYPE) {
+        Some(BAR::MEMORY_TYPE::Value::Width32) => PciBar {
             bar_type: BarType::Memory32,
             address: (original & 0xFFFFFFF0) as u64,
             size: 0,
             prefetchable,
         },
-        2 => {
+        Some(BAR::MEMORY_TYPE::Value::Width64) => {
             // 64-bit memory consumes two BAR slots (indices 0..=4 only).
             // BAR5 (offset 0x24) is followed by CardBus CIS (0x28), not a BAR.
             if !access_rules::valid_bar64_index(bar_index) {
@@ -386,9 +396,9 @@ fn scan_device(
     dev.multi_function = header.has_multiple_functions(access);
 
     // Read interrupt info (offset 0x3C)
-    let irq_data = access.read32(addr, 0x3C);
-    dev.interrupt_line = (irq_data & 0xFF) as u8;
-    dev.interrupt_pin = ((irq_data >> 8) & 0xFF) as u8;
+    let [line, pin, ..] = access.read32(addr, 0x3c).to_le_bytes();
+    dev.interrupt_line = line;
+    dev.interrupt_pin = pin;
 
     match dev.header_type {
         // Only scan BARs for normal (type 0) headers.

@@ -1,4 +1,4 @@
-use super::geometry::{FwLayout, fw_layout, row_rect, section_rect, sections_area};
+use super::geometry::{FwLayout, fw_layout, row_rect, section_rect};
 use super::state::{
     FwAction, actions, edit_label, is_changed, section_name, section_rows, strip_actions,
     visible_sections,
@@ -257,11 +257,10 @@ pub(super) fn paint_option_row(
     };
     let index = rows[pos];
     draw_setting_row(fb, l, cfr, &items[index], rect, RowState::of(state, index));
-    let m = Metrics::for_fb(fb);
     if let Some(sel) = rows.iter().position(|i| *i == state.selected) {
         controls::viewport_focus(
             fb,
-            (l.options.0, l.rows_y, l.options.2, l.slots as u32 * m.row),
+            l.options_area(),
             state.focus.group == Group::Content,
             sel,
             state.scroll_offset,
@@ -643,7 +642,7 @@ pub(super) fn draw_graphical_menu(
     }
     controls::scrollbar(
         fb,
-        sections_area(fb, &l),
+        l.sections_area(),
         sections.len(),
         state.section_offset,
         l.sec_slots,
@@ -687,8 +686,13 @@ pub(super) fn draw_graphical_menu(
             None,
         );
     }
-    let area = (ox, l.rows_y, ow, l.slots as u32 * m.row);
-    controls::scrollbar(fb, area, rows.len(), state.scroll_offset, l.slots);
+    controls::scrollbar(
+        fb,
+        l.options_area(),
+        rows.len(),
+        state.scroll_offset,
+        l.slots,
+    );
 
     clickable.extend(paint_help(fb, &l, cfr, items, state, focused));
     let failed = state.save_result.is_some_and(|(_, f)| f > 0);

@@ -5,6 +5,9 @@ use core::arch::aarch64::*;
 use core::arch::asm;
 use sha2::digest::block_buffer::EagerBuffer;
 use sha2::digest::typenum::U64;
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+register_bitfields![u64, Isar0 [SHA2 OFFSET(12) NUMBITS(4) [Sha256 = 1, Sha512 = 2]]];
 
 // Initial state and round constants from FIPS 180-4, sections 5.3.3 and 4.2.2.
 const INITIAL: [u32; 8] = [
@@ -52,8 +55,10 @@ pub(super) fn available() -> bool {
 }
 
 fn has_sha256(isar0: u64) -> bool {
-    // 0b0001 implements SHA-256; 0b0010 adds SHA-512. Other values are reserved.
-    matches!((isar0 >> 12) & 0xf, 1 | 2)
+    matches!(
+        LocalRegisterCopy::new(isar0).read_as_enum(Isar0::SHA2),
+        Some(Isar0::SHA2::Value::Sha256 | Isar0::SHA2::Value::Sha512)
+    )
 }
 
 fn simd_at_el2(hcr: u64, cptr: u64) -> bool {

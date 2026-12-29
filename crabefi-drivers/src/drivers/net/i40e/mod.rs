@@ -20,6 +20,7 @@ use core::cell::{Cell, RefCell};
 use core::mem::{self, MaybeUninit};
 use core::ptr;
 
+use tock_registers::{LocalRegisterCopy, register_bitfields};
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use crate::barrier;
@@ -36,10 +37,17 @@ use crate::time;
 
 const INTEL_VENDOR_ID: u16 = 0x8086;
 
+register_bitfields![u16,
+    PCI_CAP_HEADER [
+        ID OFFSET(0) NUMBITS(8) [Msi = 0x05, Msix = 0x11],
+        NEXT_DWORD OFFSET(10) NUMBITS(6) []
+    ]
+];
+
 // Intel XL710 datasheet minimum ring length is 64 descriptors (multiple of 32).
-const NUM_TX_DESC: usize = 64;
-const NUM_RX_DESC: usize = 64;
-const RX_BUF_SIZE: usize = 2048;
+const NUM_TX_DESC: u16 = 64;
+const NUM_RX_DESC: u16 = 64;
+const RX_BUF_SIZE: u16 = 2048;
 const TX_BUF_SIZE: usize = 2048;
 
 // TX descriptor QW1 fields (i40e_type.h)
@@ -186,12 +194,12 @@ struct ActiveState {
     vsi_seid: u16,
     tx_ring: DmaBuffer,
     tx_bufs: DmaBuffer,
-    tx_head: usize,
-    tx_tail: usize,
-    tx_in_flight: usize,
+    tx_head: u16,
+    tx_tail: u16,
+    tx_in_flight: u16,
     rx_ring: DmaBuffer,
     rx_bufs: DmaBuffer,
-    rx_cur: usize,
+    rx_cur: u16,
     rx_drop_until_eof: bool,
     /// `(cached_link_up, next_refresh_tsc)`
     link_cache: Cell<(bool, u64)>,
@@ -235,7 +243,7 @@ pub enum I40eInitError {
     PciConfig(pci::ConfigAccessError),
     UnusableBar0 {
         address: u64,
-        size: usize,
+        size: u64,
     },
     InvalidMac(MacAddress),
 }
@@ -278,16 +286,22 @@ pub(crate) async fn init_controller(
             address: bar0.address,
         });
     }
-    let mmio_size = if bar0.size == 0 {
-        regs::MIN_MMIO_SIZE
-    } else if (bar0.size as usize) < regs::MIN_MMIO_SIZE {
+    let bar_size = if bar0.size == 0 {
+        regs::MIN_MMIO_SIZE as u64
+    } else {
+        bar0.size
+    };
+    if bar_size < regs::MIN_MMIO_SIZE as u64 {
         return Err(I40eInitError::Bar0TooSmall {
-            size: bar0.size,
+            size: bar_size,
             minimum: regs::MIN_MMIO_SIZE,
         });
-    } else {
-        bar0.size as usize
+    }
+    let unusable_bar = || I40eInitError::UnusableBar0 {
+        address: bar0.address,
+        size: bar_size,
     };
+    let mmio_size = usize::try_from(bar_size).map_err(|_| unusable_bar())?;
 
     let dma = pci::dma_domain(dev.address).ok_or(I40eInitError::NoDmaDomain)?;
     if dma.coherency != DmaCoherency::Coherent {
@@ -298,12 +312,8 @@ pub(crate) async fn init_controller(
     pci::enable_memory_without_bus_master(dev.address).map_err(I40eInitError::PciConfig)?;
 
     // SAFETY: `bar0` is a verified PCI memory BAR of `mmio_size >= MIN_MMIO_SIZE`.
-    let mmio = unsafe { MmioRegion::try_new(bar0.address, mmio_size) }.map_err(|_| {
-        I40eInitError::UnusableBar0 {
-            address: bar0.address,
-            size: mmio_size,
-        }
-    })?;
+    let mmio =
+        unsafe { MmioRegion::try_new(bar0.address, mmio_size) }.map_err(|_| unusable_bar())?;
 
     // Mask interrupts so the card stays silent during normal disk boot.
     mmio.write32(regs::PFINT_ICR0_ENA, 0);
@@ -311,7 +321,7 @@ pub(crate) async fn init_controller(
 
     let ari_enabled = (mmio.read32(regs::GLPCI_CAPSUP) & regs::GLPCI_CAPSUP_ARI_EN) != 0;
     let pf_mask = if ari_enabled { 0xff } else { 0x7 };
-    let pf_id = (mmio.read32(regs::PF_FUNC_RID) & pf_mask) as u8;
+    let pf_id = mmio.read32(regs::PF_FUNC_RID).to_le_bytes()[0] & pf_mask;
     let qalloc = mmio.read32(regs::PFLAN_QALLOC);
     let base_queue = if (qalloc & regs::PFLAN_QALLOC_VALID) != 0 {
         (qalloc & regs::PFLAN_QALLOC_FIRSTQ_MASK) as u16
@@ -351,7 +361,7 @@ pub(crate) async fn init_controller(
 
 fn decode_prtgl_mac(sal: u32, sah: u32) -> MacAddress {
     let lo = sal.to_le_bytes();
-    let hi = (sah as u16).to_le_bytes();
+    let hi = sah.to_le_bytes();
     let mac = MacAddress([lo[0], lo[1], lo[2], lo[3], hi[0], hi[1]]);
     if mac.is_valid_unicast() {
         mac
@@ -544,8 +554,6 @@ impl I40eNic {
         const PCI_CAP_PTR_OFFSET: u16 = 0x34;
         const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
         const PCI_STATUS_CAP_LIST: u16 = 1 << 4;
-        const PCI_CAP_ID_MSI: u8 = 0x05;
-        const PCI_CAP_ID_MSIX: u8 = 0x11;
 
         let cmd = pci::read_config16(self.pci_addr, PCI_COMMAND_OFFSET);
         pci::write_config16(
@@ -563,18 +571,17 @@ impl I40eNic {
             if cap < 0x40 {
                 break;
             }
-            let hdr = pci::read_config16(self.pci_addr, cap);
-            let id = (hdr & 0xFF) as u8;
-            let next = (hdr >> 8) & 0xFC;
-            if id == PCI_CAP_ID_MSI {
+            let hdr = LocalRegisterCopy::new(pci::read_config16(self.pci_addr, cap));
+            let next = 4 * hdr.read(PCI_CAP_HEADER::NEXT_DWORD);
+            let enable = match hdr.read_as_enum(PCI_CAP_HEADER::ID) {
+                Some(PCI_CAP_HEADER::ID::Value::Msi) => 1,
+                Some(PCI_CAP_HEADER::ID::Value::Msix) => 1 << 15,
+                None => 0,
+            };
+            if enable != 0 {
                 let ctrl = pci::read_config16(self.pci_addr, cap + 2);
-                if (ctrl & 1) != 0 {
-                    pci::write_config16(self.pci_addr, cap + 2, ctrl & !1);
-                }
-            } else if id == PCI_CAP_ID_MSIX {
-                let ctrl = pci::read_config16(self.pci_addr, cap + 2);
-                if (ctrl & (1 << 15)) != 0 {
-                    pci::write_config16(self.pci_addr, cap + 2, ctrl & !(1 << 15));
+                if ctrl & enable != 0 {
+                    pci::write_config16(self.pci_addr, cap + 2, ctrl & !enable);
                 }
             }
             if next == 0 || next == cap {
@@ -584,15 +591,15 @@ impl I40eNic {
         }
     }
 
-    fn repost_rx_slot(mmio: MmioRegion, st: &mut ActiveState, idx: usize) {
-        let buf_pa = st.rx_bufs.dma_address() + (idx * RX_BUF_SIZE) as u64;
+    fn repost_rx_slot(mmio: MmioRegion, st: &mut ActiveState, idx: u16) {
+        let buf_pa = st.rx_bufs.dma_address() + u64::from(idx) * u64::from(RX_BUF_SIZE);
         let fresh = RxDesc16 {
             qw0: buf_pa,
             qw1: 0,
         };
-        st.rx_ring.cells()[idx].set(fresh);
+        st.rx_ring.cells()[usize::from(idx)].set(fresh);
         barrier::mmio_write();
-        mmio.write32(regs::qrx_tail(0), idx as u32);
+        mmio.write32(regs::qrx_tail(0), u32::from(idx));
     }
 
     /// Rearm interrupt vector 0 so single-packet RX writebacks flush immediately.
@@ -609,10 +616,10 @@ impl I40eNic {
 
     /// Discard any leading errored or multi-descriptor fragment RX slots; return
     /// `Some((idx, len))` if a valid complete frame is sitting at `rx_cur`.
-    fn peek_deliverable_rx(mmio: MmioRegion, st: &mut ActiveState) -> Option<(usize, usize)> {
+    fn peek_deliverable_rx(mmio: MmioRegion, st: &mut ActiveState) -> Option<(u16, usize)> {
         for _ in 0..NUM_RX_DESC {
             let idx = st.rx_cur;
-            let desc = st.rx_ring.cells::<RxDesc16>()[idx].get();
+            let desc = st.rx_ring.cells::<RxDesc16>()[usize::from(idx)].get();
             if (desc.qw1 & RXD_STATUS_DD) == 0 {
                 Self::arm_rx_writeback(mmio);
                 return None;
@@ -728,22 +735,22 @@ impl NetDevice for I40eNic {
             hmc = Some(LanHmc::init(self.mmio, self.dma, self.pf_id)?);
 
             tx_ring = Some(DmaBuffer::allocate_in_domain(
-                NUM_TX_DESC * mem::size_of::<TxDesc>(),
+                usize::from(NUM_TX_DESC) * mem::size_of::<TxDesc>(),
                 DmaMask::bits64(),
                 self.dma,
             )?);
             tx_bufs = Some(DmaBuffer::allocate_in_domain(
-                NUM_TX_DESC * TX_BUF_SIZE,
+                usize::from(NUM_TX_DESC) * TX_BUF_SIZE,
                 DmaMask::bits64(),
                 self.dma,
             )?);
             rx_ring = Some(DmaBuffer::allocate_in_domain(
-                NUM_RX_DESC * mem::size_of::<RxDesc16>(),
+                usize::from(NUM_RX_DESC) * mem::size_of::<RxDesc16>(),
                 DmaMask::bits64(),
                 self.dma,
             )?);
             rx_bufs = Some(DmaBuffer::allocate_in_domain(
-                NUM_RX_DESC * RX_BUF_SIZE,
+                usize::from(NUM_RX_DESC) * usize::from(RX_BUF_SIZE),
                 DmaMask::bits64(),
                 self.dma,
             )?);
@@ -752,7 +759,7 @@ impl NetDevice for I40eNic {
             let rx_ring_cells = rx_ring.as_ref().unwrap().cells::<RxDesc16>();
             for (i, cell) in rx_ring_cells.iter().enumerate() {
                 cell.set(RxDesc16 {
-                    qw0: rx_base_pa + (i * RX_BUF_SIZE) as u64,
+                    qw0: rx_base_pa + (i * usize::from(RX_BUF_SIZE)) as u64,
                     qw1: 0,
                 });
             }
@@ -763,7 +770,7 @@ impl NetDevice for I40eNic {
                 self.mmio,
                 &TxQueueContext {
                     ring_phys: tx_ring.as_ref().unwrap().dma_address(),
-                    qlen: NUM_TX_DESC as u16,
+                    qlen: NUM_TX_DESC,
                     rdylist: qs_handle,
                 },
             )?;
@@ -771,9 +778,10 @@ impl NetDevice for I40eNic {
                 self.mmio,
                 &RxQueueContext {
                     ring_phys: rx_ring.as_ref().unwrap().dma_address(),
-                    qlen: NUM_RX_DESC as u16,
-                    buf_size: RX_BUF_SIZE as u16,
-                    rxmax: (ETHERNET_MAX_FRAME_LEN + 4) as u16,
+                    qlen: NUM_RX_DESC,
+                    buf_size: RX_BUF_SIZE,
+                    rxmax: u16::try_from(ETHERNET_MAX_FRAME_LEN + 4)
+                        .map_err(|_| NetError::DeviceError)?,
                 },
             )?;
 
@@ -809,7 +817,7 @@ impl NetDevice for I40eNic {
             // Publish RX descriptors (leave 1 slot empty so tail != head).
             self.mmio.write32(regs::qtx_tail(0), 0);
             self.mmio
-                .write32(regs::qrx_tail(0), (NUM_RX_DESC - 1) as u32);
+                .write32(regs::qrx_tail(0), u32::from(NUM_RX_DESC - 1));
             regs::flush(self.mmio);
 
             log::info!(
@@ -943,7 +951,7 @@ impl NetDevice for I40eNic {
 
         // Reap any completed TX descriptors before checking ring capacity.
         while st.tx_in_flight > 0 {
-            let desc = st.tx_ring.cells::<TxDesc>()[st.tx_head].get();
+            let desc = st.tx_ring.cells::<TxDesc>()[usize::from(st.tx_head)].get();
             if (desc.cmd_type_offset_bsz & TXD_DTYPE_MASK) != TXD_DTYPE_DESC_DONE {
                 break;
             }
@@ -959,7 +967,7 @@ impl NetDevice for I40eNic {
 
         let idx = st.tx_tail;
         let wire_len = frame.len().max(ETHERNET_MIN_FRAME_LEN);
-        let off = idx * TX_BUF_SIZE;
+        let off = usize::from(idx) * TX_BUF_SIZE;
         // SAFETY: `off + TX_BUF_SIZE <= tx_bufs.size()` and this slot is not in flight.
         unsafe {
             let dst = (st.tx_bufs.cpu_address() as *mut u8).add(off);
@@ -977,12 +985,12 @@ impl NetDevice for I40eNic {
                 | TXD_CMD_ICRC
                 | ((wire_len as u64) << TXD_TX_BUF_SZ_SHIFT),
         };
-        st.tx_ring.cells()[idx].set(desc);
+        st.tx_ring.cells()[usize::from(idx)].set(desc);
         barrier::mmio_write();
 
         st.tx_tail = (idx + 1) % NUM_TX_DESC;
         st.tx_in_flight += 1;
-        self.mmio.write32(regs::qtx_tail(0), st.tx_tail as u32);
+        self.mmio.write32(regs::qtx_tail(0), u32::from(st.tx_tail));
         Ok(())
     }
 
@@ -998,7 +1006,7 @@ impl NetDevice for I40eNic {
                 if buf.len() < len {
                     Err(NetError::BufferTooSmall { required: len })
                 } else {
-                    let off = idx * RX_BUF_SIZE;
+                    let off = usize::from(idx) * usize::from(RX_BUF_SIZE);
                     // SAFETY: `off + len <= rx_bufs.size()`, disjoint from `buf[..len]`.
                     unsafe {
                         let src = (st.rx_bufs.cpu_address() as *const u8).add(off);

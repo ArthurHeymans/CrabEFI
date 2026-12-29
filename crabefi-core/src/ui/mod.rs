@@ -50,7 +50,8 @@ impl ShadowBuffer {
             return None;
         }
         let damage = DamageTracker::try_new(front.width, front.height)?;
-        let pages = bytes.div_ceil(PAGE_SIZE as usize) as u64;
+        let page_size = usize::try_from(PAGE_SIZE).ok()?;
+        let pages = bytes.div_ceil(page_size) as u64;
         let addr = allocate_pages_in_range(
             MemoryType::LoaderData,
             pages,
@@ -65,7 +66,7 @@ impl ShadowBuffer {
         // never reads uninitialized bytes.
         unsafe {
             core::ptr::write_bytes(
-                core::ptr::with_exposed_provenance_mut::<u8>(addr as usize),
+                core::ptr::with_exposed_provenance_mut::<u8>(usize::try_from(addr).ok()?),
                 0,
                 bytes,
             );
@@ -123,8 +124,11 @@ impl Backend for FirmwareBackend {
         crate::menu_common::read_key()
     }
     fn now_ms(&self) -> u64 {
-        (crate::time::read_counter() as u128 * 1000
-            / crate::time::counter_frequency().max(1) as u128) as u64
+        u64::try_from(
+            u128::from(crate::time::read_counter()) * 1000
+                / u128::from(crate::time::counter_frequency().max(1)),
+        )
+        .unwrap_or(u64::MAX)
     }
     fn poll_frame(&mut self, _: &mut Context<'_>) -> Poll<()> {
         crate::exec::poll_background();

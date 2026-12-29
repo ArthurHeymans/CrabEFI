@@ -16,17 +16,36 @@ use crate::exec;
 use crate::time::{Timeout, wait_for};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::mem::offset_of;
-use tock_registers::LocalRegisterCopy;
+use core::{mem::offset_of, ptr::NonNull};
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
-use zerocopy::{FromBytes, IntoBytes, big_endian};
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+use zerocopy::{FromBytes, IntoBytes, KnownLayout, big_endian, little_endian};
 
 use logic::{
     AtaAddressing, AtapiSense, AtapiSenseDisposition, SignatureKind, TrustedFis,
-    atapi_tfd_needs_request_sense, classify_signature, encode_read_fis, encode_trusted_fis,
-    identify_geometry, read_range_valid,
+    classify_signature, encode_read_fis, encode_trusted_fis, identify_geometry, read_range_valid,
 };
 use regs::*;
+
+register_bitfields![u32,
+    COMMAND_HEADER [
+        CFL OFFSET(0) NUMBITS(5) [],
+        ATAPI OFFSET(5) NUMBITS(1) [],
+        WRITE OFFSET(6) NUMBITS(1) [],
+        PRDTL OFFSET(16) NUMBITS(16) []
+    ]
+];
+
+/// Check for ATAPI NOT READY or UNIT ATTENTION before requesting sense data.
+fn atapi_tfd_needs_request_sense(tfd: u32) -> bool {
+    let tfd = LocalRegisterCopy::new(tfd);
+    tfd.is_set(PORT_TFD::STS_ERR) && matches!(tfd.read(PORT_TFD::ATAPI_SENSE_KEY), 0x02 | 0x06)
+}
+
+fn address_dwords(address: u64) -> [u32; 2] {
+    let words: [little_endian::U32; 2] = zerocopy::transmute!(address.to_le_bytes());
+    words.map(|word| word.get())
+}
 
 /// Command Header (32 bytes)
 #[repr(C)]
@@ -47,36 +66,36 @@ pub struct CommandHeader {
 impl CommandHeader {
     /// Set command FIS length (in DWORDs)
     fn set_cfl(&mut self, len: u8) {
-        self.dw0 = (self.dw0 & !0x1F) | ((len as u32) & 0x1F);
+        self.modify(COMMAND_HEADER::CFL.val(u32::from(len)));
     }
 
     /// Set write bit
     fn set_write(&mut self, write: bool) {
-        if write {
-            self.dw0 |= 1 << 6;
-        } else {
-            self.dw0 &= !(1 << 6);
-        }
+        self.modify(COMMAND_HEADER::WRITE.val(u32::from(write)));
     }
 
     /// Set PRDT length (stored in upper 16 bits of DW0)
     fn set_prdtl(&mut self, len: u16) {
-        self.dw0 = (self.dw0 & 0xFFFF) | ((len as u32) << 16);
+        self.modify(COMMAND_HEADER::PRDTL.val(u32::from(len)));
+    }
+
+    fn modify(&mut self, value: tock_registers::fields::FieldValue<u32, COMMAND_HEADER::Register>) {
+        let mut header = LocalRegisterCopy::new(self.dw0);
+        header.modify(value);
+        self.dw0 = header.get();
     }
 
     /// Set command table address
     fn set_ctba(&mut self, addr: u64) {
-        self.ctba = addr as u32;
-        self.ctbau = (addr >> 32) as u32;
+        [self.ctba, self.ctbau] = address_dwords(addr);
     }
 
     /// Initialise a command header for an ATAPI command
     fn init_atapi(&mut self) {
-        self.dw0 = 0;
-        self.set_cfl(5);
-        self.set_write(false);
-        self.set_prdtl(1);
-        self.dw0 |= 1 << 5; // ATAPI bit
+        self.dw0 = (COMMAND_HEADER::CFL.val(5)
+            + COMMAND_HEADER::PRDTL.val(1)
+            + COMMAND_HEADER::ATAPI::SET)
+            .value;
         self.prdbc = 0;
     }
 }
@@ -106,7 +125,7 @@ fn extract_ata_model(identify: &[u16]) -> [u8; 40] {
 
 /// FIS Register - Host to Device (20 bytes)
 #[repr(C, packed)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, FromBytes, IntoBytes, KnownLayout)]
 pub struct FisRegH2D {
     /// FIS Type (0x27)
     pub fis_type: u8,
@@ -187,8 +206,7 @@ pub struct PrdtEntry {
 
 impl PrdtEntry {
     fn set_address(&mut self, addr: u64) {
-        self.dba = addr as u32;
-        self.dbau = (addr >> 32) as u32;
+        [self.dba, self.dbau] = address_dwords(addr);
     }
 
     fn set_byte_count(&mut self, count: u32, interrupt: bool) -> Result<(), AhciError> {
@@ -211,6 +229,14 @@ pub struct CommandTable {
     pub reserved: [u8; 48],
     /// PRDT entries (up to 65535, but we only use a few)
     pub prdt: [PrdtEntry; 8],
+}
+
+impl CommandTable {
+    fn register_fis(&mut self) -> &mut FisRegH2D {
+        let (fis, _) = FisRegH2D::mut_from_prefix(&mut self.cfis)
+            .expect("command FIS area fits a byte-aligned register FIS");
+        fis
+    }
 }
 
 impl Default for CommandTable {
@@ -455,9 +481,19 @@ impl core::fmt::Display for AhciError {
 impl AhciController {
     /// Get reference to port registers
     #[inline]
+    fn hba_regs(&self) -> &AhciHbaRegisters {
+        let regs = NonNull::new(self.mmio_base as *mut AhciHbaRegisters).expect("nonzero ABAR");
+        // SAFETY: PCI probing established the mapped, aligned ABAR for this controller.
+        unsafe { regs.as_ref() }
+    }
+
+    #[inline]
     fn port_regs(&self, port: u8) -> &AhciPortRegisters {
-        let port_addr = self.mmio_base + PORT_BASE + (port as u64) * PORT_SIZE;
-        unsafe { &*(port_addr as *const AhciPortRegisters) }
+        assert!(port < 32);
+        let port_addr = self.mmio_base + PORT_BASE + u64::from(port) * PORT_SIZE;
+        let regs = NonNull::new(port_addr as *mut AhciPortRegisters).expect("nonzero port address");
+        // SAFETY: the aligned port register block lies within the mapped ABAR.
+        unsafe { regs.as_ref() }
     }
 
     fn apply_intel_pcs_quirk(&self, pci_dev: &PciDevice) {
@@ -533,14 +569,16 @@ impl AhciController {
             return Err(AhciError::NoDevice);
         }
         let mmio_base = abar.address;
-        let hba_regs = mmio_base as *const AhciHbaRegisters;
+        let hba_regs =
+            NonNull::new(mmio_base as *mut AhciHbaRegisters).ok_or(AhciError::NoDevice)?;
 
         // Enable the device (bus master + memory space)
         pci::enable_device(pci_dev);
 
         log::debug!("AHCI: ABAR (BAR5) at {:#x}", mmio_base);
 
-        let hba = unsafe { &*hba_regs };
+        // SAFETY: the probed BAR maps the aligned AHCI register block.
+        let hba = unsafe { hba_regs.as_ref() };
 
         Self::enable_ahci_mode(hba)?;
         Self::bios_handoff(hba)?;
@@ -549,8 +587,8 @@ impl AhciController {
         log::debug!("AHCI: HBA reset complete, AHCI mode enabled");
 
         // Read capabilities using typed access
-        let num_cmd_slots = (hba.cap.read(CAP::NCS) + 1) as u8;
-        let num_ports = (hba.cap.read(CAP::NP) + 1) as u8;
+        let num_cmd_slots = u8::try_from(hba.cap.read(CAP::NCS) + 1).expect("five-bit CAP.NCS");
+        let num_ports = hba.cap.read(CAP::NP) + 1;
         let ports_implemented = hba.pi.get();
         let supports_sss = hba.cap.is_set(CAP::SSS);
         let supports_clo = hba.cap.is_set(CAP::SCLO);
@@ -792,10 +830,12 @@ impl AhciController {
         // Set command list and FIS addresses (re-borrow port_regs for this block)
         {
             let port_regs = self.port_regs(port_num);
-            port_regs.clb.set(cmd_list_addr as u32);
-            port_regs.clbu.set((cmd_list_addr >> 32) as u32);
-            port_regs.fb.set(received_fis_addr as u32);
-            port_regs.fbu.set((received_fis_addr >> 32) as u32);
+            let [clb, clbu] = address_dwords(cmd_list_addr);
+            let [fb, fbu] = address_dwords(received_fis_addr);
+            port_regs.clb.set(clb);
+            port_regs.clbu.set(clbu);
+            port_regs.fb.set(fb);
+            port_regs.fbu.set(fbu);
 
             // Clear error register
             port_regs.serr.set(0xFFFFFFFF);
@@ -815,11 +855,8 @@ impl AhciController {
             sector_size: 512,
             addressing: None,
             write_policy: WritePolicy::ReadOnly,
-            esata: {
-                // SAFETY: the HBA registers mapped at probe time.
-                let hba = unsafe { &*(self.mmio_base as *const AhciHbaRegisters) };
-                hba.cap.is_set(CAP::SXS) && self.port_regs(port_num).cmd.is_set(PORT_CMD::ESP)
-            },
+            esata: self.hba_regs().cap.is_set(CAP::SXS)
+                && self.port_regs(port_num).cmd.is_set(PORT_CMD::ESP),
             hot_plug: self.port_regs(port_num).cmd.is_set(PORT_CMD::HPCP),
         };
 
@@ -1071,7 +1108,7 @@ impl AhciController {
         *table = CommandTable::default();
 
         // Setup FIS
-        let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
+        let fis = table.register_fis();
         *fis = FisRegH2D::new();
         fis.set_command(ATA_CMD_IDENTIFY);
 
@@ -1141,7 +1178,7 @@ impl AhciController {
         *table = CommandTable::default();
 
         // Setup FIS for IDENTIFY PACKET DEVICE
-        let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
+        let fis = table.register_fis();
         *fis = FisRegH2D::new();
         fis.set_command(ATA_CMD_IDENTIFY_PACKET);
 
@@ -1247,7 +1284,7 @@ impl AhciController {
     /// Issue SCSI `REQUEST SENSE` (18 bytes) via ATAPI PACKET to read and clear
     /// the current sense state.
     fn request_sense_atapi(&self, port: &AhciPort) -> Result<Option<AtapiSense>, AhciError> {
-        const SENSE_LEN: u32 = 18;
+        const SENSE_LEN: u8 = 18;
         let slot = self
             .find_free_slot(port.port_num)
             .ok_or(AhciError::PortNotReady)?;
@@ -1265,18 +1302,18 @@ impl AhciController {
         let table = unsafe { &mut *port.command_table_ptr(slot) };
         *table = CommandTable::default();
 
-        let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
+        let fis = table.register_fis();
         *fis = FisRegH2D::new();
         fis.set_command(ATA_CMD_PACKET);
         fis.feature_l = 1; // DMA mode (required for AHCI DMA transfers)
-        fis.lba1 = SENSE_LEN as u8;
+        fis.lba1 = SENSE_LEN;
         fis.lba2 = 0;
 
         table.acmd[0] = SCSI_CMD_REQUEST_SENSE;
-        table.acmd[4] = SENSE_LEN as u8;
+        table.acmd[4] = SENSE_LEN;
 
         table.prdt[0].set_address(buffer_addr);
-        table.prdt[0].set_byte_count(SENSE_LEN, true)?;
+        table.prdt[0].set_byte_count(u32::from(SENSE_LEN), true)?;
 
         let result = self.issue_command_with_timeout(port, slot, 5000);
         let mut buffer = Self::finish_dma_command(buffer, result)?;
@@ -1310,7 +1347,7 @@ impl AhciController {
         *table = CommandTable::default();
 
         // Setup FIS for ATAPI PACKET command
-        let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
+        let fis = table.register_fis();
         *fis = FisRegH2D::new();
         fis.set_command(ATA_CMD_PACKET);
         fis.feature_l = 1; // DMA mode (required for AHCI DMA transfers)
@@ -1530,10 +1567,10 @@ impl AhciController {
             header.set_write(transfer.is_write());
             header.set_prdtl(1);
             table.prdt[0].set_address(bounce.dma_address());
-            table.prdt[0].set_byte_count(bounce.len() as u32, true)?;
+            let len = u32::try_from(bounce.len()).map_err(|_| AhciError::InvalidParameter)?;
+            table.prdt[0].set_byte_count(len, true)?;
         }
-        // SAFETY: CFIS holds a full register FIS with byte alignment.
-        unsafe { table.cfis.as_mut_ptr().cast::<FisRegH2D>().write(fis) };
+        *table.register_fis() = fis;
         self.issue_command(port, slot)
     }
 
@@ -1596,18 +1633,12 @@ impl AhciController {
             .ports
             .get(port_index)
             .ok_or(AhciError::InvalidParameter)?;
-        if start_lba > u32::MAX as u64
-            || num_sectors == 0
-            || num_sectors > u16::MAX as u32
-            || start_lba
-                .checked_add(num_sectors as u64)
-                .is_none_or(|end| end > port.sector_count)
-        {
+        let start_lba = u32::try_from(start_lba).map_err(|_| AhciError::InvalidParameter)?;
+        let sectors = u16::try_from(num_sectors).map_err(|_| AhciError::InvalidParameter)?;
+        if sectors == 0 || u64::from(start_lba) + u64::from(sectors) > port.sector_count {
             return Err(AhciError::InvalidParameter);
         }
         let port_num = port.port_num;
-        let cmd_list = port.cmd_list_dma.cpu_address() as *mut CommandHeader;
-        let cmd_tables = port.cmd_tables_dma.cpu_address() as *mut u8;
         let byte_count = num_sectors
             .checked_mul(sector_size)
             .ok_or(AhciError::InvalidParameter)?;
@@ -1618,27 +1649,24 @@ impl AhciController {
         let slot = self
             .find_free_slot(port_num)
             .ok_or(AhciError::PortNotReady)?;
-        let header = unsafe { &mut *cmd_list.add(slot as usize) };
+        // SAFETY: the free slot's initialized header and aligned table are CPU-owned
+        // until issue_command publishes the slot to the HBA.
+        let header = unsafe { &mut *port.command_header_ptr(slot) };
         header.init_atapi();
-        let table = unsafe {
-            &mut *(cmd_tables.add(slot as usize * core::mem::size_of::<CommandTable>())
-                as *mut CommandTable)
-        };
+        let mut table_ptr = NonNull::new(port.command_table_ptr(slot)).expect("DMA command table");
+        // SAFETY: as for the header, no active command or other borrow uses this slot.
+        let table = unsafe { table_ptr.as_mut() };
         *table = CommandTable::default();
-        let fis = unsafe { &mut *(table.cfis.as_mut_ptr() as *mut FisRegH2D) };
+        let fis = table.register_fis();
         *fis = FisRegH2D::new();
         fis.set_command(ATA_CMD_PACKET);
         fis.feature_l = 1;
-        let byte_count_hint = byte_count.min(0xfffe);
-        fis.lba1 = byte_count_hint as u8;
-        fis.lba2 = (byte_count_hint >> 8) as u8;
+        let byte_count_hint =
+            u16::try_from(byte_count.min(0xfffe)).expect("bounded ATAPI byte count");
+        [fis.lba1, fis.lba2] = byte_count_hint.to_le_bytes();
         table.acmd[0] = SCSI_CMD_READ_10;
-        table.acmd[2] = (start_lba >> 24) as u8;
-        table.acmd[3] = (start_lba >> 16) as u8;
-        table.acmd[4] = (start_lba >> 8) as u8;
-        table.acmd[5] = start_lba as u8;
-        table.acmd[7] = (num_sectors >> 8) as u8;
-        table.acmd[8] = num_sectors as u8;
+        table.acmd[2..6].copy_from_slice(&start_lba.to_be_bytes());
+        table.acmd[7..9].copy_from_slice(&sectors.to_be_bytes());
         table.prdt[0].set_address(bounce.dma_address());
         table.prdt[0].set_byte_count(byte_count, true)?;
         let result = self.issue_command(port, slot);
@@ -1900,8 +1928,7 @@ impl AhciController {
         }
         regs.serr.set(u32::MAX);
         regs.is.set(u32::MAX);
-        let hba = unsafe { &*(self.mmio_base as *const AhciHbaRegisters) };
-        hba.is.set(1 << port_num);
+        self.hba_regs().is.set(1 << port_num);
         if !wait_for(5000, || {
             regs.ssts.read(PORT_SSTS::DET) == 3
                 && !regs.tfd.is_set(PORT_TFD::STS_BSY)
@@ -2050,9 +2077,10 @@ impl AhciController {
             .sync_for_device(0..bounce.len(), DmaDirection::ToDevice)
             .and_then(|()| data.prepare(&mut bounce))
             .map_err(|_| AhciError::DmaError)?;
+        let blocks = u16::try_from(blocks).map_err(|_| AhciError::InvalidParameter)?;
         let fis = FisRegH2D::trusted(
             command,
-            encode_trusted_fis(protocol_id, sp_specific, blocks as u16),
+            encode_trusted_fis(protocol_id, sp_specific, blocks),
         );
         let result = self.issue_sata(port, fis, Some((&bounce, &data)));
         let mut bounce = Self::finish_dma_command(bounce, result)?;
@@ -2060,15 +2088,14 @@ impl AhciController {
     }
 
     fn discard_unregistered(mut self) {
-        let hba = unsafe { &*(self.mmio_base as *const AhciHbaRegisters) };
-        hba.ghc.modify(GHC::IE::CLEAR);
+        self.hba_regs().ghc.modify(GHC::IE::CLEAR);
         while let Some(port) = self.ports.pop() {
             self.discard_port_logged(port);
         }
     }
 
     fn shutdown_controller(&mut self) {
-        let hba = unsafe { &*(self.mmio_base as *const AhciHbaRegisters) };
+        let hba = self.hba_regs();
         hba.ghc.modify(GHC::IE::CLEAR);
         for port_num in 0..32u8 {
             if self.ports_implemented & (1 << port_num) == 0 {

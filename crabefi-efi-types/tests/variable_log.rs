@@ -162,7 +162,7 @@ fn size((name, value, _): &Variable) -> u32 {
 
 fn open(chip: &Chip) -> Outcome<Log> {
     let size = chip.0.borrow().bytes.len();
-    VariableLog::open(chip.clone(), size as u32, BLOCK)
+    VariableLog::open(chip.clone(), u32::try_from(size).unwrap(), BLOCK)
 }
 
 fn append(log: &mut Log, (name, value, year): &Variable, overflow: Overflow) -> Outcome {
@@ -628,7 +628,8 @@ fn variable_data_cannot_pass_for_a_spare() {
     // Older firmware did not refuse it. Then nothing may clear the primary's
     // headers first, or the planted store would be all there is.
     let chip = Chip::new(start);
-    let mut old = VariableLog::open(chip.clone(), SIZE as u32, SIZE as u32).unwrap();
+    let size = u32::try_from(SIZE).unwrap();
+    let mut old = VariableLog::open(chip.clone(), size, size).unwrap();
     append(&mut old, &new, Overflow::Allow).unwrap();
     let mut log = open(&chip).unwrap();
     while save(&mut log, &var("A", 5, 3000)).is_ok() {}
@@ -702,7 +703,11 @@ fn random_histories_match_a_model() {
             for _ in 0..random(8) {
                 let Ok(log) = &mut opened else { break };
                 let name = ["A", "B", "C", "D"][random(4)];
-                let new = var(name, random(200) as u8, random(half as usize / 2));
+                let new = var(
+                    name,
+                    u8::try_from(random(200)).unwrap(),
+                    random(half as usize / 2),
+                );
                 let delete = random(4) == 0;
                 let result = if delete {
                     log.retire(&GUID, &utf16(name))

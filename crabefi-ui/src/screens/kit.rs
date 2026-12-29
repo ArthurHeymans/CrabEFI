@@ -43,13 +43,13 @@ const CRAB: [&[u8; 11]; 8] = [
     b"X.........X",
 ];
 pub fn crab(fb: &Surface, x: i32, y: i32, px: u32) -> (u32, u32) {
-    for (row, bits) in CRAB.iter().enumerate() {
-        for (col, bit) in bits.iter().enumerate() {
+    for (row, bits) in (0u32..).zip(CRAB) {
+        for (col, bit) in (0u32..).zip(bits) {
             if *bit == b'X' {
                 render::fill_rect(
                     fb,
-                    x + (col as u32 * px) as i32,
-                    y + (row as u32 * px) as i32,
+                    x + (col * px) as i32,
+                    y + (row * px) as i32,
                     px,
                     px,
                     theme::CRAB,
@@ -338,7 +338,8 @@ pub fn strip(
     if let Some((done, total)) = progress
         && total > 0
     {
-        let filled = (w as u64 * done.min(total) as u64 / total as u64) as u32;
+        let filled = u64::from(w) * u64::from(done.min(total)) / u64::from(total);
+        let filled = u32::try_from(filled).unwrap_or(w);
         render::fill_rect(fb, x, y + h as i32 - 3, filled, 3, theme::WARN);
     }
     rects

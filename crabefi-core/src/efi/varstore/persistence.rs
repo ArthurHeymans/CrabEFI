@@ -82,8 +82,9 @@ impl Medium {
         matches: impl Fn(u8, u8) -> bool,
     ) -> Result<(), StorageError> {
         let mut buffer = [0u8; 256];
-        let mut at = offset;
+        let mut cursor = u64::from(offset);
         for expected in written.chunks(buffer.len()) {
+            let at = u32::try_from(cursor).map_err(|_| StorageError::InvalidArgument)?;
             let actual = &mut buffer[..expected.len()];
             self.0.read(at, actual)?;
             for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
@@ -97,7 +98,7 @@ impl Medium {
                     return Err(StorageError::IoError);
                 }
             }
-            at += expected.len() as u32;
+            cursor += expected.len() as u64;
         }
         Ok(())
     }
@@ -226,7 +227,8 @@ pub(crate) fn detach_backend() {
 }
 
 fn validate_backend(backend: &dyn StorageBackend) -> Result<(), VarStoreError> {
-    let minimum = (edk2::FV_HEADER_LENGTH + edk2::VS_HEADER_LENGTH) as u32;
+    let minimum = u32::try_from(edk2::FV_HEADER_LENGTH + edk2::VS_HEADER_LENGTH)
+        .expect("fixed variable-store headers fit in u32");
     if backend.size() < minimum
         || backend.program_granularity() != 1
         || backend.erase_granularity() == 0
@@ -338,25 +340,25 @@ fn configure_from_locator(
         .controller()
         .resolve_location(located.location)
         .ok_or(VarStoreError::NotInitialized)?;
-    let region = validate_variable_store_region(region, backend.controller().capacity())?;
+    let (offset, size) = validate_variable_store_region(region, backend.controller().capacity())?;
 
-    backend.set_base_offset(region.offset as u32);
-    backend.set_storage_size(region.size as u32);
+    backend.set_base_offset(offset);
+    backend.set_storage_size(size);
 
     if let FirmwareStorageLocation::OffsetWithMappedRead { phys_base, .. } = located.location {
         backend.set_mapped_read_base(phys_base);
         log::info!(
             "Variable store reads mapped at {:#x} (writes use SPI offset {:#x})",
             phys_base,
-            region.offset
+            offset
         );
     }
 
     log::info!(
         "Variable store configured from platform locator: '{}' base={:#x}, size={} KB",
         located.name.as_str(),
-        region.offset,
-        region.size / 1024
+        offset,
+        size / 1024
     );
 
     Ok(())
@@ -367,7 +369,7 @@ fn configure_from_locator(
 fn validate_variable_store_region(
     region: FirmwareStorageRegion,
     storage_capacity: Option<u64>,
-) -> Result<FirmwareStorageRegion, VarStoreError> {
+) -> Result<(u32, u32), VarStoreError> {
     let header_size = (edk2::FV_HEADER_LENGTH + edk2::VS_HEADER_LENGTH) as u64;
     if region.size < header_size {
         log::warn!(
@@ -378,23 +380,16 @@ fn validate_variable_store_region(
         return Err(VarStoreError::NotInitialized);
     }
 
-    if region.offset > u32::MAX as u64 || region.size > u32::MAX as u64 {
+    let (Ok(offset), Ok(size)) = (u32::try_from(region.offset), u32::try_from(region.size)) else {
         log::warn!(
             "Ignoring variable-store region outside 32-bit storage backend limits: offset={:#x}, size={:#x}",
             region.offset,
             region.size
         );
         return Err(VarStoreError::NotInitialized);
-    }
-
-    let Some(end) = region.offset.checked_add(region.size) else {
-        log::warn!(
-            "Ignoring overflowing variable-store region: offset={:#x}, size={:#x}",
-            region.offset,
-            region.size
-        );
-        return Err(VarStoreError::NotInitialized);
     };
+
+    let end = u64::from(offset) + u64::from(size);
 
     if end > u32::MAX as u64 + 1 {
         log::warn!(
@@ -417,7 +412,7 @@ fn validate_variable_store_region(
         return Err(VarStoreError::NotInitialized);
     }
 
-    Ok(region)
+    Ok((offset, size))
 }
 
 impl VarStore {
@@ -695,11 +690,12 @@ fn import_variables(records: &[edk2::FvVariable]) -> Result<(), VarStoreError> {
         client
             .import_variable(&crabefi_runtime_abi::VariableImport {
                 name_address: variable.name.as_ptr() as u64,
-                name_len: name_len as u32,
+                name_len: u32::try_from(name_len).map_err(|_| VarStoreError::DataTooLarge)?,
                 attributes: variable.attributes,
                 guid: variable.guid,
                 data_address: variable.data.as_ptr() as u64,
-                data_len: variable.data.len() as u32,
+                data_len: u32::try_from(variable.data.len())
+                    .map_err(|_| VarStoreError::DataTooLarge)?,
                 timestamp_valid: u32::from(variable.timestamp.is_some()),
                 timestamp,
             })
@@ -834,13 +830,15 @@ pub(crate) fn persist_firmware_variable(
         return Err(VarStoreError::DataTooLarge);
     }
     let data_len = u32::try_from(data.len()).map_err(|_| VarStoreError::DataTooLarge)?;
+    let name_len =
+        u32::try_from(name.as_units().len()).map_err(|_| VarStoreError::InvalidArgument)?;
     with_store(|store| store.write(guid, name.with_nul(), attributes, data, None, overflow))??;
 
     let client = crate::efi::runtime_image::installed().ok_or(VarStoreError::NotInitialized)?;
     client
         .import_variable(&crabefi_runtime_abi::VariableImport {
             name_address: name.as_units().as_ptr() as u64,
-            name_len: name.as_units().len() as u32,
+            name_len,
             attributes,
             guid: edk2::guid_to_bytes(guid),
             data_address: data.as_ptr() as u64,

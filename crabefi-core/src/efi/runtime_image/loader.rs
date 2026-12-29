@@ -215,8 +215,8 @@ fn validate_layout(
     for index in 0..usize::from(header.section_count) {
         let section = image.section(index).map_err(LoadError::InvalidFormat)?;
         if section.image_offset != watermark
-            || !section.image_offset.is_multiple_of(PAGE_SIZE as u32)
-            || !section.memory_size.is_multiple_of(PAGE_SIZE as u32)
+            || !u64::from(section.image_offset).is_multiple_of(PAGE_SIZE)
+            || !u64::from(section.memory_size).is_multiple_of(PAGE_SIZE)
         {
             return Err(LoadError::InvalidLayout);
         }

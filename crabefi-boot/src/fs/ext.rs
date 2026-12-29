@@ -127,20 +127,21 @@ impl ExtFilesystem {
         media: BlockDeviceInfo,
         discovery: bool,
     ) -> Option<Self> {
-        let (reader, uuid, label) = storage::with_disk(storage, |disk| {
+        let probe = storage::with_disk(storage, |disk| {
             if !same_fixed_media(media, disk.info()) {
-                return None;
+                return Err(BlockError::MediaChanged);
             }
-            let range =
-                BlockRange::new(disk, partition.first_lba, partition.size_sectors()).ok()?;
+            let range = BlockRange::new(disk, partition.first_lba, partition.size_sectors())?;
             let mut bytes = [0; size_of::<Superblock>()];
-            range.read(disk, SUPERBLOCK_OFFSET, &mut bytes).ok()?;
-            let superblock = Superblock::ref_from_bytes(&bytes).ok()?;
-            if !supported_superblock(superblock, range.byte_len(disk).ok()?) {
-                return None;
+            range.read(disk, SUPERBLOCK_OFFSET, &mut bytes)?;
+            let Ok(superblock) = Superblock::ref_from_bytes(&bytes) else {
+                return Ok(None);
+            };
+            if !supported_superblock(superblock, range.byte_len(disk)?) {
+                return Ok(None);
             }
             let uuid = Some(superblock.uuid).filter(|uuid| *uuid != [0; 16]);
-            Some((
+            Ok(Some((
                 PartitionReader {
                     storage,
                     range,
@@ -149,9 +150,18 @@ impl ExtFilesystem {
                 },
                 uuid,
                 superblock.label,
-            ))
-        })
-        .ok()??;
+            )))
+        });
+        let (reader, uuid, label) = match probe.and_then(core::convert::identity) {
+            Ok(probe) => probe?,
+            Err(err) => {
+                log::debug!(
+                    "Cannot probe ext filesystem at LBA {}: {err}",
+                    partition.first_lba
+                );
+                return None;
+            }
+        };
         match Ext4::load(Box::new(reader)) {
             Ok(volume) => Some(Self {
                 volume,

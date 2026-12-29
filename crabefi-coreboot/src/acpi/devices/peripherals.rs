@@ -101,7 +101,31 @@ fn evaluate(
     path: &AmlName,
     member: &str,
 ) -> Result<Option<WrappedObject>, acpi::aml::AmlError> {
-    interpreter.evaluate_if_present(AmlName::from_str(member)?.resolve(path)?, vec![])
+    evaluate_with_args(interpreter, path, member, Vec::new())
+}
+
+fn evaluate_with_args(
+    interpreter: &Interpreter<CrabEfiHandler>,
+    path: &AmlName,
+    member: &str,
+    args: Vec<WrappedObject>,
+) -> Result<Option<WrappedObject>, acpi::aml::AmlError> {
+    interpreter.evaluate_if_present(AmlName::from_str(member)?.resolve(path)?, args)
+}
+
+fn probe_member(
+    interpreter: &Interpreter<CrabEfiHandler>,
+    path: &AmlName,
+    member: &str,
+    args: Vec<WrappedObject>,
+) -> Option<WrappedObject> {
+    match evaluate_with_args(interpreter, path, member, args) {
+        Ok(value) => value,
+        Err(error) => {
+            log::debug!("ACPI: failed to evaluate {path}.{member}: {error:?}");
+            None
+        }
+    }
 }
 
 pub(super) fn present(interpreter: &Interpreter<CrabEfiHandler>, path: &AmlName) -> bool {
@@ -201,9 +225,9 @@ fn controller(
     if !present(interpreter, &path) || !powered(interpreter, &path) {
         return None;
     }
-    let hid = evaluate(interpreter, &path, "_HID").ok()??;
+    let hid = probe_member(interpreter, &path, "_HID", Vec::new())?;
     let hid = id(&hid).filter(|hid| supported.into_iter().any(|known| known == hid))?;
-    let crs = evaluate(interpreter, &path, "_CRS").ok()??;
+    let crs = probe_member(interpreter, &path, "_CRS", Vec::new())?;
     // The acpi crate's descriptor parser assumes complete headers.
     let Object::Buffer(bytes) = &*crs else {
         return None;
@@ -249,7 +273,7 @@ pub(super) fn connection(
     if !present(interpreter, path) || !powered(interpreter, path) {
         return None;
     }
-    let crs = evaluate(interpreter, path, "_CRS").ok()??;
+    let crs = probe_member(interpreter, path, "_CRS", Vec::new())?;
     let Object::Buffer(bytes) = &*crs else {
         return None;
     };
@@ -332,8 +356,7 @@ fn hid_descriptor_register(
         WrappedObject::new(Object::Integer(1)),
         WrappedObject::new(Object::Package(Vec::new())),
     ];
-    let dsm = AmlName::from_str("_DSM").ok()?.resolve(path).ok()?;
-    match &*interpreter.evaluate_if_present(dsm, args).ok()?? {
+    match &*probe_member(interpreter, path, "_DSM", args)? {
         Object::Integer(register) => u16::try_from(*register).ok(),
         _ => None,
     }

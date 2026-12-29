@@ -1036,8 +1036,13 @@ fn test_block_device_paths_are_unique(
 // Entry point
 // ============================================================================
 
+/// # Safety
+/// UEFI must supply its live system table and boot services.
 #[no_mangle]
-pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemTable) -> Status {
+pub unsafe extern "efiapi" fn efi_main(
+    image_handle: Handle,
+    system_table: *mut SystemTable,
+) -> Status {
     unsafe {
         CON_OUT = (*system_table).con_out;
         BOOT_SERVICES = (*system_table).boot_services;
@@ -1055,14 +1060,10 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
     // Locate Device Path Utilities
     let mut dpu_guid = device_path_utilities::PROTOCOL_GUID;
     let dpu_ptr = locate_protocol(&mut dpu_guid);
-    if dpu_ptr.is_null() {
-        println("[FAIL] locate_utilities: Device Path Utilities protocol not found");
-        total_failed += 1;
-    } else {
+    // SAFETY: this GUID selects the Device Path Utilities protocol table.
+    if let Some(dpu) = unsafe { dpu_ptr.cast::<device_path_utilities::Protocol>().as_ref() } {
         println("[PASS] locate_utilities: Device Path Utilities protocol found");
         total_passed += 1;
-
-        let dpu = unsafe { &*(dpu_ptr as *const device_path_utilities::Protocol) };
         let (p, f) = test_device_path_utilities(dpu);
         total_passed += p;
         total_failed += f;
@@ -1070,14 +1071,10 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
         // Locate Device Path To Text
         let mut dpt_guid = device_path_to_text::PROTOCOL_GUID;
         let dpt_ptr = locate_protocol(&mut dpt_guid);
-        if dpt_ptr.is_null() {
-            println("[FAIL] locate_to_text: Device Path To Text protocol not found");
-            total_failed += 1;
-        } else {
+        // SAFETY: this GUID selects the Device Path To Text protocol table.
+        if let Some(dpt) = unsafe { dpt_ptr.cast::<device_path_to_text::Protocol>().as_ref() } {
             println("[PASS] locate_to_text: Device Path To Text protocol found");
             total_passed += 1;
-
-            let dpt = unsafe { &*(dpt_ptr as *const device_path_to_text::Protocol) };
             let (p, f) = test_device_path_to_text(dpu, dpt);
             total_passed += p;
             total_failed += f;
@@ -1093,19 +1090,26 @@ pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemT
             // Locate Device Path From Text
             let mut dpft_guid = device_path_from_text::PROTOCOL_GUID;
             let dpft_ptr = locate_protocol(&mut dpft_guid);
-            if dpft_ptr.is_null() {
-                println("[FAIL] locate_from_text: Device Path From Text protocol not found");
-                total_failed += 1;
-            } else {
+            // SAFETY: this GUID selects the Device Path From Text protocol table.
+            if let Some(dpft) =
+                unsafe { dpft_ptr.cast::<device_path_from_text::Protocol>().as_ref() }
+            {
                 println("[PASS] locate_from_text: Device Path From Text protocol found");
                 total_passed += 1;
-
-                let dpft = unsafe { &*(dpft_ptr as *const device_path_from_text::Protocol) };
                 let (p, f) = test_device_path_from_text(dpu, dpft, dpt);
                 total_passed += p;
                 total_failed += f;
+            } else {
+                println("[FAIL] locate_from_text: Device Path From Text protocol not found");
+                total_failed += 1;
             }
+        } else {
+            println("[FAIL] locate_to_text: Device Path To Text protocol not found");
+            total_failed += 1;
         }
+    } else {
+        println("[FAIL] locate_utilities: Device Path Utilities protocol not found");
+        total_failed += 1;
     }
 
     // Summary

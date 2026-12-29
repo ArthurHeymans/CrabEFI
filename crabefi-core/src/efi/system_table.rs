@@ -718,7 +718,8 @@ pub fn install_tpm_event_log() {
             return;
         }
         *final_events = Some(Tcg2FinalEventsStorage {
-            table_addr: table_addr as usize,
+            table_addr: usize::try_from(table_addr)
+                .expect("allocated TPM event table fits in mapped memory"),
             used: 0,
         });
     }

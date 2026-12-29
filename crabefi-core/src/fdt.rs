@@ -309,9 +309,15 @@ fn extract_pcie(dt: &fdt::Fdt, info: &mut PlatformInfo) {
                 if bytes.len() != 8 {
                     None
                 } else {
-                    let start = u32::from_be_bytes(bytes[0..4].try_into().expect("four bytes"));
-                    let end = u32::from_be_bytes(bytes[4..8].try_into().expect("four bytes"));
-                    (start <= end && end <= u8::MAX as u32).then_some((start as u8, end as u8))
+                    let start = u8::try_from(u32::from_be_bytes(
+                        bytes[0..4].try_into().expect("four bytes"),
+                    ))
+                    .ok();
+                    let end = u8::try_from(u32::from_be_bytes(
+                        bytes[4..8].try_into().expect("four bytes"),
+                    ))
+                    .ok();
+                    start.zip(end).filter(|(s, e)| s <= e)
                 }
             }
         };
@@ -576,6 +582,9 @@ struct PciRange {
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+tock_registers::register_bitfields![u32, PciPhysHi [SPACE_CODE OFFSET(24) NUMBITS(2) []]];
+
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 impl PciRange {
     fn parse(bytes: &[u8], parent_cells: usize, size_cells: usize) -> Option<Self> {
         // A PCI child address is three cells: flags followed by a 64-bit base.
@@ -584,7 +593,7 @@ impl PciRange {
         let (cpu_base, tail) = take_cells(tail, parent_cells)?;
         let (size, tail) = take_cells(tail, size_cells)?;
         tail.is_empty().then_some(Self {
-            kind: (flags.get() >> 24) & 0x03,
+            kind: tock_registers::LocalRegisterCopy::new(flags.get()).read(PciPhysHi::SPACE_CODE),
             device_base: device_base.get(),
             cpu_base,
             size,

@@ -20,6 +20,10 @@ impl Rgb {
     }
 
     /// Linearly interpolate between `self` and `other` by `t` (0..=255).
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the weights sum to 255, so each weighted average is at most 255"
+    )]
     pub const fn lerp(self, other: Self, t: u8) -> Self {
         let t16 = t as u16;
         let inv = 255 - t16;
@@ -94,17 +98,20 @@ impl TextStyle {
 
 /// Height of a font in pixels.
 pub fn font_height(size: FontSize) -> u32 {
-    size.raster_height().val() as u32
+    u32::try_from(size.raster_height().val()).expect("font raster height fits in u32")
 }
 
 /// Width of a single glyph in pixels (monospace — same for all chars).
 pub fn font_width(size: FontSize) -> u32 {
-    get_raster_width(FontWeight::Regular, size.raster_height()) as u32
+    u32::try_from(get_raster_width(FontWeight::Regular, size.raster_height()))
+        .expect("font raster width fits in u32")
 }
 
 /// Pixel width of a string at the given size.
 pub fn text_width(s: &str, size: FontSize) -> u32 {
-    s.chars().count() as u32 * font_width(size)
+    u32::try_from(s.chars().count())
+        .unwrap_or(u32::MAX)
+        .saturating_mul(font_width(size))
 }
 
 /// Width-bounded labels, preserving UTF-8 boundaries and reserving an ellipsis.
@@ -233,10 +240,10 @@ pub fn draw_char_styled(fb: &FramebufferInfo, px: i32, py: i32, ch: char, style:
         },
     };
 
-    for (row, raster_row) in raster.rows().enumerate() {
-        for (col, &alpha) in raster_row.iter().enumerate() {
-            let sx = px + col as i32;
-            let sy = py + row as i32;
+    for (row, raster_row) in (0..).zip(raster.rows()) {
+        for (col, &alpha) in (0..).zip(raster_row) {
+            let sx = px.saturating_add(col);
+            let sy = py.saturating_add(row);
             if sx < 0 || sy < 0 || sx >= fb.width as i32 || sy >= fb.height as i32 {
                 continue;
             }
@@ -258,12 +265,8 @@ pub fn draw_char_styled(fb: &FramebufferInfo, px: i32, py: i32, ch: char, style:
                 Some(b) => b,
                 None => read_fb_pixel(fb, sx as u32, sy as u32),
             };
-            let a = alpha as u16;
-            let inv = 255 - a;
-            let r = ((fg.r as u16 * a + bg_color.r as u16 * inv) / 255) as u8;
-            let g = ((fg.g as u16 * a + bg_color.g as u16 * inv) / 255) as u8;
-            let b = ((fg.b as u16 * a + bg_color.b as u16 * inv) / 255) as u8;
-            unsafe { fb.write_pixel(sx as u32, sy as u32, r, g, b) };
+            let c = bg_color.lerp(fg, alpha);
+            unsafe { fb.write_pixel(sx as u32, sy as u32, c.r, c.g, c.b) };
         }
     }
 }
@@ -296,13 +299,15 @@ pub fn draw_text_bold(
 
 /// Draw a string in `style`. Returns pixel width.
 pub fn draw_text_styled(fb: &FramebufferInfo, px: i32, py: i32, s: &str, style: TextStyle) -> u32 {
-    let gw = font_width(style.size) as i32;
+    let gw = font_width(style.size);
     let mut x = px;
+    let mut width = 0u32;
     for ch in s.chars() {
         draw_char_styled(fb, x, py, ch, style);
-        x += gw;
+        x = x.saturating_add_unsigned(gw);
+        width = width.saturating_add(gw);
     }
-    s.chars().count() as u32 * gw as u32
+    width
 }
 
 /// Draw text right-aligned ending at `rx + rw`.

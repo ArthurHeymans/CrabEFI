@@ -35,14 +35,17 @@ pub const FV_SIGNATURE: u32 = 0x4856_465F;
 /// FV header revision
 pub const FV_REVISION: u8 = 0x02;
 
+const FV_HEADER_BYTES: u16 = 0x48;
+const VS_HEADER_BYTES: u16 = 0x1C;
+
 /// Firmware Volume header length (including one block map entry + terminator)
-pub const FV_HEADER_LENGTH: usize = 0x48; // 72 bytes
+pub const FV_HEADER_LENGTH: usize = FV_HEADER_BYTES as usize;
 
 /// Variable Store header length
-pub const VS_HEADER_LENGTH: usize = 0x1C; // 28 bytes
+pub const VS_HEADER_LENGTH: usize = VS_HEADER_BYTES as usize;
 
 /// Offset where variable records begin (FV header + VS header)
-pub const VARIABLE_DATA_OFFSET: u32 = (FV_HEADER_LENGTH + VS_HEADER_LENGTH) as u32;
+pub const VARIABLE_DATA_OFFSET: u32 = FV_HEADER_BYTES as u32 + VS_HEADER_BYTES as u32;
 
 /// Variable record start marker
 pub const VARIABLE_DATA: u16 = 0x55AA;
@@ -74,11 +77,14 @@ pub fn is_added(state: u8) -> bool {
     state & USED == VAR_ADDED & USED
 }
 
+const VAR_HEADER_BYTES: u32 = 32;
+const AUTH_VAR_HEADER_BYTES: u32 = 60;
+
 /// Non-authenticated variable header size
-pub const VAR_HEADER_SIZE: usize = 32;
+pub const VAR_HEADER_SIZE: usize = VAR_HEADER_BYTES as usize;
 
 /// Authenticated variable header size used for all newly written records.
-pub const AUTH_VAR_HEADER_SIZE: usize = 60;
+pub const AUTH_VAR_HEADER_SIZE: usize = AUTH_VAR_HEADER_BYTES as usize;
 
 /// EFI System NV Data FV GUID: {fff12b8d-7696-4c8b-a985-2747075b4f50}
 /// Used in the Firmware Volume header's FileSystemGuid field.
@@ -208,7 +214,7 @@ impl FvStoreHeaders {
             signature: U32::new(FV_SIGNATURE),
             // Standard NV variable store attributes.
             attributes: U32::new(0x0004_FEFF),
-            header_length: U16::new(FV_HEADER_LENGTH as u16),
+            header_length: U16::new(FV_HEADER_BYTES),
             checksum: U16::new(0),
             ext_header_offset: U16::new(0),
             reserved: 0,
@@ -266,9 +272,9 @@ pub fn variable_data_size(vs_size: u32, region_size: u32) -> Option<u32> {
 
     // Select the PI convention before calculating the data bound. In
     // particular, a partial store must not gain 28 bytes of readable data.
-    let store_capacity = region_size.checked_sub(FV_HEADER_LENGTH as u32)?;
+    let store_capacity = region_size.checked_sub(u32::from(FV_HEADER_BYTES))?;
     (vs_size <= store_capacity)
-        .then(|| vs_size.checked_sub(VS_HEADER_LENGTH as u32))
+        .then(|| vs_size.checked_sub(u32::from(VS_HEADER_BYTES)))
         .flatten()
         .filter(|size| *size <= data_capacity)
 }
@@ -295,11 +301,7 @@ pub fn read_variable_data_from_region(
     name: &[u16],
     data_out: &mut [u8],
 ) -> Option<usize> {
-    if region.len() > u32::MAX as usize {
-        return None;
-    }
-
-    let validation = validate(region, region.len() as u32)?;
+    let validation = validate(region, u32::try_from(region.len()).ok()?)?;
     let mut read_fn = |offset: u32, buf: &mut [u8]| -> bool {
         let offset = offset as usize;
         let Some(end) = offset.checked_add(buf.len()) else {
@@ -375,10 +377,10 @@ where
     F: FnMut(u32, &mut [u8]) -> bool,
 {
     let hdr_size = if auth_format {
-        AUTH_VAR_HEADER_SIZE
+        AUTH_VAR_HEADER_BYTES
     } else {
-        VAR_HEADER_SIZE
-    } as u32;
+        VAR_HEADER_BYTES
+    };
 
     let target_name_chars = name.iter().position(|&ch| ch == 0).unwrap_or(name.len());
     if target_name_chars == 0 {

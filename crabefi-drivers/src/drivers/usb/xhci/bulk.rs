@@ -3,7 +3,7 @@
 use xhci::context::EndpointType;
 use xhci::ring::trb::{command, event, transfer};
 
-use super::{TrbRing, XhciError};
+use super::{TRANSFER_EVENT_CONTROL, TrbRing, XhciError};
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDirection, DmaMask};
 use crate::drivers::pci;
@@ -12,7 +12,8 @@ const TD_MAX_TRANSFER_SIZE: usize = 0x10000;
 
 /// Offset to a 64 KiB boundary in device (not necessarily CPU) address space.
 fn bulk_dma_offset(address: u64) -> usize {
-    (address.wrapping_neg() & (TD_MAX_TRANSFER_SIZE as u64 - 1)) as usize
+    let [lo, hi, ..] = address.wrapping_neg().to_le_bytes();
+    usize::from(u16::from_le_bytes([lo, hi]))
 }
 
 /// Lifecycle state of one persistent interrupt-IN poll.
@@ -57,9 +58,12 @@ impl InterruptPoll {
             return false;
         };
         let pointer = u64::from(raw[0]) | (u64::from(raw[1]) << 32);
-        let slot = (raw[3] >> 24) as u8;
-        let dci = ((raw[3] >> 16) & 0x1f) as u8;
-        if super::raw_trb_type(&raw) == 32 && self.slot == slot && self.dci == dci && *td == pointer
+        // Match ownership before validating the event; even a malformed event
+        // must be passed to the poller if it identifies the outstanding TD.
+        if super::raw_trb_type(&raw) == 32
+            && u32::from(self.slot) == TRANSFER_EVENT_CONTROL::SLOT_ID.read(raw[3])
+            && u32::from(self.dci) == TRANSFER_EVENT_CONTROL::ENDPOINT_ID.read(raw[3])
+            && *td == pointer
         {
             let bounce = bounce.take();
             let offset = *offset;
@@ -105,11 +109,11 @@ impl super::XhciController {
             return Ok(0);
         }
         self.poll_interrupt_events()?;
-        let in_dci = (endpoint as usize * 2) + 1;
+        let in_dci = endpoint * 2 + 1;
         let index = self
             .interrupt_polls
             .iter()
-            .position(|poll| poll.slot == slot_id && poll.dci == in_dci as u8);
+            .position(|poll| poll.slot == slot_id && poll.dci == in_dci);
         let mut transferred = 0;
         let (bounce, offset, len) = if let Some(index) = index {
             match &self.interrupt_polls[index].state {
@@ -154,7 +158,7 @@ impl super::XhciController {
                 event::TransferEvent::try_from(raw).map_err(|_| XhciError::InvalidParameter)?;
             let code = event.completion_code();
             if code == Ok(event::CompletionCode::StallError) {
-                if self.reset_endpoint(slot_id, in_dci as u8).is_ok() {
+                if self.reset_endpoint(slot_id, in_dci).is_ok() {
                     return Err(XhciError::StallError);
                 }
                 // Recovery failed: leak the bounce buffer and quarantine the poll
@@ -212,7 +216,7 @@ impl super::XhciController {
         )?;
         self.interrupt_polls.push(InterruptPoll {
             slot: slot_id,
-            dci: in_dci as u8,
+            dci: in_dci,
             state: PollState::InFlight {
                 td,
                 bounce: Some(bounce),
@@ -221,7 +225,7 @@ impl super::XhciController {
             },
         });
         barrier::mmio_write();
-        self.ring_doorbell(slot_id, in_dci as u8);
+        self.ring_doorbell(slot_id, in_dci);
         Ok(transferred)
     }
 
@@ -291,14 +295,17 @@ impl super::XhciController {
             .and_then(|s| s.as_deref_mut())
             .ok_or(XhciError::DeviceNotFound)?;
 
-        let in_dci = (bulk_in as usize * 2) + 1;
-        let out_dci = bulk_out as usize * 2;
         if !(1..=15).contains(&bulk_in)
             || !(1..=15).contains(&bulk_out)
             || in_max_packet == 0
             || out_max_packet == 0
-            || slot.transfer_rings[in_dci - 1].is_some()
-            || slot.transfer_rings[out_dci - 1].is_some()
+        {
+            return Err(XhciError::InvalidParameter);
+        }
+        let in_dci = bulk_in * 2 + 1;
+        let out_dci = bulk_out * 2;
+        if slot.transfer_rings[usize::from(in_dci - 1)].is_some()
+            || slot.transfer_rings[usize::from(out_dci - 1)].is_some()
         {
             return Err(XhciError::InvalidParameter);
         }
@@ -327,17 +334,19 @@ impl super::XhciController {
 
         // Copy slot context from device context
         Self::copy_device_slot_context(input, slot.device_ctx_ptr(), context_size);
-        let slot_ctx = Self::input_slot_context(input, context_size);
-        slot_ctx.set_context_entries(slot_ctx.context_entries().max(in_dci.max(out_dci) as u8));
+        // SAFETY: this is the slot's aligned input context, not yet published.
+        let input = unsafe { Self::input_context(input, context_size) };
+        let slot_ctx = input.device_mut().slot_mut();
+        slot_ctx.set_context_entries(slot_ctx.context_entries().max(in_dci.max(out_dci)));
 
         // Set up endpoint contexts
-        let control = Self::input_control_context(input, context_size);
+        let control = input.control_mut();
         control.set_add_context_flag(0);
-        control.set_add_context_flag(in_dci);
-        control.set_add_context_flag(out_dci);
+        control.set_add_context_flag(usize::from(in_dci));
+        control.set_add_context_flag(usize::from(out_dci));
 
         // Bulk IN endpoint
-        let in_ep_ctx = Self::input_ep_context(input, context_size, in_dci - 1);
+        let in_ep_ctx = input.device_mut().endpoint_mut(usize::from(in_dci));
         in_ep_ctx.set_endpoint_type(EndpointType::BulkIn);
         in_ep_ctx.set_max_packet_size(in_max_packet);
         in_ep_ctx.set_max_burst_size(0);
@@ -347,7 +356,7 @@ impl super::XhciController {
         in_ep_ctx.set_average_trb_length(in_max_packet);
 
         // Bulk OUT endpoint
-        let out_ep_ctx = Self::input_ep_context(input, context_size, out_dci - 1);
+        let out_ep_ctx = input.device_mut().endpoint_mut(usize::from(out_dci));
         out_ep_ctx.set_endpoint_type(EndpointType::BulkOut);
         out_ep_ctx.set_max_packet_size(out_max_packet);
         out_ep_ctx.set_max_burst_size(0);
@@ -383,8 +392,8 @@ impl super::XhciController {
         let slot = self
             .get_slot_mut(slot_id)
             .expect("slot lives during synchronous command");
-        slot.transfer_rings[in_dci - 1] = Some(in_ring);
-        slot.transfer_rings[out_dci - 1] = Some(out_ring);
+        slot.transfer_rings[usize::from(in_dci - 1)] = Some(in_ring);
+        slot.transfer_rings[usize::from(out_dci - 1)] = Some(out_ring);
         result.map(|_| ())
     }
 
@@ -408,11 +417,10 @@ impl super::XhciController {
             return Ok(0);
         }
 
-        let dci = if is_in {
-            (ep as usize * 2) + 1
-        } else {
-            ep as usize * 2
-        };
+        if !(1..=15).contains(&ep) {
+            return Err(XhciError::InvalidParameter);
+        }
+        let dci = ep * 2 + u8::from(is_in);
 
         log::trace!(
             "xHCI: bulk_transfer slot={} ep={} dci={} dir={} len={} addr={:#x}",
@@ -465,12 +473,12 @@ impl super::XhciController {
             let td = self.queue_bulk_trb(slot_id, dci, is_in, dma_address, chunk_len)?;
 
             barrier::mmio_write();
-            self.ring_doorbell(slot_id, dci as u8);
+            self.ring_doorbell(slot_id, dci);
 
             // Error completions halt the endpoint, but recovery must also skip
             // the old TD before a later doorbell can resume it. Release the
             // buffer only after recovery confirms that it is no longer reachable.
-            match self.wait_transfer_td(slot_id, dci as u8, td) {
+            match self.wait_transfer_td(slot_id, dci, td) {
                 Ok(residual) => {
                     bounce
                         .sync_for_cpu(0..bounce.len(), direction)
@@ -505,9 +513,9 @@ impl super::XhciController {
                         dci
                     );
                     let recovery = if matches!(error, XhciError::Timeout) {
-                        self.stop_endpoint(slot_id, dci as u8)
+                        self.stop_endpoint(slot_id, dci)
                     } else {
-                        self.reset_endpoint(slot_id, dci as u8)
+                        self.reset_endpoint(slot_id, dci)
                     };
                     if let Err(recovery) = recovery {
                         log::warn!("xHCI: Failed to recover bulk endpoint: {:?}", recovery);
@@ -520,7 +528,7 @@ impl super::XhciController {
                             .get_mut(slot_id as usize)
                             .and_then(Option::as_mut)
                         {
-                            slot.transfer_rings[dci - 1] = None;
+                            slot.transfer_rings[usize::from(dci - 1)] = None;
                         }
                     } else if let Err(sync) = bounce.sync_for_cpu(0..bounce.len(), direction) {
                         log::warn!("xHCI: Failed to reclaim bulk DMA ownership: {:?}", sync);
@@ -537,7 +545,7 @@ impl super::XhciController {
                         .get_mut(slot_id as usize)
                         .and_then(Option::as_mut)
                     {
-                        slot.transfer_rings[dci - 1] = None;
+                        slot.transfer_rings[usize::from(dci - 1)] = None;
                     }
                     return Err(e);
                 }
@@ -558,7 +566,7 @@ impl super::XhciController {
     fn queue_bulk_trb(
         &mut self,
         slot_id: u8,
-        dci: usize,
+        dci: u8,
         is_in: bool,
         dma_address: u64,
         len: usize,
@@ -572,13 +580,13 @@ impl super::XhciController {
             .and_then(|s| s.as_deref_mut())
             .ok_or(XhciError::DeviceNotFound)?;
 
-        let ring = slot.transfer_rings[dci - 1]
+        let ring = slot.transfer_rings[usize::from(dci - 1)]
             .as_mut()
             .ok_or(XhciError::DeviceNotFound)?;
 
         let mut trb = transfer::Normal::new();
         trb.set_data_buffer_pointer(dma_address)
-            .set_trb_transfer_length(len as u32)
+            .set_trb_transfer_length(u32::try_from(len).map_err(|_| XhciError::InvalidParameter)?)
             .set_interrupt_on_completion();
         if is_in {
             trb.set_interrupt_on_short_packet();

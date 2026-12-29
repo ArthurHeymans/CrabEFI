@@ -3,6 +3,7 @@
 //! Pad configuration stays with the firmware that owns the pin mux.
 
 use core::convert::Infallible;
+use core::ptr::{NonNull, with_exposed_provenance_mut};
 use embedded_hal::digital::{ErrorType, InputPin};
 use tock_registers::{
     interfaces::{Readable, Writeable},
@@ -40,8 +41,12 @@ impl GpioPin {
         if offset + 4 > size {
             return Err(Error::PinOutOfRange);
         }
+        let control = NonNull::<ReadWrite<u32, Control::Register>>::new(
+            with_exposed_provenance_mut(base + offset),
+        )
+        .ok_or(Error::InvalidRegion)?;
         // SAFETY: an aligned register inside the caller's validated bank.
-        let control = unsafe { &*((base + offset) as *const ReadWrite<u32, Control::Register>) };
+        let control = unsafe { control.as_ref() };
         Ok(Self { control })
     }
 

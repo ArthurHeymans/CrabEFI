@@ -40,7 +40,8 @@ crabefi_runtime_abi::runtime_exports!(define_runtime_exports);
 /// `F` must be the function pointer type of the export at `base + offset`.
 unsafe fn entry_point<F: Copy>(base: u64, offset: u32) -> F {
     const { assert!(core::mem::size_of::<F>() == core::mem::size_of::<usize>()) };
-    let address = base.wrapping_add(u64::from(offset)) as usize;
+    let address = usize::try_from(base.wrapping_add(u64::from(offset)))
+        .expect("runtime image export is in mapped memory");
     // SAFETY: `F` is a pointer-sized function pointer type naming this address.
     unsafe { core::mem::transmute_copy(&address) }
 }

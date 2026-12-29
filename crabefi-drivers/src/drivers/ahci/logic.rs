@@ -142,27 +142,23 @@ pub const fn encode_read_fis(addressing: AtaAddressing, lba: u64, count: u32) ->
     if lba >= limit || count == 0 {
         return None;
     }
+    let [lba0, lba1, lba2, lba3, lba4, lba5, _, _] = lba.to_le_bytes();
+    // ATA encodes the maximum count as zero in the corresponding field width.
+    let [count_low, count_high, _, _] = count.to_le_bytes();
     match addressing {
         AtaAddressing::Lba28 if count <= 256 => Some(ReadFis {
             command: ATA_CMD_READ_DMA,
-            lba: [lba as u8, (lba >> 8) as u8, (lba >> 16) as u8, 0, 0, 0],
-            device: 0x40 | ((lba >> 24) as u8 & 0x0f),
-            count_low: if count == 256 { 0 } else { count as u8 },
+            lba: [lba0, lba1, lba2, 0, 0, 0],
+            device: 0x40 | lba3,
+            count_low,
             count_high: 0,
         }),
         AtaAddressing::Lba48 if count <= 65536 => Some(ReadFis {
             command: ATA_CMD_READ_DMA_EXT,
-            lba: [
-                lba as u8,
-                (lba >> 8) as u8,
-                (lba >> 16) as u8,
-                (lba >> 24) as u8,
-                (lba >> 32) as u8,
-                (lba >> 40) as u8,
-            ],
+            lba: [lba0, lba1, lba2, lba3, lba4, lba5],
             device: 0x40,
-            count_low: count as u8,
-            count_high: (count >> 8) as u8,
+            count_low,
+            count_high,
         }),
         _ => None,
     }
@@ -189,15 +185,6 @@ pub const fn encode_trusted_fis(protocol_id: u8, sp_specific: u16, blocks: u16) 
         lba: [blocks_high, sp_low, sp_high],
         count: blocks_low,
     }
-}
-
-/// Return whether an ATAPI task-file error (`PxTFD`) reports a `CHECK CONDITION`
-/// whose high error nibble warrants issuing SCSI `REQUEST SENSE`
-/// (`0x02` = NOT READY, `0x06` = UNIT ATTENTION).
-pub const fn atapi_tfd_needs_request_sense(tfd: u32) -> bool {
-    let sts_err = (tfd & 0x01) != 0;
-    let sense_key = (tfd >> 12) & 0x0f;
-    sts_err && matches!(sense_key, 0x02 | 0x06)
 }
 
 /// Decoded SCSI sense tuple (`Sense Key`, `ASC`, `ASCQ`) from `REQUEST SENSE`.

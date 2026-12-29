@@ -41,17 +41,11 @@ const EFI_FILE_DIRECTORY: u64 = 0x0000000000000010;
 /// 1 KiB is plenty for a single EFI_FILE_INFO + 255-char filename.
 static mut INFO_BUF: [u8; 1024] = [0u8; 1024];
 
-/// UTF-16 → ASCII scratch buffer for printing filenames.
-static mut NAME_BUF: [u8; 512] = [0u8; 512];
-
 fn info_buf_ptr() -> *mut u8 {
     core::ptr::addr_of_mut!(INFO_BUF) as *mut u8
 }
 fn info_buf_len() -> usize {
     1024
-}
-fn name_buf_ptr() -> *mut u8 {
-    core::ptr::addr_of_mut!(NAME_BUF) as *mut u8
 }
 
 static mut CON_OUT: *mut r_efi::protocols::simple_text_output::Protocol = core::ptr::null_mut();
@@ -94,21 +88,18 @@ fn println(s: &str) {
     print("\n");
 }
 
-/// Convert a null-terminated CHAR16 string to a UTF-8 byte slice (ASCII only)
-/// stored in the global NAME_BUF. Returns the length used.
-unsafe fn char16_to_ascii(ptr: *const Char16) -> usize {
-    let buf = name_buf_ptr();
-    let mut i = 0;
-    loop {
-        let ch = *ptr.add(i);
-        if ch == 0 || i >= 511 {
-            break;
-        }
-        *buf.add(i) = if ch < 128 { ch as u8 } else { b'?' };
-        i += 1;
-    }
-    *buf.add(i) = 0;
-    i
+/// Convert the CHAR16 filename to ASCII for display, replacing non-ASCII units.
+fn char16_to_ascii(name: &[u8], out: &mut [u8]) -> usize {
+    let units = name
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes);
+    out.iter_mut()
+        .zip(units.take_while(|&unit| unit != 0))
+        .map(|(byte, unit)| *byte = u8::try_from(unit).ok().filter(u8::is_ascii).unwrap_or(b'?'))
+        .count()
 }
 
 // ── test logic ───────────────────────────────────────────────────────────
@@ -418,14 +409,20 @@ fn run_tests(image_handle: Handle, system_table: *mut SystemTable) -> bool {
 
         entry_count += 1;
 
-        // Extract filename from EFI_FILE_INFO
-        let info = unsafe { &*(info_buf_ptr() as *const FileInfo) };
-        let name_ptr =
-            unsafe { info_buf_ptr().add(core::mem::size_of::<FileInfo>()) as *const Char16 };
-        let name_len = unsafe { char16_to_ascii(name_ptr) };
-        let name_str = unsafe {
-            core::str::from_utf8_unchecked(core::slice::from_raw_parts(name_buf_ptr(), name_len))
-        };
+        let header_len = core::mem::size_of::<FileInfo>();
+        if !(header_len..=info_buf_len()).contains(&read_size) {
+            println("[FAIL] File.Read returned an invalid EFI_FILE_INFO size");
+            all_ok = false;
+            break;
+        }
+        // SAFETY: File.Read completed and returned at most the buffer size.
+        // FileInfo contains only integers and the byte buffer may be unaligned.
+        let info = unsafe { info_buf_ptr().cast::<FileInfo>().read_unaligned() };
+        // SAFETY: the initialized scratch buffer is not reused while `entry` is borrowed.
+        let entry = unsafe { core::slice::from_raw_parts(info_buf_ptr(), read_size) };
+        let mut name = [0; 511];
+        let name_len = char16_to_ascii(&entry[header_len..], &mut name);
+        let name_str = core::str::from_utf8(&name[..name_len]).expect("ASCII filename");
 
         // Skip "." and ".."
         if name_str == "." || name_str == ".." {
@@ -538,8 +535,13 @@ fn fmt_dec(mut v: u64, buf: &mut [u8; 20]) -> usize {
 
 // ── entry point ──────────────────────────────────────────────────────────
 
+/// # Safety
+/// UEFI must supply its live system table and this application's image handle.
 #[no_mangle]
-pub extern "efiapi" fn efi_main(image_handle: Handle, system_table: *mut SystemTable) -> Status {
+pub unsafe extern "efiapi" fn efi_main(
+    image_handle: Handle,
+    system_table: *mut SystemTable,
+) -> Status {
     unsafe {
         CON_OUT = (*system_table).con_out;
     }

@@ -10,7 +10,8 @@ const TRB_BOUNDARY: usize = 0x10000;
 
 /// A Data Stage TRB must not cross a 64 KiB boundary in device address space.
 fn ep0_data_offset(address: u64, len: usize) -> usize {
-    let to_boundary = TRB_BOUNDARY - ((address as usize) & (TRB_BOUNDARY - 1));
+    let [lo, hi, ..] = address.to_le_bytes();
+    let to_boundary = TRB_BOUNDARY - usize::from(u16::from_le_bytes([lo, hi]));
     if len <= to_boundary { 0 } else { to_boundary }
 }
 
@@ -133,7 +134,7 @@ impl super::XhciController {
             let mut data_trb = transfer::DataStage::new();
             data_trb
                 .set_data_buffer_pointer(buffer.dma_address() + offset as u64)
-                .set_trb_transfer_length(data_len as u32)
+                .set_trb_transfer_length(u32::from(length))
                 .set_direction(if is_in {
                     transfer::Direction::In
                 } else {
@@ -235,9 +236,11 @@ impl super::XhciController {
                 core::ptr::write_bytes(input, 0, Self::input_context_len(context_size));
             }
             Self::copy_device_ep_context(input, slot.device_ctx_ptr(), context_size, 0);
-            let ep0 = Self::input_ep_context(input, context_size, 0);
+            // SAFETY: this is the slot's aligned input context, not yet published.
+            let input = unsafe { Self::input_context(input, context_size) };
+            let ep0 = input.device_mut().endpoint_mut(1);
             ep0.set_max_packet_size(max_packet);
-            Self::input_control_context(input, context_size).set_add_context_flag(1);
+            input.control_mut().set_add_context_flag(1);
             slot.sync_input_ctx_for_device()?;
             slot.input_ctx_dma()
         };

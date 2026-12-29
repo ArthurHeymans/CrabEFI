@@ -35,7 +35,7 @@ const CTRL_CMD_HADDR: u64 = 0x60;
 const CTRL_RSP_SIZE: u64 = 0x64;
 const CTRL_RSP_ADDR: u64 = 0x68;
 /// Bytes of the register page the driver touches, up to `CTRL_RSP_ADDR`.
-const REGISTERS_SIZE: usize = CTRL_RSP_ADDR as usize + 8;
+const REGISTERS_SIZE: u64 = CTRL_RSP_ADDR + 8;
 const CTRL_REQ_CMD_READY: u32 = 1 << 0;
 const CTRL_REQ_GO_IDLE: u32 = 1 << 1;
 const CTRL_STS_ERROR: u32 = 1 << 0;
@@ -134,7 +134,8 @@ impl CrbMmio {
             return Err(TcgError::InternalError);
         }
         // SAFETY: the caller guarantees the register page is mapped.
-        let regs = unsafe { MmioRegion::try_new(base, REGISTERS_SIZE) }.map_err(|e| {
+        let size = usize::try_from(REGISTERS_SIZE).expect("CRB registers fit in one page");
+        let regs = unsafe { MmioRegion::try_new(base, size) }.map_err(|e| {
             log::info!("No usable TPM CRB at {:#x}: {}", control_area, e);
             TcgError::InternalError
         })?;

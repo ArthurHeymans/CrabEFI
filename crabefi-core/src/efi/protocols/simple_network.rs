@@ -102,8 +102,9 @@ fn initial_mode(mac: MacAddress) -> snp::Mode {
     snp::Mode {
         state: snp::STOPPED,
         hw_address_size: 6,
-        media_header_size: ETHERNET_HEADER_LEN as u32,
-        max_packet_size: ETHERNET_MTU as u32,
+        media_header_size: u32::try_from(ETHERNET_HEADER_LEN)
+            .expect("Ethernet header length fits in u32"),
+        max_packet_size: u32::try_from(ETHERNET_MTU).expect("Ethernet MTU fits in u32"),
         nvram_size: 0,
         nvram_access_size: 0,
         receive_filter_mask: supported_filters,
@@ -360,10 +361,13 @@ unsafe extern "efiapi" fn snp_receive_filters(
         }
 
         // Disable requested bits first, then enable requested bits.
-        let next_setting = (state.mode.receive_filter_setting & !disable) | enable;
-        let filters = ReceiveFilters::from_bits_truncate(next_setting);
-        state.device(|dev| dev.set_receive_filters(filters))?;
-        state.mode.receive_filter_setting = next_setting;
+        let mut filters = ReceiveFilters::from_bits_retain(state.mode.receive_filter_setting);
+        filters.remove(ReceiveFilters::from_bits_retain(disable));
+        filters.insert(ReceiveFilters::from_bits_retain(enable));
+        state.device(|dev| {
+            dev.set_receive_filters(ReceiveFilters::from_bits_truncate(filters.bits()))
+        })?;
+        state.mode.receive_filter_setting = filters.bits();
         Ok(())
     })
 }

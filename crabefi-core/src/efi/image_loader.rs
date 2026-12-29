@@ -202,8 +202,9 @@ fn read_image_file(
         return Err(Status::INVALID_PARAMETER);
     }
 
+    let file_size = usize::try_from(file_size).expect("file size is at most 256 MiB");
     // Allocate buffer for the file
-    let buffer = match allocator::allocate_pool(MemoryType::BootServicesData, file_size as usize) {
+    let buffer = match allocator::allocate_pool(MemoryType::BootServicesData, file_size) {
         Ok(ptr) => ptr,
         Err(status) => {
             log::error!("BS.LoadImage: Failed to allocate {} bytes", file_size);
@@ -213,7 +214,7 @@ fn read_image_file(
     };
 
     // Read the file
-    let mut read_size = file_size as usize;
+    let mut read_size = file_size;
     let status = foreign(|| unsafe { ((*file).read)(file, &mut read_size, buffer as *mut c_void) });
 
     // Close file handles
@@ -288,14 +289,19 @@ pub(crate) fn get_device_handle_from_parent(parent_handle: Handle) -> Handle {
             entry
                 .protocols
                 .iter()
-                .find(|proto| {
-                    proto.guid == LOADED_IMAGE_PROTOCOL_GUID && !proto.interface.is_null()
+                .find_map(|proto| {
+                    if proto.guid != LOADED_IMAGE_PROTOCOL_GUID {
+                        return None;
+                    }
+                    core::ptr::NonNull::new(
+                        proto
+                            .interface
+                            .cast::<r_efi::protocols::loaded_image::Protocol>(),
+                    )
                 })
-                .map(|proto| {
-                    let loaded_image = unsafe {
-                        &*(proto.interface as *const r_efi::protocols::loaded_image::Protocol)
-                    };
-                    loaded_image.device_handle
+                .map(|loaded_image| {
+                    // SAFETY: the installed LoadedImage interface is live while its handle is held.
+                    unsafe { loaded_image.as_ref().device_handle }
                 })
         })
         .unwrap_or(core::ptr::null_mut())

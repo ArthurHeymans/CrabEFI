@@ -188,7 +188,7 @@ fn report(bytes: &[u8], maximum: (u16, u16)) -> Result<Option<(Option<Contact>, 
     // a slot change or finger lift resets the relative-motion origin.
     Ok(Some((
         Some(Contact {
-            slot: fingers.trailing_zeros() as u8,
+            slot: u8::try_from(fingers.trailing_zeros()).expect("u32 trailing zeros fit in u8"),
             x,
             y,
         }),

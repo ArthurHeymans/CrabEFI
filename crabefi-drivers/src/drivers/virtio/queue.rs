@@ -203,17 +203,20 @@ impl Idle<'_> {
         if chain.is_empty() || chain.len() > descriptors.len() {
             return Err(VirtioError::InvalidParameter);
         }
-        for (index, segment) in chain.iter().enumerate() {
-            let last = index + 1 == chain.len();
-            let mut flags = if last { 0 } else { DESC_F_NEXT };
+        for ((descriptor, segment), next) in descriptors.iter().zip(chain).zip(1..=SIZE) {
+            let (mut flags, next) = if usize::from(next) < chain.len() {
+                (DESC_F_NEXT, next)
+            } else {
+                (0, 0)
+            };
             if segment.access == Access::DeviceWrites {
                 flags |= DESC_F_WRITE;
             }
-            descriptors[index].set(Descriptor {
+            descriptor.set(Descriptor {
                 addr: segment.address.to_le(),
                 len: segment.len.to_le(),
                 flags: flags.to_le(),
-                next: if last { 0 } else { (index as u16 + 1).to_le() },
+                next: next.to_le(),
             });
         }
         self.0.avail()[2 + usize::from(self.0.posted % SIZE)].set(0);

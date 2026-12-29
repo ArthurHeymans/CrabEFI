@@ -145,7 +145,8 @@ fn normalize(field: &VariableField, value: i32) -> u16 {
     let minimum = i64::from(i32::from(field.logical_minimum));
     let maximum = i64::from(i32::from(field.logical_maximum));
     let value = i64::from(value).clamp(minimum, maximum);
-    ((value - minimum) * i64::from(u16::MAX) / (maximum - minimum)) as u16
+    let normalized = (value - minimum) * i64::from(u16::MAX) / (maximum - minimum);
+    u16::try_from(normalized).expect("clamped coordinate scales to 16 bits")
 }
 
 enum KeyFields {
@@ -203,10 +204,12 @@ impl Keyboard {
                 .or_else(|| {
                     let bitmap: Vec<(u8, VariableField)> = variables(report, collection)
                         .filter_map(|field| {
-                            let id = u16::from(field.usage.usage_id);
+                            let Ok(id) = u8::try_from(u16::from(field.usage.usage_id)) else {
+                                return None;
+                            };
                             (u16::from(field.usage.usage_page) == KEY_CODES
                                 && (0x04..=0xdf).contains(&id))
-                            .then(|| (id as u8, field.clone()))
+                            .then(|| (id, field.clone()))
                         })
                         .collect();
                     (!bitmap.is_empty()).then_some(KeyFields::Bitmap(bitmap))

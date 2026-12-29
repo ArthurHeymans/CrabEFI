@@ -240,7 +240,8 @@ extern "efiapi" fn tcg_status_check(
         // SAFETY: caller guarantees valid pointer.
         unsafe {
             *protocol_capability = TcgBootServiceCapability {
-                size: core::mem::size_of::<TcgBootServiceCapability>() as u8,
+                size: u8::try_from(core::mem::size_of::<TcgBootServiceCapability>())
+                    .expect("fixed TCG capability fits in one byte"),
                 struct_version: TcgVersion {
                     major: 1,
                     minor: 2,
@@ -371,14 +372,14 @@ extern "efiapi" fn tcg_log_event(
     _event_number: *mut u32,
     _flags: u32,
 ) -> Status {
-    if event.is_null() {
+    let Some(header) = core::ptr::NonNull::new(event.cast_mut().cast::<TcgPcrEventHdr>()) else {
         return Status::INVALID_PARAMETER;
-    }
+    };
 
     log::debug!("TCG.LogEvent()");
 
-    // Parse the legacy event header.
-    let hdr = unsafe { &*(event as *const TcgPcrEventHdr) };
+    // SAFETY: the caller supplies the initialized, packed legacy event header.
+    let hdr = unsafe { header.as_ref() };
     let pcr_index = hdr.pcr_index;
     let event_type = hdr.event_type;
     let event_data_size = hdr.event_data_size as usize;
@@ -465,7 +466,10 @@ extern "efiapi" fn tcg_hash_log_extend_event(
     _event_number: *mut u32,
     event_log_last_entry: *mut u64,
 ) -> Status {
-    if event.is_null() || event_log_last_entry.is_null() {
+    let Some(header) = core::ptr::NonNull::new(event.cast::<TcgPcrEventHdr>()) else {
+        return Status::INVALID_PARAMETER;
+    };
+    if event_log_last_entry.is_null() {
         return Status::INVALID_PARAMETER;
     }
 
@@ -486,8 +490,8 @@ extern "efiapi" fn tcg_hash_log_extend_event(
         return Status::INVALID_PARAMETER;
     };
 
-    // Parse the legacy event header.
-    let hdr = unsafe { &*(event as *const TcgPcrEventHdr) };
+    // SAFETY: the caller supplies the initialized, packed legacy event header.
+    let hdr = unsafe { header.as_ref() };
     let pcr_index = hdr.pcr_index;
     let event_type = hdr.event_type;
     let event_data_size = hdr.event_data_size as usize;

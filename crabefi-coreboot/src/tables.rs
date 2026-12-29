@@ -641,7 +641,7 @@ fn ip_checksum(data: &[u8]) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
-    !(sum as u16)
+    !u16::try_from(sum).expect("checksum carry was folded to 16 bits")
 }
 
 /// Validate a candidate coreboot header: signature, bounded sizes, and
@@ -671,7 +671,7 @@ unsafe fn validate_header(header: *const CbHeader, available: usize) -> bool {
         )
     };
     if &signature != b"LBIO"
-        || header_bytes != size_of::<CbHeader>() as u32
+        || header_bytes as usize != size_of::<CbHeader>()
         || table_bytes > MAX_TABLE_BYTES
         || header_bytes as usize + table_bytes as usize > available
     {
@@ -688,7 +688,7 @@ unsafe fn validate_header(header: *const CbHeader, available: usize) -> bool {
         }
         let table_slice =
             core::slice::from_raw_parts(base.add(header_bytes as usize), table_bytes as usize);
-        ip_checksum(table_slice) == table_checksum as u16
+        u32::from(ip_checksum(table_slice)) == table_checksum
     }
 }
 
@@ -1205,7 +1205,7 @@ pub(crate) unsafe fn invalidate_record_tag(record: FramebufferRecord, expected_t
     let header_bytes = header.header_bytes;
     let table_bytes = header.table_bytes;
     if &header.signature != b"LBIO"
-        || header_bytes != size_of::<CbHeader>() as u32
+        || header_bytes as usize != size_of::<CbHeader>()
         || table_bytes > MAX_TABLE_BYTES
     {
         log::warn!(

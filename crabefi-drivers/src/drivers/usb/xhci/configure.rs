@@ -12,7 +12,7 @@ fn hid_interval(speed: u8, interval: u8) -> u8 {
     if speed >= 3 {
         interval.clamp(1, 16) - 1
     } else {
-        ((interval.max(1) as u32 * 8).ilog2() as u8).max(3)
+        u8::try_from((u16::from(interval.max(1)) * 8).ilog2()).expect("u16 log2 fits in u8")
     }
 }
 
@@ -239,7 +239,7 @@ impl super::XhciController {
         // Allocate a transfer ring and tell the controller about the endpoint
         // via Configure Endpoint.  This is required for interrupt IN transfers
         // (many mice stall GET_REPORT so we must use the interrupt pipe).
-        let in_dci = (interrupt_in as usize * 2) + 1; // Interrupt IN → odd DCI
+        let in_dci = interrupt_in * 2 + 1; // Interrupt IN → odd DCI
 
         let context_size = self.context_size;
         let slot = self.get_slot(slot_id).ok_or(XhciError::DeviceNotFound)?;
@@ -249,7 +249,10 @@ impl super::XhciController {
         } else {
             0
         };
-        if slot.transfer_rings[in_dci - 1].is_some() || max_packet == 0 || max_burst == 3 {
+        if slot.transfer_rings[usize::from(in_dci - 1)].is_some()
+            || max_packet == 0
+            || max_burst == 3
+        {
             return Err(XhciError::InvalidParameter);
         }
         let ring_dma = self.alloc_control_dma(4096)?;
@@ -268,18 +271,20 @@ impl super::XhciController {
                 core::ptr::write_bytes(input, 0, Self::input_context_len(context_size));
             }
             Self::copy_device_slot_context(input, slot.device_ctx_ptr(), context_size);
-            let slot_ctx = Self::input_slot_context(input, context_size);
-            slot_ctx.set_context_entries(slot_ctx.context_entries().max(in_dci as u8));
-            let control = Self::input_control_context(input, context_size);
+            // SAFETY: this is the slot's aligned input context, not yet published.
+            let input = unsafe { Self::input_context(input, context_size) };
+            let slot_ctx = input.device_mut().slot_mut();
+            slot_ctx.set_context_entries(slot_ctx.context_entries().max(in_dci));
+            let control = input.control_mut();
             control.set_add_context_flag(0);
-            control.set_add_context_flag(in_dci);
+            control.set_add_context_flag(usize::from(in_dci));
             let xhci_interval = hid_interval(
                 if slot.is_superspeed { 4 } else { slot.speed },
                 interrupt_interval,
             );
             let payload = max_packet * (max_burst as u16 + 1);
 
-            let ep_ctx = Self::input_ep_context(input, context_size, in_dci - 1);
+            let ep_ctx = input.device_mut().endpoint_mut(usize::from(in_dci));
             ep_ctx.set_endpoint_type(EndpointType::InterruptIn);
             ep_ctx.set_max_packet_size(max_packet);
             ep_ctx.set_max_burst_size(max_burst);
@@ -312,7 +317,7 @@ impl super::XhciController {
         // retain it for detach, which must confirm Disable Slot first.
         self.get_slot_mut(slot_id)
             .expect("slot lives during synchronous command")
-            .transfer_rings[in_dci - 1] = Some(ring);
+            .transfer_rings[usize::from(in_dci - 1)] = Some(ring);
         result?;
 
         log::info!(

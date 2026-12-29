@@ -629,7 +629,7 @@ pub(super) extern "efiapi" fn start_image(
         let _priority = super::CURRENT_TPL.scoped_set(efi::TPL_APPLICATION);
         execution::invoke(
             core::ptr::addr_of_mut!(context),
-            entry_point as usize,
+            usize::try_from(entry_point).expect("loaded image entry point is in mapped memory"),
             image_handle,
             system_table,
         )

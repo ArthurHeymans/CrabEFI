@@ -98,7 +98,7 @@ fn bcd(value: u16) -> u8 {
 fn boot_event(count: u32, time: &efi::Time) -> [u8; EVENT_HEADER_SIZE + 5] {
     let mut event = [0u8; EVENT_HEADER_SIZE + 5];
     event[0] = TYPE_BOOT;
-    event[1] = event.len() as u8;
+    event[1] = u8::try_from(event.len()).expect("fixed boot event fits in one byte");
     // A zero date means "time unknown", as in coreboot.
     if time.month != 0 {
         event[2] = bcd(time.year);
@@ -145,7 +145,8 @@ pub fn append(old: &[u8], platform: &[u8], time: &efi::Time) -> (Vec<u8>, u32) {
 
     let mut log = Vec::with_capacity(HEADER_SIZE + kept.len() + boot.len() + platform.len() + 1);
     log.extend_from_slice(&SIGNATURE);
-    log.extend_from_slice(&[VERSION, HEADER_SIZE as u8, TYPE_EOL, TYPE_EOL]);
+    let header_size = u8::try_from(HEADER_SIZE).expect("fixed ELOG header fits in one byte");
+    log.extend_from_slice(&[VERSION, header_size, TYPE_EOL, TYPE_EOL]);
     log.extend_from_slice(kept);
     log.extend_from_slice(&boot);
     log.extend_from_slice(platform);
@@ -243,7 +244,8 @@ mod tests {
     #[test]
     fn boots_count_up_and_the_oldest_are_dropped() {
         let mut log = Vec::new();
-        for boot in 1..=MAX_BOOTS as u32 + 3 {
+        let last_boot = u32::try_from(MAX_BOOTS).unwrap() + 3;
+        for boot in 1..=last_boot {
             let (next, count) = append(&log, &[], &time());
             assert_eq!(count, boot);
             log = next;
@@ -251,6 +253,6 @@ mod tests {
         let kept = boots(&log);
         assert_eq!(kept.len(), MAX_BOOTS);
         assert_eq!(kept[0], 4);
-        assert_eq!(*kept.last().unwrap(), MAX_BOOTS as u32 + 3);
+        assert_eq!(*kept.last().unwrap(), last_boot);
     }
 }

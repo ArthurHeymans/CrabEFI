@@ -43,7 +43,9 @@ const BLOCKS: u64 = 200;
 
 /// Byte stored at a disk offset; varies within a block so offset mistakes show.
 fn pattern(byte: u64) -> u8 {
-    (byte as u8).wrapping_mul(31) ^ (byte >> 9) as u8
+    let low = u8::try_from(byte & 0xff).expect("masked to u8");
+    let block = u8::try_from((byte >> 9) & 0xff).expect("masked to u8");
+    low.wrapping_mul(31) ^ block
 }
 
 /// Expected disk contents for the byte range `offset..offset + len`.
@@ -115,8 +117,8 @@ fn routes_reads_and_propagates_live_media_status() {
         logical_partition: false,
         read_only: true,
         write_caching: false,
-        block_size: BLOCK as u32,
-        io_align: BLOCK as u32,
+        block_size: u32::try_from(BLOCK).expect("block size fits in u32"),
+        io_align: u32::try_from(BLOCK).expect("block size fits in u32"),
         last_block: BLOCKS - 1,
     }));
     let provider = Box::into_raw(Box::new(Provider {
@@ -283,7 +285,7 @@ fn partition_writes_preserve_neighbors() {
     impl BlockDevice for RamDisk {
         fn info(&self) -> BlockDeviceInfo {
             BlockDeviceInfo {
-                block_size: BLOCK as u32,
+                block_size: u32::try_from(BLOCK).expect("block size fits in u32"),
                 num_blocks: (self.data.len() / BLOCK) as u64,
                 media_id: 0,
                 removable: false,
@@ -292,7 +294,7 @@ fn partition_writes_preserve_neighbors() {
         }
         fn read_blocks(&mut self, lba: u64, count: u32, data: &mut [u8]) -> Result<(), BlockError> {
             self.validate_io(lba, count, data)?;
-            let start = lba as usize * BLOCK;
+            let start = usize::try_from(lba).expect("test LBA fits in usize") * BLOCK;
             let len = count as usize * BLOCK;
             data[..len].copy_from_slice(&self.data[start..start + len]);
             Ok(())
@@ -303,7 +305,7 @@ fn partition_writes_preserve_neighbors() {
                 self.access.set(Access::ReadOnly);
                 return Err(BlockError::WriteProtected);
             }
-            let start = lba as usize * BLOCK;
+            let start = usize::try_from(lba).expect("test LBA fits in usize") * BLOCK;
             let len = count as usize * BLOCK;
             self.data[start..start + len].copy_from_slice(&data[..len]);
             Ok(())
@@ -322,9 +324,15 @@ fn partition_writes_preserve_neighbors() {
     // SAFETY: the registered platform device outlives the boot services.
     unsafe { storage::register_platform_block_devices(&mut [device]) };
     let id = StorageId::Platform { index: 0 };
-    let raw = create_disk_block_io(id, 6, size as u32);
+    let raw = create_disk_block_io(id, 6, u32::try_from(size).expect("block size fits in u32"));
     assert!(!raw.is_null());
-    let bio = create_partition_block_io(id, 1, PARTITION_START, 4, size as u32);
+    let bio = create_partition_block_io(
+        id,
+        1,
+        PARTITION_START,
+        4,
+        u32::try_from(size).expect("block size fits in u32"),
+    );
     assert!(!bio.is_null());
     let handle = boot_services::create_handle().unwrap();
     assert_eq!(

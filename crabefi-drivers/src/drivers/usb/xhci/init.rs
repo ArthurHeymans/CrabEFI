@@ -34,6 +34,14 @@ register_bitfields![u32,
     ],
 ];
 
+register_bitfields![u16,
+    HCIVERSION [
+        MINOR OFFSET(0) NUMBITS(4) [],
+        MAJOR_MINOR OFFSET(4) NUMBITS(4) [],
+        MAJOR OFFSET(8) NUMBITS(8) [],
+    ],
+];
+
 /// PAGESIZE is a bitmap: bit n advertises 2^(12+n) bytes, not a count.
 fn scratchpad_page_size(mask: u16) -> Option<u32> {
     (mask != 0).then(|| 4096u32 << mask.trailing_zeros())
@@ -112,7 +120,7 @@ impl super::XhciController {
                 // SAFETY: both registers are in the MMIO region of this
                 // controller, and nothing else accesses them.
                 Self::take_bios_ownership(unsafe {
-                    UsbLegacySupport::new(registers.base() as usize, IdentityMapper)
+                    UsbLegacySupport::new(usize::try_from(registers.base()).ok()?, IdentityMapper)
                 });
             }
             Some(CAPABILITY::ID::Value::SupportedProtocol)
@@ -120,18 +128,16 @@ impl super::XhciController {
             {
                 let ports =
                     LocalRegisterCopy::<u32, PROTOCOL_PORTS::Register>::new(dword(offset + 8)?);
-                let speed_ids = u64::from(ports.read(PROTOCOL_PORTS::SPEED_ID_COUNT));
-                let registers = mmio
-                    .try_subregion(offset, 16 + speed_ids as usize * 4)
-                    .ok()?;
+                let speed_ids = usize::try_from(ports.read(PROTOCOL_PORTS::SPEED_ID_COUNT)).ok()?;
+                let registers = mmio.try_subregion(offset, 16 + speed_ids * 4).ok()?;
                 if let Some(first_port) = ports.read(PROTOCOL_PORTS::FIRST).checked_sub(1) {
                     let mut protocol = Usb3Protocol::new(
-                        first_port as u8,
-                        ports.read(PROTOCOL_PORTS::COUNT) as u8,
-                        header.read(CAPABILITY::MINOR_REVISION) as u8,
+                        u8::try_from(first_port).ok()?,
+                        u8::try_from(ports.read(PROTOCOL_PORTS::COUNT)).ok()?,
+                        u8::try_from(header.read(CAPABILITY::MINOR_REVISION)).ok()?,
                     );
                     for index in 0..speed_ids {
-                        protocol.add_speed_id(registers.read32(16 + index * 4));
+                        protocol.add_speed_id(registers.read32(16 + index as u64 * 4));
                     }
                     protocols.push(protocol);
                 }
@@ -258,19 +264,23 @@ impl super::XhciController {
             })?
         };
 
+        let mmio_address = usize::try_from(mmio_base).map_err(|_| XhciError::InvalidParameter)?;
+
         // Enable the device (bus master + memory space)
         pci::enable_device(pci_dev);
 
         let registers = unsafe {
-            Registers::new_with_64bit_access(mmio_base as usize, IdentityMapper, Access64::LowHigh)
+            Registers::new_with_64bit_access(mmio_address, IdentityMapper, Access64::LowHigh)
         };
         let hciversion = registers.capability.hciversion.read_volatile().get();
+        let version = LocalRegisterCopy::<u16, HCIVERSION::Register>::new(hciversion);
         let hccparams1 = registers.capability.hccparams1.read_volatile();
         let hcsparams1 = registers.capability.hcsparams1.read_volatile();
         let hcsparams2 = registers.capability.hcsparams2.read_volatile();
 
         let context_size = if hccparams1.context_size() { 64 } else { 32 };
-        let num_scratchpad_bufs = hcsparams2.max_scratchpad_buffers() as u16;
+        let num_scratchpad_bufs = u16::try_from(hcsparams2.max_scratchpad_buffers())
+            .expect("xHCI scratchpad count is a 10-bit field");
         let usb3_protocols = Self::read_extended_capabilities(&mmio, hccparams1);
         let switched_intel_ports = Self::enable_intel_xhci_ports(pci_dev);
 
@@ -280,9 +290,9 @@ impl super::XhciController {
 
             log::info!(
                 "xHCI version: {}.{}.{}, ports: {}, slots: {}",
-                (hciversion >> 8) & 0xFF,
-                (hciversion >> 4) & 0xF,
-                hciversion & 0xF,
+                version.read(HCIVERSION::MAJOR),
+                version.read(HCIVERSION::MAJOR_MINOR),
+                version.read(HCIVERSION::MINOR),
                 num_ports,
                 max_slots,
             );
@@ -489,7 +499,10 @@ impl super::XhciController {
         // `len() - 1` (index 0 is never assigned). Programming more would let
         // the controller hand out IDs with no table entry.
         self.registers.operational.config.update_volatile(|config| {
-            config.set_max_device_slots_enabled(self.slots.len().saturating_sub(1) as u8);
+            config.set_max_device_slots_enabled(
+                u8::try_from(self.slots.len().saturating_sub(1))
+                    .expect("slot table is sized from the 8-bit MaxSlots field"),
+            );
         });
 
         // Allocate and set up DCBAA (Device Context Base Address Array)

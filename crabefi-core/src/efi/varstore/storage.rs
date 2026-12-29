@@ -161,8 +161,9 @@ impl SpiStorageBackend {
             for at in range.clone().step_by(actual.len()) {
                 let len = actual.len().min(range.end - at);
                 let (mapped, actual) = (&mut mapped[..len], &mut actual[..len]);
-                read_mapped_flash(phys_base, at as u32, mapped)?;
-                self.read_controller(at as u32, actual)?;
+                let at = u32::try_from(at).map_err(|_| StorageError::InvalidArgument)?;
+                read_mapped_flash(phys_base, at, mapped)?;
+                self.read_controller(at, actual)?;
                 if mapped != actual {
                     log::error!("Variable store at {at:#x} is not what its memory mapping shows");
                     return Err(StorageError::IoError);

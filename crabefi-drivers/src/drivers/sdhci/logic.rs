@@ -99,24 +99,24 @@ pub fn clock_divider_fields(
     let needed = max_clock.div_ceil(target_clock);
     let half = needed.div_ceil(2);
 
-    let n: u16 = if spec_version >= 2 {
+    let n = if spec_version >= 2 {
         // 10-bit divider: actual = max_clock / (2 * n), n in 1..=1023.
         if half > 1023 {
             return None;
         }
-        half as u16
+        half
     } else {
         // 8-bit power-of-two divider: actual = max_clock / (2 * n), n in {1,2,4,...,128}.
         if half > 128 {
             return None;
         }
-        half.next_power_of_two() as u16
+        half.next_power_of_two()
     };
 
-    let actual_clock = max_clock / (2 * u32::from(n));
-    let div_lo = n & 0xff;
-    let div_hi = (n >> 8) & 0x03;
-    Some((div_lo, div_hi, actual_clock))
+    let actual_clock = max_clock / (2 * n);
+    // The bounds above leave at most two bits in the high byte.
+    let [div_lo, div_hi, _, _] = n.to_le_bytes();
+    Some((u16::from(div_lo), u16::from(div_hi), actual_clock))
 }
 
 #[cfg(test)]

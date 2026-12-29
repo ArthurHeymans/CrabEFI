@@ -1,4 +1,4 @@
-use super::geometry::{fw_layout, row_rect, section_rect, sections_area};
+use super::geometry::{fw_layout, row_rect, section_rect};
 use super::operations::{
     Destination, apply_graphical_edit, clear_row_notice, destination, discard_graphical,
     edit_graphical_item, help_graphical_item, leave_graphical, restore_graphical_default,
@@ -12,7 +12,6 @@ use super::state::{
 use super::{CfrInfo, FramebufferInfo, GraphicalState, ui};
 use crate::KeyPress;
 use crate::screens::controls::{self, FocusEvent, Group};
-use crate::screens::layout::Metrics;
 use crate::screens::{NavItem, dialog};
 use crate::settings::{
     MenuItem, SettingEdit, StepDirection, build_menu_items, find_first_selectable, is_selectable,
@@ -345,15 +344,9 @@ pub async fn show_cfr_menu_graphical(
                     let (x, y) = (x as i32, y as i32);
                     let l = fw_layout(fb);
                     let rows = section_rows(cfr_info, &items, state.section);
-                    let area = (
-                        l.options.0,
-                        l.rows_y,
-                        l.options.2,
-                        l.slots as u32 * Metrics::for_fb(fb).row,
-                    );
                     if controls::scroll_track(
                         &mut state.scroll_offset,
-                        area,
+                        l.options_area(),
                         (x, y),
                         rows.len(),
                         l.slots,
@@ -373,7 +366,7 @@ pub async fn show_cfr_menu_graphical(
                         run_action(action, cfr_info, &mut items, &mut state, fb).await;
                     } else if controls::scroll_track(
                         &mut state.section_offset,
-                        sections_area(fb, &l),
+                        l.sections_area(),
                         (x, y),
                         visible_sections(cfr_info, &items).len(),
                         l.sec_slots,

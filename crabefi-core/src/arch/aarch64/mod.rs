@@ -15,6 +15,10 @@ pub mod ns_switch;
 pub mod reset;
 pub mod rng;
 
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+register_bitfields![u64, CurrentEl [EL OFFSET(2) NUMBITS(2) []]];
+
 /// Read the current exception level (0-3)
 #[inline]
 pub fn current_el() -> u8 {
@@ -26,5 +30,8 @@ pub fn current_el() -> u8 {
             options(nomem, nostack, preserves_flags)
         );
     }
-    ((el >> 2) & 0x3) as u8
+    LocalRegisterCopy::new(el)
+        .read(CurrentEl::EL)
+        .try_into()
+        .expect("CurrentEL is a two-bit field")
 }

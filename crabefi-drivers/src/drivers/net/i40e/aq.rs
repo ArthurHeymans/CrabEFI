@@ -8,10 +8,10 @@ use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDomain, DmaMask};
 use crate::drivers::mmio::MmioRegion;
 use crate::drivers::net::i40e::regs;
-use crate::drivers::net::{MacAddress, NetError};
+use crate::drivers::net::{MacAddress, NetError, dma_address_words};
 use crate::time;
 
-const AQ_RING_LEN: usize = 8;
+const AQ_RING_LEN: u16 = 8;
 const AQ_DESC_SIZE: usize = 32;
 const AQ_BUF_SIZE: usize = 4096;
 const AQ_LG_BUF_THRESHOLD: usize = 512;
@@ -113,15 +113,18 @@ pub struct LinkStatus {
 pub struct AdminQueue {
     asq_ring: DmaBuffer,
     cmd_buf: DmaBuffer,
-    asq_tail: usize,
+    asq_tail: u16,
     faulted: bool,
 }
 
 impl AdminQueue {
     /// Allocate and enable the PF Admin Transmit Queue (keeping ARQ disabled).
     pub fn init(mmio: MmioRegion, dma: DmaDomain) -> Result<Self, NetError> {
-        let asq_ring =
-            DmaBuffer::allocate_in_domain(AQ_RING_LEN * AQ_DESC_SIZE, DmaMask::bits64(), dma)?;
+        let asq_ring = DmaBuffer::allocate_in_domain(
+            usize::from(AQ_RING_LEN) * AQ_DESC_SIZE,
+            DmaMask::bits64(),
+            dma,
+        )?;
         let cmd_buf = DmaBuffer::allocate_in_domain(AQ_BUF_SIZE, DmaMask::bits64(), dma)?;
 
         let asq_pa = asq_ring.dma_address();
@@ -142,16 +145,20 @@ impl AdminQueue {
         mmio.write32(regs::PF_ATQLEN, 0);
         mmio.write32(regs::PF_ATQH, 0);
         mmio.write32(regs::PF_ATQT, 0);
-        mmio.write32(regs::PF_ATQBAL, asq_pa as u32);
-        mmio.write32(regs::PF_ATQBAH, (asq_pa >> 32) as u32);
-        if mmio.read32(regs::PF_ATQBAL) != (asq_pa as u32) {
+        let [asq_low, asq_high] = dma_address_words(asq_pa);
+        mmio.write32(regs::PF_ATQBAL, asq_low);
+        mmio.write32(regs::PF_ATQBAH, asq_high);
+        if mmio.read32(regs::PF_ATQBAL) != asq_low {
             mmio.write32(regs::PF_ATQBAL, 0);
             mmio.write32(regs::PF_ATQBAH, 0);
             regs::flush(mmio);
             return Err(NetError::DeviceError);
         }
         barrier::mmio_write();
-        mmio.write32(regs::PF_ATQLEN, (AQ_RING_LEN as u32) | regs::ATQLEN_ENABLE);
+        mmio.write32(
+            regs::PF_ATQLEN,
+            u32::from(AQ_RING_LEN) | regs::ATQLEN_ENABLE,
+        );
         regs::flush(mmio);
 
         Ok(Self {
@@ -224,7 +231,7 @@ impl AdminQueue {
             if len > AQ_BUF_SIZE {
                 return Err(NetError::InvalidParameter);
             }
-            desc.datalen = len as u16;
+            desc.datalen = u16::try_from(len).map_err(|_| NetError::InvalidParameter)?;
             desc.flags |= AQ_FLAG_BUF;
             if len > AQ_LG_BUF_THRESHOLD {
                 desc.flags |= AQ_FLAG_LB;
@@ -232,19 +239,19 @@ impl AdminQueue {
             if write_to_fw {
                 desc.flags |= AQ_FLAG_RD;
             }
-            let pa = self.cmd_buf.dma_address();
+            let pa = self.cmd_buf.dma_address().to_le_bytes();
             // Intel AQ layout: addr_high at params[8..12], addr_low at params[12..16].
-            desc.params[8..12].copy_from_slice(&((pa >> 32) as u32).to_le_bytes());
-            desc.params[12..16].copy_from_slice(&(pa as u32).to_le_bytes());
+            desc.params[8..12].copy_from_slice(&pa[4..]);
+            desc.params[12..16].copy_from_slice(&pa[..4]);
         }
 
         let idx = self.asq_tail;
-        let slot = &self.asq_ring.cells::<AqDesc>()[idx];
+        let slot = &self.asq_ring.cells::<AqDesc>()[usize::from(idx)];
         slot.set(desc);
         barrier::mmio_write();
 
         self.asq_tail = (idx + 1) % AQ_RING_LEN;
-        mmio.write32(regs::PF_ATQT, self.asq_tail as u32);
+        mmio.write32(regs::PF_ATQT, u32::from(self.asq_tail));
 
         let timeout = time::Timeout::from_ms(250);
         let mut completed = None;

@@ -212,6 +212,9 @@ fn init(context: *const CallContext) -> Result<(), ()> {
         return Err(());
     }
 
+    let shared_info_size = u16::try_from(size_of::<SharedInfo>()).map_err(drop)?;
+    let mm_entrypoint_address =
+        u32::try_from((crabefi_mm_runtime as *const ()).addr()).map_err(drop)?;
     let flash = Flash::new(config.flash_base, config.flash_size)
         .with_coreboot_services(config.mm_area_base, config.store_offset);
     // SAFETY: single-threaded SMM init.
@@ -248,10 +251,10 @@ fn init(context: *const CallContext) -> Result<(), ()> {
             config.mm_area_base as *mut SharedInfo,
             SharedInfo {
                 header_magic: SHARED_INFO_MAGIC,
-                shared_info_size: core::mem::size_of::<SharedInfo>() as u16,
+                shared_info_size,
                 header_revision: 1,
                 reserved: 0,
-                mm_entrypoint_address: crabefi_mm_runtime as *const () as usize as u32,
+                mm_entrypoint_address,
             },
         );
     }
@@ -493,9 +496,10 @@ fn firmware_flash(
     let done = if request.command == command::FIRMWARE_ERASE {
         flash.erase(offset, length)
     } else {
-        let Some(chunk) = data
-            .get_mut(..length as usize)
-            .filter(|chunk| chunk.len() <= data_capacity)
+        let Some(chunk) = usize::try_from(length)
+            .ok()
+            .filter(|&len| len <= data_capacity)
+            .and_then(|len| data.get_mut(..len))
         else {
             return efi::Status::BAD_BUFFER_SIZE;
         };
@@ -569,7 +573,9 @@ fn set_firmware_variable(request: &Request, name: &[u16], data: &[u8]) -> efi::S
 }
 
 fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
-    let data_capacity = (config.comm_size - DATA_OFFSET).min(DATA_CAPACITY as u64) as usize;
+    let data_capacity = usize::try_from(config.comm_size - DATA_OFFSET)
+        .unwrap_or(usize::MAX)
+        .min(DATA_CAPACITY);
     // SAFETY: single-threaded SMM; MM-private scratch.
     let (name, data) = unsafe { (&mut *addr_of_mut!(NAME), &mut *addr_of_mut!(DATA)) };
     let mut guid = efi::Guid::from_bytes(&request.guid);
@@ -627,9 +633,10 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
         command::FIRMWARE_READ => {
             // SAFETY: single-threaded SMM; set once at init.
             let flash = unsafe { *addr_of!(FLASH) };
-            let Some(chunk) = data
-                .get_mut(..request.data_size as usize)
-                .filter(|chunk| !chunk.is_empty() && chunk.len() <= data_capacity)
+            let Some(chunk) = usize::try_from(request.data_size)
+                .ok()
+                .filter(|&len| (1..=data_capacity).contains(&len))
+                .and_then(|len| data.get_mut(..len))
             else {
                 return efi::Status::BAD_BUFFER_SIZE;
             };
@@ -650,7 +657,9 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
             if let Err(status) = load_name(config, request, name) {
                 return status;
             }
-            let size = request.data_size as usize;
+            let Ok(size) = usize::try_from(request.data_size) else {
+                return efi::Status::INVALID_PARAMETER;
+            };
             if size == 0 || size > data_capacity.min(crabefi_runtime_abi::MAX_VARIABLE_DATA_SIZE) {
                 return efi::Status::INVALID_PARAMETER;
             }
@@ -695,7 +704,9 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
                 return status;
             }
             let mut attributes = 0u32;
-            let mut size = (request.data_size as usize).min(data_capacity);
+            let mut size = usize::try_from(request.data_size)
+                .unwrap_or(usize::MAX)
+                .min(data_capacity);
             let status = services::get_variable(
                 name.as_mut_ptr(),
                 &mut guid,
@@ -716,9 +727,14 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
             if let Err(status) = load_name(config, request, name) {
                 return status;
             }
-            let mut size = NAME_CAPACITY.min(request.data_size.max(2) as usize);
+            let mut size = usize::try_from(request.data_size)
+                .unwrap_or(usize::MAX)
+                .clamp(2, NAME_CAPACITY);
             let status = services::get_next_variable_name(&mut size, name.as_mut_ptr(), &mut guid);
-            request.name_size = size as u32;
+            let Ok(name_size) = u32::try_from(size) else {
+                return efi::Status::DEVICE_ERROR;
+            };
+            request.name_size = name_size;
             if status == efi::Status::SUCCESS {
                 let mut bytes = [0u8; NAME_CAPACITY];
                 for (b, unit) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(name.iter()) {
@@ -735,7 +751,9 @@ fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {
             if let Err(status) = load_name(config, request, name) {
                 return status;
             }
-            let size = request.data_size as usize;
+            let Ok(size) = usize::try_from(request.data_size) else {
+                return efi::Status::OUT_OF_RESOURCES;
+            };
             if size > data_capacity {
                 return efi::Status::OUT_OF_RESOURCES;
             }

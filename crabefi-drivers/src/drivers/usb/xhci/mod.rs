@@ -47,14 +47,25 @@ impl Mapper for IdentityMapper {
 
 pub(super) type RawTrb = [u32; 4];
 
+tock_registers::register_bitfields![u32,
+    TRB_CONTROL [
+        CYCLE OFFSET(0) NUMBITS(1) [],
+        TYPE OFFSET(10) NUMBITS(6) [],
+    ],
+    TRANSFER_EVENT_CONTROL [
+        ENDPOINT_ID OFFSET(16) NUMBITS(5) [],
+        SLOT_ID OFFSET(24) NUMBITS(8) [],
+    ],
+];
+
 #[inline]
 pub(super) fn raw_trb_type(raw: &RawTrb) -> u32 {
-    (raw[3] >> 10) & 0x3f
+    TRB_CONTROL::TYPE.read(raw[3])
 }
 
 #[inline]
 pub(super) fn raw_completion_code(raw: &RawTrb) -> u32 {
-    (raw[2] >> 24) & 0xff
+    u32::from(raw[2].to_le_bytes()[3])
 }
 
 #[inline]
@@ -62,7 +73,7 @@ pub(super) fn read_event_trb(trb: &[DmaCell<u32>; 4], expected_cycle: bool) -> O
     // The controller publishes event ownership through control dword 3. Do not
     // read the payload until that publication has been observed and ordered.
     let control = trb[3].get();
-    if (control & 1 != 0) != expected_cycle {
+    if TRB_CONTROL::CYCLE.is_set(control) != expected_cycle {
         return None;
     }
 
@@ -462,7 +473,7 @@ mod tests {
             slots[MAX_SLOTS] = Some(class);
             assert_eq!(
                 find_device_slot(&slots, |value| value == class),
-                Some(MAX_SLOTS as u8)
+                Some(u8::try_from(MAX_SLOTS).unwrap())
             );
         }
         assert_eq!(find_device_slot(&slots[..MAX_SLOTS], |_| true), None);

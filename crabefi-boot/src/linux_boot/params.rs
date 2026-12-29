@@ -436,7 +436,8 @@ impl BootParams {
         for (entry, region) in table.iter_mut().zip(regions) {
             *entry = E820Entry::from(region);
         }
-        self.e820_entries = regions.len() as u8;
+        self.e820_entries =
+            u8::try_from(regions.len()).map_err(|_| E820MapError::TooManyEntries)?;
         Ok(regions.len())
     }
 
@@ -481,8 +482,8 @@ impl BootParams {
             count += 1;
         }
 
+        self.e820_entries = u8::try_from(count).map_err(|_| E820MapError::TooManyEntries)?;
         self.e820_table = table;
-        self.e820_entries = count as u8;
         Ok(count)
     }
 
@@ -532,18 +533,24 @@ impl BootParams {
     ///
     /// * `fb` - Framebuffer configuration
     pub fn set_framebuffer(&mut self, fb: &crabefi_ui::FramebufferConfig) {
-        // Set video type to EFI framebuffer
+        let line_length = u64::from(fb.stride) * u64::from(fb.bits_per_pixel / 8);
+        let (Ok(width), Ok(height), Ok(line_length)) = (
+            u16::try_from(fb.width),
+            u16::try_from(fb.height),
+            u16::try_from(line_length),
+        ) else {
+            log::warn!("Framebuffer dimensions or stride exceed Linux screen_info fields");
+            return;
+        };
         self.screen_info.orig_video_isVGA = ScreenInfo::VIDEO_TYPE_EFI;
+        self.screen_info.lfb_width = width;
+        self.screen_info.lfb_height = height;
+        self.screen_info.lfb_depth = u16::from(fb.bits_per_pixel);
+        self.screen_info.lfb_linelength = line_length;
 
-        // Set framebuffer dimensions
-        self.screen_info.lfb_width = fb.width as u16;
-        self.screen_info.lfb_height = fb.height as u16;
-        self.screen_info.lfb_depth = fb.bits_per_pixel as u16;
-        self.screen_info.lfb_linelength = fb.bytes_per_line() as u16;
-
-        // Set framebuffer address (split into lower and upper 32 bits)
-        self.screen_info.lfb_base = fb.physical_address as u32;
-        let ext_lfb_base = (fb.physical_address >> 32) as u32;
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = fb.physical_address.to_le_bytes();
+        self.screen_info.lfb_base = u32::from_le_bytes([b0, b1, b2, b3]);
+        let ext_lfb_base = u32::from_le_bytes([b4, b5, b6, b7]);
         self.screen_info.ext_lfb_base = ext_lfb_base;
         if ext_lfb_base != 0 {
             self.screen_info.capabilities |= ScreenInfo::VIDEO_CAPABILITY_64BIT_BASE;
@@ -553,8 +560,7 @@ impl BootParams {
 
         // For VIDEO_TYPE_EFI, Linux interprets lfb_size in bytes (unlike legacy
         // VESA VIDEO_TYPE_VLFB, which uses 64 KiB units).
-        let fb_size = (fb.bytes_per_line() as u64).saturating_mul(fb.height as u64);
-        self.screen_info.lfb_size = u32::try_from(fb_size).unwrap_or(u32::MAX);
+        self.screen_info.lfb_size = u32::from(line_length) * u32::from(height);
 
         // Set color mask information
         self.screen_info.red_size = fb.red_mask_size;

@@ -106,7 +106,9 @@ where
     let mut offset = VARIABLE_DATA_OFFSET;
     loop {
         let mut header = [0u8; VAR_HEADER_SIZE];
-        let name_offset = offset.saturating_add(VAR_HEADER_SIZE as u32);
+        let header_size =
+            u32::try_from(VAR_HEADER_SIZE).expect("fixed variable header fits in u32");
+        let name_offset = offset.saturating_add(header_size);
         if name_offset > end {
             return (variables, complete);
         }

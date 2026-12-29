@@ -25,6 +25,7 @@ use crabefi_efi_types::secure_boot::{
 };
 use r_efi::efi::Guid;
 
+use crate::boot_vars::boot_option_name;
 use crate::efi::utils::ucs2_len;
 
 use super::types::*;
@@ -118,21 +119,6 @@ fn measure_variable_all(
         variable_data
     };
     measure_event_all(pcr_index, event_type, data_to_hash, &event_buf, context);
-}
-
-fn boot_option_name(option_number: u16) -> [u16; 9] {
-    let mut name = [0u16; 9];
-    name[0] = b'B' as u16;
-    name[1] = b'o' as u16;
-    name[2] = b'o' as u16;
-    name[3] = b't' as u16;
-
-    let hex_chars = *b"0123456789ABCDEF";
-    name[4] = hex_chars[((option_number >> 12) & 0xF) as usize] as u16;
-    name[5] = hex_chars[((option_number >> 8) & 0xF) as usize] as u16;
-    name[6] = hex_chars[((option_number >> 4) & 0xF) as usize] as u16;
-    name[7] = hex_chars[(option_number & 0xF) as usize] as u16;
-    name
 }
 
 // ============================================================================

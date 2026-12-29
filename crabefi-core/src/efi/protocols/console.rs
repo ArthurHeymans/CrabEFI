@@ -898,7 +898,7 @@ extern "efiapi" fn text_output_string(
             let ch = *ptr as u32;
 
             // Non-ASCII: output '?'
-            let byte = if ch < 128 { ch as u8 } else { b'?' };
+            let byte = u8::try_from(ch).ok().filter(u8::is_ascii).unwrap_or(b'?');
             if byte == b'\n' {
                 serial::write_byte(b'\r');
             }
@@ -971,7 +971,7 @@ extern "efiapi" fn text_output_set_mode(
         return Status::UNSUPPORTED;
     }
 
-    OUTPUT_MODE.update(|mode| mode.mode = mode_number as i32);
+    OUTPUT_MODE.update(|mode| mode.mode = 0);
 
     Status::SUCCESS
 }
@@ -1010,14 +1010,27 @@ fn efi_color_to_rgb(index: usize) -> (u8, u8, u8) {
     }
 }
 
+tock_registers::register_bitfields![u8, TextAttribute [
+    FOREGROUND OFFSET(0) NUMBITS(4) [],
+    BACKGROUND OFFSET(4) NUMBITS(3) [],
+    RESERVED OFFSET(7) NUMBITS(1) []
+]];
+
 extern "efiapi" fn text_output_set_attribute(
     _this: *mut SimpleTextOutputProtocol,
     attribute: usize,
 ) -> Status {
-    OUTPUT_MODE.update(|mode| mode.attribute = attribute as i32);
+    let Ok(attribute) = u8::try_from(attribute) else {
+        return Status::UNSUPPORTED;
+    };
+    let colors = tock_registers::LocalRegisterCopy::new(attribute);
+    if colors.is_set(TextAttribute::RESERVED) {
+        return Status::UNSUPPORTED;
+    }
+    OUTPUT_MODE.update(|mode| mode.attribute = i32::from(attribute));
 
-    let fg = attribute & 0x0F;
-    let bg = (attribute >> 4) & 0x07; // Background is only 3 bits (0-7)
+    let fg = usize::from(colors.read(TextAttribute::FOREGROUND));
+    let bg = usize::from(colors.read(TextAttribute::BACKGROUND));
 
     // Update framebuffer console colors
     let fg_rgb = efi_color_to_rgb(fg);
@@ -1100,14 +1113,17 @@ extern "efiapi" fn text_output_set_cursor_position(
     row: usize,
 ) -> Status {
     let (columns, rows) = with_state_mut(|console| console.dimensions);
-    if column >= columns as usize || row >= rows as usize {
+    let (Ok(column), Ok(row)) = (u32::try_from(column), u32::try_from(row)) else {
+        return Status::UNSUPPORTED;
+    };
+    if column >= columns || row >= rows {
         return Status::UNSUPPORTED;
     }
 
     // Send ANSI cursor position sequence
     serial::write_fmt(format_args!("\x1b[{};{}H", row + 1, column + 1));
 
-    move_cursor(column as u32, row as u32);
+    move_cursor(column, row);
 
     Status::SUCCESS
 }

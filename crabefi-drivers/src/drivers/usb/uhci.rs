@@ -58,6 +58,15 @@ impl QueueHead {
     /// QH/TD select
     pub const QH: u32 = 1 << 1;
 
+    /// # Safety
+    /// `addr` must identify a live, aligned QH. The CPU may access its element
+    /// link only according to the schedule publication and retirement rules.
+    unsafe fn element_link_at<'a>(addr: u64) -> &'a DmaCell<u32> {
+        let qh = addr as *mut Self;
+        // SAFETY: the link is a live DMA word, and no Rust reference aliases it.
+        unsafe { DmaCell::from_ptr(&raw mut (*qh).element_link) }
+    }
+
     /// Create a new QH
     pub fn new() -> Self {
         Self {
@@ -84,7 +93,25 @@ pub struct TransferDescriptor {
     pub reserved: [u32; 4],
 }
 
+/// Options for one DATA packet; SETUP and STATUS use fixed options.
+struct DataPacket {
+    is_in: bool,
+    toggle: bool,
+    detect_short_packet: bool,
+    speed: UsbSpeed,
+}
+
+tock_registers::register_bitfields![u32, TD_TOKEN [MAX_LENGTH OFFSET(21) NUMBITS(11) []]];
+
 impl TransferDescriptor {
+    /// # Safety
+    /// `addr` must identify a live, aligned TD with no Rust reference to its status.
+    unsafe fn status_at<'a>(addr: u64) -> &'a DmaCell<u32> {
+        let td = addr as *mut Self;
+        // SAFETY: the caller guarantees a live TD and no aliasing CPU access.
+        unsafe { DmaCell::from_ptr(&raw mut (*td).ctrl_sts) }
+    }
+
     // Link Pointer bits
     pub const LP_TERMINATE: u32 = 1 << 0;
     pub const LP_QH: u32 = 1 << 1;
@@ -149,55 +176,48 @@ impl TransferDescriptor {
         td
     }
 
-    /// Create a DATA TD
-    // TD fields mirror the UHCI packet layout; a parameter struct would add
-    // indirection at every call site, and sequential setup reads clearer
-    // than one large struct literal here.
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::field_reassign_with_default,
-        reason = "existing test/driver setup helper"
-    )]
-    pub fn data(
+    /// Create a DATA TD.
+    fn data(
         device: u8,
         endpoint: u8,
         buffer: u32,
-        length: usize,
-        is_in: bool,
-        toggle: bool,
-        short_packet_detect: bool,
+        length: u16,
         next: u32,
-        is_low_speed: bool,
+        packet: DataPacket,
     ) -> Self {
-        let mut td = Self::default();
-        td.link_ptr = if next != 0 {
+        let link_ptr = if next != 0 {
             next | Self::LP_DEPTH_FIRST
         } else {
             Self::LP_TERMINATE
         };
-        td.ctrl_sts = Self::CS_ACTIVE | (3 << Self::CS_CERR_SHIFT);
-        if is_low_speed {
-            td.ctrl_sts |= Self::CS_LOWSPEED;
+        let mut ctrl_sts = Self::CS_ACTIVE | (3 << Self::CS_CERR_SHIFT);
+        if packet.speed == UsbSpeed::Low {
+            ctrl_sts |= Self::CS_LOWSPEED;
         }
-        if short_packet_detect {
-            td.ctrl_sts |= Self::CS_SPD;
+        if packet.detect_short_packet {
+            ctrl_sts |= Self::CS_SPD;
         }
-        td.token = if is_in {
+        let pid = if packet.is_in {
             Self::TK_PID_IN
         } else {
             Self::TK_PID_OUT
-        } | ((device as u32) << Self::TK_DEVADDR_SHIFT)
-            | ((endpoint as u32) << Self::TK_ENDPOINT_SHIFT);
-        if length > 0 {
-            td.token |= (((length - 1) as u32) << Self::TK_MAXLEN_SHIFT) & Self::TK_MAXLEN_MASK;
-        } else {
-            td.token |= 0x7FF << Self::TK_MAXLEN_SHIFT; // Null packet
+        };
+        // MaxLen encodes byte count minus one; all ones encodes a null packet.
+        let max_length = length
+            .checked_sub(1)
+            .map_or(TD_TOKEN::MAX_LENGTH.mask, u32::from);
+        let token = pid
+            | (u32::from(device) << Self::TK_DEVADDR_SHIFT)
+            | (u32::from(endpoint) << Self::TK_ENDPOINT_SHIFT)
+            | TD_TOKEN::MAX_LENGTH.val(max_length).value
+            | if packet.toggle { Self::TK_TOGGLE } else { 0 };
+        Self {
+            link_ptr,
+            ctrl_sts,
+            token,
+            buffer_ptr: buffer,
+            ..Self::default()
         }
-        if toggle {
-            td.token |= Self::TK_TOGGLE;
-        }
-        td.buffer_ptr = buffer;
-        td
     }
 
     /// Create a STATUS TD
@@ -359,8 +379,8 @@ impl UhciController {
             // so later transfers cannot restart an uninitialized schedule.
             self.dma_quarantined = true;
         }
-        let qh = unsafe { &mut *(self.qh as *mut QueueHead) };
-        qh.element_link = QueueHead::TERMINATE;
+        // SAFETY: the QH is still live; the prior TD retired or the controller halted.
+        unsafe { QueueHead::element_link_at(self.qh) }.set(QueueHead::TERMINATE);
         flush_cache_range(self.qh, core::mem::size_of::<QueueHead>());
         barrier::dma_write();
         if halted && !self.start_schedule() {
@@ -423,24 +443,28 @@ impl UhciController {
             return Err(UsbError::Timeout);
         }
 
-        // Initialize QH
-        let qh = unsafe { &mut *(self.qh as *mut QueueHead) };
-        qh.head_link = QueueHead::TERMINATE;
-        qh.element_link = QueueHead::TERMINATE;
+        // SAFETY: the aligned QH is allocated below 4 GiB and not yet published.
+        unsafe {
+            ptr::NonNull::new(self.qh as *mut QueueHead)
+                .expect("allocated QH")
+                .write(QueueHead::new())
+        };
 
         // Initialize frame list - all point to our QH
         let frame_list = self.frame_list as *mut u32;
         for i in 0..Self::FRAME_LIST_SIZE {
             // SAFETY: the frame list page holds `FRAME_LIST_SIZE` entries.
-            unsafe { DmaCell::from_ptr(frame_list.add(i)) }
-                .set((self.qh as u32) | FrameListPointer::QH);
+            unsafe { DmaCell::from_ptr(frame_list.add(i)) }.set(
+                (u32::try_from(self.qh).expect("DMA address below 4 GiB")) | FrameListPointer::QH,
+            );
         }
 
         flush_cache_range(self.qh, core::mem::size_of::<QueueHead>());
         flush_cache_range(self.frame_list, Self::FRAME_LIST_SIZE * 4);
 
         // Set frame list base
-        regs.flbaseadd().set(self.frame_list as u32);
+        regs.flbaseadd()
+            .set(u32::try_from(self.frame_list).expect("DMA address below 4 GiB"));
 
         // Set frame number to 0
         regs.frnum().set(0);
@@ -493,7 +517,8 @@ impl UhciController {
 
         // Build setup packet at start of DMA buffer
         let setup_addr = self.dma_buffer;
-        let setup_packet = SetupPacket::new(request_type, request, value, index, data_len as u16);
+        let setup_len = u16::try_from(data_len).map_err(|_| UsbError::InvalidParameter)?;
+        let setup_packet = SetupPacket::new(request_type, request, value, index, setup_len);
         unsafe {
             ptr::copy_nonoverlapping(setup_packet.as_bytes().as_ptr(), setup_addr as *mut u8, 8);
         }
@@ -549,14 +574,19 @@ impl UhciController {
 
         // Build setup TD
         let next_after_setup = if num_data_tds > 0 {
-            first_data_td_addr as u32
+            u32::try_from(first_data_td_addr).expect("DMA address below 4 GiB")
         } else {
-            status_td_addr as u32
+            u32::try_from(status_td_addr).expect("DMA address below 4 GiB")
         };
-        let setup_td = unsafe { &mut *(setup_td_addr as *mut TransferDescriptor) };
+        // SAFETY: this aligned TD slot belongs to the unpublished DMA chain.
+        let setup_td = unsafe {
+            ptr::NonNull::new(setup_td_addr as *mut TransferDescriptor)
+                .expect("allocated TD")
+                .as_mut()
+        };
         *setup_td = TransferDescriptor::setup(
             device.address,
-            setup_addr as u32,
+            u32::try_from(setup_addr).expect("DMA address below 4 GiB"),
             next_after_setup,
             is_low_speed,
         );
@@ -568,30 +598,42 @@ impl UhciController {
             let chunk = remaining.min(max_packet);
             let td_addr = first_data_td_addr + (i as u64) * 32;
             let next_td = if i + 1 < num_data_tds {
-                (td_addr + 32) as u32
+                u32::try_from(td_addr + 32).expect("DMA address below 4 GiB")
             } else {
-                status_td_addr as u32
+                u32::try_from(status_td_addr).expect("DMA address below 4 GiB")
             };
             let buf_offset = i * max_packet;
 
-            let td = unsafe { &mut *(td_addr as *mut TransferDescriptor) };
+            // SAFETY: this aligned TD slot belongs to the unpublished DMA chain.
+            let td = unsafe {
+                ptr::NonNull::new(td_addr as *mut TransferDescriptor)
+                    .expect("allocated TD")
+                    .as_mut()
+            };
             *td = TransferDescriptor::data(
                 device.address,
                 0,
-                (data_buffer + buf_offset as u64) as u32,
-                chunk,
-                is_in,
-                toggle,
-                is_in && i + 1 < num_data_tds,
+                u32::try_from(data_buffer + buf_offset as u64).expect("DMA address below 4 GiB"),
+                u16::try_from(chunk).map_err(|_| UsbError::InvalidParameter)?,
                 next_td,
-                is_low_speed,
+                DataPacket {
+                    is_in,
+                    toggle,
+                    detect_short_packet: is_in && i + 1 < num_data_tds,
+                    speed: device.speed,
+                },
             );
             toggle = !toggle;
             remaining -= chunk;
         }
 
         // Build status TD (opposite direction from data, DATA1 toggle)
-        let status_td = unsafe { &mut *(status_td_addr as *mut TransferDescriptor) };
+        // SAFETY: this aligned TD slot belongs to the unpublished DMA chain.
+        let status_td = unsafe {
+            ptr::NonNull::new(status_td_addr as *mut TransferDescriptor)
+                .expect("allocated TD")
+                .as_mut()
+        };
         let status_dir_in = if data_len > 0 { !is_in } else { true };
         *status_td = TransferDescriptor::status(device.address, status_dir_in, 0, is_low_speed);
 
@@ -607,8 +649,9 @@ impl UhciController {
         barrier::dma_write();
 
         // Point QH element to first TD
-        let qh = unsafe { &mut *(self.qh as *mut QueueHead) };
-        qh.element_link = setup_td_addr as u32;
+        // SAFETY: the live QH has no outstanding transfer and no CPU alias.
+        let element_link = unsafe { QueueHead::element_link_at(self.qh) };
+        element_link.set(u32::try_from(setup_td_addr).expect("DMA address below 4 GiB"));
         flush_cache_range(self.qh, core::mem::size_of::<QueueHead>());
         barrier::dma_write();
 
@@ -622,17 +665,11 @@ impl UhciController {
             barrier::dma_read();
             // SAFETY: the QH and TDs stay allocated for this transfer, and
             // each cell is used only for the read on its line.
-            let retired = unsafe { DmaCell::from_ptr(&raw mut qh.element_link) }.get()
-                & QueueHead::TERMINATE
-                != 0;
-            let status = unsafe { DmaCell::from_ptr(&raw mut status_td.ctrl_sts) }.get();
-            let setup = unsafe {
-                let td = setup_td_addr as *mut TransferDescriptor;
-                DmaCell::from_ptr(&raw mut (*td).ctrl_sts).get()
-            };
+            let retired = element_link.get() & QueueHead::TERMINATE != 0;
+            let status = unsafe { TransferDescriptor::status_at(status_td_addr) }.get();
+            let setup = unsafe { TransferDescriptor::status_at(setup_td_addr) }.get();
             let data_statuses = (0..num_data_tds).map(|index| unsafe {
-                let td = (first_data_td_addr + index as u64 * 32) as *mut TransferDescriptor;
-                DmaCell::from_ptr(&raw mut (*td).ctrl_sts).get()
+                TransferDescriptor::status_at(first_data_td_addr + index as u64 * 32).get()
             });
             if let Some(result) = control_completion(setup, data_statuses, status, retired) {
                 break (result, retired);
@@ -640,10 +677,15 @@ impl UhciController {
             if is_in && !repaired_short_packet {
                 for i in 0..num_data_tds.saturating_sub(1) {
                     let td_addr = first_data_td_addr + (i as u64) * 32;
-                    let td = unsafe { &*(td_addr as *const TransferDescriptor) };
+                    // SAFETY: the TD is live and hardware may update its status.
+                    let status = unsafe { TransferDescriptor::status_at(td_addr) }.get();
                     let expected = (data_len - i * max_packet).min(max_packet);
-                    if !td.is_active() && !td.has_error() && td.actual_length() < expected {
-                        qh.element_link = status_td_addr as u32;
+                    if status & (TransferDescriptor::CS_ACTIVE | TransferDescriptor::CS_ERROR_MASK)
+                        == 0
+                        && TransferDescriptor::length_in(status) < expected
+                    {
+                        element_link
+                            .set(u32::try_from(status_td_addr).expect("DMA address below 4 GiB"));
                         flush_cache_range(self.qh, core::mem::size_of::<QueueHead>());
                         barrier::dma_write();
                         repaired_short_packet = true;
@@ -669,8 +711,9 @@ impl UhciController {
             let mut total = 0usize;
             for i in 0..num_data_tds {
                 let td_addr = first_data_td_addr + (i as u64) * 32;
-                let td = unsafe { &*(td_addr as *const TransferDescriptor) };
-                let chunk_transferred = td.actual_length();
+                // SAFETY: this TD still belongs to the DMA chain just retired.
+                let status = unsafe { TransferDescriptor::status_at(td_addr) }.get();
+                let chunk_transferred = TransferDescriptor::length_in(status);
                 let buf_offset = i * max_packet;
                 let copy_len = chunk_transferred.min(d.len() - total);
                 if copy_len > 0 {
@@ -821,7 +864,7 @@ impl UsbController for UhciController {
         let pipe = dev.bulk(endpoint, is_in)?;
         let ep_info = pipe.info;
 
-        let is_low_speed = dev.speed == UsbSpeed::Low;
+        let speed = dev.speed;
         let address = dev.address;
         // UHCI TDs can encode up to 2048 bytes (11-bit MaxLen field), but we
         // limit to max_packet_size to stay within spec and avoid crossing page
@@ -858,13 +901,15 @@ impl UsbController for UhciController {
             let mut transfer = TransferDescriptor::data(
                 address,
                 endpoint,
-                data_buffer as u32,
-                chunk,
-                is_in,
-                toggle,
-                false,
+                u32::try_from(data_buffer).expect("DMA address below 4 GiB"),
+                u16::try_from(chunk).map_err(|_| UsbError::InvalidParameter)?,
                 0,
-                is_low_speed,
+                DataPacket {
+                    is_in,
+                    toggle,
+                    detect_short_packet: false,
+                    speed,
+                },
             );
             transfer.ctrl_sts |= TransferDescriptor::CS_IOC;
             let td = td_addr as *mut TransferDescriptor;
@@ -881,8 +926,9 @@ impl UsbController for UhciController {
             barrier::dma_write();
 
             // Point QH to TD
-            let qh = unsafe { &mut *(self.qh as *mut QueueHead) };
-            qh.element_link = td_addr as u32;
+            // SAFETY: the live QH has no outstanding transfer and no CPU alias.
+            let element_link = unsafe { QueueHead::element_link_at(self.qh) };
+            element_link.set(u32::try_from(td_addr).expect("DMA address below 4 GiB"));
             flush_cache_range(self.qh, core::mem::size_of::<QueueHead>());
             barrier::dma_write();
 
@@ -895,9 +941,7 @@ impl UsbController for UhciController {
                 barrier::dma_read();
                 // SAFETY: the TD and QH stay allocated for this transfer.
                 let status = unsafe { DmaCell::from_ptr(&raw mut (*td).ctrl_sts) }.get();
-                let retired = unsafe { DmaCell::from_ptr(&raw mut qh.element_link) }.get()
-                    & QueueHead::TERMINATE
-                    != 0;
+                let retired = element_link.get() & QueueHead::TERMINATE != 0;
                 if status & TransferDescriptor::CS_ACTIVE == 0
                     && (retired || status & TransferDescriptor::CS_ERROR_MASK != 0)
                 {

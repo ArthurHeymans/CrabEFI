@@ -242,7 +242,8 @@ impl<'a> FramebufferConsole<'a> {
             return;
         }
 
-        let len = s.chars().count() as u32;
+        let len = u32::try_from(s.chars().take(self.cols as usize).count())
+            .expect("character count is capped at the console width");
         let col = if len < self.cols {
             (self.cols - len) / 2
         } else {

@@ -56,15 +56,7 @@ pub(crate) fn prepare_memory(
     // A loader may also start CrabEFI at EL1; then there is nothing to do.
     #[cfg(target_arch = "aarch64")]
     {
-        let current_el: u64;
-        unsafe {
-            core::arch::asm!(
-                "mrs {}, CurrentEL",
-                out(reg) current_el,
-                options(nomem, nostack, preserves_flags)
-            );
-        }
-        let el = (current_el >> 2) & 0x3;
+        let el = crate::arch::aarch64::current_el();
         if el >= 2 {
             reserve_el2_page_tables();
         } else {
@@ -116,9 +108,11 @@ pub(crate) fn init_from_platform(
         system_table::install_smbios_tables(smbios);
     }
     if let Some(fdt_bytes) = config.fdt {
-        let fdt_addr = fdt_bytes.as_ptr() as u64;
-        let fdt_size = fdt_bytes.len() as u32;
-        system_table::install_devicetree(fdt_addr, fdt_size);
+        if let Ok(fdt_size) = u32::try_from(fdt_bytes.len()) {
+            system_table::install_devicetree(fdt_bytes.as_ptr() as u64, fdt_size);
+        } else {
+            log::warn!("FDT is too large to install");
+        }
     }
 
     let console_handle = init_console();
@@ -740,6 +734,12 @@ const FIRMWARE_HANDLE: usize = 0xF1F1_F1F1;
 /// Returns a mutable byte slice covering the allocated pages, or None if allocation failed.
 /// The slice has a `'static` lifetime since the memory remains valid until explicitly freed.
 pub fn allocate_pages(num_pages: u64) -> Option<&'static mut [u8]> {
+    let size = usize::try_from(num_pages)
+        .ok()?
+        .checked_mul(allocator::PAGE_SIZE_USIZE)?;
+    if size > isize::MAX as usize {
+        return None;
+    }
     let mut addr = 0u64;
     let status = allocator::allocate_pages(
         allocator::AllocateType::AllocateAnyPages,
@@ -748,7 +748,6 @@ pub fn allocate_pages(num_pages: u64) -> Option<&'static mut [u8]> {
         &mut addr,
     );
     if status == Status::SUCCESS {
-        let size = (num_pages as usize) * allocator::PAGE_SIZE_USIZE;
         // Safety: allocate_pages returns a valid, aligned address for the requested
         // number of pages. The memory is exclusively owned until freed.
         Some(unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, size) })

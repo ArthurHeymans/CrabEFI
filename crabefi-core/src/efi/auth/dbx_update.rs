@@ -58,7 +58,7 @@ use crate::fs::gpt;
 use alloc::vec::Vec;
 
 /// Maximum dbx update file size (1MB should be plenty)
-const MAX_DBX_SIZE: usize = 1024 * 1024;
+const MAX_DBX_SIZE: u32 = 1024 * 1024;
 
 /// File paths to search for signed dbx updates (.auth format preferred)
 const DBX_AUTH_PATHS: &[&str] = &[
@@ -206,7 +206,7 @@ fn try_load_dbx_file(fat: &mut FatFilesystem<'_>, paths: &[&str]) -> Option<Vec<
     for path in paths {
         if let Ok(size) = fat.file_size(path)
             && size > 0
-            && size <= MAX_DBX_SIZE as u32
+            && size <= MAX_DBX_SIZE
         {
             let mut buffer = alloc::vec![0u8; size as usize];
             if let Ok(bytes_read) = fat.read_file_all(path, &mut buffer)

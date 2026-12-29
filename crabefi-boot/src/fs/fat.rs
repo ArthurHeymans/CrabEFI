@@ -23,7 +23,9 @@ pub use mutate::{FatFile, FatFileId, FatWriteError};
 pub const SECTOR_SIZE: usize = 512;
 
 /// Maximum block size we support (4KB - handles CD-ROMs with 2048-byte blocks)
-const MAX_BLOCK_SIZE: usize = 4096;
+const MAX_BLOCK_BYTES: u16 = 4096;
+const MAX_BLOCK_SIZE: usize = MAX_BLOCK_BYTES as usize;
+const FAT32_ENTRIES_PER_CHUNK: u32 = MAX_BLOCK_BYTES as u32 / 4;
 
 /// Largest directory FAT allows: 65536 records of 32 bytes. The limit also
 /// ends the walk of a directory whose cluster chain loops.
@@ -159,8 +161,9 @@ impl DirectoryEntry {
     }
 
     fn set_first_cluster(&mut self, cluster: u32) {
-        self.first_cluster_hi = (cluster >> 16) as u16;
-        self.first_cluster_lo = cluster as u16;
+        let [b0, b1, b2, b3] = cluster.to_le_bytes();
+        self.first_cluster_lo = u16::from_le_bytes([b0, b1]);
+        self.first_cluster_hi = u16::from_le_bytes([b2, b3]);
     }
 
     /// Raw 8.3 name: 8 name bytes followed by 3 extension bytes.
@@ -457,10 +460,10 @@ impl LfnBuffer {
             let lfn_ch = self.chars[lfn_idx];
             // Simple ASCII case-insensitive comparison
             // For full Unicode support, we'd need more complex normalization
-            let matches = if lfn_ch < 128 && ch.is_ascii() {
-                (lfn_ch as u8 as char).eq_ignore_ascii_case(&ch)
-            } else {
-                lfn_ch == ch as u16
+            let matches = match char::from_u32(u32::from(lfn_ch)) {
+                Some(unit) if unit.is_ascii() && ch.is_ascii() => unit.eq_ignore_ascii_case(&ch),
+                Some(unit) => unit == ch,
+                None => false,
             };
 
             if !matches {
@@ -695,8 +698,12 @@ pub struct FatFilesystem<'a> {
 }
 
 impl<'a> FatFilesystem<'a> {
+    fn cluster_size_bytes(&self) -> u32 {
+        u32::from(self.sectors_per_cluster) * u32::from(self.bytes_per_sector)
+    }
+
     fn cluster_size(&self) -> usize {
-        self.sectors_per_cluster as usize * self.bytes_per_sector as usize
+        self.cluster_size_bytes() as usize
     }
 
     /// Fresh mounts must not clear evidence of interrupted/failed mutation.
@@ -774,7 +781,8 @@ impl<'a> FatFilesystem<'a> {
         // Use device's actual block size for reading. The FAT read buffer holds
         // one device block, so a larger block cannot be read correctly.
         let info = device.info();
-        let block_size = info.block_size as usize;
+        let block_size =
+            usize::try_from(info.block_size).map_err(|_| FatError::UnsupportedBlockSize)?;
         if !(512..=MAX_BLOCK_SIZE).contains(&block_size) || !block_size.is_power_of_two() {
             log::debug!("Unsupported device block size: {block_size}");
             return Err(FatError::UnsupportedBlockSize);
@@ -969,7 +977,7 @@ impl<'a> FatFilesystem<'a> {
             partition_start,
             fat_type,
             bytes_per_sector,
-            device_block_size: block_size as u32,
+            device_block_size: info.block_size,
             sectors_per_cluster,
             fat_start,
             num_fats: bpb_num_fats,
@@ -1046,7 +1054,7 @@ impl<'a> FatFilesystem<'a> {
             return Err(FatError::InvalidBpb);
         }
         let device_block_size = device.info().block_size;
-        if !(512..=MAX_BLOCK_SIZE as u32).contains(&device_block_size) {
+        if !(512..=u32::from(MAX_BLOCK_BYTES)).contains(&device_block_size) {
             log::debug!("Unsupported device block size: {device_block_size}");
             return Err(FatError::UnsupportedBlockSize);
         }
@@ -1107,15 +1115,18 @@ impl<'a> FatFilesystem<'a> {
             * self.bytes_per_sector as u64;
         if self.fat_type == FatType::Fat32 {
             let mut chunk = [0u8; MAX_BLOCK_SIZE];
-            for first in (2..self.data_clusters + 2).step_by(MAX_BLOCK_SIZE / 4) {
-                let entries =
-                    (self.data_clusters + 2 - first).min((MAX_BLOCK_SIZE / 4) as u32) as usize;
-                self.partition_read(base + first as u64 * 4, &mut chunk[..entries * 4])?;
-                free += <[U32]>::ref_from_bytes(&chunk[..entries * 4])
-                    .map_err(|_| FatError::ReadError)?
-                    .iter()
-                    .filter(|value| value.get() & 0x0fff_ffff == 0)
-                    .count() as u32;
+            for first in (2..self.data_clusters + 2).step_by(FAT32_ENTRIES_PER_CHUNK as usize) {
+                let entries = (self.data_clusters + 2 - first).min(FAT32_ENTRIES_PER_CHUNK);
+                let bytes = &mut chunk[..entries as usize * 4];
+                self.partition_read(base + u64::from(first) * 4, bytes)?;
+                let table = <[U32]>::ref_from_bytes(bytes).map_err(|_| FatError::ReadError)?;
+                free += u32::try_from(
+                    table
+                        .iter()
+                        .filter(|value| value.get() & 0x0fff_ffff == 0)
+                        .count(),
+                )
+                .map_err(|_| FatError::ReadError)?;
             }
         } else {
             let entries = self.data_clusters as u64 + 2;
@@ -1137,10 +1148,13 @@ impl<'a> FatFilesystem<'a> {
                 };
                 if offset + 2 > loaded_start + loaded_len as u64 {
                     loaded_start = offset / MAX_BLOCK_SIZE as u64 * MAX_BLOCK_SIZE as u64;
-                    loaded_len = (fat_bytes - loaded_start).min(table.len() as u64) as usize;
+                    loaded_len = usize::try_from(fat_bytes - loaded_start)
+                        .unwrap_or(usize::MAX)
+                        .min(table.len());
                     self.partition_read(base + loaded_start, &mut table[..loaded_len])?;
                 }
-                let within = (offset - loaded_start) as usize;
+                let within =
+                    usize::try_from(offset - loaded_start).map_err(|_| FatError::ReadError)?;
                 let entry = u16::from_le_bytes([table[within], table[within + 1]]);
                 let entry = if self.fat_type == FatType::Fat12 {
                     if cluster & 1 == 0 {
@@ -1214,7 +1228,7 @@ impl<'a> FatFilesystem<'a> {
         let cluster_offset = (cluster - 2).checked_mul(self.sectors_per_cluster as u32)?;
         let fat_sector = self.data_start.checked_add(cluster_offset)?;
         // Translate to device block and offset
-        let (device_block, offset) = self.fat_sector_to_device_block(fat_sector as u64);
+        let (device_block, offset) = self.fat_sector_to_device_block(u64::from(fat_sector))?;
         Some((self.partition_start.checked_add(device_block)?, offset))
     }
 
@@ -1250,7 +1264,8 @@ impl<'a> FatFilesystem<'a> {
 
         // Translate byte offset to device block
         let device_block = entry_byte_offset / device_block_size as u64;
-        let offset_in_block = (entry_byte_offset % device_block_size as u64) as usize;
+        let offset_in_block = usize::try_from(entry_byte_offset % device_block_size as u64)
+            .map_err(|_| FatError::ReadError)?;
 
         // Check if we need to read this block (cache miss)
         let abs_block = self.partition_start + device_block;
@@ -1404,12 +1419,13 @@ impl<'a> FatFilesystem<'a> {
             // Cluster spans multiple device blocks (cluster_size > device_block_size)
             // Read all blocks in a single call for performance — avoids per-block
             // USB BOT overhead (CBW + data + CSW per 512-byte sector).
-            let device_blocks_per_cluster = cluster_size.div_ceil(device_block_size);
+            let device_blocks_per_cluster = u32::try_from(cluster_size.div_ceil(device_block_size))
+                .map_err(|_| FatError::ReadError)?;
 
             self.device
                 .read_blocks(
                     start_device_block,
-                    device_blocks_per_cluster as u32,
+                    device_blocks_per_cluster,
                     &mut buffer[..cluster_size],
                 )
                 .map_err(|_| FatError::ReadError)?;
@@ -1460,7 +1476,8 @@ impl<'a> FatFilesystem<'a> {
         // so read the aligned prefix in bulk and the trailing clusters one by
         // one (read_cluster handles sub-block reads via a temp buffer).
         let aligned_bytes = (total_bytes / device_block_size) * device_block_size;
-        let aligned_device_blocks = (aligned_bytes / device_block_size) as u32;
+        let aligned_device_blocks =
+            u32::try_from(aligned_bytes / device_block_size).map_err(|_| FatError::ReadError)?;
 
         if aligned_device_blocks > 0 {
             self.device
@@ -1474,7 +1491,8 @@ impl<'a> FatFilesystem<'a> {
 
         // Read remaining clusters that don't fill a complete device block
         if aligned_bytes < total_bytes {
-            let first_tail_cluster = (aligned_bytes / cluster_size) as u32;
+            let first_tail_cluster = u32::try_from(aligned_bytes / cluster_size)
+                .map_err(|_| FatError::InvalidCluster)?;
             for i in first_tail_cluster..count {
                 let offset = i as usize * cluster_size;
                 self.read_cluster(
@@ -1523,18 +1541,18 @@ impl<'a> FatFilesystem<'a> {
     ///
     /// # Returns
     /// (device_block, offset_in_block) tuple
-    fn fat_sector_to_device_block(&self, fat_sector: u64) -> (u64, usize) {
+    fn fat_sector_to_device_block(&self, fat_sector: u64) -> Option<(u64, usize)> {
         let bytes_per_sector = self.bytes_per_sector as u64;
         let device_block_size = self.device_block_size as u64;
 
         if bytes_per_sector == device_block_size {
-            (fat_sector, 0)
+            Some((fat_sector, 0))
         } else {
             // Convert FAT sector to byte offset, then to device block and offset
             let byte_offset = fat_sector * bytes_per_sector;
             let device_block = byte_offset / device_block_size;
-            let offset_in_block = (byte_offset % device_block_size) as usize;
-            (device_block, offset_in_block)
+            let offset_in_block = usize::try_from(byte_offset % device_block_size).ok()?;
+            Some((device_block, offset_in_block))
         }
     }
 
@@ -1781,8 +1799,8 @@ impl<'a> FatFilesystem<'a> {
             return Ok(0);
         }
 
-        let bytes_to_read = core::cmp::min(buffer.len() as u32, file_size - offset) as usize;
-        let cluster_size = self.sectors_per_cluster as u32 * self.bytes_per_sector as u32;
+        let bytes_to_read = buffer.len().min((file_size - offset) as usize);
+        let cluster_size = self.cluster_size_bytes();
 
         let skip_clusters = offset / cluster_size;
         let cluster_offset = (offset % cluster_size) as usize;
@@ -1919,7 +1937,7 @@ impl<'a> FatFilesystem<'a> {
         if cluster == 0 && file.file_size() == 0 {
             return Ok(());
         }
-        for _ in 1..file.file_size().div_ceil(self.cluster_size() as u32) {
+        for _ in 1..file.file_size().div_ceil(self.cluster_size_bytes()) {
             cluster = self
                 .next_cluster(cluster)?
                 .ok_or(FatError::InvalidCluster)?;

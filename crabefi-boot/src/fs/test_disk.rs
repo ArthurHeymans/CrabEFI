@@ -12,7 +12,7 @@ impl BlockDevice for Disk {
     fn info(&self) -> BlockDeviceInfo {
         BlockDeviceInfo {
             num_blocks: (self.0.len() / SECTOR) as u64,
-            block_size: SECTOR as u32,
+            block_size: u32::try_from(SECTOR).unwrap(),
             media_id: 0,
             removable: false,
             read_only: true,
@@ -22,7 +22,8 @@ impl BlockDevice for Disk {
     fn read_blocks(&mut self, lba: u64, count: u32, out: &mut [u8]) -> Result<(), BlockError> {
         self.validate_read(lba, count, out)?;
         let bytes = count as usize * SECTOR;
-        out[..bytes].copy_from_slice(&self.0[lba as usize * SECTOR..][..bytes]);
+        let start = usize::try_from(lba).unwrap() * SECTOR;
+        out[..bytes].copy_from_slice(&self.0[start..][..bytes]);
         Ok(())
     }
 }

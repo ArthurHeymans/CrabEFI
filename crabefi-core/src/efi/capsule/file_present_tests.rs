@@ -58,7 +58,7 @@ impl BlockDevice for Disk {
     fn info(&self) -> BlockDeviceInfo {
         BlockDeviceInfo {
             num_blocks: (self.image.len() / SECTOR) as u64,
-            block_size: SECTOR as u32,
+            block_size: u32::try_from(SECTOR).unwrap(),
             media_id: 0,
             removable: self.removable,
             read_only: false,
@@ -69,14 +69,16 @@ impl BlockDevice for Disk {
         self.validate_read(lba, count, out)?;
         self.reads += 1;
         let bytes = count as usize * SECTOR;
-        out[..bytes].copy_from_slice(&self.image[lba as usize * SECTOR..][..bytes]);
+        let start = usize::try_from(lba).unwrap() * SECTOR;
+        out[..bytes].copy_from_slice(&self.image[start..][..bytes]);
         Ok(())
     }
 
     fn write_blocks(&mut self, lba: u64, count: u32, data: &[u8]) -> Result<(), BlockError> {
         if powered() && !self.drops_writes {
             let bytes = count as usize * SECTOR;
-            self.image[lba as usize * SECTOR..][..bytes].copy_from_slice(&data[..bytes]);
+            let start = usize::try_from(lba).unwrap() * SECTOR;
+            self.image[start..][..bytes].copy_from_slice(&data[..bytes]);
         }
         Ok(())
     }
@@ -319,7 +321,7 @@ impl Flash {
                 guid: RELEASE_GUID,
                 version: 5,
                 lowest_supported_version: 5,
-                fw_size: SLOT_SIZE as u32,
+                fw_size: u32::try_from(SLOT_SIZE).unwrap(),
             },
             has_slots,
             inactive: vec![0xff; SLOT_SIZE],
@@ -340,8 +342,8 @@ const SLOT_SIZE: usize = 4096;
 fn region(name: &str, offset: usize) -> FmapRegion {
     FmapRegion {
         name: name.try_into().unwrap(),
-        offset: offset as u32,
-        size: SLOT_SIZE as u32,
+        offset: u32::try_from(offset).unwrap(),
+        size: u32::try_from(SLOT_SIZE).unwrap(),
     }
 }
 

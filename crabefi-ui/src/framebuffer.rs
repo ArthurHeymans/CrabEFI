@@ -42,16 +42,24 @@ impl FramebufferConfig {
     }
 
     /// Raw pointer to the framebuffer.
+    ///
+    /// Panics if the physical address cannot fit in a pointer.
     pub fn as_ptr(&self) -> *mut u8 {
-        core::ptr::with_exposed_provenance_mut(self.physical_address as usize)
+        let addr =
+            usize::try_from(self.physical_address).expect("framebuffer address fits in usize");
+        core::ptr::with_exposed_provenance_mut(addr)
     }
 
     /// Byte offset for a pixel at coordinates (x, y).
     ///
-    /// Uses `u64` intermediates to avoid overflow on large framebuffers.
+    /// Panics if the offset cannot fit in `usize`.
     pub fn pixel_offset(&self, x: u32, y: u32) -> usize {
-        let bpp = self.bits_per_pixel as u64 / 8;
-        (y as u64 * self.stride as u64 * bpp + x as u64 * bpp) as usize
+        let pixel = u64::from(y) * u64::from(self.stride) + u64::from(x);
+        let bytes_per_pixel = u64::from(self.bits_per_pixel / 8);
+        pixel
+            .checked_mul(bytes_per_pixel)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .expect("pixel offset fits in usize")
     }
 
     /// Encode a pixel value for the framebuffer's native format.
@@ -127,7 +135,7 @@ impl FramebufferConfig {
             match self.bits_per_pixel {
                 32 => self.store(offset, value),
                 24 => self.store(offset, [b0, b1, b2]),
-                16 => self.store(offset, value as u16),
+                16 => self.store(offset, u16::from_le_bytes([b0, b1])),
                 _ => {}
             }
         }
@@ -140,7 +148,8 @@ impl FramebufferConfig {
                 return 0;
             }
             let max = (1u64 << size.min(32)) - 1;
-            (((u64::from(value) >> pos) & max) * 255 / max) as u8
+            let scaled = ((u64::from(value) >> pos) & max) * 255 / max;
+            u8::try_from(scaled).expect("normalized channel is at most 255")
         };
         (
             channel(self.red_mask_pos, self.red_mask_size),

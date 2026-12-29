@@ -38,7 +38,10 @@ pub(crate) fn install_emmc_acpi(board: &mut TestBoard, hid: &str, base: u64) -> 
             &aml::name(b"_HID", &aml::string(hid)),
             &aml::name(
                 b"_CRS",
-                &aml::crs(&[&aml::memory32_fixed(base as u32, SDHCI_MMIO_LEN as u32)]),
+                &aml::crs(&[&aml::memory32_fixed(
+                    u32::try_from(base).expect("eMMC MMIO base fits u32"),
+                    u32::try_from(SDHCI_MMIO_LEN).expect("SDHCI MMIO length fits u32"),
+                )]),
             ),
         ]),
     );

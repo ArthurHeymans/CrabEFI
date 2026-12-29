@@ -8,12 +8,28 @@
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Mask for the cursor offset bits in coreboot's CBMEM console header.
-const CURSOR_MASK: u32 = (1 << 28) - 1;
-/// Cursor flag indicating that the ring buffer has wrapped.
-const OVERFLOW: u32 = 1 << 31;
-/// Largest buffer representable by the cursor offset bits.
-const MAX_CONSOLE_SIZE: u32 = CURSOR_MASK;
+/// The low 28 bits hold the offset. The high four hold flags.
+#[derive(Clone, Copy)]
+struct Cursor(u32);
+
+impl Cursor {
+    const MAX_OFFSET: u32 = (1 << 28) - 1;
+    const OVERFLOW: u32 = 1 << 31;
+
+    fn offset(self) -> u32 {
+        self.0 & Self::MAX_OFFSET
+    }
+
+    fn with_offset(self, offset: u32) -> Self {
+        debug_assert!(offset <= Self::MAX_OFFSET);
+        let flags = self.0 & !Self::MAX_OFFSET;
+        Self(flags | offset)
+    }
+
+    fn wrapped(self) -> Self {
+        Self(self.with_offset(0).0 | Self::OVERFLOW)
+    }
+}
 
 /// CBMEM console structure header.
 ///
@@ -73,7 +89,7 @@ pub fn init(addr: u64) -> bool {
     }
 
     match read_size(addr) {
-        Some(size) if (1024..=MAX_CONSOLE_SIZE).contains(&size) => {
+        Some(size) if (1024..=Cursor::MAX_OFFSET).contains(&size) => {
             CBMEM_CONSOLE_ADDR.store(addr, Ordering::Release);
             log::debug!(
                 "CBMEM console initialized: addr={:#x}, size={} bytes",
@@ -119,16 +135,16 @@ fn read_size(addr: u64) -> Option<u32> {
     Some(unsafe { core::ptr::addr_of!((*header).size).read_unaligned() })
 }
 
-fn read_cursor(addr: u64) -> u32 {
+fn read_cursor(addr: u64) -> Cursor {
     let header = addr as *const CbmemConsoleHeader;
     // SAFETY: `addr` is the enabled CBMEM console address. The header is packed.
-    unsafe { core::ptr::addr_of!((*header).cursor).read_unaligned() }
+    Cursor(unsafe { core::ptr::addr_of!((*header).cursor).read_unaligned() })
 }
 
-fn write_cursor(addr: u64, cursor: u32) {
+fn write_cursor(addr: u64, cursor: Cursor) {
     let header = addr as *mut CbmemConsoleHeader;
     // SAFETY: `addr` is the enabled CBMEM console address. The header is packed.
-    unsafe { core::ptr::addr_of_mut!((*header).cursor).write_unaligned(cursor) };
+    unsafe { core::ptr::addr_of_mut!((*header).cursor).write_unaligned(cursor.0) };
 }
 
 fn body_ptr(addr: u64) -> *mut u8 {
@@ -155,31 +171,31 @@ fn write_bytes(mut bytes: &[u8]) {
         disable();
         return;
     };
-    if !(1024..=MAX_CONSOLE_SIZE).contains(&size) {
+    if !(1024..=Cursor::MAX_OFFSET).contains(&size) {
         disable();
         return;
     }
 
-    let size = size as usize;
     while !bytes.is_empty() {
         let cursor = read_cursor(addr);
-        let offset = (cursor & CURSOR_MASK) as usize;
+        let offset = cursor.offset();
         if offset >= size {
-            write_cursor(addr, (cursor & !CURSOR_MASK) | OVERFLOW);
+            write_cursor(addr, cursor.wrapped());
             continue;
         }
 
         let remaining = size - offset;
-        if bytes.len() >= remaining {
-            let (chunk, rest) = bytes.split_at(remaining);
-            write_chunk(addr, offset, chunk);
-            let new_cursor = cursor.wrapping_add(remaining as u32);
-            write_cursor(addr, (new_cursor & !CURSOR_MASK) | OVERFLOW);
-            bytes = rest;
-        } else {
-            write_chunk(addr, offset, bytes);
-            write_cursor(addr, cursor.wrapping_add(bytes.len() as u32));
+        if let Ok(len) = u32::try_from(bytes.len())
+            && len < remaining
+        {
+            write_chunk(addr, offset as usize, bytes);
+            write_cursor(addr, cursor.with_offset(offset + len));
             break;
         }
+
+        let (chunk, rest) = bytes.split_at(remaining as usize);
+        write_chunk(addr, offset as usize, chunk);
+        write_cursor(addr, cursor.wrapped());
+        bytes = rest;
     }
 }

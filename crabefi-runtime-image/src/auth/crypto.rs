@@ -265,27 +265,10 @@ fn utf8(value: Tlv<'_>, buffer: &mut [u8; MAX_COMMON_NAME]) -> Result<usize, Aut
     let mut push_char = |code: u32| -> Result<(), AuthError> {
         let character = char::from_u32(code).ok_or(AuthError::CertificateParseError)?;
         let mut encoded = [0u8; 4];
-        let code = u32::from(character);
-        let used = if code < 0x80 {
-            encoded[0] = code as u8;
-            1
-        } else if code < 0x800 {
-            encoded[0] = 0xc0 | (code >> 6) as u8;
-            encoded[1] = 0x80 | (code & 0x3f) as u8;
-            2
-        } else if code < 0x1_0000 {
-            encoded[0] = 0xe0 | (code >> 12) as u8;
-            encoded[1] = 0x80 | ((code >> 6) & 0x3f) as u8;
-            encoded[2] = 0x80 | (code & 0x3f) as u8;
-            3
-        } else {
-            encoded[0] = 0xf0 | (code >> 18) as u8;
-            encoded[1] = 0x80 | ((code >> 12) & 0x3f) as u8;
-            encoded[2] = 0x80 | ((code >> 6) & 0x3f) as u8;
-            encoded[3] = 0x80 | (code & 0x3f) as u8;
-            4
-        };
-        encoded.iter().take(used).for_each(|byte| push(*byte));
+        character
+            .encode_utf8(&mut encoded)
+            .bytes()
+            .for_each(&mut push);
         Ok(())
     };
     match value.tag {

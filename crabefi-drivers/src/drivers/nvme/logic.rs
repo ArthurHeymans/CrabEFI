@@ -1,7 +1,7 @@
 //! Pure NVMe queue, namespace, timeout, and PRP calculations.
 
 /// Maximum number of commands tracked by the polling driver per queue.
-pub const MAX_TRACKED_COMMANDS: usize = 64;
+pub const MAX_TRACKED_COMMANDS: u16 = 64;
 
 /// One pending NVMe command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub struct QueueState {
     /// Expected completion phase.
     pub cq_phase: bool,
     next_cid: u16,
-    pending: [Option<PendingCommand>; MAX_TRACKED_COMMANDS],
+    pending: [Option<PendingCommand>; MAX_TRACKED_COMMANDS as usize],
 }
 
 impl QueueState {
@@ -39,7 +39,7 @@ impl QueueState {
             cq_head: 0,
             cq_phase: true,
             next_cid: 0,
-            pending: [None; MAX_TRACKED_COMMANDS],
+            pending: [None; MAX_TRACKED_COMMANDS as usize],
         }
     }
 
@@ -56,7 +56,7 @@ impl QueueState {
     /// Reserve a collision-free CID and submission slot.
     pub fn reserve(&mut self) -> Option<(u16, u16)> {
         if self.depth < 2
-            || self.depth as usize > MAX_TRACKED_COMMANDS
+            || self.depth > MAX_TRACKED_COMMANDS
             || self.pending_count() >= self.depth as usize - 1
             || advance_index(self.sq_tail, self.depth) == self.sq_head
         {
@@ -130,7 +130,7 @@ impl QueueState {
 }
 
 /// Return whether a controller capability range accepts CrabEFI's 4 KiB page.
-pub const fn supports_4k_page(mps_min: u8, mps_max: u8) -> bool {
+pub const fn supports_4k_page(mps_min: u64, mps_max: u64) -> bool {
     mps_min == 0 && mps_min <= mps_max
 }
 
@@ -142,10 +142,10 @@ pub const fn effective_queue_depth(driver_limit: u16, mqes_zero_based: u16) -> u
     } else {
         controller_limit
     };
-    if limit < MAX_TRACKED_COMMANDS as u16 {
+    if limit < MAX_TRACKED_COMMANDS {
         limit
     } else {
-        MAX_TRACKED_COMMANDS as u16
+        MAX_TRACKED_COMMANDS
     }
 }
 
@@ -162,13 +162,12 @@ pub const fn decode_lba_size(flbas: u8, nlbaf: u8, formats: &[u32; 16]) -> Optio
     if index > nlbaf as usize || index >= formats.len() || flbas & 0x70 != 0 {
         return None;
     }
-    let format = formats[index];
-    let metadata_size = format as u16;
-    let exponent = (format >> 16) & 0xff;
+    let [metadata_lo, metadata_hi, exponent, _] = formats[index].to_le_bytes();
+    let metadata_size = u16::from_le_bytes([metadata_lo, metadata_hi]);
     if metadata_size != 0 || exponent < 9 || exponent > 31 {
         return None;
     }
-    1u32.checked_shl(exponent)
+    1u32.checked_shl(exponent as u32)
 }
 
 /// Maximum bytes addressable by PRP1 plus one PRP-list page.
@@ -192,16 +191,11 @@ pub const fn max_data_transfer_bytes(mdts: u8, min_page_size: usize) -> Option<u
 }
 
 /// Return a progressing sector chunk bounded by the staging allocation and NLB field.
-pub const fn sectors_per_chunk(block_size: usize, staging_len: usize) -> Option<u32> {
+pub fn sectors_per_chunk(block_size: usize, staging_len: usize) -> Option<u32> {
     if block_size == 0 || staging_len < block_size {
         return None;
     }
-    let sectors = staging_len / block_size;
-    Some(if sectors > 65536 {
-        65536
-    } else {
-        sectors as u32
-    })
+    u32::try_from((staging_len / block_size).min(65536)).ok()
 }
 
 /// PRP pointers for an aligned contiguous transfer.

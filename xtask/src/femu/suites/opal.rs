@@ -104,8 +104,12 @@ fn finish(
 
 /// `Buffer::pattern()` in the application.
 fn carries_the_pattern(command: &SecurityCommand) -> bool {
-    let mut data = command.data.iter().enumerate();
-    data.all(|(i, &byte)| byte == (i % 251) as u8)
+    command
+        .data
+        .iter()
+        .copied()
+        .zip((0u8..251).cycle())
+        .all(|(byte, expected)| byte == expected)
 }
 
 /// Two drives that are both device 0, function 0, behind different bridges. The

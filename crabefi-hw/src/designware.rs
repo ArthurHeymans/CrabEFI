@@ -5,6 +5,7 @@
 //! TX abort instead of waiting out the receive timeout, so probing absent
 //! devices is cheap.
 
+use core::ptr::{NonNull, with_exposed_provenance_mut};
 use embedded_hal::{
     delay::DelayNs,
     i2c::{self, ErrorKind, ErrorType, I2c, NoAcknowledgeSource, Operation, SevenBitAddress},
@@ -219,15 +220,16 @@ impl<D: DelayNs> DesignWare<D> {
     }
 
     unsafe fn prepare(base: usize, size: usize, delay: D) -> Result<Self, Error> {
-        if base == 0
-            || base & 3 != 0
+        if !base.is_multiple_of(align_of::<Regs>())
             || size < size_of::<Regs>()
             || base.checked_add(size).is_none()
         {
             return Err(Error::InvalidRegion);
         }
+        let regs =
+            NonNull::<Regs>::new(with_exposed_provenance_mut(base)).ok_or(Error::InvalidRegion)?;
         // SAFETY: validated register span, plus the caller's hardware contract.
-        let regs = unsafe { &*(base as *const Regs) };
+        let regs = unsafe { regs.as_ref() };
         if regs.component_type.get() != COMPONENT_TYPE {
             return Err(Error::NotPresent);
         }
@@ -304,7 +306,8 @@ impl<D: DelayNs> DesignWare<D> {
                             check_abort(regs)?;
                             Ok(regs.status.is_set(Status::RX_FIFO_NOT_EMPTY))
                         })?;
-                        *byte = regs.data_cmd.read(DataCmd::DATA) as u8;
+                        *byte = u8::try_from(regs.data_cmd.read(DataCmd::DATA))
+                            .expect("IC_DATA_CMD.DATA is an 8-bit register field");
                     }
                 }
             }

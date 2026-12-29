@@ -10,6 +10,9 @@
 //! 2 KiB-aligned as required by the AArch64 architecture.
 
 use core::arch::global_asm;
+use tock_registers::{LocalRegisterCopy, register_bitfields};
+
+register_bitfields![u64, Esr [EC OFFSET(26) NUMBITS(6) []]];
 
 use crate::cell::StaticMut;
 
@@ -185,7 +188,7 @@ pub unsafe extern "C" fn exception_rust_handler(
         3 => "SError",
         _ => "Unknown",
     };
-    let ec = (esr >> 26) & 0x3f;
+    let ec = LocalRegisterCopy::new(esr).read(Esr::EC);
 
     // The serial driver silently drops output until a port is configured.
     crate::drivers::serial::write_fmt(format_args!(
@@ -240,14 +243,7 @@ pub unsafe fn install_exception_vectors_auto() {
     }
     unsafe {
         let vbar = &exception_vectors as *const u8 as u64;
-        let current_el: u64;
-        core::arch::asm!(
-            "mrs {}, CurrentEL",
-            out(reg) current_el,
-            options(nomem, nostack, preserves_flags)
-        );
-        let el = (current_el >> 2) & 0x3;
-        if el >= 2 {
+        if super::current_el() >= 2 {
             core::arch::asm!(
                 "msr VBAR_EL2, {}",
                 "isb",

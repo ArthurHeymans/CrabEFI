@@ -11,7 +11,8 @@ struct TestMemory {
 
 impl TestMemory {
     fn new() -> Self {
-        let layout = Layout::from_size_align(INITRD_ALIGN as usize, INITRD_ALIGN as usize).unwrap();
+        let align = usize::try_from(INITRD_ALIGN).unwrap();
+        let layout = Layout::from_size_align(align, align).unwrap();
         // SAFETY: layout has nonzero size and valid alignment.
         let ptr = unsafe { alloc(layout) };
         assert!(!ptr.is_null());
