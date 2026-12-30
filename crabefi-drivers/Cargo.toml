@@ -29,7 +29,7 @@ xhci = { workspace = true, optional = true }
 bitflags = "2"
 embassy-futures = "0.1"
 spin = "0.12"
-tock-registers = "0.10"
+tock-registers = { workspace = true }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 
 [target.'cfg(not(target_arch = "x86"))'.dependencies]

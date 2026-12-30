@@ -1,10 +1,6 @@
 use spin::Mutex;
-use tock_registers::interfaces::{Readable, Writeable};
 
-use super::i8042::{Status, StatusByte, ports};
-use crate::arch::x86::port_regs::{PortAliased8, PortReadWrite8};
-
-use super::i8042::{self, Controller};
+use super::i8042::{self, Controller, Status};
 
 mod mouse_cmd {
     pub const SET_SAMPLE_RATE: u8 = 0xF3;
@@ -109,30 +105,12 @@ struct MouseState {
     /// Synaptics ClickPad (ext. capability 0x0c bit 20): the pad itself is
     /// the primary button and reports through the "middle" bit.
     clickpad: bool,
-    data_port: PortReadWrite8<()>,
-    status_port: PortAliased8<Status::Register, ()>,
     syn_prev_x: i32,
     syn_prev_y: i32,
     syn_prev_z: i32,
 }
 
 impl Controller for MouseState {
-    fn status(&self) -> StatusByte {
-        self.status_port.extract()
-    }
-
-    fn read_data(&self) -> u8 {
-        self.data_port.get()
-    }
-
-    fn write_data(&self, byte: u8) {
-        self.data_port.set(byte);
-    }
-
-    fn write_command(&self, byte: u8) {
-        self.status_port.set(byte);
-    }
-
     fn on_aux_byte(&self, byte: u8) {
         push_aux_byte(byte);
     }
@@ -155,8 +133,6 @@ impl MouseState {
             stick_buttons: 0,
             pad_buttons: 0,
             clickpad: false,
-            data_port: PortReadWrite8::new(ports::DATA),
-            status_port: PortAliased8::new(ports::STATUS_CMD),
             syn_prev_x: 0,
             syn_prev_y: 0,
             syn_prev_z: 0,
@@ -181,7 +157,7 @@ impl MouseState {
 
     fn read_aux_byte(&self) -> Option<u8> {
         if self.wait_aux_output() {
-            Some(self.data_port.get())
+            Some(self.read_data())
         } else {
             None
         }
@@ -510,7 +486,7 @@ pub fn init() {
     };
     mouse.init = MouseInit::Unavailable;
 
-    if mouse.status_port.get() == 0xFF {
+    if mouse.status().get() == 0xFF {
         log::debug!("No i8042 controller");
         return;
     }
@@ -642,7 +618,7 @@ pub fn poll() {
         if !mouse.has_aux_data() {
             break;
         }
-        let byte = mouse.data_port.get();
+        let byte = mouse.read_data();
         mouse.process_byte(byte);
     }
 }

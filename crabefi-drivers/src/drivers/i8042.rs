@@ -2,7 +2,9 @@
 //! interface disabled: controller replies have no keyboard/AUX source tag.
 
 use tock_registers::fields::FieldValue;
-use tock_registers::{LocalRegisterCopy, register_bitfields};
+use tock_registers::{LocalRegisterCopy, Read, Write, register_bitfields, register_map};
+
+use crate::arch::x86::port_regs::PortIo;
 
 register_bitfields![u8,
     /// Status register bits (read from port 0x64)
@@ -46,13 +48,25 @@ register_bitfields![u8,
     ],
 ];
 
-/// PS/2 controller port addresses
-pub(crate) mod ports {
-    /// Data port address (read/write)
-    pub const DATA: u16 = 0x60;
-    /// Status register (read) / Command register (write) address
-    pub const STATUS_CMD: u16 = 0x64;
+register_map! {
+    #![bus(PortIo)]
+    /// The PS/2 controller, from port 0x60.
+    pub(super) i8042 {
+        0 => data: u8 { Read, Write },
+        1 => _,
+        4 => status: Status::Register { Read },
+        #[aliased]
+        4 => command: u8 { Write },
+    }
 }
+
+pub(super) fn registers() -> i8042::Real {
+    // SAFETY: the i8042 is at a fixed address on x86; without one, reads
+    // float high, which drivers check for.
+    unsafe { i8042::Real::new(PortIo::new(0x60)) }
+}
+
+use i8042::Interface as _;
 
 pub(super) type StatusByte = LocalRegisterCopy<u8, Status::Register>;
 pub(super) type ConfigByte = LocalRegisterCopy<u8, Config::Register>;
@@ -62,10 +76,21 @@ const CONTROLLER_TIMEOUT_US: u64 = 500_000;
 const ACK_TIMEOUT_US: u64 = 200_000;
 
 pub(super) trait Controller {
-    fn status(&self) -> StatusByte;
-    fn read_data(&self) -> u8;
-    fn write_data(&self, byte: u8);
-    fn write_command(&self, byte: u8);
+    fn status(&self) -> StatusByte {
+        registers().status().extract()
+    }
+
+    fn read_data(&self) -> u8 {
+        registers().data().get()
+    }
+
+    fn write_data(&self, byte: u8) {
+        registers().data().set(byte);
+    }
+
+    fn write_command(&self, byte: u8) {
+        registers().command().set(byte);
+    }
 
     /// Retain an AUX byte read while waiting for a keyboard command reply
     /// after AUX reporting has already been enabled.

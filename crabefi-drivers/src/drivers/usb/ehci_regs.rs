@@ -1,5 +1,6 @@
-use tock_registers::register_bitfields;
-use tock_registers::registers::{ReadOnly, ReadWrite};
+use tock_registers::{Read, Write, register_bitfields, register_map};
+
+use crate::drivers::mmio::Mmio;
 
 /// PCI Debug Port capability ID (EHCI 1.0 C.1, Table C-1).
 pub const DEBUG_PORT_CAP_ID: u8 = 0x0a;
@@ -202,47 +203,50 @@ register_bitfields! [
     ]
 ];
 
-/// EHCI Capability Registers (read-only, minimum 0x10 bytes)
-#[repr(C)]
-pub struct EhciCapRegs {
-    /// Capability Register Length and Interface Version
-    pub caplength_hciversion: ReadOnly<u32, CAPLENGTH_HCIVERSION::Register>,
-    /// Structural Parameters
-    pub hcsparams: ReadOnly<u32, HCSPARAMS::Register>,
-    /// Capability Parameters
-    pub hccparams: ReadOnly<u32, HCCPARAMS::Register>,
-    /// Companion Port Route Description (8 bytes)
-    pub hcsp_portroute: [u8; 8],
+register_map! {
+    #![bus(Mmio)]
+    /// EHCI Capability Registers (read-only, minimum 0x10 bytes)
+    pub ehci_cap {
+        /// Capability Register Length and Interface Version
+        0x00 => caplength_hciversion: CAPLENGTH_HCIVERSION::Register { Read },
+        /// Structural Parameters
+        0x04 => hcsparams: HCSPARAMS::Register { Read },
+        /// Capability Parameters
+        0x08 => hccparams: HCCPARAMS::Register { Read },
+        0x0c => _: 0x8,
+    }
 }
 
-/// EHCI Operational Registers
-#[repr(C)]
-pub struct EhciOpRegs {
-    /// USB Command
-    pub usbcmd: ReadWrite<u32, USBCMD::Register>,
-    /// USB Status
-    pub usbsts: ReadWrite<u32, USBSTS::Register>,
-    /// USB Interrupt Enable
-    pub usbintr: ReadWrite<u32, USBINTR::Register>,
-    /// USB Frame Index
-    pub frindex: ReadWrite<u32>,
-    /// 4G Segment Selector
-    pub ctrldssegment: ReadWrite<u32>,
-    /// Periodic Frame List Base Address
-    pub periodiclistbase: ReadWrite<u32>,
-    /// Current Asynchronous List Address
-    pub asynclistaddr: ReadWrite<u32>,
-    /// Reserved
-    _reserved: [u32; 9],
-    /// Configure Flag Register
-    pub configflag: ReadWrite<u32, CONFIGFLAG::Register>,
-}
+register_map! {
+    #![bus(Mmio)]
+    /// EHCI Operational Registers
+    pub ehci_op {
+        /// USB Command
+        0x00 => usbcmd: USBCMD::Register { Read, Write },
+        /// USB Status
+        0x04 => usbsts: USBSTS::Register { Read, Write },
+        /// USB Interrupt Enable
+        0x08 => usbintr: USBINTR::Register { Read, Write },
+        /// USB Frame Index
+        0x0c => frindex: u32 { Read, Write },
+        /// 4G Segment Selector
+        0x10 => ctrldssegment: u32 { Read, Write },
+        /// Periodic Frame List Base Address
+        0x14 => periodiclistbase: u32 { Read, Write },
+        /// Current Asynchronous List Address
+        0x18 => asynclistaddr: u32 { Read, Write },
+        0x1c => _,
+        /// Configure Flag Register
+        0x40 => configflag: CONFIGFLAG::Register { Read, Write },
+        /// Port Status and Control; HCSPARAMS.N_PORTS says how many exist
+        0x44 => portsc: [ehci_portsc; 15],
+    },
 
-/// EHCI Port Register (one per port)
-#[repr(C)]
-pub struct EhciPortRegs {
     /// Port Status and Control
-    pub portsc: ReadWrite<u32, PORTSC::Register>,
+    pub ehci_portsc: PORTSC::Register { Read, Write },
+
+    /// Control/status register at the start of the debug port registers
+    pub ehci_debug_control: DEBUG_CONTROL::Register { Read },
 }
 
 /// USBLEGSUP (Legacy Support) Capability ID

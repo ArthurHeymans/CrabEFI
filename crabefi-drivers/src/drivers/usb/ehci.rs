@@ -3,17 +3,20 @@ use super::port::{Control, PortController, RootCommand, RootKind, RootStatus};
 use crate::arch::{flush_cache_range, invalidate_cache_range};
 use crate::barrier;
 use crate::dma::{self, DmaCell};
+use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
 use core::{mem, ptr};
-use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
-use tock_registers::{LocalRegisterCopy, registers::ReadOnly};
+use tock_registers::{LocalRegisterCopy, Read, RegisterArray, Write};
 
 use super::ehci_regs::{
     CAPLENGTH_HCIVERSION, CONFIGFLAG, DEBUG_CAPABILITY, DEBUG_CONTROL, DEBUG_PORT_CAP_ID,
-    EhciCapRegs, EhciOpRegs, EhciPortRegs, HCCPARAMS, HCSPARAMS, PORTSC, QTD_TERMINATE, QTD_TOKEN,
-    USBCMD, USBLEGSUP_CAP_ID, USBSTS, qh_ep_caps, qh_ep_chars, qh_link, qtd_token, usblegsup,
+    HCCPARAMS, HCSPARAMS, PORTSC, QTD_TERMINATE, QTD_TOKEN, USBCMD, USBLEGSUP_CAP_ID, USBSTS,
+    ehci_cap::{self, Interface as _},
+    ehci_debug_control,
+    ehci_op::{self, Interface as _},
+    ehci_portsc, qh_ep_caps, qh_ep_chars, qh_link, qtd_token, usblegsup,
 };
 
 /// Transfer Overlay - same layout as qTD but without alignment requirements.
@@ -360,7 +363,9 @@ pub(crate) fn debug_port_in_use(device: &PciDevice) -> bool {
             // alignment, overflow and any known BAR extent, but cannot establish
             // the platform's CPU mapping or an unknown (zero-sized) BAR extent.
             // This is one read; no writes or ownership changes are performed.
-            unsafe { &*(address as *const ReadOnly<u32, DEBUG_CONTROL::Register>) }.get()
+            let control = unsafe { MmioRegion::map::<ehci_debug_control::Real>(address) };
+            // All ones, like an absent device, if the CPU cannot address it.
+            control.map_or(u32::MAX, |control| control.get())
         },
     )
 }
@@ -465,10 +470,8 @@ enum BulkQhState {
 
 pub struct EhciController {
     pci_address: PciAddress,
-    cap_regs: *const EhciCapRegs,
-    op_regs: *const EhciOpRegs,
-    /// First port register is at offset 0x44 from op_regs.
-    port_regs_base: u64,
+    cap: ehci_cap::Real,
+    op: ehci_op::Real,
     num_ports: u8,
     has_64bit: bool,
     devices: [Option<UsbDevice>; MAX_DEVICES],
@@ -513,18 +516,20 @@ impl EhciController {
     ) -> Result<Self, UsbError> {
         log::info!("EHCI controller at MMIO base {:#x}", mmio_base);
 
-        let cap_regs = mmio_base as *const EhciCapRegs;
-        let cap = unsafe { &*cap_regs };
+        // SAFETY: the caller passes the base of an EHCI register block that is
+        // mapped for the firmware's lifetime.
+        let cap = unsafe { MmioRegion::map::<ehci_cap::Real>(mmio_base) }
+            .map_err(|_| UsbError::NotReady)?;
 
         let cap_length = cap
-            .caplength_hciversion
+            .caplength_hciversion()
             .read(CAPLENGTH_HCIVERSION::CAPLENGTH) as u8;
         let hci_version = cap
-            .caplength_hciversion
+            .caplength_hciversion()
             .read(CAPLENGTH_HCIVERSION::HCIVERSION) as u16;
-        let num_ports = (cap.hcsparams.read(HCSPARAMS::N_PORTS) as u8).min(MAX_PORTS as u8);
-        let has_64bit = cap.hccparams.read(HCCPARAMS::AC64) != 0;
-        let eecp = cap.hccparams.read(HCCPARAMS::EECP) as u8;
+        let num_ports = (cap.hcsparams().read(HCSPARAMS::N_PORTS) as u8).min(MAX_PORTS as u8);
+        let has_64bit = cap.hccparams().read(HCCPARAMS::AC64) != 0;
+        let eecp = cap.hccparams().read(HCCPARAMS::EECP) as u8;
 
         log::debug!(
             "EHCI: version {:#x}, {} ports, 64-bit: {}, EECP: {:#x}",
@@ -535,8 +540,9 @@ impl EhciController {
         );
 
         let op_base = mmio_base + cap_length as u64;
-        let op_regs = op_base as *const EhciOpRegs;
-        let port_regs_base = op_base + 0x44; // PORTSC starts at offset 0x44 from op base
+        // SAFETY: CAPLENGTH is the offset of the operational registers.
+        let op =
+            unsafe { MmioRegion::map::<ehci_op::Real>(op_base) }.map_err(|_| UsbError::NotReady)?;
 
         // EHCI DMA descriptors use 32-bit addresses below 4 GiB.
         let async_qh = super::allocate_dma32(1)?;
@@ -553,9 +559,8 @@ impl EhciController {
 
         let mut controller = Self {
             pci_address,
-            cap_regs,
-            op_regs,
-            port_regs_base,
+            cap,
+            op,
             num_ports,
             has_64bit,
             devices: core::array::from_fn(|_| None),
@@ -583,14 +588,9 @@ impl EhciController {
     }
 
     #[inline]
-    fn op(&self) -> &EhciOpRegs {
-        unsafe { &*self.op_regs }
-    }
-
-    #[inline]
-    fn port(&self, port: u8) -> &EhciPortRegs {
-        let addr = self.port_regs_base + (port as u64) * 4;
-        unsafe { &*(addr as *const EhciPortRegs) }
+    fn portsc(&self, port: u8) -> ehci_portsc::Real {
+        let port = self.op.portsc().get(port.into());
+        port.expect("port below N_PORTS")
     }
 
     /// Take ownership from BIOS via USBLEGSUP extended capability
@@ -638,22 +638,22 @@ impl EhciController {
     }
 
     async fn init(&mut self) -> Result<(), UsbError> {
-        self.op().usbcmd.modify(USBCMD::RS::CLEAR);
+        self.op.usbcmd().modify(USBCMD::RS::CLEAR);
 
-        if !exec::wait_for(100, || self.op().usbsts.is_set(USBSTS::HCHALTED)).await {
+        if !exec::wait_for(100, || self.op.usbsts().is_set(USBSTS::HCHALTED)).await {
             log::warn!("EHCI: Controller did not halt");
         }
 
-        self.op().usbcmd.write(USBCMD::HCRESET::SET);
+        self.op.usbcmd().write(USBCMD::HCRESET::SET);
 
-        if !exec::wait_for(250, || !self.op().usbcmd.is_set(USBCMD::HCRESET)).await {
+        if !exec::wait_for(250, || !self.op.usbcmd().is_set(USBCMD::HCRESET)).await {
             return Err(UsbError::Timeout);
         }
 
         exec::sleep_ms(10).await;
 
         if self.has_64bit {
-            self.op().ctrldssegment.set(0);
+            self.op.ctrldssegment().set(0);
         }
 
         let qh = unsafe { &mut *(self.async_qh as *mut Qh) };
@@ -669,7 +669,7 @@ impl EhciController {
 
         flush_cache_range(u64::from(self.async_qh), 96);
 
-        self.op().asynclistaddr.set(self.async_qh);
+        self.op.asynclistaddr().set(self.async_qh);
 
         let frame_list = unsafe {
             core::slice::from_raw_parts_mut(self.periodic_list as *mut u32, Self::FRAME_LIST_SIZE)
@@ -679,14 +679,14 @@ impl EhciController {
 
         flush_cache_range(u64::from(self.periodic_list), Self::FRAME_LIST_SIZE * 4);
 
-        self.op().periodiclistbase.set(self.periodic_list);
-        self.op().usbsts.set(0x3F);
-        self.op().usbintr.set(0);
-        self.op()
-            .usbcmd
+        self.op.periodiclistbase().set(self.periodic_list);
+        self.op.usbsts().set(0x3F);
+        self.op.usbintr().set(0);
+        self.op
+            .usbcmd()
             .write(USBCMD::RS::SET + USBCMD::ITC::Micro8);
 
-        if !exec::wait_for(100, || !self.op().usbsts.is_set(USBSTS::HCHALTED)).await {
+        if !exec::wait_for(100, || !self.op.usbsts().is_set(USBSTS::HCHALTED)).await {
             log::error!("EHCI: Controller did not start");
             return Err(UsbError::Timeout);
         }
@@ -694,15 +694,15 @@ impl EhciController {
         // Set Configure Flag - route all ports to EHCI. Root ports still run
         // the USB 2.0 100 ms attach debounce before resetting, so a short
         // settle after CONFIGFLAG is sufficient here.
-        self.op().configflag.write(CONFIGFLAG::CF::SET);
+        self.op.configflag().write(CONFIGFLAG::CF::SET);
 
         // Power on root ports when the controller has port power switches
         // (HCSPARAMS.PPC = 1, e.g. Intel PCH EHCI). HCRESET clears PORTSC.PP,
         // so without this even integrated Rate Matching Hubs stay powered off.
-        if unsafe { &*self.cap_regs }.hcsparams.is_set(HCSPARAMS::PPC) {
+        if self.cap.hcsparams().is_set(HCSPARAMS::PPC) {
             let w1c = PORTSC::CSC::SET + PORTSC::PEC::SET + PORTSC::OCC::SET;
             for port in 0..self.num_ports {
-                let reg = &self.port(port).portsc;
+                let reg = self.portsc(port);
                 if !reg.is_set(PORTSC::PP) {
                     reg.set((PORTSC::PP::SET).modify(reg.get() & !w1c.value));
                 }
@@ -720,7 +720,7 @@ impl EhciController {
     const TRANSFER_WORK_MS: u64 = 4900;
 
     fn wait_async_schedule(&self, running: bool, deadline: &Timeout) -> bool {
-        let ready = || self.op().usbsts.is_set(USBSTS::ASS) == running;
+        let ready = || self.op.usbsts().is_set(USBSTS::ASS) == running;
         wait_for(100, || ready() || deadline.is_expired());
         ready()
     }
@@ -773,14 +773,14 @@ impl EhciController {
         }
 
         let mut retired = false;
-        if unlinked_now && self.op().usbsts.is_set(USBSTS::ASS) {
-            self.op().usbsts.write(USBSTS::IAA::SET);
+        if unlinked_now && self.op.usbsts().is_set(USBSTS::ASS) {
+            self.op.usbsts().write(USBSTS::IAA::SET);
             barrier::mmio_write();
-            self.op().usbcmd.modify(USBCMD::IAAD::SET);
+            self.op.usbcmd().modify(USBCMD::IAAD::SET);
             let timeout = Timeout::from_ms(100);
             while !timeout.is_expired() {
-                if self.op().usbsts.is_set(USBSTS::IAA) {
-                    self.op().usbsts.write(USBSTS::IAA::SET);
+                if self.op.usbsts().is_set(USBSTS::IAA) {
+                    self.op.usbsts().write(USBSTS::IAA::SET);
                     retired = true;
                     break;
                 }
@@ -792,8 +792,8 @@ impl EhciController {
             // cached pointer to the unlinked QH. If ASS stays set, ASE is left
             // clear and bulk_qh_state stays AwaitingRetirement until hardware
             // confirms !ASS.
-            self.op().usbcmd.modify(USBCMD::ASE::CLEAR);
-            if wait_for(100, || !self.op().usbsts.is_set(USBSTS::ASS)) {
+            self.op.usbcmd().modify(USBCMD::ASE::CLEAR);
+            if wait_for(100, || !self.op.usbsts().is_set(USBSTS::ASS)) {
                 retired = true;
             } else {
                 log::warn!("EHCI: bulk QH unlink neither acknowledged IAA nor stopped ASS");
@@ -826,8 +826,8 @@ impl EhciController {
         // Run one-shot control transfers on a quiet async schedule, matching
         // libpayload/U-Boot. Confirm !ASS before touching any shared DMA buffer
         // or descriptor pool so a previous stop timeout cannot race with CPU writes.
-        if self.op().usbcmd.is_set(USBCMD::ASE) || self.op().usbsts.is_set(USBSTS::ASS) {
-            self.op().usbcmd.modify(USBCMD::ASE::CLEAR);
+        if self.op.usbcmd().is_set(USBCMD::ASE) || self.op.usbsts().is_set(USBSTS::ASS) {
+            self.op.usbcmd().modify(USBCMD::ASE::CLEAR);
             if !self.wait_async_schedule(false, &timeout) {
                 log::warn!("EHCI: Async schedule failed to stop before control transfer");
                 return Err(UsbError::Timeout);
@@ -1019,14 +1019,14 @@ impl EhciController {
         );
         log::trace!(
             "EHCI: ASYNCLISTADDR={:#x}, USBCMD={:#x}",
-            self.op().asynclistaddr.get(),
-            self.op().usbcmd.get()
+            self.op.asynclistaddr().get(),
+            self.op.usbcmd().get()
         );
 
-        self.op().usbcmd.modify(USBCMD::ASE::SET);
+        self.op.usbcmd().modify(USBCMD::ASE::SET);
         if !self.wait_async_schedule(true, &timeout) {
             log::error!("EHCI: Async schedule failed to start");
-            self.op().usbcmd.modify(USBCMD::ASE::CLEAR);
+            self.op.usbcmd().modify(USBCMD::ASE::CLEAR);
             async_link.set(old_link);
             barrier::dma_write();
             flush_cache_range(u64::from(self.async_qh), 4);
@@ -1080,7 +1080,7 @@ impl EhciController {
                     "EHCI: waiting, setup_token={:#x} status_token={:#x} usbsts={:#x}",
                     setup_token,
                     status_token,
-                    self.op().usbsts.get()
+                    self.op.usbsts().get()
                 );
             }
             crate::time::delay_us(1);
@@ -1093,8 +1093,8 @@ impl EhciController {
 
         // Stop the async schedule after the one-shot transfer. This avoids
         // relying on IAAD for transient QHs and matches libpayload's model.
-        self.op().usbcmd.modify(USBCMD::ASE::CLEAR);
-        if !wait_for(100, || !self.op().usbsts.is_set(USBSTS::ASS)) {
+        self.op.usbcmd().modify(USBCMD::ASE::CLEAR);
+        if !wait_for(100, || !self.op.usbsts().is_set(USBSTS::ASS)) {
             log::warn!("EHCI: Async schedule failed to stop after control transfer");
             return Err(UsbError::Timeout);
         }
@@ -1195,14 +1195,14 @@ impl EhciController {
         // Stop the async schedule and confirm !ASS before reusing the shared
         // bounce buffer or rewriting the persistent bulk QH/qTD. Per EHCI §4.8,
         // wait for ASS to match ASE before toggling ASE.
-        if self.op().usbcmd.is_set(USBCMD::ASE) {
-            if !self.op().usbsts.is_set(USBSTS::ASS) && !self.wait_async_schedule(true, &timeout) {
+        if self.op.usbcmd().is_set(USBCMD::ASE) {
+            if !self.op.usbsts().is_set(USBSTS::ASS) && !self.wait_async_schedule(true, &timeout) {
                 log::warn!("EHCI: Async schedule did not settle before bulk transfer");
                 return Err(UsbError::Timeout);
             }
-            self.op().usbcmd.modify(USBCMD::ASE::CLEAR);
+            self.op.usbcmd().modify(USBCMD::ASE::CLEAR);
         }
-        if self.op().usbsts.is_set(USBSTS::ASS) && !self.wait_async_schedule(false, &timeout) {
+        if self.op.usbsts().is_set(USBSTS::ASS) && !self.wait_async_schedule(false, &timeout) {
             log::warn!("EHCI: Async schedule failed to stop before bulk transfer");
             return Err(UsbError::Timeout);
         }
@@ -1281,8 +1281,8 @@ impl EhciController {
         }
         barrier::mmio_write();
 
-        if !self.op().usbcmd.is_set(USBCMD::ASE) || !self.op().usbsts.is_set(USBSTS::ASS) {
-            self.op().usbcmd.modify(USBCMD::ASE::SET);
+        if !self.op.usbcmd().is_set(USBCMD::ASE) || !self.op.usbsts().is_set(USBSTS::ASS) {
+            self.op.usbcmd().modify(USBCMD::ASE::SET);
             if !self.wait_async_schedule(true, &timeout) {
                 log::warn!("EHCI: Async schedule failed to start for bulk transfer");
                 self.unlink_bulk_qh();
@@ -1341,19 +1341,19 @@ impl EhciController {
     }
 
     fn wait_periodic_schedule(&self, running: bool) -> bool {
-        wait_for(100, || self.op().usbsts.is_set(USBSTS::PSS) == running)
+        wait_for(100, || self.op.usbsts().is_set(USBSTS::PSS) == running)
     }
 
     /// Stop the periodic schedule per EHCI 1.0 §4.6: wait until `PSS == PSE`
     /// before clearing `PSE`, then wait until `PSS == 0`.
     fn stop_periodic_schedule(&self) -> bool {
-        let pse = self.op().usbcmd.is_set(USBCMD::PSE);
+        let pse = self.op.usbcmd().is_set(USBCMD::PSE);
         if !self.wait_periodic_schedule(pse) {
             log::warn!("EHCI: Periodic schedule status did not settle before stop");
             return false;
         }
         if pse {
-            self.op().usbcmd.modify(USBCMD::PSE::CLEAR);
+            self.op.usbcmd().modify(USBCMD::PSE::CLEAR);
             if !self.wait_periodic_schedule(false) {
                 log::warn!("EHCI: Periodic schedule did not stop");
                 return false;
@@ -1511,7 +1511,7 @@ impl EhciController {
         }
 
         if !self.interrupt_polls.is_empty() {
-            self.op().usbcmd.modify(USBCMD::PSE::SET);
+            self.op.usbcmd().modify(USBCMD::PSE::SET);
             if !self.wait_periodic_schedule(true) {
                 log::warn!("EHCI: Periodic schedule did not start");
                 self.periodic_schedule_dirty = true;
@@ -1687,17 +1687,17 @@ impl EhciController {
     pub fn cleanup(&mut self) {
         log::debug!("EHCI cleanup: stopping controller");
 
-        self.op()
-            .usbcmd
+        self.op
+            .usbcmd()
             .modify(USBCMD::ASE::CLEAR + USBCMD::PSE::CLEAR + USBCMD::RS::CLEAR);
 
-        wait_for(100, || self.op().usbsts.is_set(USBSTS::HCHALTED));
+        wait_for(100, || self.op.usbsts().is_set(USBSTS::HCHALTED));
 
-        self.op().usbcmd.write(USBCMD::HCRESET::SET);
+        self.op.usbcmd().write(USBCMD::HCRESET::SET);
 
-        let reset_done = wait_for(250, || !self.op().usbcmd.is_set(USBCMD::HCRESET));
+        let reset_done = wait_for(250, || !self.op.usbcmd().is_set(USBCMD::HCRESET));
 
-        self.op().configflag.set(0);
+        self.op.configflag().set(0);
 
         if reset_done {
             for poll in self.interrupt_polls.drain(..) {
@@ -1826,7 +1826,7 @@ impl PortController for EhciController {
         )
     )]
     fn root_status(&self, port: u8) -> RootStatus {
-        let status = self.port(port).portsc.extract();
+        let status = self.portsc(port).extract();
         if status.is_set(PORTSC::PO) {
             return RootStatus::default();
         }
@@ -1841,7 +1841,7 @@ impl PortController for EhciController {
     }
 
     fn root_command(&mut self, port: u8, command: RootCommand) {
-        let reg = &self.port(port).portsc;
+        let reg = self.portsc(port);
         let w1c = PORTSC::CSC::SET + PORTSC::PEC::SET + PORTSC::OCC::SET;
         let command = match command {
             RootCommand::ClearChanges => w1c,

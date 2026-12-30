@@ -1,16 +1,19 @@
 use crate::arch::{flush_cache_range, invalidate_cache_range};
 use crate::barrier;
 use crate::dma::DmaCell;
+use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
 use crate::time::wait_for;
 use core::ptr;
-use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
+use tock_registers::{Read, RegisterArray, Write};
 
 use super::controller::{Direction, SetupPacket, UsbController, UsbDevice, UsbError, UsbSpeed};
 use super::ohci_regs::{
-    self, HCCOMMANDSTATUS, HCCONTROL, HCINTERRUPTSTATUS, HCREVISION, HCRHDESCRIPTORA,
-    HCRHPORTSTATUS, HCRHSTATUS,
+    HCCOMMANDSTATUS, HCCONTROL, HCINTERRUPTSTATUS, HCREVISION, HCRHDESCRIPTORA, HCRHPORTSTATUS,
+    HCRHSTATUS,
+    ohci::{self, Interface as _},
+    ohci_port_status,
 };
 use super::port::{Control, PortController, RootCommand, RootKind, RootStatus};
 
@@ -262,9 +265,7 @@ enum List {
 
 pub struct OhciController {
     pci_address: PciAddress,
-    regs: *const ohci_regs::OhciRegs,
-    /// Base address for port registers (first port at offset 0x54 from MMIO base)
-    port_regs_base: u64,
+    regs: ohci::Real,
     num_ports: u8,
     devices: [Option<UsbDevice>; MAX_DEVICES],
     next_address: u8,
@@ -289,18 +290,18 @@ impl OhciController {
 
         pci::enable_device(pci_dev);
 
-        let regs = mmio_base as *const ohci_regs::OhciRegs;
-        let port_regs_base = mmio_base + ohci_regs::HCRHPORTSTATUS_BASE;
-
-        let regs_ref = unsafe { &*regs };
-        let version = regs_ref.hcrevision.read(HCREVISION::REV);
+        // SAFETY: the memory BAR of an OHCI controller is its register block,
+        // which the platform maps for the firmware's lifetime.
+        let regs =
+            unsafe { MmioRegion::map::<ohci::Real>(mmio_base) }.map_err(|_| UsbError::NotReady)?;
+        let version = regs.hcrevision().read(HCREVISION::REV);
         log::info!(
             "OHCI version: {}.{}",
             OHCI_REVISION::MAJOR.read(version),
             OHCI_REVISION::MINOR.read(version)
         );
 
-        let num_ports = regs_ref.hcrhdescriptora.read(HCRHDESCRIPTORA::NDP) as u8;
+        let num_ports = regs.hcrhdescriptora().read(HCRHDESCRIPTORA::NDP) as u8;
         log::info!("OHCI: {} ports", num_ports);
 
         // HCCA requires 256-byte alignment.
@@ -314,7 +315,6 @@ impl OhciController {
         let mut controller = Self {
             pci_address: pci_dev.address,
             regs,
-            port_regs_base,
             num_ports: num_ports.min(MAX_PORTS as u8),
             devices: core::array::from_fn(|_| None),
             next_address: 1,
@@ -331,13 +331,9 @@ impl OhciController {
     }
 
     #[inline]
-    fn regs(&self) -> &ohci_regs::OhciRegs {
-        unsafe { &*self.regs }
-    }
-
-    #[inline]
-    fn port(&self, port: u8) -> &ohci_regs::OhciPortRegs {
-        unsafe { &*((self.port_regs_base + port as u64 * 4) as *const ohci_regs::OhciPortRegs) }
+    fn port_status(&self, port: u8) -> ohci_port_status::Real {
+        let port = self.regs.hcrhportstatus().get(port.into());
+        port.expect("port below NDP")
     }
 
     /// The one ED in the DMA buffer. Control and bulk transfers share it and the
@@ -378,18 +374,18 @@ impl OhciController {
     /// starts with the list disabled. Its current ED register keeps its value,
     /// so software clears it (OHCI 1.0a, 5.2.7.1.2).
     fn unlink_ed(&mut self, list: List) -> Result<(), UsbError> {
-        self.regs().hccontrol.modify(match list {
+        self.regs.hccontrol().modify(match list {
             List::Control => HCCONTROL::CLE::CLEAR,
             List::Bulk => HCCONTROL::BLE::CLEAR,
         });
         // The read makes sure that the controller has the write.
         barrier::mmio_general();
-        self.regs().hccontrol.get();
-        self.regs()
-            .hcinterruptstatus
+        self.regs.hccontrol().get();
+        self.regs
+            .hcinterruptstatus()
             .write(HCINTERRUPTSTATUS::SF::SET);
         if !wait_for(100, || {
-            self.regs().hcinterruptstatus.is_set(HCINTERRUPTSTATUS::SF)
+            self.regs.hcinterruptstatus().is_set(HCINTERRUPTSTATUS::SF)
         }) {
             log::error!("OHCI: frames stopped; the controller is not used any more");
             if !self.reset_controller() {
@@ -401,10 +397,10 @@ impl OhciController {
 
         self.set_first_ed(list, 0);
         match list {
-            List::Control => self.regs().hccontrolcurrented.set(0),
-            List::Bulk => self.regs().hcbulkcurrented.set(0),
+            List::Control => self.regs.hccontrolcurrented().set(0),
+            List::Bulk => self.regs.hcbulkcurrented().set(0),
         }
-        self.regs().hccontrol.modify(match list {
+        self.regs.hccontrol().modify(match list {
             List::Control => HCCONTROL::CLE::SET,
             List::Bulk => HCCONTROL::BLE::SET,
         });
@@ -422,25 +418,25 @@ impl OhciController {
     }
 
     async fn init(&mut self) -> Result<(), UsbError> {
-        let fminterval = self.regs().hcfminterval.get();
+        let fminterval = self.regs.hcfminterval().get();
         let fminterval_toggle = fminterval & (1 << 31);
 
-        if self.regs().hccontrol.is_set(HCCONTROL::IR) {
-            self.regs().hccommandstatus.write(HCCOMMANDSTATUS::OCR::SET);
-            exec::wait_for(500, || !self.regs().hccontrol.is_set(HCCONTROL::IR)).await;
+        if self.regs.hccontrol().is_set(HCCONTROL::IR) {
+            self.regs.hccommandstatus().write(HCCOMMANDSTATUS::OCR::SET);
+            exec::wait_for(500, || !self.regs.hccontrol().is_set(HCCONTROL::IR)).await;
         }
 
-        let current_state = self.regs().hccontrol.read(HCCONTROL::HCFS);
+        let current_state = self.regs.hccontrol().read(HCCONTROL::HCFS);
 
         if current_state != 0 {
-            self.regs().hccontrol.write(HCCONTROL::HCFS::Reset);
+            self.regs.hccontrol().write(HCCONTROL::HCFS::Reset);
             exec::sleep_ms(50).await;
         }
 
-        self.regs().hccommandstatus.write(HCCOMMANDSTATUS::HCR::SET);
+        self.regs.hccommandstatus().write(HCCOMMANDSTATUS::HCR::SET);
 
         if !wait_for(100, || {
-            !self.regs().hccommandstatus.is_set(HCCOMMANDSTATUS::HCR)
+            !self.regs.hccommandstatus().is_set(HCCOMMANDSTATUS::HCR)
         }) {
             return Err(UsbError::Timeout);
         }
@@ -462,28 +458,28 @@ impl OhciController {
         flush_cache_range(u64::from(self.bulk_ed), 32);
         barrier::mmio_write();
 
-        self.regs().hchcca.set(self.hcca);
-        self.regs().hccontrolheaded.set(self.control_ed);
-        self.regs().hcbulkheaded.set(self.bulk_ed);
+        self.regs.hchcca().set(self.hcca);
+        self.regs.hccontrolheaded().set(self.control_ed);
+        self.regs.hcbulkheaded().set(self.bulk_ed);
 
         // FSLargestDataPacket = ((FrameInterval - 210) * 6 / 7) per OHCI spec
         let frame_interval = fminterval & 0x3FFF;
         let fslpd = ((frame_interval.saturating_sub(210)) * 6) / 7;
         let new_fminterval = frame_interval | (fslpd << 16) | (!fminterval_toggle & (1 << 31));
-        self.regs().hcfminterval.set(new_fminterval);
+        self.regs.hcfminterval().set(new_fminterval);
 
         // Periodic start = 90% of frame interval.
         let periodic_start = ((fminterval & 0x3FFF) * 9) / 10;
-        self.regs().hcperiodicstart.set(periodic_start);
+        self.regs.hcperiodicstart().set(periodic_start);
 
-        self.regs().hcinterruptstatus.set(0xFFFFFFFF);
+        self.regs.hcinterruptstatus().set(0xFFFFFFFF);
 
-        self.regs()
-            .hccontrol
+        self.regs
+            .hccontrol()
             .write(HCCONTROL::CLE::SET + HCCONTROL::BLE::SET + HCCONTROL::HCFS::Operational);
 
         // Power on all ports (LPSC).
-        self.regs().hcrhstatus.write(HCRHSTATUS::LPSC::SET);
+        self.regs.hcrhstatus().write(HCRHSTATUS::LPSC::SET);
 
         exec::sleep_ms(100).await; // Wait for power to stabilize
 
@@ -580,7 +576,7 @@ impl OhciController {
 
         self.set_first_ed(List::Control, ed_addr);
 
-        self.regs().hccommandstatus.write(HCCOMMANDSTATUS::CLF::SET);
+        self.regs.hccommandstatus().write(HCCOMMANDSTATUS::CLF::SET);
 
         // SAFETY: the ED is published, so access the hardware-written HeadP through its cell.
         let (head, _) = unsafe { EndpointDescriptor::links_at(ed_addr) };
@@ -736,7 +732,7 @@ impl UsbController for OhciController {
             tail.set(next);
             flush_cache_range(u64::from(ed_addr), size_of::<EndpointDescriptor>());
             barrier::mmio_write();
-            self.regs().hccommandstatus.write(HCCOMMANDSTATUS::BLF::SET);
+            self.regs.hccommandstatus().write(HCCOMMANDSTATUS::BLF::SET);
 
             if !Self::wait_for_ed(ed_addr, head, next) {
                 break Err(UsbError::Timeout);
@@ -792,19 +788,19 @@ impl UsbController for OhciController {
 
 impl OhciController {
     fn reset_controller(&mut self) -> bool {
-        self.regs().hccontrol.modify(
+        self.regs.hccontrol().modify(
             HCCONTROL::PLE::CLEAR
                 + HCCONTROL::CLE::CLEAR
                 + HCCONTROL::BLE::CLEAR
                 + HCCONTROL::IE::CLEAR,
         );
 
-        self.regs().hccommandstatus.write(HCCOMMANDSTATUS::HCR::SET);
+        self.regs.hccommandstatus().write(HCCOMMANDSTATUS::HCR::SET);
         let reset_ok = wait_for(100, || {
-            !self.regs().hccommandstatus.is_set(HCCOMMANDSTATUS::HCR)
+            !self.regs.hccommandstatus().is_set(HCCOMMANDSTATUS::HCR)
         });
 
-        self.regs().hccontrol.set(0);
+        self.regs.hccontrol().set(0);
         crate::time::delay_ms(10);
         reset_ok
     }
@@ -851,7 +847,7 @@ impl PortController for OhciController {
         )
     )]
     fn root_status(&self, port: u8) -> RootStatus {
-        let status = self.port(port).portsc.extract();
+        let status = self.port_status(port).extract();
         RootStatus {
             connected: status.is_set(HCRHPORTSTATUS::CCS),
             changed: status.is_set(HCRHPORTSTATUS::CSC),
@@ -863,7 +859,7 @@ impl PortController for OhciController {
     }
 
     fn root_command(&mut self, port: u8, command: RootCommand) {
-        self.port(port).portsc.write(match command {
+        self.port_status(port).write(match command {
             RootCommand::ClearChanges => {
                 HCRHPORTSTATUS::CSC::SET
                     + HCRHPORTSTATUS::PESC::SET

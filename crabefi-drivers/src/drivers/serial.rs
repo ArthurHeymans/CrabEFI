@@ -4,12 +4,23 @@ use crate::cell::Local;
 use crate::drivers::mmio::MmioRegion;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))]
-use tock_registers::interfaces::{Readable, Writeable};
+use tock_registers::{Read, Write as _};
 
 #[cfg(target_arch = "aarch64")]
-use super::serial_regs::pl011::{self, FR};
+use super::serial_regs::pl011::{FR, registers as pl011};
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use super::serial_regs::uart16550::{FCR, LCR, MCR, Uart16550Regs};
+use super::serial_regs::uart16550::{
+    FCR, LCR, MCR,
+    registers::{self as uart16550, Interface as _},
+};
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use crate::arch::x86::port_regs::PortIo;
+#[cfg(target_arch = "aarch64")]
+use crate::drivers::mmio::Mmio;
+#[cfg(target_arch = "aarch64")]
+use pl011::Interface as _;
+#[cfg(target_arch = "aarch64")]
+use tock_registers::RegisterSender;
 
 /// Maximum iterations to wait for TX ready (prevents infinite loop on missing hardware)
 const TX_TIMEOUT_ITERATIONS: u32 = 100_000;
@@ -125,6 +136,12 @@ impl Uart16550Mmio {
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn uart16550_ports(base: u16) -> uart16550::Real {
+    // SAFETY: the platform names a 16550 at `base`, and `detect` probes it.
+    unsafe { uart16550::Real::new(PortIo::new(base)) }
+}
+
 impl Uart16550Backend {
     #[inline]
     fn read(&self, reg: usize) -> u8 {
@@ -151,7 +168,7 @@ impl Uart16550Backend {
     fn read_lsr(&self) -> u8 {
         match self {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Uart16550Backend::PortIo { base } => Uart16550Regs::new(*base).lsr().get(),
+            Uart16550Backend::PortIo { base } => uart16550_ports(*base).lsr().get(),
             Uart16550Backend::Mmio(_) => self.read(offsets::LSR),
         }
     }
@@ -160,7 +177,7 @@ impl Uart16550Backend {
     fn read_data(&self) -> u8 {
         match self {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Uart16550Backend::PortIo { base } => Uart16550Regs::new(*base).data().get(),
+            Uart16550Backend::PortIo { base } => uart16550_ports(*base).data().get(),
             Uart16550Backend::Mmio(_) => self.read(offsets::DATA),
         }
     }
@@ -169,7 +186,7 @@ impl Uart16550Backend {
     fn write_data(&self, byte: u8) {
         match self {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            Uart16550Backend::PortIo { base } => Uart16550Regs::new(*base).data().set(byte),
+            Uart16550Backend::PortIo { base } => uart16550_ports(*base).data().set(byte),
             Uart16550Backend::Mmio(_) => self.write(offsets::DATA, byte),
         }
     }
@@ -341,7 +358,7 @@ impl SerialPort {
         match self.backend {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             Uart16550Backend::PortIo { base } => {
-                let regs = Uart16550Regs::new(base);
+                let regs = uart16550_ports(base);
                 regs.scratch().set(0x55);
                 if regs.scratch().get() != 0x55 {
                     return false;
@@ -383,7 +400,7 @@ impl SerialPort {
                     self.functional = false;
                     return false;
                 };
-                let regs = Uart16550Regs::new(base);
+                let regs = uart16550_ports(base);
 
                 // Clear DLAB before writing IER so pre-existing DLAB cannot clobber DLM.
                 regs.lcr().write(LCR::WLS::Bits8);
@@ -400,7 +417,7 @@ impl SerialPort {
                 regs.lcr().write(LCR::WLS::Bits8);
 
                 // Enable FIFO, clear them, 14-byte trigger level
-                regs.iir_fcr().write(
+                regs.fcr().write(
                     FCR::FIFOE::SET
                         + FCR::RFIFOR::SET
                         + FCR::XFIFOR::SET
@@ -548,19 +565,19 @@ impl Write for SerialPort {
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) struct Pl011Port {
-    regs: &'static pl011::Pl011Registers,
+    regs: RegisterSender<pl011::Real>,
     functional: bool,
 }
 
 #[cfg(target_arch = "aarch64")]
 impl Pl011Port {
     fn new(base: u64) -> Option<Self> {
-        let base = core::ptr::NonNull::new(base as *mut pl011::Pl011Registers)?;
-        if !base.is_aligned() {
+        if base == 0 || !base.is_multiple_of(4) {
             return None;
         }
-        // SAFETY: the platform maps this UART's registers for the firmware lifetime.
-        let regs = unsafe { base.as_ref() };
+        // SAFETY: the platform maps this UART's registers for the firmware
+        // lifetime and leaves them to this port.
+        let regs = unsafe { RegisterSender::new(Mmio::from_addr(base as usize)) };
         Some(Self {
             regs,
             functional: true,
@@ -572,7 +589,7 @@ impl Pl011Port {
             return;
         }
         let mut timeout = TX_TIMEOUT_ITERATIONS;
-        while self.regs.fr.is_set(FR::TXFF) {
+        while self.regs.borrow().fr().is_set(FR::TXFF) {
             timeout -= 1;
             if timeout == 0 {
                 self.functional = false;
@@ -580,19 +597,19 @@ impl Pl011Port {
             }
             core::hint::spin_loop();
         }
-        self.regs.dr.set(byte as u32);
+        self.regs.borrow().dr().set(byte as u32);
     }
 
     fn try_read_byte(&mut self) -> Option<u8> {
-        if !self.regs.fr.is_set(FR::RXFE) {
-            Some(self.regs.dr.get() as u8)
+        if !self.regs.borrow().fr().is_set(FR::RXFE) {
+            Some(self.regs.borrow().dr().get() as u8)
         } else {
             None
         }
     }
 
     fn can_receive(&self) -> bool {
-        self.functional && !self.regs.fr.is_set(FR::RXFE)
+        self.functional && !self.regs.borrow().fr().is_set(FR::RXFE)
     }
 }
 

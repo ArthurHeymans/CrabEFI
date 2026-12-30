@@ -1,5 +1,6 @@
-use tock_registers::register_bitfields;
-use tock_registers::registers::{ReadOnly, ReadWrite, WriteOnly};
+use tock_registers::{Read, Write, register_bitfields, register_map};
+
+use crate::drivers::mmio::Mmio;
 
 register_bitfields! [
     u32,
@@ -207,80 +208,76 @@ register_bitfields! [
     ]
 ];
 
-#[repr(C)]
-pub struct SdhciRegisters {
-    /// SDMA System Address / Argument 2 (0x00)
-    pub sdma_addr: ReadWrite<u32>,
-    /// Block Size Register (0x04)
-    pub block_size: ReadWrite<u16, BLOCK_SIZE::Register>,
-    /// Block Count Register (0x06)
-    pub block_count: ReadWrite<u16>,
-    /// Argument Register (0x08)
-    pub argument: ReadWrite<u32>,
-    /// Transfer Mode Register (0x0C)
-    pub transfer_mode: ReadWrite<u16, TRANSFER_MODE::Register>,
-    /// Command Register (0x0E)
-    pub command: ReadWrite<u16, COMMAND::Register>,
-    /// Response Register 0 (0x10)
-    pub response0: ReadOnly<u32>,
-    /// Response Register 1 (0x14)
-    pub response1: ReadOnly<u32>,
-    /// Response Register 2 (0x18)
-    pub response2: ReadOnly<u32>,
-    /// Response Register 3 (0x1C)
-    pub response3: ReadOnly<u32>,
-    /// Buffer Data Port Register (0x20)
-    pub buffer_data: ReadWrite<u32>,
-    /// Present State Register (0x24)
-    pub present_state: ReadOnly<u32, PRESENT_STATE::Register>,
-    /// Host Control Register (0x28)
-    pub host_control: ReadWrite<u8, HOST_CONTROL::Register>,
-    /// Power Control Register (0x29)
-    pub power_control: ReadWrite<u8, POWER_CONTROL::Register>,
-    /// Block Gap Control Register (0x2A)
-    pub block_gap_control: ReadWrite<u8>,
-    /// Wakeup Control Register (0x2B)
-    pub wakeup_control: ReadWrite<u8>,
-    /// Clock Control Register (0x2C)
-    pub clock_control: ReadWrite<u16, CLOCK_CONTROL::Register>,
-    /// Timeout Control Register (0x2E)
-    pub timeout_control: ReadWrite<u8>,
-    /// Software Reset Register (0x2F)
-    pub software_reset: ReadWrite<u8, SOFTWARE_RESET::Register>,
-    /// Normal Interrupt Status Register (0x30)
-    pub int_status: ReadWrite<u32, INT_STATUS::Register>,
-    /// Normal Interrupt Status Enable Register (0x34)
-    pub int_enable: ReadWrite<u32, INT_STATUS::Register>,
-    /// Normal Interrupt Signal Enable Register (0x38)
-    pub signal_enable: ReadWrite<u32, INT_STATUS::Register>,
-    /// Auto CMD Error Status Register (0x3C)
-    pub acmd_error: ReadOnly<u16>,
-    /// Host Control 2 Register (0x3E)
-    pub host_control2: ReadWrite<u16, HOST_CONTROL2::Register>,
-    /// Capabilities Register (0x40)
-    pub capabilities: ReadOnly<u32, CAPABILITIES::Register>,
-    /// Capabilities Register 1 (0x44)
-    pub capabilities_1: ReadOnly<u32, CAPABILITIES_1::Register>,
-    /// Maximum Current Capabilities Register (0x48)
-    pub max_current: ReadOnly<u32>,
-    /// Reserved (0x4C)
-    _reserved0: u32,
-    /// Force Event Register for Auto CMD Error Status (0x50)
-    pub force_acmd_error: WriteOnly<u16>,
-    /// Force Event Register for Error Interrupt Status (0x52)
-    pub force_error: WriteOnly<u16>,
-    /// ADMA Error Status Register (0x54)
-    pub adma_error: ReadOnly<u8>,
-    /// Reserved (0x55-0x57)
-    _reserved1: [u8; 3],
-    /// ADMA System Address Register (0x58)
-    pub adma_addr: ReadWrite<u64>,
-    /// Reserved (0x60-0xFB)
-    _reserved2: [u8; 0x9C],
-    /// Slot Interrupt Status Register (0xFC)
-    pub slot_int_status: ReadOnly<u16>,
-    /// Host Controller Version Register (0xFE)
-    pub host_version: ReadOnly<u16, HOST_VERSION::Register>,
+register_map! {
+    #![bus(Mmio)]
+    pub sdhci {
+        /// SDMA System Address / Argument 2
+        0x00 => sdma_addr: u32 { Read, Write },
+        /// Block Size Register
+        0x04 => block_size: BLOCK_SIZE::Register { Read, Write },
+        /// Block Count Register
+        0x06 => block_count: u16 { Read, Write },
+        /// Argument Register
+        0x08 => argument: u32 { Read, Write },
+        /// Transfer Mode Register
+        0x0c => transfer_mode: TRANSFER_MODE::Register { Read, Write },
+        /// Command Register
+        0x0e => command: COMMAND::Register { Read, Write },
+        /// Response Register 0
+        0x10 => response0: u32 { Read },
+        /// Response Register 1
+        0x14 => response1: u32 { Read },
+        /// Response Register 2
+        0x18 => response2: u32 { Read },
+        /// Response Register 3
+        0x1c => response3: u32 { Read },
+        /// Buffer Data Port Register
+        0x20 => buffer_data: u32 { Read, Write },
+        /// Present State Register
+        0x24 => present_state: PRESENT_STATE::Register { Read },
+        /// Host Control Register
+        0x28 => host_control: HOST_CONTROL::Register { Read, Write },
+        /// Power Control Register
+        0x29 => power_control: POWER_CONTROL::Register { Read, Write },
+        /// Block Gap Control Register
+        0x2a => block_gap_control: u8 { Read, Write },
+        /// Wakeup Control Register
+        0x2b => wakeup_control: u8 { Read, Write },
+        /// Clock Control Register
+        0x2c => clock_control: CLOCK_CONTROL::Register { Read, Write },
+        /// Timeout Control Register
+        0x2e => timeout_control: u8 { Read, Write },
+        /// Software Reset Register
+        0x2f => software_reset: SOFTWARE_RESET::Register { Read, Write },
+        /// Normal Interrupt Status Register
+        0x30 => int_status: INT_STATUS::Register { Read, Write },
+        /// Normal Interrupt Status Enable Register
+        0x34 => int_enable: INT_STATUS::Register { Read, Write },
+        /// Normal Interrupt Signal Enable Register
+        0x38 => signal_enable: INT_STATUS::Register { Read, Write },
+        /// Auto CMD Error Status Register
+        0x3c => acmd_error: u16 { Read },
+        /// Host Control 2 Register
+        0x3e => host_control2: HOST_CONTROL2::Register { Read, Write },
+        /// Capabilities Register
+        0x40 => capabilities: CAPABILITIES::Register { Read },
+        /// Capabilities Register 1
+        0x44 => capabilities_1: CAPABILITIES_1::Register { Read },
+        /// Maximum Current Capabilities Register
+        0x48 => max_current: u32 { Read },
+        0x4c => _,
+        /// Force Event Register for Auto CMD Error Status
+        0x50 => force_acmd_error: u16 { Write },
+        /// Force Event Register for Error Interrupt Status
+        0x52 => force_error: u16 { Write },
+        /// ADMA Error Status Register
+        0x54 => adma_error: u8 { Read },
+        0x55 => _,
+        /// Slot Interrupt Status Register
+        0xfc => slot_int_status: u16 { Read },
+        /// Host Controller Version Register
+        0xfe => host_version: HOST_VERSION::Register { Read },
+    }
 }
 
 /// SDHCI Specification Version 3.00

@@ -4,17 +4,20 @@
 
 use core::convert::Infallible;
 use embedded_hal::digital::{ErrorType, InputPin};
-use tock_registers::{
-    interfaces::{Readable, Writeable},
-    register_bitfields,
-    registers::ReadWrite,
-};
+use tock_registers::{Read, Write, register_bitfields, register_map};
+
+use crate::Mmio;
 
 register_bitfields![u32, Control [
     PIN OFFSET(16) NUMBITS(1) [],
     INTERRUPT_STATUS OFFSET(28) NUMBITS(1) [],
     WAKE_STATUS OFFSET(29) NUMBITS(1) []
 ]];
+
+register_map! {
+    #![bus(Mmio)]
+    pin_control: Control::Register { Read, Write },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -24,7 +27,7 @@ pub enum Error {
 
 /// One pin of an AMD GPIO bank, with one 32-bit control register per pin.
 pub struct GpioPin {
-    control: &'static ReadWrite<u32, Control::Register>,
+    control: pin_control::Real,
 }
 
 impl GpioPin {
@@ -41,7 +44,7 @@ impl GpioPin {
             return Err(Error::PinOutOfRange);
         }
         // SAFETY: an aligned register inside the caller's validated bank.
-        let control = unsafe { &*((base + offset) as *const ReadWrite<u32, Control::Register>) };
+        let control = unsafe { pin_control::Real::new(Mmio::from_addr(base + offset)) };
         Ok(Self { control })
     }
 
@@ -52,10 +55,7 @@ impl GpioPin {
     }
 }
 
-fn take_interrupt_status<C>(register: &C) -> bool
-where
-    C: Readable<T = u32, R = Control::Register> + Writeable<T = u32, R = Control::Register>,
-{
+fn take_interrupt_status(register: impl pin_control::Interface) -> bool {
     let control = register.extract();
     if !control.is_set(Control::INTERRUPT_STATUS) {
         return false;

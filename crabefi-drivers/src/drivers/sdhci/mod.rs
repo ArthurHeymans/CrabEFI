@@ -5,12 +5,13 @@ use crate::barrier;
 use crate::dma::{DmaBuffer, DmaCoherency, DmaDirection, DmaMask};
 use crate::drivers::RegisterError;
 use crate::drivers::block::Transfer;
+use crate::drivers::mmio::{Mmio, MmioRegion};
 use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
-use tock_registers::LocalRegisterCopy;
-use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
+use tock_registers::{LocalRegisterCopy, Read, Span, Write};
 
+use regs::sdhci::Interface as _;
 use regs::*;
 
 const SD_BLOCK_SIZE: u32 = 512;
@@ -75,7 +76,7 @@ pub struct SdhciController {
     media: SdhciMedia,
     removable: bool,
     use_card_detect: bool,
-    regs: *const SdhciRegisters,
+    regs: sdhci::Real,
     version: u8,
     max_clock: u32,
     capabilities: u32,
@@ -93,7 +94,7 @@ pub struct SdhciController {
     dma_buffer: DmaBuffer,
 }
 
-// SAFETY: SdhciController contains raw pointers to MMIO registers and DMA buffer.
+// SAFETY: SdhciController contains MMIO register handles and a DMA buffer.
 // These are:
 // 1. MMIO base from PCI BAR that remains valid for the device's lifetime
 // 2. DMA buffer allocated via EFI page allocator (persists until shutdown)
@@ -102,11 +103,6 @@ pub struct SdhciController {
 unsafe impl Send for SdhciController {}
 
 impl SdhciController {
-    #[inline]
-    fn regs(&self) -> &SdhciRegisters {
-        unsafe { &*self.regs }
-    }
-
     pub async fn new(pci_dev: &PciDevice) -> Result<Self, SdhciError> {
         let mmio_base = pci_dev.mmio_base().ok_or(SdhciError::NotInitialized)?;
         let domain = pci::dma_domain(pci_dev.address).ok_or(SdhciError::NotInitialized)?;
@@ -143,11 +139,10 @@ impl SdhciController {
         use_card_detect: bool,
         domain: Option<crate::dma::DmaDomain>,
     ) -> Result<Self, SdhciError> {
-        if mmio_base == 0 {
-            return Err(SdhciError::NotInitialized);
-        }
-
-        let regs = mmio_base as *const SdhciRegisters;
+        // SAFETY: the caller passes the base of an SDHCI register block that is
+        // mapped for the firmware's lifetime.
+        let regs = unsafe { MmioRegion::map::<sdhci::Real>(mmio_base) }
+            .map_err(|_| SdhciError::NotInitialized)?;
 
         // SDMA is 32-bit, so the bounce buffer must be below 4 GiB.
         let dma_buffer = match domain {
@@ -195,13 +190,13 @@ impl SdhciController {
 
     async fn init(&mut self) -> Result<(), SdhciError> {
         let (version, vendor_version, capabilities, capabilities_1, base_clk) = {
-            let regs = self.regs();
-            let version = regs.host_version.read(HOST_VERSION::SPEC_VERSION) as u8;
-            let vendor_version = regs.host_version.read(HOST_VERSION::VENDOR_VERSION);
-            let capabilities = regs.capabilities.get();
-            let capabilities_1 = regs.capabilities_1.get();
+            let regs = self.regs;
+            let version = regs.host_version().read(HOST_VERSION::SPEC_VERSION) as u8;
+            let vendor_version = regs.host_version().read(HOST_VERSION::VENDOR_VERSION);
+            let capabilities = regs.capabilities().get();
+            let capabilities_1 = regs.capabilities_1().get();
             let base_clk = {
-                let raw = regs.capabilities.read(CAPABILITIES::BASE_CLK_FREQ);
+                let raw = regs.capabilities().read(CAPABILITIES::BASE_CLK_FREQ);
                 if version >= SDHCI_SPEC_300 {
                     raw
                 } else {
@@ -236,17 +231,17 @@ impl SdhciController {
         log::info!("SDHCI max clock: {} MHz", self.max_clock / 1_000_000);
 
         {
-            let regs = self.regs();
-            if regs.capabilities.is_set(CAPABILITIES::SUPPORT_SDMA) {
+            let regs = self.regs;
+            if regs.capabilities().is_set(CAPABILITIES::SUPPORT_SDMA) {
                 log::info!("SDHCI: SDMA supported");
             }
-            if regs.capabilities.is_set(CAPABILITIES::SUPPORT_ADMA2) {
+            if regs.capabilities().is_set(CAPABILITIES::SUPPORT_ADMA2) {
                 log::info!("SDHCI: ADMA2 supported");
             }
-            if regs.capabilities.is_set(CAPABILITIES::SUPPORT_HIGHSPEED) {
+            if regs.capabilities().is_set(CAPABILITIES::SUPPORT_HIGHSPEED) {
                 log::info!("SDHCI: High-speed supported");
             }
-            if regs.capabilities.is_set(CAPABILITIES::SUPPORT_3V3) {
+            if regs.capabilities().is_set(CAPABILITIES::SUPPORT_3V3) {
                 log::info!("SDHCI: 3.3V supported");
             }
         }
@@ -255,12 +250,12 @@ impl SdhciController {
 
         // Configure maximum data timeout counter (2^27 TMCLK cycles) so slower
         // cards do not trigger spurious data timeouts.
-        self.regs().timeout_control.set(0x0E);
+        self.regs.timeout_control().set(0x0E);
 
         self.set_power().await?;
 
         {
-            let regs = self.regs();
+            let regs = self.regs;
             let int_mask = INT_STATUS::CMD_COMPLETE::SET
                 + INT_STATUS::TRANSFER_COMPLETE::SET
                 + INT_STATUS::DMA_INT::SET
@@ -276,8 +271,8 @@ impl SdhciController {
                 + INT_STATUS::DATA_END_BIT::SET
                 + INT_STATUS::ADMA::SET;
 
-            regs.int_enable.write(int_mask);
-            regs.signal_enable.set(0); // Polling mode, no signal interrupts
+            regs.int_enable().write(int_mask);
+            regs.signal_enable().set(0); // Polling mode, no signal interrupts
         }
 
         // Non-removable eMMC often does not wire SDHCI card-detect.
@@ -297,11 +292,11 @@ impl SdhciController {
     }
 
     fn reset_all(&mut self) -> Result<(), SdhciError> {
-        let regs = self.regs();
-        regs.software_reset.write(SOFTWARE_RESET::RESET_ALL::SET);
+        let regs = self.regs;
+        regs.software_reset().write(SOFTWARE_RESET::RESET_ALL::SET);
 
         if !wait_for(100, || {
-            !regs.software_reset.is_set(SOFTWARE_RESET::RESET_ALL)
+            !regs.software_reset().is_set(SOFTWARE_RESET::RESET_ALL)
         }) {
             log::error!("SDHCI: Reset timeout");
             return Err(SdhciError::ResetFailed);
@@ -310,11 +305,11 @@ impl SdhciController {
     }
 
     fn reset_cmd(&mut self) -> Result<(), SdhciError> {
-        let regs = self.regs();
-        regs.software_reset.write(SOFTWARE_RESET::RESET_CMD::SET);
+        let regs = self.regs;
+        regs.software_reset().write(SOFTWARE_RESET::RESET_CMD::SET);
 
         if !wait_for(100, || {
-            !regs.software_reset.is_set(SOFTWARE_RESET::RESET_CMD)
+            !regs.software_reset().is_set(SOFTWARE_RESET::RESET_CMD)
         }) {
             return Err(SdhciError::ResetFailed);
         }
@@ -322,11 +317,11 @@ impl SdhciController {
     }
 
     fn reset_data(&mut self) -> Result<(), SdhciError> {
-        let regs = self.regs();
-        regs.software_reset.write(SOFTWARE_RESET::RESET_DATA::SET);
+        let regs = self.regs;
+        regs.software_reset().write(SOFTWARE_RESET::RESET_DATA::SET);
 
         if !wait_for(100, || {
-            !regs.software_reset.is_set(SOFTWARE_RESET::RESET_DATA)
+            !regs.software_reset().is_set(SOFTWARE_RESET::RESET_DATA)
         }) {
             return Err(SdhciError::ResetFailed);
         }
@@ -335,12 +330,12 @@ impl SdhciController {
 
     async fn set_power(&mut self) -> Result<(), SdhciError> {
         let (voltage, ocr_voltage) = {
-            let regs = self.regs();
-            if regs.capabilities.is_set(CAPABILITIES::SUPPORT_3V3) {
+            let regs = self.regs;
+            if regs.capabilities().is_set(CAPABILITIES::SUPPORT_3V3) {
                 (POWER_CONTROL::BUS_VOLTAGE::V3_3, OCR_VDD_3V3)
-            } else if regs.capabilities.is_set(CAPABILITIES::SUPPORT_3V0) {
+            } else if regs.capabilities().is_set(CAPABILITIES::SUPPORT_3V0) {
                 (POWER_CONTROL::BUS_VOLTAGE::V3_0, OCR_VDD_3V0)
-            } else if regs.capabilities.is_set(CAPABILITIES::SUPPORT_1V8) {
+            } else if regs.capabilities().is_set(CAPABILITIES::SUPPORT_1V8) {
                 (POWER_CONTROL::BUS_VOLTAGE::V1_8, OCR_VDD_1V8)
             } else {
                 log::error!("SDHCI: controller advertises no supported bus voltage");
@@ -349,12 +344,12 @@ impl SdhciController {
         };
         self.ocr_voltage = ocr_voltage;
 
-        let regs = self.regs();
-        regs.power_control.set(0);
+        let regs = self.regs;
+        regs.power_control().set(0);
         for _ in 0..1000 {
             core::hint::spin_loop();
         }
-        regs.power_control
+        regs.power_control()
             .write(POWER_CONTROL::BUS_POWER::SET + voltage);
 
         exec::sleep_ms(50).await;
@@ -363,9 +358,9 @@ impl SdhciController {
     }
 
     fn set_clock(&mut self, clock: u32) -> Result<(), SdhciError> {
-        let regs = self.regs();
+        let regs = self.regs;
 
-        regs.clock_control.set(0);
+        regs.clock_control().set(0);
 
         if clock == 0 {
             return Ok(());
@@ -391,41 +386,41 @@ impl SdhciController {
             actual_clock
         );
 
-        regs.clock_control.write(
+        regs.clock_control().write(
             CLOCK_CONTROL::FREQ_SELECT.val(div_lo)
                 + CLOCK_CONTROL::FREQ_SELECT_HI.val(div_hi)
                 + CLOCK_CONTROL::INTERNAL_CLK_EN::SET,
         );
 
         if !wait_for(20, || {
-            regs.clock_control
+            regs.clock_control()
                 .is_set(CLOCK_CONTROL::INTERNAL_CLK_STABLE)
         }) {
             log::error!("SDHCI: Internal clock not stable");
             return Err(SdhciError::ClockFailed);
         }
 
-        regs.clock_control.modify(CLOCK_CONTROL::SD_CLK_EN::SET);
+        regs.clock_control().modify(CLOCK_CONTROL::SD_CLK_EN::SET);
 
         Ok(())
     }
 
     fn set_bus_width(&mut self, width: u8) {
-        let regs = self.regs();
+        let regs = self.regs;
 
         match width {
             4 => {
-                regs.host_control.modify(
+                regs.host_control().modify(
                     HOST_CONTROL::DATA_WIDTH_4BIT::SET + HOST_CONTROL::DATA_WIDTH_8BIT::CLEAR,
                 );
             }
             8 => {
-                regs.host_control.modify(
+                regs.host_control().modify(
                     HOST_CONTROL::DATA_WIDTH_4BIT::CLEAR + HOST_CONTROL::DATA_WIDTH_8BIT::SET,
                 );
             }
             _ => {
-                regs.host_control.modify(
+                regs.host_control().modify(
                     HOST_CONTROL::DATA_WIDTH_4BIT::CLEAR + HOST_CONTROL::DATA_WIDTH_8BIT::CLEAR,
                 );
             }
@@ -433,17 +428,17 @@ impl SdhciController {
     }
 
     fn detect_card(&self) -> bool {
-        let regs = self.regs();
-        regs.present_state.is_set(PRESENT_STATE::CARD_INSERTED)
-            && regs.present_state.is_set(PRESENT_STATE::CARD_STABLE)
+        let regs = self.regs;
+        regs.present_state().is_set(PRESENT_STATE::CARD_INSERTED)
+            && regs.present_state().is_set(PRESENT_STATE::CARD_STABLE)
     }
 
     fn wait_inhibit(&self, data: bool) -> Result<(), SdhciError> {
-        let regs = self.regs();
+        let regs = self.regs;
 
         if !wait_for(CMD_TIMEOUT_MS, || {
-            let cmd_inhibit = regs.present_state.is_set(PRESENT_STATE::CMD_INHIBIT);
-            let dat_inhibit = data && regs.present_state.is_set(PRESENT_STATE::DAT_INHIBIT);
+            let cmd_inhibit = regs.present_state().is_set(PRESENT_STATE::CMD_INHIBIT);
+            let dat_inhibit = data && regs.present_state().is_set(PRESENT_STATE::DAT_INHIBIT);
             !cmd_inhibit && !dat_inhibit
         }) {
             return Err(SdhciError::CommandTimeout);
@@ -462,11 +457,11 @@ impl SdhciController {
         resp_type: u8,
         has_data: bool,
     ) -> Result<[u32; 4], SdhciError> {
-        let regs = self.regs();
+        let regs = self.regs;
 
         self.wait_inhibit(has_data)?;
-        regs.int_status.set(0xFFFFFFFF);
-        regs.argument.set(arg);
+        regs.int_status().set(0xFFFFFFFF);
+        regs.argument().set(arg);
 
         let mut cmd_val = COMMAND::CMD_INDEX.val(cmd as u16);
         if cmd == MMC_CMD_STOP_TRANSMISSION {
@@ -504,16 +499,16 @@ impl SdhciController {
             cmd_val += COMMAND::DATA_PRESENT::SET;
         }
 
-        regs.command.write(cmd_val);
+        regs.command().write(cmd_val);
 
         let timeout = Timeout::from_ms(CMD_TIMEOUT_MS);
 
         loop {
-            let status = regs.int_status.get();
+            let status = regs.int_status().get();
 
             // Check saved status before clearing: INT_STATUS is write-1-to-clear.
             if status & INT_STATUS::ERROR::SET.value != 0 {
-                regs.int_status.set(status);
+                regs.int_status().set(status);
 
                 if status & INT_STATUS::CMD_TIMEOUT::SET.value != 0 {
                     log::debug!("SDHCI: CMD{} timeout", cmd);
@@ -541,7 +536,7 @@ impl SdhciController {
                 return Err(SdhciError::GenericError);
             }
 
-            if regs.int_status.is_set(INT_STATUS::CMD_COMPLETE) {
+            if regs.int_status().is_set(INT_STATUS::CMD_COMPLETE) {
                 break;
             }
 
@@ -553,16 +548,16 @@ impl SdhciController {
             core::hint::spin_loop();
         }
 
-        regs.int_status.write(INT_STATUS::CMD_COMPLETE::SET);
+        regs.int_status().write(INT_STATUS::CMD_COMPLETE::SET);
 
         // SDHCI strips the CRC/end bit from 136-bit responses and shifts the
         // payload across its response registers. Normalize R2 once so every
         // CSD/CID consumer uses canonical bits 127:0 in MSW-first order.
         let raw_response = [
-            regs.response0.get(),
-            regs.response1.get(),
-            regs.response2.get(),
-            regs.response3.get(),
+            regs.response0().get(),
+            regs.response1().get(),
+            regs.response2().get(),
+            regs.response3().get(),
         ];
         Ok(if resp_type == MMC_RSP_R2 {
             logic::normalize_r2(raw_response)
@@ -683,8 +678,8 @@ impl SdhciController {
         self.set_clock(DEFAULT_CLOCK_HZ)?;
 
         if self
-            .regs()
-            .capabilities
+            .regs
+            .capabilities()
             .is_set(CAPABILITIES::SUPPORT_HIGHSPEED)
         {
             match self.try_high_speed() {
@@ -873,8 +868,8 @@ impl SdhciController {
             return Err(SdhciError::GenericError);
         }
 
-        let regs = self.regs();
-        regs.host_control.modify(HOST_CONTROL::HIGH_SPEED::SET);
+        let regs = self.regs;
+        regs.host_control().modify(HOST_CONTROL::HIGH_SPEED::SET);
 
         if let Err(error) = self.set_clock(HIGH_SPEED_CLOCK_HZ) {
             let clock_restored = self.set_clock(DEFAULT_CLOCK_HZ).is_ok();
@@ -883,8 +878,8 @@ impl SdhciController {
                     .cmd6_transfer(CMD6_SWITCH_DEFAULT_SPEED)
                     .is_ok_and(|status| logic::cmd6_selected_function(&status) == 0);
             if clock_restored && card_restored {
-                self.regs()
-                    .host_control
+                self.regs
+                    .host_control()
                     .modify(HOST_CONTROL::HIGH_SPEED::CLEAR);
                 log::warn!("SDHCI: High-speed clock failed; restored default-speed mode");
                 return Err(SdhciError::NotSupported);
@@ -898,8 +893,8 @@ impl SdhciController {
             let clock_stopped = self.set_clock(0).is_ok();
             let host_reset = self.reset_all().is_ok();
             self.card_initialized = false;
-            self.regs()
-                .host_control
+            self.regs
+                .host_control()
                 .modify(HOST_CONTROL::HIGH_SPEED::CLEAR);
             return if clock_stopped && host_reset {
                 Err(error)
@@ -938,27 +933,27 @@ impl SdhciController {
             return Err(SdhciError::DmaError);
         }
         {
-            let regs = self.regs();
+            let regs = self.regs;
 
-            regs.int_status.set(0xFFFFFFFF);
+            regs.int_status().set(0xFFFFFFFF);
 
             let dma_addr = self.dma_buffer.dma_address();
             self.dma_buffer
                 .sync_for_device(0..self.dma_buffer.len(), DmaDirection::FromDevice)
                 .map_err(|_| SdhciError::DmaError)?;
-            regs.sdma_addr.set(dma_addr as u32);
+            regs.sdma_addr().set(dma_addr as u32);
 
-            regs.block_size
+            regs.block_size()
                 .write(BLOCK_SIZE::BLOCK_SIZE.val(block_size) + BLOCK_SIZE::SDMA_BOUNDARY.val(0));
-            regs.block_count.set(1);
+            regs.block_count().set(1);
 
-            regs.transfer_mode.write(
+            regs.transfer_mode().write(
                 TRANSFER_MODE::DMA_ENABLE::SET
                     + TRANSFER_MODE::DATA_DIRECTION::SET
                     + TRANSFER_MODE::BLOCK_COUNT_ENABLE::SET,
             );
 
-            regs.argument.set(arg);
+            regs.argument().set(arg);
 
             let cmd_val = COMMAND::CMD_INDEX.val(cmd as u16)
                 + COMMAND::RESPONSE_TYPE::Short48
@@ -967,22 +962,22 @@ impl SdhciController {
                 + COMMAND::DATA_PRESENT::SET;
 
             barrier::mmio_write();
-            regs.command.write(cmd_val);
+            regs.command().write(cmd_val);
         }
 
         let timeout = Timeout::from_ms(CMD_TIMEOUT_MS);
         loop {
-            let regs = self.regs();
-            let status = regs.int_status.get();
+            let regs = self.regs;
+            let status = regs.int_status().get();
 
             if status & INT_STATUS::ERROR::SET.value != 0 {
-                regs.int_status.set(status);
+                regs.int_status().set(status);
                 self.recover_failed_dma(true);
                 return Err(SdhciError::GenericError);
             }
 
             if status & INT_STATUS::TRANSFER_COMPLETE::SET.value != 0 {
-                regs.int_status
+                regs.int_status()
                     .write(INT_STATUS::TRANSFER_COMPLETE::SET + INT_STATUS::CMD_COMPLETE::SET);
                 break;
             }
@@ -1016,8 +1011,8 @@ impl SdhciController {
         self.read_only
             || (self.media == SdhciMedia::Sd
                 && !self
-                    .regs()
-                    .present_state
+                    .regs
+                    .present_state()
                     .is_set(PRESENT_STATE::WRITE_PROTECT))
     }
 
@@ -1129,18 +1124,18 @@ impl SdhciController {
             .prepare(&mut self.dma_buffer)
             .map_err(|_| SdhciError::DmaError)?;
         {
-            let regs = self.regs();
+            let regs = self.regs;
 
-            regs.int_status.set(0xFFFFFFFF);
+            regs.int_status().set(0xFFFFFFFF);
 
-            regs.sdma_addr.set(self.dma_buffer.dma_address() as u32);
+            regs.sdma_addr().set(self.dma_buffer.dma_address() as u32);
 
-            regs.block_size.write(
+            regs.block_size().write(
                 BLOCK_SIZE::BLOCK_SIZE.val(SD_BLOCK_SIZE as u16)
                     + BLOCK_SIZE::SDMA_BOUNDARY.val(SDHCI_DEFAULT_BOUNDARY_ARG),
             );
 
-            regs.block_count.set(count as u16);
+            regs.block_count().set(count as u16);
 
             let mut mode = TRANSFER_MODE::DMA_ENABLE::SET
                 + if write {
@@ -1153,9 +1148,9 @@ impl SdhciController {
             if count > 1 {
                 mode = mode + TRANSFER_MODE::MULTI_BLOCK::SET + TRANSFER_MODE::AUTO_CMD12::SET;
             }
-            regs.transfer_mode.write(mode);
+            regs.transfer_mode().write(mode);
 
-            regs.argument.set(arg);
+            regs.argument().set(arg);
             let cmd = match (write, count) {
                 (false, 1) => MMC_CMD_READ_SINGLE_BLOCK,
                 (false, _) => MMC_CMD_READ_MULTIPLE_BLOCK,
@@ -1170,22 +1165,22 @@ impl SdhciController {
                 + COMMAND::DATA_PRESENT::SET;
 
             barrier::mmio_write();
-            regs.command.write(cmd_val);
+            regs.command().write(cmd_val);
         }
 
         let timeout = Timeout::from_ms(CMD_TIMEOUT_MS);
         loop {
             let (has_error, error_status, is_complete, is_timeout) = {
-                let regs = self.regs();
-                let status = regs.int_status.get();
+                let regs = self.regs;
+                let status = regs.int_status().get();
                 let has_error = status & INT_STATUS::ERROR::SET.value != 0;
                 let is_complete = status & INT_STATUS::CMD_COMPLETE::SET.value != 0;
 
                 if has_error {
-                    regs.int_status.set(status);
+                    regs.int_status().set(status);
                 }
                 if is_complete {
-                    regs.int_status.write(INT_STATUS::CMD_COMPLETE::SET);
+                    regs.int_status().write(INT_STATUS::CMD_COMPLETE::SET);
                 }
 
                 (has_error, status, is_complete, timeout.is_expired())
@@ -1200,7 +1195,7 @@ impl SdhciController {
             if is_complete {
                 if write
                     && let Err(error) =
-                        Self::check_write_status(self.regs().response0.get(), WriteResponse::Normal)
+                        Self::check_write_status(self.regs.response0().get(), WriteResponse::Normal)
                 {
                     self.recover_transfer(true);
                     return Err(error);
@@ -1232,11 +1227,11 @@ impl SdhciController {
             }
 
             let result = {
-                let regs = self.regs();
-                let status = regs.int_status.get();
+                let regs = self.regs;
+                let status = regs.int_status().get();
 
                 if status & INT_STATUS::ERROR::SET.value != 0 {
-                    regs.int_status.set(status);
+                    regs.int_status().set(status);
                     DataResult::Error {
                         status,
                         is_timeout: status & INT_STATUS::DATA_TIMEOUT::SET.value != 0,
@@ -1248,15 +1243,15 @@ impl SdhciController {
                     // Per SDHCI v2.0/v3.0 §3.7.2.2 steps 10-14, Transfer Complete
                     // takes precedence over DMA Interrupt when both are set:
                     // clear both bits and finish without restarting SDMA.
-                    regs.int_status
+                    regs.int_status()
                         .write(INT_STATUS::TRANSFER_COMPLETE::SET + INT_STATUS::DMA_INT::SET);
                     DataResult::Complete
                 } else if status & INT_STATUS::DMA_INT::SET.value != 0 {
                     // For SDMA, clear DMA_INT before rewriting SDMA_ADDR to resume
                     // at the next buffer boundary without racing a subsequent IRQ.
-                    regs.int_status.write(INT_STATUS::DMA_INT::SET);
-                    let current_addr = regs.sdma_addr.get();
-                    regs.sdma_addr.set(current_addr);
+                    regs.int_status().write(INT_STATUS::DMA_INT::SET);
+                    let current_addr = regs.sdma_addr().get();
+                    regs.sdma_addr().set(current_addr);
                     DataResult::Continue
                 } else if timeout.is_expired() {
                     DataResult::Timeout
@@ -1314,7 +1309,7 @@ impl SdhciController {
                     WriteResponse::Normal
                 };
             let mut result = if count > 1 {
-                Self::check_write_status(self.regs().response3.get(), response)
+                Self::check_write_status(self.regs.response3().get(), response)
             } else {
                 Ok(())
             };
@@ -1391,14 +1386,15 @@ impl SdhciController {
     }
 
     fn disable_controller_io(&self) {
-        let regs = self.regs();
-        regs.signal_enable.set(0);
-        regs.int_enable.set(0);
-        regs.int_status.set(0xFFFF_FFFF);
-        regs.transfer_mode.modify(TRANSFER_MODE::DMA_ENABLE::CLEAR);
-        regs.host_control.modify(HOST_CONTROL::DMA_SELECT::SDMA);
-        regs.clock_control.set(0);
-        regs.power_control.set(0);
+        let regs = self.regs;
+        regs.signal_enable().set(0);
+        regs.int_enable().set(0);
+        regs.int_status().set(0xFFFF_FFFF);
+        regs.transfer_mode()
+            .modify(TRANSFER_MODE::DMA_ENABLE::CLEAR);
+        regs.host_control().modify(HOST_CONTROL::DMA_SELECT::SDMA);
+        regs.clock_control().set(0);
+        regs.power_control().set(0);
     }
 
     fn shutdown(&mut self) -> Result<(), SdhciError> {
@@ -1421,16 +1417,16 @@ impl SdhciController {
                 // interrupts, clocks, bus power, and DMA enable remain disabled.
                 self.disable_controller_io();
                 self.shutdown_state = ShutdownState::ResetFailed;
-                let regs = self.regs();
+                let regs = self.regs;
                 log::error!(
                     "SDHCI {:?}: handoff quiesce failed during RESET_ALL ({:?}; interrupts/clocks/power/DMA disabled; SW_RST={:#x} PRESENT={:#x} XFER={:#x} CLK={:#x} PWR={:#x})",
                     self.identity,
                     error,
-                    regs.software_reset.get(),
-                    regs.present_state.get(),
-                    regs.transfer_mode.get(),
-                    regs.clock_control.get(),
-                    regs.power_control.get(),
+                    regs.software_reset().get(),
+                    regs.present_state().get(),
+                    regs.transfer_mode().get(),
+                    regs.clock_control().get(),
+                    regs.power_control().get(),
                 );
                 Err(error)
             }
@@ -1465,7 +1461,7 @@ pub fn register_controller(
 pub const EMMC_IDS: &[&str] = &["AMDI0040", "AMDI0041"];
 
 pub fn bind_emmc(device: crate::platform::MmioPeripheral) {
-    if device.base == 0 || device.size < core::mem::size_of::<SdhciRegisters>() as u64 {
+    if device.base == 0 || device.size < sdhci::Real::<Mmio>::SIZE as u64 {
         log::warn!("SDHCI {:?}: invalid MMIO window", device.ids);
         return;
     }

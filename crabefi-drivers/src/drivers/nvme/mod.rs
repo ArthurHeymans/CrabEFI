@@ -4,14 +4,12 @@ use crate::barrier;
 use crate::dma::{DmaBuffer, DmaCell, DmaDirection, DmaDomain, DmaMask};
 use crate::drivers::RegisterError;
 use crate::drivers::block::Transfer;
-use crate::drivers::mmio::MmioRegion;
+use crate::drivers::mmio::{Mmio, MmioRegion};
 use crate::drivers::pci::{self, BarType, PciAddress, PciBar, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
 use core::ptr;
-use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
-use tock_registers::register_bitfields;
-use tock_registers::registers::{ReadOnly, ReadWrite};
+use tock_registers::{Read, Write, register_bitfields, register_map};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U32};
 
 use logic::{
@@ -19,6 +17,8 @@ use logic::{
     max_data_transfer_bytes, max_prp_transfer, ready_timeout_ms, sectors_per_chunk,
     supports_4k_page,
 };
+use nvme::Interface as _;
+use queue_base::Interface as _;
 
 register_bitfields! [
     u64,
@@ -83,24 +83,29 @@ register_bitfields! [
     ]
 ];
 
-#[repr(C)]
-pub struct NvmeRegisters {
-    pub cap: ReadOnly<u64, CAP::Register>,
-    pub vs: ReadOnly<u32, VS::Register>,
-    pub intms: ReadWrite<u32>,
-    pub intmc: ReadWrite<u32>,
-    pub cc: ReadWrite<u32, CC::Register>,
-    _reserved0: u32,
-    pub csts: ReadOnly<u32, CSTS::Register>,
-    pub nssr: ReadWrite<u32>,
-    pub aqa: ReadWrite<u32, AQA::Register>,
-    pub asq_low: ReadWrite<u32>,
-    pub asq_high: ReadWrite<u32>,
-    pub acq_low: ReadWrite<u32>,
-    pub acq_high: ReadWrite<u32>,
-    /// Registers between ACQ (0x30) and CRTO (0x68)
-    _reserved1: [u32; 12],
-    pub crto: ReadOnly<u32, CRTO::Register>,
+register_map! {
+    #![bus(Mmio)]
+    pub nvme {
+        0x00 => cap: CAP::Register { Read },
+        0x08 => vs: VS::Register { Read },
+        0x0c => intms: u32 { Read, Write },
+        0x10 => intmc: u32 { Read, Write },
+        0x14 => cc: CC::Register { Read, Write },
+        0x18 => _,
+        0x1c => csts: CSTS::Register { Read },
+        0x20 => nssr: u32 { Read, Write },
+        0x24 => aqa: AQA::Register { Read, Write },
+        0x28 => asq: queue_base,
+        0x30 => acq: queue_base,
+        0x38 => _,
+        0x68 => crto: CRTO::Register { Read },
+    },
+
+    /// 64-bit queue base address, accessed as low then high DWORD.
+    queue_base {
+        0x0 => low: u32 { Read, Write },
+        0x4 => high: u32 { Read, Write },
+    }
 }
 
 mod admin_cmd {
@@ -307,7 +312,7 @@ const DOORBELL_BASE: u64 = 0x1000;
 
 pub struct NvmeController {
     pci_address: PciAddress,
-    regs: *mut NvmeRegisters,
+    regs: nvme::Real,
     doorbells: MmioRegion,
     doorbell_stride: usize,
     initial_cap: u64,
@@ -489,21 +494,21 @@ impl NvmeController {
         let bar = &pci_dev.bars[0];
         validate_register_bar(bar)?;
         let mmio_base = bar.address;
-        let regs = mmio_base as *mut NvmeRegisters;
         let dma_domain = pci::dma_domain(pci_dev.address).ok_or(NvmeError::DmaDomainUnavailable)?;
 
         pci::enable_device(pci_dev);
 
         // SAFETY: the platform supplies mapped PCI resources. BAR0's type,
         // alignment and register range were validated before enabling decode.
-        let regs_ref = unsafe { &*regs };
-        let cap = regs_ref.cap.get();
-        let doorbell_stride = 4usize << regs_ref.cap.read(CAP::DSTRD);
-        let mqes = regs_ref.cap.read(CAP::MQES) as u16;
+        let regs = unsafe { MmioRegion::map::<nvme::Real>(mmio_base) }
+            .map_err(|_| NvmeError::InvalidParameter)?;
+        let cap = regs.cap().get();
+        let doorbell_stride = 4usize << regs.cap().read(CAP::DSTRD);
+        let mqes = regs.cap().read(CAP::MQES) as u16;
         let max_queue_entries = usize::from(mqes) + 1;
         if !supports_4k_page(
-            regs_ref.cap.read(CAP::MPSMIN) as u8,
-            regs_ref.cap.read(CAP::MPSMAX) as u8,
+            regs.cap().read(CAP::MPSMIN) as u8,
+            regs.cap().read(CAP::MPSMAX) as u8,
         ) {
             log::error!("NVMe: controller does not support 4 KiB memory pages");
             return Err(NvmeError::UnsupportedCapability);
@@ -518,9 +523,9 @@ impl NvmeController {
         log::debug!("  Doorbell stride: {} bytes", doorbell_stride);
         log::debug!("  Max queue entries: {}", max_queue_entries);
 
-        let major = regs_ref.vs.read(VS::MJR);
-        let minor = regs_ref.vs.read(VS::MNR);
-        let tertiary = regs_ref.vs.read(VS::TER);
+        let major = regs.vs().read(VS::MJR);
+        let minor = regs.vs().read(VS::MNR);
+        let tertiary = regs.vs().read(VS::TER);
         log::info!("NVMe version: {}.{}.{}", major, minor, tertiary);
 
         let admin_sq_dma = DmaBuffer::allocate_in_domain(
@@ -595,10 +600,10 @@ impl NvmeController {
         };
 
         if let Err(error) = controller.init().await {
-            let regs = unsafe { &*controller.regs };
-            regs.cc.modify(CC::EN::CLEAR + CC::SHN.val(0));
-            let disabled = exec::wait_for(cap_timeout_ms(regs.cap.read(CAP::TO)), || {
-                regs.csts.read(CSTS::RDY) == 0
+            let regs = controller.regs;
+            regs.cc().modify(CC::EN::CLEAR + CC::SHN.val(0));
+            let disabled = exec::wait_for(cap_timeout_ms(regs.cap().read(CAP::TO)), || {
+                regs.csts().read(CSTS::RDY) == 0
             })
             .await;
             if !disabled {
@@ -627,14 +632,14 @@ impl NvmeController {
     /// SeaBIOS, and U-Boot and avoids controllers that do not accept a native
     /// 64-bit MMIO transaction for ASQ or ACQ.
     #[inline]
-    fn write_queue_base(low: &ReadWrite<u32>, high: &ReadWrite<u32>, address: u64) {
-        low.set(address as u32);
-        high.set((address >> 32) as u32);
+    fn write_queue_base(base: queue_base::Real, address: u64) {
+        base.low().set(address as u32);
+        base.high().set((address >> 32) as u32);
     }
 
     #[inline]
-    fn read_queue_base(low: &ReadWrite<u32>, high: &ReadWrite<u32>) -> u64 {
-        u64::from(low.get()) | (u64::from(high.get()) << 32)
+    fn read_queue_base(base: queue_base::Real) -> u64 {
+        u64::from(base.low().get()) | (u64::from(base.high().get()) << 32)
     }
 
     fn doorbell_offset(&self, queue_id: u16, is_completion: bool) -> u64 {
@@ -656,17 +661,15 @@ impl NvmeController {
     }
 
     async fn init(&mut self) -> Result<(), NvmeError> {
-        // SAFETY: `self.regs` points to MMIO registers mapped by PCI BAR.
-        // The pointer is valid for the lifetime of the NvmeController.
-        let regs = unsafe { &*self.regs };
+        let regs = self.regs;
 
         // CAP.TO specifies the maximum disable transition time in 500 ms
         // units. A zero value still permits one 500 ms unit.
-        let disable_timeout_ms = cap_timeout_ms(regs.cap.read(CAP::TO));
+        let disable_timeout_ms = cap_timeout_ms(regs.cap().read(CAP::TO));
 
-        regs.cc.modify(CC::EN::CLEAR);
+        regs.cc().modify(CC::EN::CLEAR);
 
-        if !exec::wait_for(disable_timeout_ms, || regs.csts.read(CSTS::RDY) == 0).await {
+        if !exec::wait_for(disable_timeout_ms, || regs.csts().read(CSTS::RDY) == 0).await {
             log::error!(
                 "NVMe: Timeout waiting {} ms for controller to disable",
                 disable_timeout_ms
@@ -675,21 +678,21 @@ impl NvmeController {
         }
 
         let admin_qsize = u32::from(self.admin_queue.depth - 1);
-        regs.aqa
+        regs.aqa()
             .write(AQA::ASQS.val(admin_qsize) + AQA::ACQS.val(admin_qsize));
 
         // Program 64-bit queue addresses as low then high DWORD writes, as
         // required for NVMe queue-base registers.
         let admin_sq_address = self.admin_sq_dma.dma_address();
         let admin_cq_address = self.admin_cq_dma.dma_address();
-        Self::write_queue_base(&regs.asq_low, &regs.asq_high, admin_sq_address);
-        Self::write_queue_base(&regs.acq_low, &regs.acq_high, admin_cq_address);
+        Self::write_queue_base(regs.asq(), admin_sq_address);
+        Self::write_queue_base(regs.acq(), admin_cq_address);
 
-        let programmed_asq = Self::read_queue_base(&regs.asq_low, &regs.asq_high);
-        let programmed_acq = Self::read_queue_base(&regs.acq_low, &regs.acq_high);
+        let programmed_asq = Self::read_queue_base(regs.asq());
+        let programmed_acq = Self::read_queue_base(regs.acq());
         log::debug!(
             "NVMe admin queues: AQA={:#010x}, ASQ={:#018x}, ACQ={:#018x}",
-            regs.aqa.get(),
+            regs.aqa().get(),
             programmed_asq,
             programmed_acq
         );
@@ -709,7 +712,7 @@ impl NvmeController {
         // - Shutdown Notification (SHN) = 0
         // - I/O Submission Queue Entry Size (IOSQES) = 6 (64 bytes)
         // - I/O Completion Queue Entry Size (IOCQES) = 4 (16 bytes)
-        regs.cc.write(
+        regs.cc().write(
             CC::CSS.val(0)
                 + CC::MPS.val(0)
                 + CC::AMS.val(0)
@@ -722,20 +725,20 @@ impl NvmeController {
         // Media timeout in CRTO. Use the larger value because some devices
         // report a CRTO value smaller than the legacy CAP.TO value.
         let enable_timeout_ms = ready_timeout_ms(
-            regs.cap.read(CAP::TO),
-            regs.cap
+            regs.cap().read(CAP::TO),
+            regs.cap()
                 .is_set(CAP::CRMS_CRWMS)
-                .then(|| u64::from(regs.crto.read(CRTO::CRWMT))),
+                .then(|| u64::from(regs.crto().read(CRTO::CRWMT))),
         );
 
-        let reread_cap = regs.cap.get();
-        let reread_mqes = regs.cap.read(CAP::MQES) as u16;
+        let reread_cap = regs.cap().get();
+        let reread_mqes = regs.cap().read(CAP::MQES) as u16;
         if !supports_4k_page(
-            regs.cap.read(CAP::MPSMIN) as u8,
-            regs.cap.read(CAP::MPSMAX) as u8,
+            regs.cap().read(CAP::MPSMIN) as u8,
+            regs.cap().read(CAP::MPSMAX) as u8,
         ) || effective_queue_depth(ADMIN_QUEUE_LIMIT, reread_mqes) < self.admin_queue.depth
             || effective_queue_depth(IO_QUEUE_LIMIT, reread_mqes) < self.io_queue.depth
-            || regs.cap.read(CAP::DSTRD) != ((self.initial_cap >> 32) & 0xf)
+            || regs.cap().read(CAP::DSTRD) != ((self.initial_cap >> 32) & 0xf)
         {
             log::error!(
                 "NVMe: CAP changed incompatibly while enabling ({:#018x} -> {:#018x})",
@@ -744,18 +747,18 @@ impl NvmeController {
             );
             return Err(NvmeError::UnsupportedCapability);
         }
-        log::debug!("NVMe CAP after CC programming: {:#018x}", regs.cap.get());
-        regs.cc.modify(CC::EN::SET);
+        log::debug!("NVMe CAP after CC programming: {:#018x}", regs.cap().get());
+        regs.cc().modify(CC::EN::SET);
 
         exec::wait_for(enable_timeout_ms, || {
-            regs.csts.read(CSTS::RDY) != 0 || regs.csts.read(CSTS::CFS) != 0
+            regs.csts().read(CSTS::RDY) != 0 || regs.csts().read(CSTS::CFS) != 0
         })
         .await;
-        if regs.csts.read(CSTS::CFS) != 0 {
+        if regs.csts().read(CSTS::CFS) != 0 {
             log::error!("Controller fatal status!");
             return Err(NvmeError::NotReady);
         }
-        if regs.csts.read(CSTS::RDY) == 0 {
+        if regs.csts().read(CSTS::RDY) == 0 {
             return Err(NvmeError::NotReady);
         }
         log::debug!("NVMe controller ready");
@@ -945,7 +948,7 @@ impl NvmeController {
         };
         state.mark_timed_out(cid);
         self.dma_quarantined = true;
-        let regs = unsafe { &*self.regs };
+        let regs = self.regs;
         let current = cq[usize::from(state.cq_head)].get();
         log::error!(
             "NVMe {} CQ timeout: requested CID={}, SQ head/tail={}/{}, CQ head/phase={}/{}, CSTS={:#x}, CQE cid={} phase={}",
@@ -955,7 +958,7 @@ impl NvmeController {
             state.sq_tail,
             state.cq_head,
             state.cq_phase as u8,
-            regs.csts.get(),
+            regs.csts().get(),
             current.cid(),
             current.phase() as u8
         );
@@ -1533,15 +1536,15 @@ impl NvmeController {
     }
 
     pub fn nvme_version(&self) -> u32 {
-        let regs = unsafe { &*self.regs };
-        regs.vs.get()
+        let regs = self.regs;
+        regs.vs().get()
     }
 
     fn discard_unregistered(self) {
-        let regs = unsafe { &*self.regs };
-        regs.cc.modify(CC::EN::CLEAR + CC::SHN.val(0));
-        if !wait_for(cap_timeout_ms(regs.cap.read(CAP::TO)), || {
-            regs.csts.read(CSTS::RDY) == 0
+        let regs = self.regs;
+        regs.cc().modify(CC::EN::CLEAR + CC::SHN.val(0));
+        if !wait_for(cap_timeout_ms(regs.cap().read(CAP::TO)), || {
+            regs.csts().read(CSTS::RDY) == 0
         }) {
             log::error!(
                 "NVMe {}: RDY stayed set; retaining DMA allocations for unregistered controller",
@@ -1555,8 +1558,8 @@ impl NvmeController {
         if self.dma_quarantined || self.io_sq_dma.is_none() || self.io_cq_dma.is_none() {
             return;
         }
-        let regs = unsafe { &*self.regs };
-        let csts = regs.csts.extract();
+        let regs = self.regs;
+        let csts = regs.csts().extract();
         if csts.read(CSTS::RDY) == 0 || csts.read(CSTS::CFS) != 0 || csts.read(CSTS::SHST) != 0 {
             log::warn!(
                 "NVMe {}: skipping I/O queue deletion on non-ready controller (CSTS={:#x})",
@@ -1600,30 +1603,30 @@ impl NvmeController {
     fn shutdown_controller(&mut self) {
         self.refresh_dma_quarantine();
         self.delete_io_queues();
-        let regs = unsafe { &*self.regs };
-        let cc_before = regs.cc.get();
-        let csts_before = regs.csts.get();
-        regs.cc.modify(CC::SHN.val(1));
-        if !wait_for(SHUTDOWN_TIMEOUT_MS, || regs.csts.read(CSTS::SHST) == 2) {
+        let regs = self.regs;
+        let cc_before = regs.cc().get();
+        let csts_before = regs.csts().get();
+        regs.cc().modify(CC::SHN.val(1));
+        if !wait_for(SHUTDOWN_TIMEOUT_MS, || regs.csts().read(CSTS::SHST) == 2) {
             log::error!(
                 "NVMe {}: shutdown timeout; leaving CC.EN set until PCI bus mastering is disabled (budget={}ms CC={:#x} CSTS={:#x})",
                 self.pci_address,
                 SHUTDOWN_TIMEOUT_MS,
-                regs.cc.get(),
-                regs.csts.get()
+                regs.cc().get(),
+                regs.csts().get()
             );
         } else {
             // CAP.TO applies to the ready transition after EN is cleared, not
             // to normal shutdown completion.
-            regs.cc.modify(CC::EN::CLEAR + CC::SHN.val(0));
-            let disable_budget = cap_timeout_ms(regs.cap.read(CAP::TO));
-            if !wait_for(disable_budget, || regs.csts.read(CSTS::RDY) == 0) {
+            regs.cc().modify(CC::EN::CLEAR + CC::SHN.val(0));
+            let disable_budget = cap_timeout_ms(regs.cap().read(CAP::TO));
+            if !wait_for(disable_budget, || regs.csts().read(CSTS::RDY) == 0) {
                 log::error!(
                     "NVMe {}: HANDOFF UNSAFE, RDY stayed set (budget={}ms CC={:#x} CSTS={:#x}, initial CC={:#x} CSTS={:#x})",
                     self.pci_address,
                     disable_budget,
-                    regs.cc.get(),
-                    regs.csts.get(),
+                    regs.cc().get(),
+                    regs.csts().get(),
                     cc_before,
                     csts_before
                 );
@@ -1639,7 +1642,7 @@ impl NvmeController {
                 log::debug!("NVMe {}: SHST complete and RDY=0", self.pci_address);
             }
         }
-        if regs.csts.read(CSTS::CFS) != 0 {
+        if regs.csts().read(CSTS::CFS) != 0 {
             log::error!(
                 "NVMe {}: controller fatal status at shutdown",
                 self.pci_address

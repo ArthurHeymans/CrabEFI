@@ -1,5 +1,6 @@
-use tock_registers::register_bitfields;
-use tock_registers::registers::{ReadOnly, ReadWrite};
+use tock_registers::{Read, Write, register_bitfields, register_map};
+
+use crate::drivers::mmio::Mmio;
 
 register_bitfields! [
     u16,
@@ -217,80 +218,77 @@ register_bitfields! [
     ]
 ];
 
-/// AHCI HBA Generic Host Control registers (0x00-0x2B)
-#[repr(C)]
-pub struct AhciHbaRegisters {
-    /// Host Capabilities (0x00)
-    pub cap: ReadOnly<u32, CAP::Register>,
-    /// Global HBA Control (0x04)
-    pub ghc: ReadWrite<u32, GHC::Register>,
-    /// Interrupt Status (0x08)
-    pub is: ReadWrite<u32, IS::Register>,
-    /// Ports Implemented (0x0C)
-    pub pi: ReadOnly<u32, PI::Register>,
-    /// Version (0x10)
-    pub vs: ReadOnly<u32, VS::Register>,
-    /// Command Completion Coalescing Control (0x14)
-    pub ccc_ctl: ReadWrite<u32>,
-    /// Command Completion Coalescing Ports (0x18)
-    pub ccc_ports: ReadWrite<u32>,
-    /// Enclosure Management Location (0x1C)
-    pub em_loc: ReadOnly<u32>,
-    /// Enclosure Management Control (0x20)
-    pub em_ctl: ReadWrite<u32>,
-    /// Host Capabilities Extended (0x24)
-    pub cap2: ReadOnly<u32, CAP2::Register>,
-    /// BIOS/OS Handoff Control and Status (0x28)
-    pub bohc: ReadWrite<u32, BOHC::Register>,
-}
+register_map! {
+    #![bus(Mmio)]
+    /// AHCI HBA Generic Host Control registers
+    pub ahci_hba {
+        /// Host Capabilities
+        0x00 => cap: CAP::Register { Read },
+        /// Global HBA Control
+        0x04 => ghc: GHC::Register { Read, Write },
+        /// Interrupt Status
+        0x08 => is: IS::Register { Read, Write },
+        /// Ports Implemented
+        0x0c => pi: PI::Register { Read },
+        /// Version
+        0x10 => vs: VS::Register { Read },
+        /// Command Completion Coalescing Control
+        0x14 => ccc_ctl: u32 { Read, Write },
+        /// Command Completion Coalescing Ports
+        0x18 => ccc_ports: u32 { Read, Write },
+        /// Enclosure Management Location
+        0x1c => em_loc: u32 { Read },
+        /// Enclosure Management Control
+        0x20 => em_ctl: u32 { Read, Write },
+        /// Host Capabilities Extended
+        0x24 => cap2: CAP2::Register { Read },
+        /// BIOS/OS Handoff Control and Status
+        0x28 => bohc: BOHC::Register { Read, Write },
+        0x2c => _,
+        /// Port registers; PI says which exist
+        0x100 => ports: [ahci_port; 32],
+    },
 
-/// AHCI Port registers (each port has 0x80 bytes starting at 0x100)
-#[repr(C)]
-pub struct AhciPortRegisters {
-    /// Port Command List Base Address (0x00)
-    pub clb: ReadWrite<u32>,
-    /// Port Command List Base Address Upper (0x04)
-    pub clbu: ReadWrite<u32>,
-    /// Port FIS Base Address (0x08)
-    pub fb: ReadWrite<u32>,
-    /// Port FIS Base Address Upper (0x0C)
-    pub fbu: ReadWrite<u32>,
-    /// Port Interrupt Status (0x10)
-    pub is: ReadWrite<u32, PORT_IS::Register>,
-    /// Port Interrupt Enable (0x14)
-    pub ie: ReadWrite<u32, PORT_IE::Register>,
-    /// Port Command and Status (0x18)
-    pub cmd: ReadWrite<u32, PORT_CMD::Register>,
-    /// Reserved (0x1C)
-    _reserved0: u32,
-    /// Port Task File Data (0x20)
-    pub tfd: ReadOnly<u32, PORT_TFD::Register>,
-    /// Port Signature (0x24)
-    pub sig: ReadOnly<u32>,
-    /// Port Serial ATA Status (0x28)
-    pub ssts: ReadOnly<u32, PORT_SSTS::Register>,
-    /// Port Serial ATA Control (0x2C)
-    pub sctl: ReadWrite<u32, PORT_SCTL::Register>,
-    /// Port Serial ATA Error (0x30)
-    pub serr: ReadWrite<u32, PORT_SERR::Register>,
-    /// Port Serial ATA Active (0x34)
-    pub sact: ReadWrite<u32>,
-    /// Port Command Issue (0x38)
-    pub ci: ReadWrite<u32>,
-    /// Port Serial ATA Notification (0x3C)
-    pub sntf: ReadWrite<u32>,
-    /// Port FIS-based Switching Control (0x40)
-    pub fbs: ReadWrite<u32>,
-    /// Port Device Sleep (0x44)
-    pub devslp: ReadWrite<u32>,
-    /// Reserved (0x48-0x6F)
-    _reserved1: [u32; 10],
-    /// Vendor Specific (0x70-0x7F)
-    _vendor: [u32; 4],
+    /// AHCI Port registers
+    pub ahci_port {
+        /// Port Command List Base Address
+        0x00 => clb: u32 { Read, Write },
+        /// Port Command List Base Address Upper
+        0x04 => clbu: u32 { Read, Write },
+        /// Port FIS Base Address
+        0x08 => fb: u32 { Read, Write },
+        /// Port FIS Base Address Upper
+        0x0c => fbu: u32 { Read, Write },
+        /// Port Interrupt Status
+        0x10 => is: PORT_IS::Register { Read, Write },
+        /// Port Interrupt Enable
+        0x14 => ie: PORT_IE::Register { Read, Write },
+        /// Port Command and Status
+        0x18 => cmd: PORT_CMD::Register { Read, Write },
+        0x1c => _,
+        /// Port Task File Data
+        0x20 => tfd: PORT_TFD::Register { Read },
+        /// Port Signature
+        0x24 => sig: u32 { Read },
+        /// Port Serial ATA Status
+        0x28 => ssts: PORT_SSTS::Register { Read },
+        /// Port Serial ATA Control
+        0x2c => sctl: PORT_SCTL::Register { Read, Write },
+        /// Port Serial ATA Error
+        0x30 => serr: PORT_SERR::Register { Read, Write },
+        /// Port Serial ATA Active
+        0x34 => sact: u32 { Read, Write },
+        /// Port Command Issue
+        0x38 => ci: u32 { Read, Write },
+        /// Port Serial ATA Notification
+        0x3c => sntf: u32 { Read, Write },
+        /// Port FIS-based Switching Control
+        0x40 => fbs: u32 { Read, Write },
+        /// Port Device Sleep
+        0x44 => devslp: u32 { Read, Write },
+        0x48 => _: 0x38,
+    }
 }
-
-pub const PORT_BASE: u64 = 0x100;
-pub const PORT_SIZE: u64 = 0x80;
 
 pub const SATA_SIG_ATA: u32 = 0x00000101;
 pub const SATA_SIG_ATAPI: u32 = 0xEB140101;

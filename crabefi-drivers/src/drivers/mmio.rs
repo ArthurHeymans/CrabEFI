@@ -1,12 +1,20 @@
 use core::ptr::NonNull;
-use tock_registers::interfaces::{Readable, Writeable};
-use tock_registers::registers::{ReadOnly, WriteOnly};
+use tock_registers::{Address, BusRead, BusWrite, Span};
 
 use crabefi_bounds::mmio::{checked_access, checked_region};
+
+/// The memory bus of this target, for `register_map!`.
+#[cfg(target_pointer_width = "32")]
+pub use tock_registers::Mmio32 as Mmio;
+#[cfg(target_pointer_width = "64")]
+pub use tock_registers::Mmio64 as Mmio;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MmioError {
     NullBase,
+    Misaligned {
+        base: u64,
+    },
     EmptyOrWrapping {
         base: u64,
         size: usize,
@@ -23,6 +31,9 @@ impl core::fmt::Display for MmioError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             MmioError::NullBase => write!(f, "MMIO base address cannot be null"),
+            MmioError::Misaligned { base } => {
+                write!(f, "MMIO base {base:#x} is not 4-byte aligned")
+            }
             MmioError::EmptyOrWrapping { base, size } => write!(
                 f,
                 "MMIO region must be nonempty and non-wrapping: base={base:#x}, size={size:#x}"
@@ -129,53 +140,97 @@ impl MmioRegion {
         })
     }
 
+    /// The register block `R` at physical address `base`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::try_new`] and [`Self::registers`].
+    pub unsafe fn map<R: Span<Address = Mmio>>(base: u64) -> Result<R, MmioError> {
+        if !base.is_multiple_of(4) {
+            return Err(MmioError::Misaligned { base });
+        }
+        // SAFETY: the caller guarantees the mapping and the layout.
+        unsafe { Ok(Self::try_new(base, R::SIZE)?.registers(0)) }
+    }
+
+    /// The register block `R` at `offset`, which must lie in this region and
+    /// be 4-byte aligned.
+    ///
+    /// # Safety
+    ///
+    /// - The device must have the registers `R` describes at `offset`, and
+    ///   they must stay mapped while the handle or a copy of it is in use.
+    /// - If `R` has 64-bit registers, they must be 8-byte aligned.
+    /// - Handles are copies of one address: the caller must keep accesses
+    ///   through them from racing.
+    #[inline]
+    pub unsafe fn registers<R: Span<Address = Mmio>>(&self, offset: u64) -> R {
+        let offset = self.check_access(offset, R::SIZE, 4);
+        // SAFETY: the block lies in this mapped region; the caller guarantees
+        // its layout.
+        unsafe { R::with_addr(self.address(offset)) }
+    }
+
+    /// `offset` must have been checked.
+    #[inline]
+    fn address(&self, offset: usize) -> Mmio {
+        // SAFETY: the callers' checks keep `offset` inside the region.
+        unsafe { Mmio::new(self.base.cast()).byte_add(offset) }
+    }
+
+    #[inline]
+    fn read<T>(&self, offset: u64) -> T
+    where
+        Mmio: BusRead<T>,
+    {
+        let offset = self.check_access(offset, size_of::<T>(), size_of::<T>());
+        // SAFETY: an aligned access inside the mapped region.
+        unsafe { self.address(offset).read() }
+    }
+
+    #[inline]
+    fn write<T>(&self, offset: u64, value: T)
+    where
+        Mmio: BusWrite<T>,
+    {
+        let offset = self.check_access(offset, size_of::<T>(), size_of::<T>());
+        // SAFETY: an aligned access inside the mapped region.
+        unsafe { self.address(offset).write(value) }
+    }
+
     #[inline]
     pub fn read8(&self, offset: u64) -> u8 {
-        let offset = self.check_access(offset, 1, 1);
-        let reg = unsafe { &*(self.base.as_ptr().add(offset) as *const ReadOnly<u8>) };
-        reg.get()
+        self.read(offset)
     }
 
     #[inline]
     pub fn write8(&self, offset: u64, value: u8) {
-        let offset = self.check_access(offset, 1, 1);
-        let reg = unsafe { &*(self.base.as_ptr().add(offset) as *const WriteOnly<u8>) };
-        reg.set(value);
+        self.write(offset, value);
     }
 
     #[inline]
     pub fn read16(&self, offset: u64) -> u16 {
-        let offset = self.check_access(offset, 2, 2);
-        let reg = unsafe { &*(self.base.as_ptr().add(offset) as *const ReadOnly<u16>) };
-        reg.get()
+        self.read(offset)
     }
 
     #[inline]
     pub fn write16(&self, offset: u64, value: u16) {
-        let offset = self.check_access(offset, 2, 2);
-        let reg = unsafe { &*(self.base.as_ptr().add(offset) as *const WriteOnly<u16>) };
-        reg.set(value);
+        self.write(offset, value);
     }
 
     #[inline]
     pub fn read32(&self, offset: u64) -> u32 {
-        let offset = self.check_access(offset, 4, 4);
-        let reg = unsafe { &*(self.base.as_ptr().add(offset) as *const ReadOnly<u32>) };
-        reg.get()
+        self.read(offset)
     }
 
     #[inline]
     pub fn write32(&self, offset: u64, value: u32) {
-        let offset = self.check_access(offset, 4, 4);
-        let reg = unsafe { &*(self.base.as_ptr().add(offset) as *const WriteOnly<u32>) };
-        reg.set(value);
+        self.write(offset, value);
     }
 
     #[inline]
     pub fn write64(&self, offset: u64, value: u64) {
-        let offset = self.check_access(offset, 8, 8);
-        let reg = unsafe { &*(self.base.as_ptr().add(offset) as *const WriteOnly<u64>) };
-        reg.set(value);
+        self.write(offset, value);
     }
 
     /// Issues one 8-bit read per byte in ascending address order, so devices
@@ -189,8 +244,7 @@ impl MmioRegion {
         let start = self.check_access(offset, out.len(), 1);
         for (index, byte) in out.iter_mut().enumerate() {
             // SAFETY: `start..start + out.len()` was bounds-checked above.
-            let reg = unsafe { &*(self.base.as_ptr().add(start + index) as *const ReadOnly<u8>) };
-            *byte = reg.get();
+            *byte = unsafe { self.address(start + index).read() };
         }
     }
 
@@ -201,8 +255,7 @@ impl MmioRegion {
         let start = self.check_access(offset, data.len(), 1);
         for (index, byte) in data.iter().enumerate() {
             // SAFETY: `start..start + data.len()` was bounds-checked above.
-            let reg = unsafe { &*(self.base.as_ptr().add(start + index) as *const WriteOnly<u8>) };
-            reg.set(*byte);
+            unsafe { self.address(start + index).write(*byte) };
         }
     }
 }

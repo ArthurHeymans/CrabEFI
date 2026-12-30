@@ -1,5 +1,6 @@
-use tock_registers::register_bitfields;
-use tock_registers::registers::{ReadOnly, ReadWrite};
+use tock_registers::{Read, Write, register_bitfields, register_map};
+
+use crate::drivers::mmio::Mmio;
 
 register_bitfields! [
     u32,
@@ -211,59 +212,56 @@ register_bitfields! [
     ]
 ];
 
-/// OHCI Operational Registers (all at fixed offsets from MMIO base)
-#[repr(C)]
-pub struct OhciRegs {
-    /// HC Revision (0x00)
-    pub hcrevision: ReadOnly<u32, HCREVISION::Register>,
-    /// HC Control (0x04)
-    pub hccontrol: ReadWrite<u32, HCCONTROL::Register>,
-    /// HC Command Status (0x08)
-    pub hccommandstatus: ReadWrite<u32, HCCOMMANDSTATUS::Register>,
-    /// HC Interrupt Status (0x0C)
-    pub hcinterruptstatus: ReadWrite<u32, HCINTERRUPTSTATUS::Register>,
-    /// HC Interrupt Enable (0x10)
-    pub hcinterruptenable: ReadWrite<u32, HCINTERRUPTENABLE::Register>,
-    /// HC Interrupt Disable (0x14)
-    pub hcinterruptdisable: ReadWrite<u32, HCINTERRUPTDISABLE::Register>,
-    /// HC HCCA (0x18) - pointer to Host Controller Communication Area
-    pub hchcca: ReadWrite<u32>,
-    /// HC Period Current ED (0x1C)
-    pub hcperiodcurrented: ReadOnly<u32>,
-    /// HC Control Head ED (0x20)
-    pub hccontrolheaded: ReadWrite<u32>,
-    /// HC Control Current ED (0x24)
-    pub hccontrolcurrented: ReadWrite<u32>,
-    /// HC Bulk Head ED (0x28)
-    pub hcbulkheaded: ReadWrite<u32>,
-    /// HC Bulk Current ED (0x2C)
-    pub hcbulkcurrented: ReadWrite<u32>,
-    /// HC Done Head (0x30)
-    pub hcdonehead: ReadOnly<u32>,
-    /// HC FM Interval (0x34)
-    pub hcfminterval: ReadWrite<u32, HCFMINTERVAL::Register>,
-    /// HC FM Remaining (0x38)
-    pub hcfmremaining: ReadOnly<u32, HCFMREMAINING::Register>,
-    /// HC FM Number (0x3C)
-    pub hcfmnumber: ReadOnly<u32, HCFMNUMBER::Register>,
-    /// HC Periodic Start (0x40)
-    pub hcperiodicstart: ReadWrite<u32, HCPERIODICSTART::Register>,
-    /// HC LS Threshold (0x44)
-    pub hclsthreshold: ReadWrite<u32, HCLSTHRESHOLD::Register>,
-    /// HC Root Hub Descriptor A (0x48)
-    pub hcrhdescriptora: ReadWrite<u32, HCRHDESCRIPTORA::Register>,
-    /// HC Root Hub Descriptor B (0x4C) - port masks, plain u32
-    pub hcrhdescriptorb: ReadWrite<u32>,
-    /// HC Root Hub Status (0x50)
-    pub hcrhstatus: ReadWrite<u32, HCRHSTATUS::Register>,
-}
+register_map! {
+    #![bus(Mmio)]
+    /// OHCI Operational Registers (all at fixed offsets from MMIO base)
+    pub ohci {
+        /// HC Revision
+        0x00 => hcrevision: HCREVISION::Register { Read },
+        /// HC Control
+        0x04 => hccontrol: HCCONTROL::Register { Read, Write },
+        /// HC Command Status
+        0x08 => hccommandstatus: HCCOMMANDSTATUS::Register { Read, Write },
+        /// HC Interrupt Status
+        0x0c => hcinterruptstatus: HCINTERRUPTSTATUS::Register { Read, Write },
+        /// HC Interrupt Enable
+        0x10 => hcinterruptenable: HCINTERRUPTENABLE::Register { Read, Write },
+        /// HC Interrupt Disable
+        0x14 => hcinterruptdisable: HCINTERRUPTDISABLE::Register { Read, Write },
+        /// HC HCCA - pointer to Host Controller Communication Area
+        0x18 => hchcca: u32 { Read, Write },
+        /// HC Period Current ED
+        0x1c => hcperiodcurrented: u32 { Read },
+        /// HC Control Head ED
+        0x20 => hccontrolheaded: u32 { Read, Write },
+        /// HC Control Current ED
+        0x24 => hccontrolcurrented: u32 { Read, Write },
+        /// HC Bulk Head ED
+        0x28 => hcbulkheaded: u32 { Read, Write },
+        /// HC Bulk Current ED
+        0x2c => hcbulkcurrented: u32 { Read, Write },
+        /// HC Done Head
+        0x30 => hcdonehead: u32 { Read },
+        /// HC FM Interval
+        0x34 => hcfminterval: HCFMINTERVAL::Register { Read, Write },
+        /// HC FM Remaining
+        0x38 => hcfmremaining: HCFMREMAINING::Register { Read },
+        /// HC FM Number
+        0x3c => hcfmnumber: HCFMNUMBER::Register { Read },
+        /// HC Periodic Start
+        0x40 => hcperiodicstart: HCPERIODICSTART::Register { Read, Write },
+        /// HC LS Threshold
+        0x44 => hclsthreshold: HCLSTHRESHOLD::Register { Read, Write },
+        /// HC Root Hub Descriptor A
+        0x48 => hcrhdescriptora: HCRHDESCRIPTORA::Register { Read, Write },
+        /// HC Root Hub Descriptor B - port masks, plain u32
+        0x4c => hcrhdescriptorb: u32 { Read, Write },
+        /// HC Root Hub Status
+        0x50 => hcrhstatus: HCRHSTATUS::Register { Read, Write },
+        /// HC Root Hub Port Status; HcRhDescriptorA.NDP says how many exist
+        0x54 => hcrhportstatus: [ohci_port_status; 15],
+    },
 
-/// OHCI Port Register (one per port, starting at offset 0x54)
-#[repr(C)]
-pub struct OhciPortRegs {
-    /// Port Status and Control
-    pub portsc: ReadWrite<u32, HCRHPORTSTATUS::Register>,
+    /// HC Root Hub Port Status
+    pub ohci_port_status: HCRHPORTSTATUS::Register { Read, Write },
 }
-
-/// HCRHPORTSTATUS base offset (port 0)
-pub const HCRHPORTSTATUS_BASE: u64 = 0x54;
