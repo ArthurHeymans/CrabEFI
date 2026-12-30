@@ -38,6 +38,8 @@ jobs:
           cargo fmt --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-abi/Cargo.toml" -- --check
           cargo fmt --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-image/Cargo.toml" -- --check
           cargo fmt --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-build/Cargo.toml" -- --check
+          cargo fmt --manifest-path "$GITHUB_WORKSPACE/runtime-images/qemu-virt/Cargo.toml" -- --check
+          cargo fmt --manifest-path "$GITHUB_WORKSPACE/ci/fixtures/linux-variable-test/Cargo.toml" -- --check
           cargo fmt --manifest-path "$GITHUB_WORKSPACE/ci/fixtures/library-consumer/Cargo.toml" -- --check
           for manifest in "$GITHUB_WORKSPACE"/test-apps/*/Cargo.toml; do
             cargo fmt --manifest-path "$manifest" -- --check
@@ -1037,7 +1039,7 @@ jobs:
           name: crabefi-elf-aarch64-virt
           path: |
             target/aarch64-unknown-none/release/crabefi
-            target/runtime/aarch64/
+            target/runtime/qemu-virt/aarch64/
           retention-days: 7
       - name: Run clippy
         run: |
@@ -1051,6 +1053,10 @@ jobs:
           cargo -Z build-std=core,compiler_builtins,alloc \
             -Z build-std-features=compiler-builtins-mem \
             clippy --release --target aarch64-unknown-none -- -D warnings
+          for manifest in runtime-images/qemu-virt ci/fixtures/linux-variable-test; do
+            cd "$GITHUB_WORKSPACE/$manifest"
+            cargo clippy --locked --release --target aarch64-unknown-none -- -D warnings
+          done
 
   test-aarch64:
     name: Test aarch64 (SBSA and virt)
@@ -1092,6 +1098,9 @@ jobs:
             --arch aarch64 --machine virt --app hello --nvme --disable-kvm --timeout 120
           ./crabefi test --elf target/virt/aarch64-unknown-none/release/crabefi \
             --arch aarch64 --machine virt --app hello --virtio --disable-kvm --timeout 120
+          ./crabefi test --elf target/virt/aarch64-unknown-none/release/crabefi \
+            --arch aarch64 --machine virt --app linux-variable-test \
+            --boot-assets-dir boot-assets/aarch64 --nvme --disable-kvm --timeout 180
 
   # ── riscv64 ──────────────────────────────────────────────────────────
   build-riscv64:

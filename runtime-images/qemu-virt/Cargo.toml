@@ -1,0 +1,27 @@
+[package]
+name = "qemu-virt-runtime-image"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "Runtime image that keeps UEFI variables in the flash of QEMU's Arm virt machine"
+publish = false
+
+[workspace]
+
+[features]
+secure-boot = ["crabefi-runtime-image/secure-boot"]
+
+[dependencies]
+crabefi-runtime-image = { path = "../../crabefi-runtime-image" }
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+fn_params_excessive_bools = "deny"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = false

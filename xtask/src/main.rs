@@ -309,7 +309,7 @@ fn main() -> Result<()> {
             boot_features(native_only, ext4),
         ),
         Commands::AuditRuntime { secure_boot } => {
-            runtime::build_with_capabilities(arch, secure_boot).map(|_| ())
+            runtime::Image::Bundled.build(arch, secure_boot).map(|_| ())
         }
         Commands::BundleRuntime { secure_boot } => runtime::bundle(arch, secure_boot),
         Commands::CheckRuntimeBundle { rebuild } => runtime::check_bundle(rebuild),
@@ -462,7 +462,11 @@ fn cmd_build_payload(
         None
     } else {
         println!("Building and auditing separate Runtime Services image...");
-        Some(runtime::build(arch)?)
+        let image = match (arch, machine) {
+            (Arch::Aarch64, Machine::Virt) => runtime::Image::QemuVirt,
+            _ => runtime::Image::Bundled,
+        };
+        Some(image.build(arch, true)?)
     };
 
     let mut cmd = std::process::Command::new("cargo");
@@ -486,6 +490,9 @@ fn cmd_build_payload(
     let mut features = extra_features.to_vec();
     if !native_only {
         features.push("external-runtime-image");
+    }
+    if matches!((arch, machine), (Arch::Aarch64, Machine::Virt)) {
+        features.push("qemu-virt-flash");
     }
     if ui {
         features.push("ui");
@@ -628,6 +635,7 @@ fn cmd_run(
         timeout_secs: None,
         arch,
         machine,
+        virt_flash: None,
         extra_devices: Vec::new(),
         enable_tpm: app.as_deref() == Some("tcg-test") && matches!(arch, Arch::X86_64),
     };
@@ -688,6 +696,7 @@ fn cmd_screenshot(
         timeout_secs: Some(timeout_s),
         arch,
         machine,
+        virt_flash: None,
         extra_devices: vec!["-device".to_string(), "usb-kbd,bus=xhci.0".to_string()],
         enable_tpm: false,
     };

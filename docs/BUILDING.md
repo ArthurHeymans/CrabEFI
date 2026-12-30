@@ -167,7 +167,8 @@ The wrapper rebuilds and audits the Runtime Services image, then selects
 
 Payload ELFs remain under `target/<triple>/release/crabefi`. Runtime ELF/image,
 map, symbols, disassembly, stack report, digest, and JSON audits are under
-`target/runtime/<arch>/`.
+`target/runtime/<arch>/`, for `--machine virt` under
+`target/runtime/qemu-virt/<arch>/`.
 
 On AArch64, boot-time image hashing and measured boot use SHA-256 instructions
 when the CPU advertises them and the firmware execution level permits SIMD.

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::project_root;
 
 pub fn bundle(arch: Arch, secure_boot: bool) -> Result<()> {
-    let artifact = build_with_capabilities(arch, secure_boot)?;
+    let artifact = Image::Bundled.build(arch, secure_boot)?;
     let destination = bundle_directory(arch, secure_boot);
     fs::create_dir_all(&destination)?;
     atomic_copy(&artifact.image, &destination.join("runtime.img"))?;
@@ -48,7 +48,7 @@ pub fn check_bundle(rebuild: bool) -> Result<()> {
             )
             .with_context(|| format!("invalid runtime bundle in {}", dir.display()))?;
             if rebuild {
-                let fresh = build_with_capabilities(arch, secure_boot)?;
+                let fresh = Image::Bundled.build(arch, secure_boot)?;
                 check_bundle_freshness(digest, fresh.digest, arch, secure_boot)
                     .with_context(|| format!("stale runtime bundle in {}", dir.display()))?;
             }
@@ -123,29 +123,46 @@ fn atomic_write(destination: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn build(arch: Arch) -> Result<RuntimeArtifact> {
-    // Standalone coreboot payloads explicitly retain their full feature set.
-    build_with_capabilities(arch, true)
+#[derive(Clone, Copy)]
+pub enum Image {
+    /// The one in `crabefi-runtime-bundle`.
+    Bundled,
+    /// Keeps the variables in the flash of QEMU's Arm `virt` machine.
+    QemuVirt,
 }
 
-pub fn build_with_capabilities(arch: Arch, secure_boot: bool) -> Result<RuntimeArtifact> {
-    let root = project_root();
-    let runtime = root.join("target/runtime");
-    let output = if secure_boot {
-        runtime.clone()
-    } else {
-        runtime.join("basic")
-    };
-    ImageBuild {
-        arch,
-        secure_boot,
-        manifest: &root.join("crabefi-runtime-image/Cargo.toml"),
-        program: "crabefi-runtime-image",
-        toolchain: &crate::pinned_toolchain()?,
-        target_dir: &runtime.join(".cargo").join(arch.dir_name()),
-        output: &output.join(arch.dir_name()),
+impl Image {
+    pub fn build(self, arch: Arch, secure_boot: bool) -> Result<RuntimeArtifact> {
+        let root = project_root();
+        let runtime = root.join("target/runtime");
+        let (directory, program, output) = match self {
+            Self::Bundled => (
+                "crabefi-runtime-image",
+                "crabefi-runtime-image",
+                runtime.clone(),
+            ),
+            Self::QemuVirt => (
+                "runtime-images/qemu-virt",
+                "qemu-virt-runtime-image",
+                runtime.join("qemu-virt"),
+            ),
+        };
+        let output = if secure_boot {
+            output
+        } else {
+            output.join("basic")
+        };
+        ImageBuild {
+            arch,
+            secure_boot,
+            manifest: &root.join(directory).join("Cargo.toml"),
+            program,
+            toolchain: &crate::pinned_toolchain()?,
+            target_dir: &runtime.join(".cargo").join(arch.dir_name()),
+            output: &output.join(arch.dir_name()),
+        }
+        .run()
     }
-    .run()
 }
 
 #[cfg(test)]

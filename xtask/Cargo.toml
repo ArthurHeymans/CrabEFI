@@ -23,6 +23,7 @@ syn = { version = "2", features = ["full", "visit"] }
 crabefi-efi-types = { path = "../crabefi-efi-types" }
 crabefi-runtime-abi = { path = "../crabefi-runtime-abi" }
 crabefi-runtime-build = { path = "../crabefi-runtime-build", features = ["clap"] }
+cpio = "0.5"
 clap = { version = "4", features = ["derive"] }
 regex = "1"
 rustc-demangle = "0.1"

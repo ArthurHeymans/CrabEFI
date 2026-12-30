@@ -13,6 +13,12 @@ pub(crate) fn runtime_image_source() -> crabefi::RuntimeImageSource<'static> {
     }
 }
 
+const EXTERNAL_RANGES: &[crabefi::RuntimeExternalRange] = if cfg!(feature = "qemu-virt-flash") {
+    &[crabefi::RuntimeExternalRange::mmio(0x0400_0000, 0x10_0000)]
+} else {
+    &[]
+};
+
 pub(crate) fn runtime_platform_config() -> crabefi::RuntimePlatformConfig<'static> {
     unsafe extern "C" {
         static _deferred_buffer_start: u8;
@@ -84,7 +90,7 @@ pub(crate) fn runtime_platform_config() -> crabefi::RuntimePlatformConfig<'stati
     crabefi::RuntimePlatformConfig {
         time,
         reset,
-        external_ranges: &[],
+        external_ranges: EXTERNAL_RANGES,
         deferred_buffer,
         mm_proxy,
     }

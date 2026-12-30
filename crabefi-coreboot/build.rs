@@ -63,6 +63,7 @@ fn main() {
                     "payload-mm-test-lose-ready-to-boot",
                 ),
                 ("UI", "ui"),
+                ("QEMU_VIRT_FLASH", "qemu-virt-flash"),
                 ("USB_ON_DEMAND", "usb-on-demand"),
                 ("DIRECT_LINUX_AUTOBOOT", "direct-linux-autoboot"),
             ] {

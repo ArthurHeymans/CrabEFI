@@ -47,7 +47,7 @@ Some platforms can write their flash while an OS runs: the flash is on a bus the
 crabefi_runtime_image::platform_flash!(MyFlash, MyFlash::new());
 ```
 
-The runtime image then owns the variables from the first import until the machine is off. Only an enabled payload MM (below) takes precedence. It decides what may be written and in which format; the platform only moves bytes. `crabefi-runtime-build` builds the image and applies the same audits as to CrabEFI's own: no panics, no unknown indirect calls, and a bounded stack.
+The runtime image then owns the variables from the first import until the machine is off. Only an enabled payload MM (below) takes precedence. It decides what may be written and in which format; the platform only moves bytes. `crabefi-runtime-build` builds the image and applies the same audits as to CrabEFI's own: no panics, no unknown indirect calls, and a bounded stack. `runtime-images/qemu-virt` is a complete example.
 
 Pass the result as `PlatformConfig::runtime_image`, and list the device memory it uses in `RuntimePlatformConfig::external_ranges`: CrabEFI adds that to the EFI memory map, so that the OS maps it for the image. `variable_storage` is then not used, even if the flash fails. The boot goes on with volatile variables and without Secure Boot; a `secure-boot-enforced` build then starts no EFI application. Keep `variable-store` enabled, which Secure Boot setup actions need.
 
