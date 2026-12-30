@@ -40,7 +40,7 @@ pub(crate) fn run(out: &Path) -> Result<()> {
         bail!("curl failed to download {URL}");
     }
     let deb = fs::read(deb_file.path()).context("read downloaded .deb")?;
-    let actual = crate::runtime::hex(&Sha256::digest(&deb));
+    let actual = crabefi_runtime_build::hex(&Sha256::digest(&deb));
     if actual != SHA256 {
         bail!("shim-signed checksum mismatch: expected {SHA256}, got {actual}");
     }

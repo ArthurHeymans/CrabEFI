@@ -7,7 +7,9 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Subcommand, ValueEnum};
 
-use crate::{checks, parse_rustc_host, pinned_toolchain, runtime};
+use crabefi_runtime_build::parse_rustc_host;
+
+use crate::{checks, pinned_toolchain, runtime};
 
 /// Verification subcommands exposed under `./crabefi verify`.
 #[derive(Debug, Subcommand)]
@@ -647,6 +649,7 @@ fn run_host(root: &Path) -> Result<()> {
     let toolchain = format!("+{}", pinned_toolchain()?);
     let excluded_runs: &[(&str, &[&str])] = &[
         ("crabefi-runtime-abi/Cargo.toml", &[]),
+        ("crabefi-runtime-build/Cargo.toml", &[]),
         ("crabefi-runtime-image/Cargo.toml", &[]),
         (
             "crabefi-runtime-image/Cargo.toml",

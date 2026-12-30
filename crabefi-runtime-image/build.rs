@@ -1,25 +1,22 @@
+//! Link arguments of the payload MM image. `crabefi-runtime-build` passes those
+//! of the runtime images.
+
 fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
-    if target.contains("-linux-") {
+    if target != "x86_64-unknown-none" || std::env::var_os("CARGO_FEATURE_MM").is_none() {
         return;
     }
-    let script = if target.starts_with("x86_64") && std::env::var_os("CARGO_FEATURE_MM").is_some() {
-        "link/x86_64-mm.ld"
-    } else if target.starts_with("x86_64") {
-        "link/x86_64.ld"
-    } else if target.starts_with("aarch64") {
-        "link/aarch64.ld"
-    } else if target.starts_with("riscv64") {
-        "link/riscv64.ld"
-    } else {
-        panic!("unsupported runtime image target: {target}");
-    };
+    let script = "link/x86_64-mm.ld";
     println!("cargo:rerun-if-changed={script}");
-    println!("cargo:rustc-link-arg=-T{script}");
-    println!("cargo:rustc-link-arg=-nostdlib");
-    println!("cargo:rustc-link-arg=-z");
-    println!("cargo:rustc-link-arg=defs");
-    println!("cargo:rustc-link-arg=--no-undefined");
-    println!("cargo:rustc-link-arg=--build-id=none");
-    println!("cargo:rustc-link-arg=--emit-relocs");
+    for argument in [
+        "-Tlink/x86_64-mm.ld",
+        "-nostdlib",
+        "-z",
+        "defs",
+        "--no-undefined",
+        "--build-id=none",
+        "--emit-relocs",
+    ] {
+        println!("cargo:rustc-link-arg={argument}");
+    }
 }

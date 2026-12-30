@@ -37,6 +37,7 @@ jobs:
           cargo fmt --manifest-path "$GITHUB_WORKSPACE/xtask/Cargo.toml" -- --check
           cargo fmt --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-abi/Cargo.toml" -- --check
           cargo fmt --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-image/Cargo.toml" -- --check
+          cargo fmt --manifest-path "$GITHUB_WORKSPACE/crabefi-runtime-build/Cargo.toml" -- --check
           cargo fmt --manifest-path "$GITHUB_WORKSPACE/ci/fixtures/library-consumer/Cargo.toml" -- --check
           for manifest in "$GITHUB_WORKSPACE"/test-apps/*/Cargo.toml; do
             cargo fmt --manifest-path "$manifest" -- --check
@@ -250,7 +251,7 @@ jobs:
             done
           toolchain=$(rustup show active-toolchain | cut -d' ' -f1)
           cd "$HOME"
-          for crate in crabefi-runtime-abi crabefi-runtime-image crabefi-runtime-bundle xtask; do
+          for crate in crabefi-runtime-abi crabefi-runtime-build crabefi-runtime-image crabefi-runtime-bundle xtask; do
             cargo +"$toolchain" clippy --locked \
               --manifest-path "$GITHUB_WORKSPACE/$crate/Cargo.toml" \
               --all-targets --all-features -- "${ban[@]}"

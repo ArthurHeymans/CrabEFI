@@ -27,7 +27,8 @@ pub(crate) fn check(root: &Path) -> Result<()> {
         .context("query rustc host triple")?;
     ensure!(version.status.success(), "rustc -vV: {}", version.status);
     let version = String::from_utf8(version.stdout)?;
-    let host = crate::parse_rustc_host(&version).context("rustc -vV has no valid host line")?;
+    let host = crabefi_runtime_build::parse_rustc_host(&version)
+        .context("rustc -vV has no valid host line")?;
 
     deny_dependencies(
         root,

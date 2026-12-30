@@ -38,32 +38,7 @@ fn pinned_toolchain() -> Result<String> {
         .with_context(|| format!("no channel pinned in {}", path.display()))
 }
 
-fn parse_rustc_host(verbose_version: &str) -> Option<&str> {
-    let mut hosts = verbose_version.lines().filter_map(|line| {
-        let host = line.strip_prefix("host:")?.trim();
-        (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some(host)
-    });
-    let host = hosts.next()?;
-    hosts.next().is_none().then_some(host)
-}
-
-/// Target architecture for CrabEFI
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum Arch {
-    X86_64,
-    Aarch64,
-    Riscv64,
-}
-
-impl Arch {
-    pub fn dir_name(self) -> &'static str {
-        match self {
-            Arch::X86_64 => "x86_64",
-            Arch::Aarch64 => "aarch64",
-            Arch::Riscv64 => "riscv64",
-        }
-    }
-}
+pub use crabefi_runtime_build::Arch;
 
 /// QEMU machine type for aarch64
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]

@@ -203,7 +203,7 @@ cargo test --locked --manifest-path xtask/Cargo.toml --test payload_mm_audit -- 
 | `.cargo/config.toml` | target-specific rustflags |
 | `crabefi-coreboot/build.rs` | Runtime embedding, linker selection, `PAYLOAD_BASE` |
 | `crabefi-runtime-image/.cargo/config.toml` | Isolated runtime build with image-local bounded scratch allocation |
-| `crabefi-runtime-image/link/*.ld` | ET_DYN runtime image linker scripts |
+| `crabefi-runtime-build/link/*.ld` | ET_DYN runtime image linker scripts |
 | `crabefi-coreboot/*-coreboot.ld` | Boot-lifetime payload linker scripts |
 | `rust-toolchain.toml` | Nightly toolchain with `rust-src` |
 

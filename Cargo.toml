@@ -20,6 +20,7 @@ exclude = [
   "xtask",
   "ui-harness",
   "crabefi-runtime-abi",
+  "crabefi-runtime-build",
   "crabefi-runtime-image",
   "test-apps/ab-update-test",
   "test-apps/boot-events-test",
