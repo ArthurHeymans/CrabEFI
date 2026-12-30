@@ -6,14 +6,14 @@ use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDirection, DmaMask};
 use crate::drivers::RegisterError;
 use crate::drivers::block::Transfer;
+use crate::drivers::mmio::MmioRegion;
 use crate::drivers::pci::{self, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::mem::offset_of;
-use tock_registers::LocalRegisterCopy;
-use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
+use tock_registers::{LocalRegisterCopy, Read, RegisterArray, Write};
 use zerocopy::{FromBytes, IntoBytes, big_endian};
 
 use logic::{
@@ -22,6 +22,7 @@ use logic::{
     identify_geometry, read_range_valid,
 };
 use regs::*;
+use regs::{ahci_hba::Interface as _, ahci_port::Interface as _};
 
 /// Command Header (32 bytes)
 #[repr(C)]
@@ -345,7 +346,7 @@ fn needs_intel_pcs_quirk(pci_dev: &PciDevice) -> bool {
 
 pub struct AhciController {
     pci_address: pci::PciAddress,
-    mmio_base: u64,
+    hba: ahci_hba::Real,
     num_cmd_slots: u8,
     ports_implemented: u32,
     supports_clo: bool,
@@ -395,9 +396,9 @@ impl core::fmt::Display for AhciError {
 
 impl AhciController {
     #[inline]
-    fn port_regs(&self, port: u8) -> &AhciPortRegisters {
-        let port_addr = self.mmio_base + PORT_BASE + (port as u64) * PORT_SIZE;
-        unsafe { &*(port_addr as *const AhciPortRegisters) }
+    fn port_regs(&self, port: u8) -> ahci_port::Real {
+        let port = self.hba.ports().get(port.into());
+        port.expect("AHCI has 32 ports")
     }
 
     fn apply_intel_pcs_quirk(&self, pci_dev: &PciDevice) {
@@ -422,10 +423,10 @@ impl AhciController {
         }
     }
 
-    fn enable_ahci_mode(hba: &AhciHbaRegisters) -> Result<(), AhciError> {
+    fn enable_ahci_mode(hba: ahci_hba::Real) -> Result<(), AhciError> {
         for _ in 0..5 {
-            hba.ghc.modify(GHC::AE::SET);
-            if hba.ghc.is_set(GHC::AE) {
+            hba.ghc().modify(GHC::AE::SET);
+            if hba.ghc().is_set(GHC::AE) {
                 return Ok(());
             }
             crate::time::delay_us(10_000);
@@ -433,24 +434,24 @@ impl AhciController {
         Err(AhciError::AhciModeUnavailable)
     }
 
-    fn bios_handoff(hba: &AhciHbaRegisters) -> Result<(), AhciError> {
-        if !hba.cap2.is_set(CAP2::BOH) || !hba.bohc.is_set(BOHC::BOS) {
+    fn bios_handoff(hba: ahci_hba::Real) -> Result<(), AhciError> {
+        if !hba.cap2().is_set(CAP2::BOH) || !hba.bohc().is_set(BOHC::BOS) {
             return Ok(());
         }
-        hba.bohc.modify(BOHC::OOS::SET);
+        hba.bohc().modify(BOHC::OOS::SET);
         if wait_for(1000, || {
-            !hba.bohc.is_set(BOHC::BOS) && !hba.bohc.is_set(BOHC::BB)
+            !hba.bohc().is_set(BOHC::BOS) && !hba.bohc().is_set(BOHC::BB)
         }) {
             Ok(())
         } else {
-            log::error!("AHCI: BIOS/OS handoff failed, BOHC={:#x}", hba.bohc.get());
+            log::error!("AHCI: BIOS/OS handoff failed, BOHC={:#x}", hba.bohc().get());
             Err(AhciError::ResetFailed)
         }
     }
 
-    fn reset_hba(hba: &AhciHbaRegisters) -> Result<(), AhciError> {
-        hba.ghc.modify(GHC::HR::SET);
-        if !wait_for(1000, || !hba.ghc.is_set(GHC::HR)) {
+    fn reset_hba(hba: ahci_hba::Real) -> Result<(), AhciError> {
+        hba.ghc().modify(GHC::HR::SET);
+        if !wait_for(1000, || !hba.ghc().is_set(GHC::HR)) {
             return Err(AhciError::ResetFailed);
         }
         Self::enable_ahci_mode(hba)
@@ -472,13 +473,15 @@ impl AhciController {
             return Err(AhciError::NoDevice);
         }
         let mmio_base = abar.address;
-        let hba_regs = mmio_base as *const AhciHbaRegisters;
 
         pci::enable_device(pci_dev);
 
         log::debug!("AHCI: ABAR (BAR5) at {:#x}", mmio_base);
 
-        let hba = unsafe { &*hba_regs };
+        // SAFETY: BAR5 of an AHCI controller is its register block, which the
+        // platform maps for the firmware's lifetime.
+        let hba = unsafe { MmioRegion::map::<ahci_hba::Real>(mmio_base) }
+            .map_err(|_| AhciError::NoDevice)?;
 
         Self::enable_ahci_mode(hba)?;
         Self::bios_handoff(hba)?;
@@ -486,23 +489,23 @@ impl AhciController {
         Self::reset_hba(hba)?;
         log::debug!("AHCI: HBA reset complete, AHCI mode enabled");
 
-        let num_cmd_slots = (hba.cap.read(CAP::NCS) + 1) as u8;
-        let num_ports = (hba.cap.read(CAP::NP) + 1) as u8;
-        let ports_implemented = hba.pi.get();
-        let supports_sss = hba.cap.is_set(CAP::SSS);
-        let supports_clo = hba.cap.is_set(CAP::SCLO);
-        let dma_mask = if hba.cap.is_set(CAP::S64A) {
+        let num_cmd_slots = (hba.cap().read(CAP::NCS) + 1) as u8;
+        let num_ports = (hba.cap().read(CAP::NP) + 1) as u8;
+        let ports_implemented = hba.pi().get();
+        let supports_sss = hba.cap().is_set(CAP::SSS);
+        let supports_clo = hba.cap().is_set(CAP::SCLO);
+        let dma_mask = if hba.cap().is_set(CAP::S64A) {
             DmaMask::bits64()
         } else {
             DmaMask::bits32()
         };
 
-        let major = hba.vs.read(VS::MJR);
-        let minor = hba.vs.read(VS::MNR);
+        let major = hba.vs().read(VS::MJR);
+        let minor = hba.vs().read(VS::MNR);
         log::info!("AHCI version: {}.{}", major, minor);
         log::debug!(
             "AHCI CAP: {:#x}, ports={}, cmd_slots={}, SSS={}",
-            hba.cap.get(),
+            hba.cap().get(),
             num_ports,
             num_cmd_slots,
             supports_sss
@@ -510,7 +513,7 @@ impl AhciController {
 
         let mut controller = Self {
             pci_address: pci_dev.address,
-            mmio_base,
+            hba,
             num_cmd_slots,
             ports_implemented,
             supports_clo,
@@ -542,24 +545,24 @@ impl AhciController {
         let port_regs = self.port_regs(port_num);
 
         if supports_sss {
-            port_regs.cmd.modify(PORT_CMD::SUD::SET);
+            port_regs.cmd().modify(PORT_CMD::SUD::SET);
         }
 
         // Links train in parallel in hardware; one shared 100 ms budget.
         exec::wait_for(100, || {
-            port_regs.ssts.read(PORT_SSTS::DET) == 3 && port_regs.ssts.read(PORT_SSTS::IPM) == 1
+            port_regs.ssts().read(PORT_SSTS::DET) == 3 && port_regs.ssts().read(PORT_SSTS::IPM) == 1
         })
         .await;
 
-        let mut det = port_regs.ssts.read(PORT_SSTS::DET);
+        let mut det = port_regs.ssts().read(PORT_SSTS::DET);
         let mut did_comreset = false;
         if det != 3 {
             did_comreset = true;
             if self.comreset_port_async(port_num).await {
-                det = port_regs.ssts.read(PORT_SSTS::DET);
+                det = port_regs.ssts().read(PORT_SSTS::DET);
             }
         }
-        let ipm = port_regs.ssts.read(PORT_SSTS::IPM);
+        let ipm = port_regs.ssts().read(PORT_SSTS::IPM);
         log::debug!(
             "AHCI Port {}: link {} in {}ms (DET={}, IPM={}, comreset={})",
             port_num,
@@ -636,8 +639,8 @@ impl AhciController {
         log::debug!("AHCI: Probing port {}...", port_num);
 
         let port_regs = self.port_regs(port_num);
-        port_regs.serr.set(0xFFFFFFFF);
-        port_regs.is.set(0xFFFFFFFF);
+        port_regs.serr().set(0xFFFFFFFF);
+        port_regs.is().set(0xFFFFFFFF);
 
         match self.init_port(port_num).await {
             Ok(port) => {
@@ -713,12 +716,12 @@ impl AhciController {
 
         {
             let port_regs = self.port_regs(port_num);
-            port_regs.clb.set(cmd_list_addr as u32);
-            port_regs.clbu.set((cmd_list_addr >> 32) as u32);
-            port_regs.fb.set(received_fis_addr as u32);
-            port_regs.fbu.set((received_fis_addr >> 32) as u32);
-            port_regs.serr.set(0xFFFFFFFF);
-            port_regs.is.set(0xFFFFFFFF);
+            port_regs.clb().set(cmd_list_addr as u32);
+            port_regs.clbu().set((cmd_list_addr >> 32) as u32);
+            port_regs.fb().set(received_fis_addr as u32);
+            port_regs.fbu().set((received_fis_addr >> 32) as u32);
+            port_regs.serr().set(0xFFFFFFFF);
+            port_regs.is().set(0xFFFFFFFF);
         }
         self.clear_port_quarantine(port_num);
 
@@ -734,10 +737,10 @@ impl AhciController {
             write_policy: WritePolicy::ReadOnly,
             esata: {
                 // SAFETY: the HBA registers mapped at probe time.
-                let hba = unsafe { &*(self.mmio_base as *const AhciHbaRegisters) };
-                hba.cap.is_set(CAP::SXS) && self.port_regs(port_num).cmd.is_set(PORT_CMD::ESP)
+                let hba = self.hba;
+                hba.cap().is_set(CAP::SXS) && self.port_regs(port_num).cmd().is_set(PORT_CMD::ESP)
             },
-            hot_plug: self.port_regs(port_num).cmd.is_set(PORT_CMD::HPCP),
+            hot_plug: self.port_regs(port_num).cmd().is_set(PORT_CMD::HPCP),
         };
 
         // AHCI 1.3.1 §10.3.1: enable FIS receive before waiting for the
@@ -750,11 +753,11 @@ impl AhciController {
         }
 
         // Put port into active state and wait for ready.
-        self.port_regs(port_num).cmd.modify(PORT_CMD::ICC::Active);
+        self.port_regs(port_num).cmd().modify(PORT_CMD::ICC::Active);
         // Spinning disks may stay busy for seconds while spinning up.
         let ready = exec::wait_for(30000, || {
             let regs = self.port_regs(port_num);
-            !regs.tfd.is_set(PORT_TFD::STS_BSY) && !regs.tfd.is_set(PORT_TFD::STS_DRQ)
+            !regs.tfd().is_set(PORT_TFD::STS_BSY) && !regs.tfd().is_set(PORT_TFD::STS_DRQ)
         })
         .await;
 
@@ -771,10 +774,10 @@ impl AhciController {
                 self.discard_port_logged(port);
                 return Err(error);
             }
-            self.port_regs(port_num).cmd.modify(PORT_CMD::ICC::Active);
+            self.port_regs(port_num).cmd().modify(PORT_CMD::ICC::Active);
             if !exec::wait_for(5000, || {
                 let regs = self.port_regs(port_num);
-                !regs.tfd.is_set(PORT_TFD::STS_BSY) && !regs.tfd.is_set(PORT_TFD::STS_DRQ)
+                !regs.tfd().is_set(PORT_TFD::STS_BSY) && !regs.tfd().is_set(PORT_TFD::STS_DRQ)
             })
             .await
             {
@@ -789,7 +792,7 @@ impl AhciController {
             return Err(error);
         }
 
-        let sig = self.port_regs(port_num).sig.get();
+        let sig = self.port_regs(port_num).sig().get();
 
         let device_type = match classify_signature(sig) {
             Some(SignatureKind::Sata) => DeviceType::Sata,
@@ -870,19 +873,19 @@ impl AhciController {
     fn stop_port(&self, port_num: u8) -> Result<(), AhciError> {
         let port_regs = self.port_regs(port_num);
 
-        port_regs.cmd.modify(PORT_CMD::ST::CLEAR);
+        port_regs.cmd().modify(PORT_CMD::ST::CLEAR);
 
         // Wait for CR (Command List Running) to clear (AHCI spec: up to 500ms)
-        let cr_cleared = wait_for(500, || !port_regs.cmd.is_set(PORT_CMD::CR));
+        let cr_cleared = wait_for(500, || !port_regs.cmd().is_set(PORT_CMD::CR));
         if !cr_cleared {
             log::error!("AHCI Port {}: Timeout waiting for CR to clear", port_num);
         }
 
         // Always clear FRE (FIS Receive Enable) even if CR timed out so
         // shutdown/recovery still attempts to stop FIS DMA writes.
-        port_regs.cmd.modify(PORT_CMD::FRE::CLEAR);
+        port_regs.cmd().modify(PORT_CMD::FRE::CLEAR);
 
-        let fr_cleared = wait_for(500, || !port_regs.cmd.is_set(PORT_CMD::FR));
+        let fr_cleared = wait_for(500, || !port_regs.cmd().is_set(PORT_CMD::FR));
         if !fr_cleared {
             log::error!("AHCI Port {}: Timeout waiting for FR to clear", port_num);
         }
@@ -895,19 +898,19 @@ impl AhciController {
 
     fn enable_fis_receive(&self, port_num: u8) -> Result<(), AhciError> {
         let port_regs = self.port_regs(port_num);
-        if !wait_for(500, || !port_regs.cmd.is_set(PORT_CMD::CR)) {
+        if !wait_for(500, || !port_regs.cmd().is_set(PORT_CMD::CR)) {
             return Err(AhciError::RecoveryFailed);
         }
-        port_regs.cmd.modify(PORT_CMD::FRE::SET);
+        port_regs.cmd().modify(PORT_CMD::FRE::SET);
         Ok(())
     }
 
     fn start_command_engine(&self, port_num: u8) -> Result<(), AhciError> {
         let port_regs = self.port_regs(port_num);
-        if !wait_for(500, || !port_regs.cmd.is_set(PORT_CMD::CR)) {
+        if !wait_for(500, || !port_regs.cmd().is_set(PORT_CMD::CR)) {
             return Err(AhciError::RecoveryFailed);
         }
-        port_regs.cmd.modify(PORT_CMD::ST::SET);
+        port_regs.cmd().modify(PORT_CMD::ST::SET);
         Ok(())
     }
 
@@ -938,8 +941,8 @@ impl AhciController {
             return None;
         }
         let port_regs = self.port_regs(port_num);
-        let sact = port_regs.sact.get();
-        let ci = port_regs.ci.get();
+        let sact = port_regs.sact().get();
+        let ci = port_regs.ci().get();
         let slots = sact | ci;
 
         (0..self.num_cmd_slots).find(|&i| slots & (1 << i) == 0)
@@ -1558,22 +1561,22 @@ impl AhciController {
             .map_err(|_| AhciError::DmaError)?;
         barrier::mmio_write();
         let port_regs = self.port_regs(port_num);
-        port_regs.is.set(u32::MAX);
-        port_regs.serr.set(u32::MAX);
-        port_regs.ci.set(1 << slot);
+        port_regs.is().set(u32::MAX);
+        port_regs.serr().set(u32::MAX);
+        port_regs.ci().set(1 << slot);
         let timeout = Timeout::from_ms(timeout_ms);
         let mut failure = None;
         while !timeout.is_expired() {
-            let is = port_regs.is.extract();
+            let is = port_regs.is().extract();
             if is.is_set(PORT_IS::TFES) || Self::has_transport_fatal(is) {
-                let tfd = port_regs.tfd.extract();
-                let combined_is = LocalRegisterCopy::new(is.get() | port_regs.is.get());
+                let tfd = port_regs.tfd().extract();
+                let combined_is = LocalRegisterCopy::new(is.get() | port_regs.is().get());
                 failure = Some(Self::classify_command_failure(combined_is, tfd));
                 break;
             }
-            if port_regs.ci.get() & (1 << slot) == 0 {
-                let tfd = port_regs.tfd.extract();
-                let post_is = port_regs.is.extract();
+            if port_regs.ci().get() & (1 << slot) == 0 {
+                let tfd = port_regs.tfd().extract();
+                let post_is = port_regs.is().extract();
                 if tfd.is_set(PORT_TFD::STS_ERR)
                     || tfd.is_set(PORT_TFD::STS_BSY)
                     || tfd.is_set(PORT_TFD::STS_DRQ)
@@ -1611,14 +1614,14 @@ impl AhciController {
     fn capture_port_mmio_diagnostics(&self, port_num: u8) -> [u32; 8] {
         let regs = self.port_regs(port_num);
         [
-            regs.cmd.get(),
-            regs.ci.get(),
-            regs.sact.get(),
-            regs.is.get(),
-            regs.serr.get(),
-            regs.tfd.get(),
-            regs.ssts.get(),
-            regs.sig.get(),
+            regs.cmd().get(),
+            regs.ci().get(),
+            regs.sact().get(),
+            regs.is().get(),
+            regs.serr().get(),
+            regs.tfd().get(),
+            regs.ssts().get(),
+            regs.sig().get(),
         ]
     }
 
@@ -1690,15 +1693,15 @@ impl AhciController {
             return false;
         }
         let regs = self.port_regs(port_num);
-        regs.cmd.modify(PORT_CMD::CLO::SET);
-        wait_for(500, || !regs.cmd.is_set(PORT_CMD::CLO))
+        regs.cmd().modify(PORT_CMD::CLO::SET);
+        wait_for(500, || !regs.cmd().is_set(PORT_CMD::CLO))
     }
 
     async fn debounce_link(&self, port_num: u8) -> bool {
         let regs = self.port_regs(port_num);
         let timeout = Timeout::from_ms(2000);
         debounce::debounce(
-            || regs.ssts.read(PORT_SSTS::DET),
+            || regs.ssts().read(PORT_SSTS::DET),
             || timeout.is_expired(),
             exec::sleep_ms,
         )
@@ -1711,36 +1714,36 @@ impl AhciController {
 
     async fn comreset_port_async(&self, port_num: u8) -> bool {
         let regs = self.port_regs(port_num);
-        regs.cmd.modify(PORT_CMD::ST::CLEAR);
-        if !wait_for(500, || !regs.cmd.is_set(PORT_CMD::CR)) {
+        regs.cmd().modify(PORT_CMD::ST::CLEAR);
+        if !wait_for(500, || !regs.cmd().is_set(PORT_CMD::CR)) {
             log::error!(
                 "AHCI port {}: COMRESET aborted because CR stayed set",
                 port_num
             );
             return false;
         }
-        regs.cmd.modify(PORT_CMD::FRE::CLEAR);
-        if !wait_for(500, || !regs.cmd.is_set(PORT_CMD::FR)) {
+        regs.cmd().modify(PORT_CMD::FRE::CLEAR);
+        if !wait_for(500, || !regs.cmd().is_set(PORT_CMD::FR)) {
             log::error!(
                 "AHCI port {}: COMRESET aborted because FR stayed set",
                 port_num
             );
             return false;
         }
-        let saved_sctl = regs.sctl.get() & !0xf;
-        regs.sctl.set(saved_sctl | 1);
-        let _ = regs.sctl.get();
+        let saved_sctl = regs.sctl().get() & !0xf;
+        regs.sctl().set(saved_sctl | 1);
+        let _ = regs.sctl().get();
         exec::sleep_ms(1).await;
-        regs.sctl.set(saved_sctl);
-        let _ = regs.sctl.get();
-        regs.cmd.modify(PORT_CMD::ICC::Active);
+        regs.sctl().set(saved_sctl);
+        let _ = regs.sctl().get();
+        regs.cmd().modify(PORT_CMD::ICC::Active);
         self.debounce_link(port_num).await
     }
 
     fn quiesce_port_for_recovery(&self, port_num: u8) -> Result<(), AhciError> {
         let regs = self.port_regs(port_num);
         let stopped = self.stop_port(port_num).is_ok();
-        let busy = regs.tfd.is_set(PORT_TFD::STS_BSY) || regs.tfd.is_set(PORT_TFD::STS_DRQ);
+        let busy = regs.tfd().is_set(PORT_TFD::STS_BSY) || regs.tfd().is_set(PORT_TFD::STS_DRQ);
         let clo_ok = !busy || self.kick_engine_with_clo(port_num);
         if busy && !clo_ok {
             log::warn!(
@@ -1751,10 +1754,10 @@ impl AhciController {
         }
         let need_reset = !stopped
             || !clo_ok
-            || regs.ci.get() != 0
-            || regs.tfd.is_set(PORT_TFD::STS_BSY)
-            || regs.tfd.is_set(PORT_TFD::STS_DRQ)
-            || regs.ssts.read(PORT_SSTS::DET) != 3;
+            || regs.ci().get() != 0
+            || regs.tfd().is_set(PORT_TFD::STS_BSY)
+            || regs.tfd().is_set(PORT_TFD::STS_DRQ)
+            || regs.ssts().read(PORT_SSTS::DET) != 3;
         if need_reset && !self.comreset_port(port_num) {
             log::error!(
                 "AHCI {} port {}: COMRESET failed/offline",
@@ -1763,28 +1766,28 @@ impl AhciController {
             );
             return Err(AhciError::RecoveryFailed);
         }
-        regs.serr.set(u32::MAX);
-        regs.is.set(u32::MAX);
-        let hba = unsafe { &*(self.mmio_base as *const AhciHbaRegisters) };
-        hba.is.set(1 << port_num);
+        regs.serr().set(u32::MAX);
+        regs.is().set(u32::MAX);
+        let hba = self.hba;
+        hba.is().set(1 << port_num);
         if !wait_for(5000, || {
-            regs.ssts.read(PORT_SSTS::DET) == 3
-                && !regs.tfd.is_set(PORT_TFD::STS_BSY)
-                && !regs.tfd.is_set(PORT_TFD::STS_DRQ)
-                && regs.ci.get() == 0
-                && regs.sact.get() == 0
-                && !regs.cmd.is_set(PORT_CMD::CR)
-                && !regs.cmd.is_set(PORT_CMD::FR)
+            regs.ssts().read(PORT_SSTS::DET) == 3
+                && !regs.tfd().is_set(PORT_TFD::STS_BSY)
+                && !regs.tfd().is_set(PORT_TFD::STS_DRQ)
+                && regs.ci().get() == 0
+                && regs.sact().get() == 0
+                && !regs.cmd().is_set(PORT_CMD::CR)
+                && !regs.cmd().is_set(PORT_CMD::FR)
         }) {
             log::error!(
                 "AHCI {} port {}: recovery did not reach a ready link (CMD={:#x} CI={:#x} SACT={:#x} SSTS={:#x} TFD={:#x})",
                 self.pci_address,
                 port_num,
-                regs.cmd.get(),
-                regs.ci.get(),
-                regs.sact.get(),
-                regs.ssts.get(),
-                regs.tfd.get()
+                regs.cmd().get(),
+                regs.ci().get(),
+                regs.sact().get(),
+                regs.ssts().get(),
+                regs.tfd().get()
             );
             return Err(AhciError::RecoveryFailed);
         }
@@ -1793,15 +1796,15 @@ impl AhciController {
 
     fn restart_port_after_recovery(&self, port_num: u8) {
         let regs = self.port_regs(port_num);
-        regs.cmd.modify(PORT_CMD::FRE::SET);
-        regs.cmd.modify(PORT_CMD::ST::SET);
+        regs.cmd().modify(PORT_CMD::FRE::SET);
+        regs.cmd().modify(PORT_CMD::ST::SET);
         log::warn!(
             "AHCI {} port {} recovered: CMD={:#x} SSTS={:#x} TFD={:#x}",
             self.pci_address,
             port_num,
-            regs.cmd.get(),
-            regs.ssts.get(),
-            regs.tfd.get()
+            regs.cmd().get(),
+            regs.ssts().get(),
+            regs.tfd().get()
         );
     }
 
@@ -1905,30 +1908,30 @@ impl AhciController {
     }
 
     fn discard_unregistered(mut self) {
-        let hba = unsafe { &*(self.mmio_base as *const AhciHbaRegisters) };
-        hba.ghc.modify(GHC::IE::CLEAR);
+        let hba = self.hba;
+        hba.ghc().modify(GHC::IE::CLEAR);
         while let Some(port) = self.ports.pop() {
             self.discard_port_logged(port);
         }
     }
 
     fn shutdown_controller(&mut self) {
-        let hba = unsafe { &*(self.mmio_base as *const AhciHbaRegisters) };
-        hba.ghc.modify(GHC::IE::CLEAR);
+        let hba = self.hba;
+        hba.ghc().modify(GHC::IE::CLEAR);
         for port_num in 0..32u8 {
             if self.ports_implemented & (1 << port_num) == 0 {
                 continue;
             }
             let regs = self.port_regs(port_num);
-            regs.ie.set(0);
+            regs.ie().set(0);
             if self.stop_port(port_num).is_err() {
                 log::error!(
                     "AHCI {} port {}: handoff quiesce failed CMD={:#x} CI={:#x} SACT={:#x}",
                     self.pci_address,
                     port_num,
-                    regs.cmd.get(),
-                    regs.ci.get(),
-                    regs.sact.get()
+                    regs.cmd().get(),
+                    regs.ci().get(),
+                    regs.sact().get()
                 );
             } else {
                 log::debug!(
@@ -1937,9 +1940,9 @@ impl AhciController {
                     port_num
                 );
             }
-            regs.is.set(u32::MAX);
-            regs.serr.set(u32::MAX);
-            hba.is.set(1 << port_num);
+            regs.is().set(u32::MAX);
+            regs.serr().set(u32::MAX);
+            hba.is().set(1 << port_num);
         }
     }
 }
@@ -1980,7 +1983,7 @@ pub fn controller_count() -> usize {
     AHCI_CONTROLLERS.count()
 }
 
-// SAFETY: AhciController contains raw pointers to MMIO registers and DMA buffers.
+// SAFETY: AhciController contains MMIO register handles and raw pointers to DMA buffers.
 // All access is serialized through the AHCI_CONTROLLERS mutex and firmware is single-threaded.
 unsafe impl Send for AhciController {}
 

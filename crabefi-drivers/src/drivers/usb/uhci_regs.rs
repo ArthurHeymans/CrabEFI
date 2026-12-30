@@ -1,23 +1,6 @@
-use tock_registers::register_bitfields;
+use tock_registers::{Read, Write, register_bitfields, register_map};
 
-use crate::arch::x86::port_regs::{PortReadWrite16, PortReadWrite32};
-
-/// USB Command register offset (16-bit)
-pub const USBCMD_OFFSET: u16 = 0x00;
-/// USB Status register offset (16-bit)
-pub const USBSTS_OFFSET: u16 = 0x02;
-/// USB Interrupt Enable register offset (16-bit)
-pub const USBINTR_OFFSET: u16 = 0x04;
-/// Frame Number register offset (16-bit)
-pub const FRNUM_OFFSET: u16 = 0x06;
-/// Frame List Base Address register offset (32-bit)
-pub const FLBASEADD_OFFSET: u16 = 0x08;
-/// Start of Frame Modify register offset
-pub const SOFMOD_OFFSET: u16 = 0x0C;
-/// Port 1 Status/Control register offset (16-bit)
-pub const PORTSC1_OFFSET: u16 = 0x10;
-/// Port 2 Status/Control register offset (16-bit)
-pub const PORTSC2_OFFSET: u16 = 0x12;
+use crate::arch::x86::port_regs::PortIo;
 
 register_bitfields! [
     u16,
@@ -102,43 +85,27 @@ register_bitfields! [
     ]
 ];
 
-pub struct UhciRegs {
-    base: u16,
-}
+register_map! {
+    #![bus(PortIo)]
+    /// UHCI I/O registers
+    pub uhci {
+        /// USB Command
+        0x00 => usbcmd: USBCMD::Register { Read, Write },
+        /// USB Status
+        0x02 => usbsts: USBSTS::Register { Read, Write },
+        /// USB Interrupt Enable
+        0x04 => usbintr: USBINTR::Register { Read, Write },
+        /// Frame Number
+        0x06 => frnum: FRNUM::Register { Read, Write },
+        /// Frame List Base Address
+        0x08 => flbaseadd: u32 { Read, Write },
+        /// Start of Frame Modify
+        0x0c => sofmod: u8 { Read, Write },
+        0x0d => _,
+        /// Port Status and Control
+        0x10 => portsc: [uhci_portsc; 2],
+    },
 
-impl UhciRegs {
-    pub const fn new(base: u16) -> Self {
-        Self { base }
-    }
-
-    #[inline]
-    pub fn usbcmd(&self) -> PortReadWrite16<USBCMD::Register> {
-        PortReadWrite16::new(self.base + USBCMD_OFFSET)
-    }
-
-    #[inline]
-    pub fn usbsts(&self) -> PortReadWrite16<USBSTS::Register> {
-        PortReadWrite16::new(self.base + USBSTS_OFFSET)
-    }
-
-    #[inline]
-    pub fn usbintr(&self) -> PortReadWrite16<USBINTR::Register> {
-        PortReadWrite16::new(self.base + USBINTR_OFFSET)
-    }
-
-    #[inline]
-    pub fn frnum(&self) -> PortReadWrite16<FRNUM::Register> {
-        PortReadWrite16::new(self.base + FRNUM_OFFSET)
-    }
-
-    #[inline]
-    pub fn flbaseadd(&self) -> PortReadWrite32<()> {
-        PortReadWrite32::new(self.base + FLBASEADD_OFFSET)
-    }
-
-    #[inline]
-    pub fn portsc(&self, port: u8) -> PortReadWrite16<PORTSC::Register> {
-        debug_assert!(port <= 1, "UHCI only has 2 ports (0 and 1)");
-        PortReadWrite16::new(self.base + PORTSC1_OFFSET + (port as u16) * 2)
-    }
+    /// Port Status and Control
+    pub uhci_portsc: PORTSC::Register { Read, Write },
 }

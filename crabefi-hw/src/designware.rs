@@ -9,12 +9,11 @@ use embedded_hal::{
     delay::DelayNs,
     i2c::{self, ErrorKind, ErrorType, I2c, NoAcknowledgeSource, Operation, SevenBitAddress},
 };
-use tock_registers::{
-    LocalRegisterCopy,
-    interfaces::{ReadWriteable, Readable, Writeable},
-    register_bitfields, register_structs,
-    registers::{ReadOnly, ReadWrite},
-};
+use tock_registers::{Read, Span, Write, register_bitfields, register_map};
+
+use crate::Mmio;
+use regs::Interface as _;
+use scl_counts::Interface as _;
 
 register_bitfields![u32,
     Control [
@@ -48,39 +47,43 @@ register_bitfields![u32,
     ]
 ];
 
-register_structs! {
-    Regs {
-        (0x00 => control: ReadWrite<u32, Control::Register>),
-        (0x04 => target: ReadWrite<u32>),
-        (0x08 => _reserved0),
-        (0x10 => data_cmd: ReadWrite<u32, DataCmd::Register>),
-        (0x14 => ss_scl_high: ReadWrite<u32>),
-        (0x18 => ss_scl_low: ReadWrite<u32>),
-        (0x1c => fs_scl_high: ReadWrite<u32>),
-        (0x20 => fs_scl_low: ReadWrite<u32>),
-        (0x24 => _reserved1),
-        (0x30 => interrupt_mask: ReadWrite<u32, Interrupt::Register>),
-        (0x34 => raw_interrupt: ReadOnly<u32, Interrupt::Register>),
-        (0x38 => rx_threshold: ReadWrite<u32>),
-        (0x3c => tx_threshold: ReadWrite<u32>),
+register_map! {
+    #![bus(Mmio)]
+    regs {
+        0x00 => control: Control::Register { Read, Write },
+        0x04 => target: u32 { Read, Write },
+        0x08 => _,
+        0x10 => data_cmd: DataCmd::Register { Read, Write },
+        0x14 => ss_scl: scl_counts,
+        0x1c => fs_scl: scl_counts,
+        0x24 => _,
+        0x30 => interrupt_mask: Interrupt::Register { Read, Write },
+        0x34 => raw_interrupt: Interrupt::Register { Read },
+        0x38 => rx_threshold: u32 { Read, Write },
+        0x3c => tx_threshold: u32 { Read, Write },
         /// Reading clears the interrupt.
-        (0x40 => clear_interrupts: ReadOnly<u32>),
-        (0x44 => _reserved2),
-        (0x54 => clear_tx_abort: ReadOnly<u32>),
-        (0x58 => _reserved3),
-        (0x60 => clear_stop_detected: ReadOnly<u32>),
-        (0x64 => _reserved4),
-        (0x6c => enable: ReadWrite<u32, Enable::Register>),
-        (0x70 => status: ReadOnly<u32, Status::Register>),
-        (0x74 => _reserved5),
-        (0x7c => sda_hold: ReadWrite<u32, SdaHold::Register>),
-        (0x80 => abort_source: ReadOnly<u32, AbortSource::Register>),
-        (0x84 => _reserved6),
-        (0x9c => enable_status: ReadOnly<u32, Enable::Register>),
-        (0xa0 => fs_spike_length: ReadWrite<u32>),
-        (0xa4 => _reserved7),
-        (0xfc => component_type: ReadOnly<u32>),
-        (0x100 => @END),
+        0x40 => clear_interrupts: u32 { Read },
+        0x44 => _,
+        0x54 => clear_tx_abort: u32 { Read },
+        0x58 => _,
+        0x60 => clear_stop_detected: u32 { Read },
+        0x64 => _,
+        0x6c => enable: Enable::Register { Read, Write },
+        0x70 => status: Status::Register { Read },
+        0x74 => _,
+        0x7c => sda_hold: SdaHold::Register { Read, Write },
+        0x80 => abort_source: AbortSource::Register { Read },
+        0x84 => _,
+        0x9c => enable_status: Enable::Register { Read },
+        0xa0 => fs_spike_length: u32 { Read, Write },
+        0xa4 => _,
+        0xfc => component_type: u32 { Read },
+    },
+
+    /// SCL high and low times in controller clock cycles.
+    scl_counts {
+        0x0 => high: u32 { Read, Write },
+        0x4 => low: u32 { Read, Write },
     }
 }
 
@@ -141,7 +144,7 @@ impl i2c::Error for Error {
 }
 
 pub struct DesignWare<D> {
-    regs: &'static Regs,
+    regs: regs::Real,
     delay: D,
 }
 
@@ -153,32 +156,32 @@ impl<D: DelayNs> DesignWare<D> {
     /// UC-mapped, and nothing else uses it while this driver exists.
     pub unsafe fn new(base: usize, timing: &Timing, delay: D) -> Result<Self, Error> {
         // SAFETY: caller supplies a full, decoded controller register block.
-        let this = unsafe { Self::prepare(base, size_of::<Regs>(), delay) }?;
+        let this = unsafe { Self::prepare(base, regs::Real::<Mmio>::SIZE, delay) }?;
         let regs = this.regs;
         let speed = match timing.speed {
             Speed::Standard => Control::SPEED::Standard,
             Speed::Fast => Control::SPEED::Fast,
         };
-        regs.control.write(
+        regs.control().write(
             Control::MASTER_MODE::SET
                 + speed
                 + Control::RESTART_ENABLE::SET
                 + Control::SLAVE_DISABLE::SET,
         );
-        let (high, low) = match timing.speed {
-            Speed::Standard => (&regs.ss_scl_high, &regs.ss_scl_low),
-            Speed::Fast => (&regs.fs_scl_high, &regs.fs_scl_low),
+        let scl = match timing.speed {
+            Speed::Standard => regs.ss_scl(),
+            Speed::Fast => regs.fs_scl(),
         };
-        high.set(timing.scl_high.into());
-        low.set(timing.scl_low.into());
+        scl.high().set(timing.scl_high.into());
+        scl.low().set(timing.scl_low.into());
         if let Some(length) = timing.spike_length {
-            regs.fs_spike_length.set(length.into());
+            regs.fs_spike_length().set(length.into());
         }
         if let Some(hold) = timing.sda_hold {
-            regs.sda_hold.modify(SdaHold::TX.val(hold.into()));
+            regs.sda_hold().modify(SdaHold::TX.val(hold.into()));
         }
-        regs.rx_threshold.set(0);
-        regs.tx_threshold.set(0);
+        regs.rx_threshold().set(0);
+        regs.tx_threshold().set(0);
         Ok(this)
     }
 
@@ -192,17 +195,18 @@ impl<D: DelayNs> DesignWare<D> {
         // SAFETY: the caller guarantees the MMIO mapping and exclusivity.
         let this = unsafe { Self::prepare(base, size, delay) }?;
         let regs = this.regs;
-        let mode = regs.control.extract();
+        let mode = regs.control().extract();
         let expected = match speed_hz {
             100_000 => Control::SPEED::Standard,
             400_000 => Control::SPEED::Fast,
             _ => return Err(Error::UnsupportedSpeed),
         };
-        let (high, low) = if speed_hz == 100_000 {
-            (regs.ss_scl_high.get(), regs.ss_scl_low.get())
+        let scl = if speed_hz == 100_000 {
+            regs.ss_scl()
         } else {
-            (regs.fs_scl_high.get(), regs.fs_scl_low.get())
+            regs.fs_scl()
         };
+        let (high, low) = (scl.high().get(), scl.low().get());
         if !mode.is_set(Control::MASTER_MODE)
             || !mode.is_set(Control::RESTART_ENABLE)
             || !mode.is_set(Control::SLAVE_DISABLE)
@@ -219,24 +223,24 @@ impl<D: DelayNs> DesignWare<D> {
     unsafe fn prepare(base: usize, size: usize, delay: D) -> Result<Self, Error> {
         if base == 0
             || base & 3 != 0
-            || size < size_of::<Regs>()
+            || size < regs::Real::<Mmio>::SIZE
             || base.checked_add(size).is_none()
         {
             return Err(Error::InvalidRegion);
         }
         // SAFETY: validated register span, plus the caller's hardware contract.
-        let regs = unsafe { &*(base as *const Regs) };
-        if regs.component_type.get() != COMPONENT_TYPE {
+        let regs = unsafe { regs::Real::new(Mmio::from_addr(base)) };
+        if regs.component_type().get() != COMPONENT_TYPE {
             return Err(Error::NotPresent);
         }
         let mut this = Self { regs, delay };
         this.wait(IDLE_TIMEOUT_US, |regs| {
-            Ok(!regs.status.is_set(Status::MASTER_ACTIVITY))
+            Ok(!regs.status().is_set(Status::MASTER_ACTIVITY))
         })?;
         this.disable()?;
         // Poll raw status; do not enable a controller interrupt without a handler.
-        regs.interrupt_mask.set(0);
-        let _ = regs.clear_interrupts.get();
+        regs.interrupt_mask().set(0);
+        let _ = regs.clear_interrupts().get();
         Ok(this)
     }
 
@@ -244,7 +248,7 @@ impl<D: DelayNs> DesignWare<D> {
     fn wait(
         &mut self,
         timeout_us: u32,
-        mut done: impl FnMut(&Regs) -> Result<bool, Error>,
+        mut done: impl FnMut(regs::Real) -> Result<bool, Error>,
     ) -> Result<(), Error> {
         let regs = self.regs;
         for _ in 0..timeout_us {
@@ -257,9 +261,9 @@ impl<D: DelayNs> DesignWare<D> {
     }
 
     fn disable(&mut self) -> Result<(), Error> {
-        self.regs.enable.write(Enable::ENABLE::CLEAR);
+        self.regs.enable().write(Enable::ENABLE::CLEAR);
         self.wait(IDLE_TIMEOUT_US, |regs| {
-            Ok(!regs.enable_status.is_set(Enable::ENABLE))
+            Ok(!regs.enable_status().is_set(Enable::ENABLE))
         })
     }
 
@@ -281,10 +285,10 @@ impl<D: DelayNs> DesignWare<D> {
                     for (offset, &byte) in bytes.iter().enumerate() {
                         self.wait(TRANSFER_TIMEOUT_US, |regs| {
                             check_abort(regs)?;
-                            Ok(regs.status.is_set(Status::TX_FIFO_NOT_FULL))
+                            Ok(regs.status().is_set(Status::TX_FIFO_NOT_FULL))
                         })?;
                         let stop = index == last && offset + 1 == count;
-                        regs.data_cmd
+                        regs.data_cmd()
                             .write(DataCmd::DATA.val(byte.into()) + DataCmd::STOP.val(stop.into()));
                     }
                 }
@@ -293,16 +297,16 @@ impl<D: DelayNs> DesignWare<D> {
                     for (offset, byte) in buffer.iter_mut().enumerate() {
                         self.wait(TRANSFER_TIMEOUT_US, |regs| {
                             check_abort(regs)?;
-                            Ok(regs.status.is_set(Status::TX_FIFO_NOT_FULL))
+                            Ok(regs.status().is_set(Status::TX_FIFO_NOT_FULL))
                         })?;
                         let stop = index == last && offset + 1 == count;
-                        regs.data_cmd
+                        regs.data_cmd()
                             .write(DataCmd::READ::SET + DataCmd::STOP.val(stop.into()));
                         self.wait(TRANSFER_TIMEOUT_US, |regs| {
                             check_abort(regs)?;
-                            Ok(regs.status.is_set(Status::RX_FIFO_NOT_EMPTY))
+                            Ok(regs.status().is_set(Status::RX_FIFO_NOT_EMPTY))
                         })?;
-                        *byte = regs.data_cmd.read(DataCmd::DATA) as u8;
+                        *byte = regs.data_cmd().read(DataCmd::DATA) as u8;
                     }
                 }
             }
@@ -314,19 +318,19 @@ impl<D: DelayNs> DesignWare<D> {
     fn finish(&mut self) -> Result<(), Error> {
         self.wait(TRANSFER_TIMEOUT_US, |regs| {
             check_abort(regs)?;
-            Ok(regs.raw_interrupt.is_set(Interrupt::STOP_DETECTED))
+            Ok(regs.raw_interrupt().is_set(Interrupt::STOP_DETECTED))
         })?;
-        let _ = self.regs.clear_stop_detected.get();
+        let _ = self.regs.clear_stop_detected().get();
         check_abort(self.regs)?;
         self.wait(IDLE_TIMEOUT_US, |regs| {
-            let status = regs.status.extract();
+            let status = regs.status().extract();
             Ok(!status.is_set(Status::MASTER_ACTIVITY) && status.is_set(Status::TX_FIFO_EMPTY))
         })?;
         self.wait(IDLE_TIMEOUT_US, |regs| {
-            if !regs.status.is_set(Status::RX_FIFO_NOT_EMPTY) {
+            if !regs.status().is_set(Status::RX_FIFO_NOT_EMPTY) {
                 return Ok(true);
             }
-            let _ = regs.data_cmd.get();
+            let _ = regs.data_cmd().get();
             Ok(false)
         })
     }
@@ -334,12 +338,12 @@ impl<D: DelayNs> DesignWare<D> {
 
 /// A TX abort ends the transfer: the controller flushed its FIFO and sent
 /// the STOP itself.
-fn check_abort(regs: &Regs) -> Result<(), Error> {
-    if !regs.raw_interrupt.is_set(Interrupt::TX_ABORT) {
+fn check_abort(regs: regs::Real) -> Result<(), Error> {
+    if !regs.raw_interrupt().is_set(Interrupt::TX_ABORT) {
         return Ok(());
     }
-    let source = LocalRegisterCopy::<u32, AbortSource::Register>::new(regs.abort_source.get());
-    let _ = regs.clear_tx_abort.get();
+    let source = regs.abort_source().extract();
+    let _ = regs.clear_tx_abort().get();
     Err(if source.is_set(AbortSource::ADDRESS_NACK) {
         Error::NoAcknowledge(NoAcknowledgeSource::Address)
     } else if source.is_set(AbortSource::DATA_NACK) {
@@ -361,10 +365,10 @@ impl<D: DelayNs> I2c<SevenBitAddress> for DesignWare<D> {
         address: SevenBitAddress,
         operations: &mut [Operation<'_>],
     ) -> Result<(), Error> {
-        self.regs.target.set(address.into());
-        self.regs.enable.write(Enable::ENABLE::SET);
+        self.regs.target().set(address.into());
+        self.regs.enable().write(Enable::ENABLE::SET);
         let result = self.run(operations);
-        let _ = self.regs.clear_interrupts.get();
+        let _ = self.regs.clear_interrupts().get();
         let disabled = self.disable();
         result.and(disabled)
     }

@@ -9,7 +9,7 @@ use core::ptr;
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaCoherency, DmaDomain, DmaMask};
-use crate::drivers::mmio::MmioRegion;
+use crate::drivers::mmio::{Mmio, MmioRegion};
 use crate::drivers::net::{
     ETHERNET_HEADER_LEN, ETHERNET_MAX_FRAME_LEN, ETHERNET_MIN_FRAME_LEN, MacAddress, NetDevice,
     NetDeviceLocation, NetError, ReceiveFilters,
@@ -21,13 +21,14 @@ pub use ich::PchGen;
 use nvm::Nvm;
 use phy::SwFlagGuard;
 use regs::{
-    ADV_RXD_ERR_RXE, AdvRxDescRead, AdvRxDescWb, CTRL, EECD, LegacyRxDesc, LegacyTxDesc,
-    MTA_ENTRIES, Q_DBAH, Q_DBAL, Q_DCTL, Q_DH, Q_DLEN, Q_DT, Q_SRRCTL, QDCTL, RAH, RCTL, REG_CTRL,
-    REG_EECD, REG_ICR, REG_IMC, REG_MTA, REG_RAH0, REG_RAL0, REG_RCTL, REG_RLPML, REG_STATUS,
-    REG_TCTL, RXD_STAT_DD, RXD_STAT_EOP, RXQ_BASE_LEGACY, RXQ_BASE_MODERN, SPT_FLASH_BASE, SRRCTL,
-    STATUS, TCTL, TXD_CMD_EOP, TXD_CMD_IFCS, TXD_CMD_RS, TXD_STAT_DD, TXQ_BASE_LEGACY,
-    TXQ_BASE_MODERN, modify_reg, poll_until, read_reg, write_reg,
+    ADV_RXD_ERR_RXE, AdvRxDescRead, AdvRxDescWb, CTRL, EECD, LegacyRxDesc, LegacyTxDesc, QDCTL,
+    RAH, RCTL, RXD_STAT_DD, RXD_STAT_EOP, RXQ_MODERN, SPT_FLASH, SRRCTL, STATUS, TCTL, TXD_CMD_EOP,
+    TXD_CMD_IFCS, TXD_CMD_RS, TXD_STAT_DD, TXQ_MODERN,
+    e1000::{self, Interface as _},
+    ich_flash, poll_until,
+    queue::{self, Interface as _},
 };
+use tock_registers::{Read, RegisterArray, Span, Write};
 
 pub const INTEL_VENDOR_ID: u16 = 0x8086;
 
@@ -299,29 +300,10 @@ pub fn lookup_device(vendor_id: u16, device_id: u16) -> Option<IntelDeviceInfo> 
         .find(|d| d.device_id == device_id)
 }
 
-#[derive(Clone, Copy)]
-struct QueueLayout {
-    rxq_base: usize,
-    txq_base: usize,
-    modern: bool,
-}
-
-impl QueueLayout {
-    const fn for_family(family: IntelFamily) -> Self {
-        if family.uses_modern_queues() {
-            Self {
-                rxq_base: RXQ_BASE_MODERN,
-                txq_base: TXQ_BASE_MODERN,
-                modern: true,
-            }
-        } else {
-            Self {
-                rxq_base: RXQ_BASE_LEGACY,
-                txq_base: TXQ_BASE_LEGACY,
-                modern: false,
-            }
-        }
-    }
+#[derive(Debug, Clone, Copy)]
+enum Direction {
+    Rx,
+    Tx,
 }
 
 struct RxCompletion {
@@ -446,7 +428,6 @@ impl NicState {
 pub struct IntelNic {
     pci_address: PciAddress,
     info: IntelDeviceInfo,
-    layout: QueueLayout,
     mmio: MmioRegion,
     nvm: Nvm,
     dma_domain: DmaDomain,
@@ -466,14 +447,37 @@ impl Drop for IntelNic {
 }
 
 impl IntelNic {
+    fn regs(&self) -> e1000::Real {
+        // SAFETY: every supported family has these registers in BAR0.
+        unsafe { self.mmio.registers(0) }
+    }
+
+    fn rxq(&self) -> queue::Real {
+        if self.info.family.uses_modern_queues() {
+            // SAFETY: these families have RX queue 0 here.
+            unsafe { self.mmio.registers(RXQ_MODERN) }
+        } else {
+            self.regs().rxq()
+        }
+    }
+
+    fn txq(&self) -> queue::Real {
+        if self.info.family.uses_modern_queues() {
+            // SAFETY: these families have TX queue 0 here.
+            unsafe { self.mmio.registers(TXQ_MODERN) }
+        } else {
+            self.regs().txq()
+        }
+    }
+
     fn mask_interrupts(&self) {
-        self.mmio.write32(REG_IMC as u64, u32::MAX);
-        let _ = self.mmio.read32(REG_ICR as u64);
+        self.regs().imc().set(u32::MAX);
+        let _ = self.regs().icr().get();
     }
 
     fn read_mac_from_ral(&self) -> MacAddress {
-        let ral = self.mmio.read32(REG_RAL0 as u64);
-        let rah = self.mmio.read32(REG_RAH0 as u64);
+        let ral = self.regs().ral0().get();
+        let rah = self.regs().rah0().get();
         MacAddress([
             (ral & 0xff) as u8,
             ((ral >> 8) & 0xff) as u8,
@@ -489,20 +493,19 @@ impl IntelNic {
         let ral = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let rah_val = RAH::RAH.val(u32::from(u16::from_le_bytes([b[4], b[5]])))
             + if valid { RAH::AV::SET } else { RAH::AV::CLEAR };
-        self.mmio.write32(REG_RAL0 as u64, ral);
-        write_reg(&self.mmio, REG_RAH0, rah_val);
+        self.regs().ral0().set(ral);
+        self.regs().rah0().write(rah_val);
     }
 
     fn disable_pcie_master(&self) -> bool {
         if !self.info.family.has_pcie_gio() {
             return true;
         }
-        modify_reg(&self.mmio, REG_CTRL, CTRL::GIO_MASTER_DISABLE::SET);
+        self.regs().ctrl().modify(CTRL::GIO_MASTER_DISABLE::SET);
         barrier::mmio_write();
 
         let ok = poll_until(50, 100, || {
-            (!read_reg::<STATUS::Register>(&self.mmio, REG_STATUS).is_set(STATUS::GIO_MASTER_EN))
-                .then_some(())
+            (!self.regs().status().is_set(STATUS::GIO_MASTER_EN)).then_some(())
         });
         if ok.is_none() {
             log::warn!("{}: GIO_MASTER_DISABLE timed out", self.info.name);
@@ -513,8 +516,8 @@ impl IntelNic {
 
     fn reset_mac(&self) -> Result<(), NetError> {
         // Stop RX/TX and drain PCIe master DMA before issuing MAC reset.
-        self.mmio.write32(REG_RCTL as u64, 0);
-        self.mmio.write32(REG_TCTL as u64, 0);
+        self.regs().rctl().set(0);
+        self.regs().tctl().set(0);
         self.mask_interrupts();
         barrier::mmio_write();
         if !self.disable_pcie_master() {
@@ -525,30 +528,30 @@ impl IntelNic {
             // Exit SPT ULP before asserting MAC/PHY reset so the PHY is reachable.
             if pch == PchGen::Spt {
                 // Firmware may have left queues we do not own. Never DMA through them.
-                if ich::flush_required(&self.mmio, self.pci_address)? {
+                if ich::flush_required(self.regs(), self.pci_address)? {
                     return Err(NetError::DeviceError);
                 }
-                ich::disable_ulp_spt(&self.mmio, self.info.name)?;
+                ich::disable_ulp_spt(self.regs(), self.info.name)?;
             }
-            ich::pre_reset_workarounds(&self.mmio, pch);
+            ich::pre_reset_workarounds(self.regs(), pch);
         }
 
-        let sw_guard = SwFlagGuard::acquire(&self.mmio, self.info.family, self.info.name)
+        let sw_guard = SwFlagGuard::acquire(self.regs(), self.info.family, self.info.name)
             .ok_or(NetError::DeviceError)?;
 
-        let mut ctrl = read_reg::<CTRL::Register>(&self.mmio, REG_CTRL);
+        let mut ctrl = self.regs().ctrl().extract();
         ctrl.modify(CTRL::RST::SET);
-        if self.info.family.is_ich_pch() && ich::phy_reset_allowed(&self.mmio) {
+        if self.info.family.is_ich_pch() && ich::phy_reset_allowed(self.regs()) {
             ctrl.modify(CTRL::PHY_RST::SET);
         }
-        self.mmio.write32(REG_CTRL as u64, ctrl.get());
+        self.regs().ctrl().set(ctrl.get());
         // Hardware auto-clears SWFLAG on MAC reset.
         sw_guard.consume_for_reset();
         barrier::mmio_write();
 
         // Wait up to 50 ms for CTRL.RST to self-clear.
         if poll_until(50, 100, || {
-            (!read_reg::<CTRL::Register>(&self.mmio, REG_CTRL).is_set(CTRL::RST)).then_some(())
+            (!self.regs().ctrl().is_set(CTRL::RST)).then_some(())
         })
         .is_none()
         {
@@ -562,7 +565,8 @@ impl IntelNic {
             && pch.uses_lan_init_done()
         {
             if poll_until(300, 100, || {
-                read_reg::<STATUS::Register>(&self.mmio, REG_STATUS)
+                self.regs()
+                    .status()
                     .is_set(STATUS::LAN_INIT_DONE)
                     .then_some(())
             })
@@ -574,12 +578,10 @@ impl IntelNic {
                 );
             }
             // Clear LAN_INIT_DONE for the next init event.
-            modify_reg(&self.mmio, REG_STATUS, STATUS::LAN_INIT_DONE::CLEAR);
+            self.regs().status().modify(STATUS::LAN_INIT_DONE::CLEAR);
         } else if self.info.family.has_pcie_gio()
             && poll_until(20, 100, || {
-                read_reg::<EECD::Register>(&self.mmio, REG_EECD)
-                    .is_set(EECD::AUTO_RD)
-                    .then_some(())
+                self.regs().eecd().is_set(EECD::AUTO_RD).then_some(())
             })
             .is_none()
         {
@@ -590,7 +592,7 @@ impl IntelNic {
         }
 
         if let Some(pch) = self.info.family.pch_gen() {
-            ich::post_reset_workarounds(&self.mmio, pch);
+            ich::post_reset_workarounds(self.regs(), pch);
         }
 
         self.mask_interrupts();
@@ -617,32 +619,26 @@ impl IntelNic {
         if self.filters.contains(ReceiveFilters::PROMISCUOUS_MULTICAST) {
             rctl += RCTL::MPE::SET;
         }
-        write_reg(&self.mmio, REG_RCTL, rctl);
+        self.regs().rctl().write(rctl);
     }
 
-    fn wait_queue_enable(&self, dctl_offset: usize, want_enabled: bool) -> Result<(), NetError> {
-        modify_reg(
-            &self.mmio,
-            dctl_offset,
-            if want_enabled {
-                QDCTL::ENABLE::SET
-            } else {
-                QDCTL::ENABLE::CLEAR
-            },
-        );
+    fn wait_queue_enable(&self, direction: Direction, want_enabled: bool) -> Result<(), NetError> {
+        let queue = match direction {
+            Direction::Rx => self.rxq(),
+            Direction::Tx => self.txq(),
+        };
+        queue.dctl().modify(QDCTL::ENABLE.val(want_enabled.into()));
         barrier::mmio_write();
 
         if poll_until(50, 100, || {
-            (read_reg::<QDCTL::Register>(&self.mmio, dctl_offset).is_set(QDCTL::ENABLE)
-                == want_enabled)
-                .then_some(())
+            (queue.dctl().is_set(QDCTL::ENABLE) == want_enabled).then_some(())
         })
         .is_none()
         {
             log::warn!(
-                "{}: queue DCTL@{:#x} enable={} timed out",
+                "{}: {:?} queue enable={} timed out",
                 self.info.name,
-                dctl_offset,
+                direction,
                 want_enabled
             );
             return Err(NetError::DeviceError);
@@ -653,35 +649,31 @@ impl IntelNic {
     /// Stop RX/TX queues and isolate DMA. Returns `true` only if DMA quiesce
     /// was verified (so releasing ring memory is safe).
     fn stop_hardware(&mut self, running: Option<&ActiveRings>) -> bool {
-        self.mmio.write32(REG_RCTL as u64, 0);
+        self.regs().rctl().set(0);
         let mut quiet = true;
         if self.info.family.pch_gen() == Some(PchGen::Spt) {
-            match ich::flush_required(&self.mmio, self.pci_address) {
+            match ich::flush_required(self.regs(), self.pci_address) {
                 Ok(false) => {}
                 Ok(true) => {
                     self.state = NicState::Unreset;
                     quiet = running.is_some_and(|rings| {
-                        ich::flush_spt(&self.mmio, self.pci_address, rings).is_ok()
+                        ich::flush_spt(self.regs(), self.pci_address, rings).is_ok()
                     });
                 }
                 Err(_) => quiet = false,
             }
         }
         // Even a failed flush must close both DMA gates before quarantine.
-        self.mmio.write32(REG_TCTL as u64, 0);
+        self.regs().tctl().set(0);
         barrier::mmio_write();
-        if self.layout.modern {
-            quiet &= self
-                .wait_queue_enable(self.layout.rxq_base + Q_DCTL, false)
-                .is_ok();
-            quiet &= self
-                .wait_queue_enable(self.layout.txq_base + Q_DCTL, false)
-                .is_ok();
+        if self.info.family.uses_modern_queues() {
+            quiet &= self.wait_queue_enable(Direction::Rx, false).is_ok();
+            quiet &= self.wait_queue_enable(Direction::Tx, false).is_ok();
         }
         if self.info.family.has_pcie_gio() {
             quiet &= self.disable_pcie_master();
         } else {
-            let _ = self.mmio.read32(REG_STATUS as u64);
+            let _ = self.regs().status().get();
             time::delay_ms(10);
             quiet &= self.reset_mac().is_ok();
         }
@@ -698,7 +690,7 @@ impl IntelNic {
     /// The device can still write the descriptor, so the length is read only
     /// here, where it is checked.
     fn advance_rx_to_valid_frame(&mut self) -> Option<(usize, usize)> {
-        let rxq = self.layout.rxq_base;
+        let rxq = self.rxq();
         let rings = self.state.running_rings_mut()?;
 
         for _ in 0..NUM_RX_DESC {
@@ -724,7 +716,7 @@ impl IntelNic {
             rings.write_rx_desc_arm(slot);
             barrier::mmio_write();
             rings.rx_next = (slot + 1) % NUM_RX_DESC;
-            self.mmio.write32((rxq + Q_DT) as u64, slot as u32);
+            rxq.dt().set(slot as u32);
         }
         None
     }
@@ -780,31 +772,21 @@ impl IntelNic {
             }
             IntelFamily::ModernIgb { has_eerd: false } => Nvm::None,
             IntelFamily::IchPch(pch) if pch.flash_in_bar0() => {
-                match mmio.try_subregion(SPT_FLASH_BASE as u64, 0x100) {
-                    Ok(regs) => Nvm::Flash { regs, is_spt: true },
+                match mmio.try_subregion(SPT_FLASH, 0x100) {
+                    Ok(window) => Nvm::SptFlash(window),
                     Err(_) => Nvm::None,
                 }
             }
             IntelFamily::IchPch(_) => {
                 let bar1 = &device.bars[1];
-                if matches!(bar1.bar_type, BarType::Memory32 | BarType::Memory64)
-                    && bar1.address != 0
-                {
-                    let len = if bar1.size == 0 {
-                        0x1000
-                    } else {
-                        bar1.size as usize
-                    };
-                    // SAFETY: PCI BAR1 is a valid 4 KiB flash register MMIO window.
-                    match unsafe { MmioRegion::try_new(bar1.address, len) } {
-                        Ok(regs) => Nvm::Flash {
-                            regs,
-                            is_spt: false,
-                        },
-                        Err(_) => Nvm::None,
-                    }
-                } else {
-                    Nvm::None
+                let size = ich_flash::Real::<Mmio>::SIZE;
+                let usable = matches!(bar1.bar_type, BarType::Memory32 | BarType::Memory64)
+                    && bar1.address.is_multiple_of(4)
+                    && (bar1.size == 0 || bar1.size >= size as u64);
+                // SAFETY: BAR1 of these controllers is the flash window.
+                match unsafe { MmioRegion::try_new(bar1.address, size) } {
+                    Ok(window) if usable => Nvm::IchFlash(window),
+                    _ => Nvm::None,
                 }
             }
         };
@@ -812,7 +794,6 @@ impl IntelNic {
         let mut nic = Self {
             pci_address: device.address,
             info,
-            layout: QueueLayout::for_family(info.family),
             mmio,
             nvm,
             dma_domain,
@@ -821,14 +802,14 @@ impl IntelNic {
             state: NicState::Unreset,
         };
 
-        nic.mmio.write32(REG_RCTL as u64, 0);
-        nic.mmio.write32(REG_TCTL as u64, 0);
+        nic.regs().rctl().set(0);
+        nic.regs().tctl().set(0);
         nic.mask_interrupts();
 
         let ral_mac = nic.read_mac_from_ral();
         let mac = if ral_mac.is_valid_unicast() {
             ral_mac
-        } else if let Some(nvm_mac) = nic.nvm.read_mac(&nic.mmio)
+        } else if let Some(nvm_mac) = nic.nvm.read_mac(nic.regs())
             && nvm_mac.is_valid_unicast()
         {
             nvm_mac
@@ -905,7 +886,7 @@ impl IntelNic {
                         rx_bufs,
                         tx_ring,
                         tx_bufs,
-                        modern: self.layout.modern,
+                        modern: self.info.family.uses_modern_queues(),
                         rx_next: 0,
                         rx_dropping_fragment: false,
                         tx_head: 0,
@@ -939,21 +920,20 @@ impl IntelNic {
                 + CTRL::ILOS::CLEAR
                 + CTRL::FRCSPD::CLEAR
                 + CTRL::FRCDPLX::CLEAR;
-            if !self.layout.modern {
+            if !self.info.family.uses_modern_queues() {
                 ctrl_val += CTRL::ASDE::SET;
             }
-            modify_reg(&self.mmio, REG_CTRL, ctrl_val);
+            self.regs().ctrl().modify(ctrl_val);
 
-            for i in 0..MTA_ENTRIES {
-                self.mmio.write32((REG_MTA + i * 4) as u64, 0);
+            let mta = self.regs().mta();
+            for entry in (0..).map_while(|i| mta.get(i)) {
+                entry.set(0);
             }
         } else {
             // Re-enabling after stop() without MAC reset: ensure GIO master is enabled.
-            modify_reg(
-                &self.mmio,
-                REG_CTRL,
-                CTRL::GIO_MASTER_DISABLE::CLEAR + CTRL::SLU::SET,
-            );
+            self.regs()
+                .ctrl()
+                .modify(CTRL::GIO_MASTER_DISABLE::CLEAR + CTRL::SLU::SET);
         }
 
         rings.rx_next = 0;
@@ -981,61 +961,51 @@ impl IntelNic {
         let (rx_ring_dma, tx_ring_dma) = (rings.rx_ring.dma_address(), rings.tx_ring.dma_address());
         barrier::mmio_write();
 
-        let rxq = self.layout.rxq_base;
-        let txq = self.layout.txq_base;
-        let modern = self.layout.modern;
+        let rxq = self.rxq();
+        let txq = self.txq();
+        let modern = self.info.family.uses_modern_queues();
 
         let setup_result: Result<(), NetError> = (|| {
             if modern {
-                self.wait_queue_enable(rxq + Q_DCTL, false)?;
-                self.wait_queue_enable(txq + Q_DCTL, false)?;
+                self.wait_queue_enable(Direction::Rx, false)?;
+                self.wait_queue_enable(Direction::Tx, false)?;
             }
 
             pci::set_bus_master(self.pci_address, true).map_err(|_| NetError::DeviceError)?;
 
-            self.mmio.write32((rxq + Q_DBAL) as u64, rx_ring_dma as u32);
-            self.mmio
-                .write32((rxq + Q_DBAH) as u64, (rx_ring_dma >> 32) as u32);
-            self.mmio
-                .write32((rxq + Q_DLEN) as u64, RX_RING_BYTES as u32);
-            self.mmio.write32((rxq + Q_DH) as u64, 0);
-            self.mmio.write32((rxq + Q_DT) as u64, 0);
+            rxq.dbal().set(rx_ring_dma as u32);
+            rxq.dbah().set((rx_ring_dma >> 32) as u32);
+            rxq.dlen().set(RX_RING_BYTES as u32);
+            rxq.dh().set(0);
+            rxq.dt().set(0);
 
             if modern {
-                self.mmio
-                    .write32(REG_RLPML as u64, (ETHERNET_MAX_FRAME_LEN + 4) as u32);
-                write_reg(
-                    &self.mmio,
-                    rxq + Q_SRRCTL,
+                self.regs().rlpml().set((ETHERNET_MAX_FRAME_LEN + 4) as u32);
+                rxq.srrctl().write(
                     SRRCTL::BSIZEPACKET.val((PACKET_BUF_SIZE / 1024) as u32)
                         + SRRCTL::DESCTYPE::AdvOneBuf
                         + SRRCTL::DROP_EN::SET,
                 );
             }
 
-            self.mmio.write32((txq + Q_DBAL) as u64, tx_ring_dma as u32);
-            self.mmio
-                .write32((txq + Q_DBAH) as u64, (tx_ring_dma >> 32) as u32);
-            self.mmio
-                .write32((txq + Q_DLEN) as u64, TX_RING_BYTES as u32);
-            self.mmio.write32((txq + Q_DH) as u64, 0);
-            self.mmio.write32((txq + Q_DT) as u64, 0);
+            txq.dbal().set(tx_ring_dma as u32);
+            txq.dbah().set((tx_ring_dma >> 32) as u32);
+            txq.dlen().set(TX_RING_BYTES as u32);
+            txq.dh().set(0);
+            txq.dt().set(0);
 
             self.program_filters(true);
-            write_reg(
-                &self.mmio,
-                REG_TCTL,
-                TCTL::EN::SET + TCTL::PSP::SET + TCTL::CT.val(0x0f) + TCTL::COLD.val(0x40),
-            );
+            self.regs()
+                .tctl()
+                .write(TCTL::EN::SET + TCTL::PSP::SET + TCTL::CT.val(0x0f) + TCTL::COLD.val(0x40));
 
             if modern {
-                self.wait_queue_enable(rxq + Q_DCTL, true)?;
-                self.wait_queue_enable(txq + Q_DCTL, true)?;
+                self.wait_queue_enable(Direction::Rx, true)?;
+                self.wait_queue_enable(Direction::Tx, true)?;
             }
 
             barrier::mmio_write();
-            self.mmio
-                .write32((rxq + Q_DT) as u64, (NUM_RX_DESC - 1) as u32);
+            rxq.dt().set((NUM_RX_DESC - 1) as u32);
             Ok(())
         })();
 
@@ -1049,7 +1019,7 @@ impl IntelNic {
         self.state = NicState::Running(rings);
 
         if !self.is_link_up()
-            && let Some(guard) = SwFlagGuard::acquire(&self.mmio, self.info.family, self.info.name)
+            && let Some(guard) = SwFlagGuard::acquire(self.regs(), self.info.family, self.info.name)
         {
             guard.ensure_autoneg_started(self.info.phy_addr());
         }
@@ -1078,7 +1048,7 @@ impl NetDevice for IntelNic {
     }
 
     fn is_link_up(&self) -> bool {
-        read_reg::<STATUS::Register>(&self.mmio, REG_STATUS).is_set(STATUS::LU)
+        self.regs().status().is_set(STATUS::LU)
     }
 
     fn start(&mut self) -> Result<(), NetError> {
@@ -1134,7 +1104,7 @@ impl NetDevice for IntelNic {
         if !(ETHERNET_HEADER_LEN..=ETHERNET_MAX_FRAME_LEN).contains(&frame.len()) {
             return Err(NetError::InvalidParameter);
         }
-        let txq = self.layout.txq_base;
+        let txq = self.txq();
         let rings = self.state.running_rings_mut().ok_or(NetError::NotStarted)?;
         rings.reap_completed_tx();
 
@@ -1173,7 +1143,7 @@ impl NetDevice for IntelNic {
         rings.tx_in_flight += 1;
 
         barrier::mmio_write();
-        self.mmio.write32((txq + Q_DT) as u64, rings.tx_tail as u32);
+        txq.dt().set(rings.tx_tail as u32);
         Ok(())
     }
 
@@ -1183,7 +1153,7 @@ impl NetDevice for IntelNic {
         }
         let (slot, len) = self.advance_rx_to_valid_frame().ok_or(NetError::NotReady)?;
 
-        let rxq = self.layout.rxq_base;
+        let rxq = self.rxq();
         let rings = self.state.running_rings_mut().ok_or(NetError::NotStarted)?;
 
         if len > buf.len() {
@@ -1203,7 +1173,7 @@ impl NetDevice for IntelNic {
         rings.write_rx_desc_arm(slot);
         barrier::mmio_write();
         rings.rx_next = (slot + 1) % NUM_RX_DESC;
-        self.mmio.write32((rxq + Q_DT) as u64, slot as u32);
+        rxq.dt().set(slot as u32);
         Ok(len)
     }
 

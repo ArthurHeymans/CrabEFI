@@ -21,6 +21,14 @@ use crate::drivers::net::{
 use crate::drivers::pci::{self, BarType, PciAddress, PciDevice};
 use crate::time;
 
+use regs::{
+    GLGEN_RSTAT, GLGEN_RSTCTL, GLLAN_TXPRE_QDIS, GLNVM_ULD, GLPCI_CAPSUP, PFGEN_CTRL,
+    PFINT_DYN_CTL0, PFINT_LNKLST0, PFLAN_QALLOC, QENA, QINT_RQCTL, QTX_CTL,
+    hlut_entry::Interface as _,
+    i40e::{self, Interface as _},
+};
+use tock_registers::{Read, RegisterArray, Write};
+
 const INTEL_VENDOR_ID: u16 = 0x8086;
 
 // Intel XL710 datasheet minimum ring length is 64 descriptors (multiple of 32).
@@ -272,23 +280,25 @@ pub(crate) async fn init_controller(
             size: mmio_size,
         }
     })?;
+    // SAFETY: BAR0 of every supported device has this layout.
+    let regs: i40e::Real = unsafe { mmio.registers(0) };
 
     // Mask interrupts so the card stays silent during normal disk boot.
-    mmio.write32(regs::PFINT_ICR0_ENA, 0);
-    mmio.write32(regs::PFINT_DYN_CTL0, 0);
+    regs.pfint_icr0_ena().set(0);
+    regs.pfint_dyn_ctl0().set(0);
 
-    let ari_enabled = (mmio.read32(regs::GLPCI_CAPSUP) & regs::GLPCI_CAPSUP_ARI_EN) != 0;
+    let ari_enabled = regs.glpci_capsup().is_set(GLPCI_CAPSUP::ARI_EN);
     let pf_mask = if ari_enabled { 0xff } else { 0x7 };
-    let pf_id = (mmio.read32(regs::PF_FUNC_RID) & pf_mask) as u8;
-    let qalloc = mmio.read32(regs::PFLAN_QALLOC);
-    let base_queue = if (qalloc & regs::PFLAN_QALLOC_VALID) != 0 {
-        (qalloc & regs::PFLAN_QALLOC_FIRSTQ_MASK) as u16
+    let pf_id = (regs.pf_func_rid().get() & pf_mask) as u8;
+    let qalloc = regs.pflan_qalloc().extract();
+    let base_queue = if qalloc.is_set(PFLAN_QALLOC::VALID) {
+        qalloc.read(PFLAN_QALLOC::FIRSTQ) as u16
     } else {
         0
     };
 
     // Read firmware-programmed port station address without starting DMA/AQ.
-    let mac = read_prtgl_mac(mmio);
+    let mac = decode_prtgl_mac(regs.prtgl_sal().get(), regs.prtgl_sah().get());
     if !mac.is_valid_unicast() {
         return Err(I40eInitError::InvalidMac(mac));
     }
@@ -328,18 +338,22 @@ fn decode_prtgl_mac(sal: u32, sah: u32) -> MacAddress {
     }
 }
 
-fn read_prtgl_mac(mmio: MmioRegion) -> MacAddress {
-    decode_prtgl_mac(mmio.read32(regs::PRTGL_SAL), mmio.read32(regs::PRTGL_SAH))
-}
-
 impl I40eNic {
+    fn regs(&self) -> i40e::Real {
+        // SAFETY: as in `init_controller`.
+        unsafe { self.mmio.registers(0) }
+    }
+
     /// Perform PF Software Reset (PFR) matching Linux `i40e_pf_reset`.
     fn pf_reset(&self) -> Result<(), NetError> {
-        let grst_del =
-            (self.mmio.read32(regs::GLGEN_RSTCTL) & regs::GLGEN_RSTCTL_GRSTDEL_MASK).max(1);
+        let grst_del = self
+            .regs()
+            .glgen_rstctl()
+            .read(GLGEN_RSTCTL::GRSTDEL)
+            .max(1);
         let grst_timeout = time::Timeout::from_ms(u64::from(grst_del) * 200);
         let mut had_grst = false;
-        while (self.mmio.read32(regs::GLGEN_RSTAT) & regs::GLGEN_RSTAT_DEVSTATE_MASK) != 0 {
+        while self.regs().glgen_rstat().read(GLGEN_RSTAT::DEVSTATE) != 0 {
             had_grst = true;
             if grst_timeout.is_expired() {
                 log::warn!("i40e ({}): global reset timed out", self.pci_addr);
@@ -350,13 +364,13 @@ impl I40eNic {
 
         // Wait for NVM core + global modules to report ready.
         let nvm_timeout = time::Timeout::from_ms(1000);
-        let ready_mask = regs::GLNVM_ULD_CORE_DONE | regs::GLNVM_ULD_GLOBAL_DONE;
-        while (self.mmio.read32(regs::GLNVM_ULD) & ready_mask) != ready_mask {
+        let ready = GLNVM_ULD::CORE_DONE::SET + GLNVM_ULD::GLOBAL_DONE::SET;
+        while !self.regs().glnvm_uld().matches_all(ready) {
             if nvm_timeout.is_expired() {
                 log::warn!(
                     "i40e ({}): GLNVM_ULD timed out ({:#x})",
                     self.pci_addr,
-                    self.mmio.read32(regs::GLNVM_ULD)
+                    self.regs().glnvm_uld().get()
                 );
                 return Err(NetError::DeviceError);
             }
@@ -364,17 +378,13 @@ impl I40eNic {
         }
 
         if !had_grst {
-            let ctrl = self.mmio.read32(regs::PFGEN_CTRL);
-            self.mmio
-                .write32(regs::PFGEN_CTRL, ctrl | regs::PFGEN_CTRL_PFSWR);
+            self.regs().pfgen_ctrl().modify(PFGEN_CTRL::PFSWR::SET);
             let pfr_timeout = time::Timeout::from_ms(1000);
-            while (self.mmio.read32(regs::PFGEN_CTRL) & regs::PFGEN_CTRL_PFSWR) != 0 {
-                if (self.mmio.read32(regs::GLGEN_RSTAT) & regs::GLGEN_RSTAT_DEVSTATE_MASK) != 0 {
+            while self.regs().pfgen_ctrl().is_set(PFGEN_CTRL::PFSWR) {
+                if self.regs().glgen_rstat().read(GLGEN_RSTAT::DEVSTATE) != 0 {
                     // Escalated to global reset; wait for it to finish.
                     let t = time::Timeout::from_ms(u64::from(grst_del) * 200);
-                    while (self.mmio.read32(regs::GLGEN_RSTAT) & regs::GLGEN_RSTAT_DEVSTATE_MASK)
-                        != 0
-                    {
+                    while self.regs().glgen_rstat().read(GLGEN_RSTAT::DEVSTATE) != 0 {
                         if t.is_expired() {
                             return Err(NetError::DeviceError);
                         }
@@ -391,59 +401,56 @@ impl I40eNic {
         }
 
         // Keep interrupts masked.
-        self.mmio.write32(regs::PFINT_ICR0_ENA, 0);
-        self.mmio.write32(regs::PFINT_DYN_CTL0, 0);
-        regs::flush(self.mmio);
+        self.regs().pfint_icr0_ena().set(0);
+        self.regs().pfint_dyn_ctl0().set(0);
+        regs::flush(self.regs());
         Ok(())
     }
 
-    fn pre_tx_queue_cfg(&self, pf_q: u16, enable: bool) {
-        let abs_q = u32::from(self.base_queue) + u32::from(pf_q);
-        let block = abs_q / 128;
-        let idx = abs_q % 128;
-        let mut val = self.mmio.read32(regs::gllan_txpre_qdis(block));
-        val &= !regs::GLLAN_TXPRE_QDIS_QINDX_MASK;
-        val |= idx;
-        val |= if enable {
-            regs::GLLAN_TXPRE_QDIS_CLEAR_QDIS
+    fn pre_tx_queue_cfg(&self, pf_q: u16, enable: bool) -> Result<(), NetError> {
+        let queue = u32::from(self.base_queue) + u32::from(pf_q);
+        let block = self.regs().gllan_txpre_qdis().get(queue as usize / 128);
+        let action = if enable {
+            GLLAN_TXPRE_QDIS::CLEAR_QDIS::SET
         } else {
-            regs::GLLAN_TXPRE_QDIS_SET_QDIS
+            GLLAN_TXPRE_QDIS::SET_QDIS::SET
         };
-        self.mmio.write32(regs::gllan_txpre_qdis(block), val);
+        block
+            .ok_or(NetError::DeviceError)?
+            .modify(GLLAN_TXPRE_QDIS::QINDX.val(queue % 128) + action);
+        Ok(())
     }
 
     fn set_tx_queue_enable(&self, enable: bool) -> Result<(), NetError> {
-        self.pre_tx_queue_cfg(0, enable);
+        self.pre_tx_queue_cfg(0, enable)?;
         if !enable {
             time::delay_us(20);
         }
 
         // Wait for any in-progress transition to settle.
         let settle = time::Timeout::from_ms(100);
-        let mut reg = self.mmio.read32(regs::qtx_ena(0));
-        while ((reg & regs::QENA_REQ) != 0) != ((reg & regs::QENA_STAT) != 0) {
+        let ena = self.regs().qtx_ena_0();
+        let mut reg = ena.extract();
+        while reg.is_set(QENA::REQ) != reg.is_set(QENA::STAT) {
             if settle.is_expired() {
                 return Err(NetError::DeviceError);
             }
             time::delay_us(200);
-            reg = self.mmio.read32(regs::qtx_ena(0));
+            reg = ena.extract();
         }
 
-        if enable == ((reg & regs::QENA_STAT) != 0) {
+        if enable == reg.is_set(QENA::STAT) {
             return Ok(());
         }
 
         if enable {
-            self.mmio.write32(regs::qtx_head(0), 0);
-            reg |= regs::QENA_REQ;
-        } else {
-            reg &= !regs::QENA_REQ;
+            self.regs().qtx_head_0().set(0);
         }
-        self.mmio.write32(regs::qtx_ena(0), reg);
-        regs::flush(self.mmio);
+        ena.modify_no_read(reg, QENA::REQ.val(enable.into()));
+        regs::flush(self.regs());
 
         let wait = time::Timeout::from_ms(200);
-        while ((self.mmio.read32(regs::qtx_ena(0)) & regs::QENA_STAT) != 0) != enable {
+        while ena.is_set(QENA::STAT) != enable {
             if wait.is_expired() {
                 log::warn!(
                     "i40e ({}): TX queue 0 {} timeout",
@@ -458,20 +465,16 @@ impl I40eNic {
     }
 
     fn set_rx_queue_enable(&self, enable: bool) -> Result<(), NetError> {
-        let mut reg = self.mmio.read32(regs::qrx_ena(0));
-        if enable == ((reg & regs::QENA_STAT) != 0) {
+        let ena = self.regs().qrx_ena_0();
+        let reg = ena.extract();
+        if enable == reg.is_set(QENA::STAT) {
             return Ok(());
         }
-        if enable {
-            reg |= regs::QENA_REQ;
-        } else {
-            reg &= !regs::QENA_REQ;
-        }
-        self.mmio.write32(regs::qrx_ena(0), reg);
-        regs::flush(self.mmio);
+        ena.modify_no_read(reg, QENA::REQ.val(enable.into()));
+        regs::flush(self.regs());
 
         let wait = time::Timeout::from_ms(200);
-        while ((self.mmio.read32(regs::qrx_ena(0)) & regs::QENA_STAT) != 0) != enable {
+        while ena.is_set(QENA::STAT) != enable {
             if wait.is_expired() {
                 log::warn!(
                     "i40e ({}): RX queue 0 {} timeout",
@@ -486,7 +489,7 @@ impl I40eNic {
     }
 
     fn apply_filters_inner(
-        mmio: MmioRegion,
+        regs: i40e::Real,
         aq: &mut AdminQueue,
         vsi_seid: u16,
         filters: ReceiveFilters,
@@ -496,7 +499,7 @@ impl I40eNic {
             filters.intersects(ReceiveFilters::PROMISCUOUS_MULTICAST | ReceiveFilters::MULTICAST);
         let broadcast = filters.contains(ReceiveFilters::BROADCAST);
         aq.set_vsi_promiscuous(
-            mmio,
+            regs,
             vsi_seid,
             unicast_promisc,
             multicast_promisc,
@@ -552,7 +555,7 @@ impl I40eNic {
         }
     }
 
-    fn repost_rx_slot(mmio: MmioRegion, st: &mut ActiveState, idx: usize) {
+    fn repost_rx_slot(regs: i40e::Real, st: &mut ActiveState, idx: usize) {
         let buf_pa = st.rx_bufs.dma_address() + (idx * RX_BUF_SIZE) as u64;
         let fresh = RxDesc16 {
             qw0: buf_pa,
@@ -560,7 +563,7 @@ impl I40eNic {
         };
         st.rx_ring.cells()[idx].set(fresh);
         barrier::mmio_write();
-        mmio.write32(regs::qrx_tail(0), idx as u32);
+        regs.qrx_tail_0().set(idx as u32);
     }
 
     /// Rearm interrupt vector 0 so single-packet RX writebacks flush immediately.
@@ -571,16 +574,16 @@ impl I40eNic {
     /// cachelines immediately (matching iPXE's `intelxl_poll`) without
     /// delivering any CPU interrupt.
     #[inline]
-    fn arm_rx_writeback(mmio: MmioRegion) {
-        mmio.write32(regs::PFINT_DYN_CTL0, regs::PFINT_DYN_CTL0_INTENA);
+    fn arm_rx_writeback(regs: i40e::Real) {
+        regs.pfint_dyn_ctl0().write(PFINT_DYN_CTL0::INTENA::SET);
     }
 
-    fn peek_deliverable_rx(mmio: MmioRegion, st: &mut ActiveState) -> Option<(usize, usize)> {
+    fn peek_deliverable_rx(regs: i40e::Real, st: &mut ActiveState) -> Option<(usize, usize)> {
         for _ in 0..NUM_RX_DESC {
             let idx = st.rx_cur;
             let desc = st.rx_ring.cells::<RxDesc16>()[idx].get();
             if (desc.qw1 & RXD_STATUS_DD) == 0 {
-                Self::arm_rx_writeback(mmio);
+                Self::arm_rx_writeback(regs);
                 return None;
             }
             barrier::dma_read();
@@ -591,7 +594,7 @@ impl I40eNic {
 
             if st.rx_drop_until_eof {
                 st.rx_cur = (idx + 1) % NUM_RX_DESC;
-                Self::repost_rx_slot(mmio, st, idx);
+                Self::repost_rx_slot(regs, st, idx);
                 if eof {
                     st.rx_drop_until_eof = false;
                 }
@@ -601,13 +604,13 @@ impl I40eNic {
             if !eof {
                 st.rx_drop_until_eof = true;
                 st.rx_cur = (idx + 1) % NUM_RX_DESC;
-                Self::repost_rx_slot(mmio, st, idx);
+                Self::repost_rx_slot(regs, st, idx);
                 continue;
             }
 
             if err || !(ETHERNET_HEADER_LEN..=ETHERNET_MAX_FRAME_LEN).contains(&len) {
                 st.rx_cur = (idx + 1) % NUM_RX_DESC;
-                Self::repost_rx_slot(mmio, st, idx);
+                Self::repost_rx_slot(regs, st, idx);
                 continue;
             }
 
@@ -642,7 +645,7 @@ impl NetDevice for I40eNic {
         let up = st
             .aq
             .borrow_mut()
-            .get_link_status(self.mmio)
+            .get_link_status(self.regs())
             .map(|l| l.up)
             .unwrap_or(false);
         let ticks = (time::tsc_frequency() / 1000).saturating_mul(LINK_CACHE_MS);
@@ -676,22 +679,22 @@ impl NetDevice for I40eNic {
             // Move each DMA-owning resource into the outer rollback slots
             // immediately upon publication so no error path can drop live DMA
             // memory before hardware quiescence is verified.
-            aq = Some(AdminQueue::init(self.mmio, self.dma)?);
+            aq = Some(AdminQueue::init(self.regs(), self.dma)?);
             let aq_ref = aq.as_mut().unwrap();
-            aq_ref.clear_pxe_mode(self.mmio);
-            let vsi_seid = aq_ref.get_default_vsi_seid(self.mmio)?;
-            let qs_handle = aq_ref.configure_vsi_queue0(self.mmio, vsi_seid)?;
-            aq_ref.add_macvlan(self.mmio, vsi_seid, self.mac)?;
-            Self::apply_filters_inner(self.mmio, aq_ref, vsi_seid, self.filters)?;
+            aq_ref.clear_pxe_mode(self.regs());
+            let vsi_seid = aq_ref.get_default_vsi_seid(self.regs())?;
+            let qs_handle = aq_ref.configure_vsi_queue0(self.regs(), vsi_seid)?;
+            aq_ref.add_macvlan(self.regs(), vsi_seid, self.mac)?;
+            Self::apply_filters_inner(self.regs(), aq_ref, vsi_seid, self.filters)?;
             let link_up = aq_ref
-                .get_link_status(self.mmio)
+                .get_link_status(self.regs())
                 .map(|l| l.up)
                 .unwrap_or(false);
             if aq_ref.is_faulted() {
                 return Err(NetError::DeviceError);
             }
 
-            hmc = Some(LanHmc::init(self.mmio, self.dma, self.pf_id)?);
+            hmc = Some(LanHmc::init(self.regs(), self.dma, self.pf_id)?);
 
             tx_ring = Some(DmaBuffer::allocate_in_domain(
                 NUM_TX_DESC * mem::size_of::<TxDesc>(),
@@ -726,7 +729,7 @@ impl NetDevice for I40eNic {
 
             let hmc_ref = hmc.as_mut().unwrap();
             hmc_ref.write_tx_context(
-                self.mmio,
+                self.regs(),
                 &TxQueueContext {
                     ring_phys: tx_ring.as_ref().unwrap().dma_address(),
                     qlen: NUM_TX_DESC as u16,
@@ -734,7 +737,7 @@ impl NetDevice for I40eNic {
                 },
             )?;
             hmc_ref.write_rx_context(
-                self.mmio,
+                self.regs(),
                 &RxQueueContext {
                     ring_phys: rx_ring.as_ref().unwrap().dma_address(),
                     qlen: NUM_RX_DESC as u16,
@@ -744,15 +747,16 @@ impl NetDevice for I40eNic {
             )?;
 
             // Zero RSS lookup table so every hash bucket routes to queue 0.
-            for i in 0..regs::PFQF_HLUT_COUNT {
-                self.mmio.write32(regs::pfqf_hlut(i), 0);
+            let hlut = self.regs().pfqf_hlut();
+            for entry in (0..).map_while(|i| hlut.get(i)) {
+                entry.queues().set(0);
             }
 
             // Bind TX queue 0 to this PF
-            let qtx_ctl =
-                regs::QTX_CTL_PF_QUEUE | (u32::from(self.pf_id) << regs::QTX_CTL_PF_INDX_SHIFT);
-            self.mmio.write32(regs::qtx_ctl(0), qtx_ctl);
-            regs::flush(self.mmio);
+            self.regs()
+                .qtx_ctl_0()
+                .write(QTX_CTL::PFVF_Q::PhysicalFunction + QTX_CTL::PF_INDX.val(self.pf_id.into()));
+            regs::flush(self.regs());
 
             // Mark queues as touched BEFORE enabling so even a timed-out enable
             // attempt is explicitly disabled during rollback.
@@ -764,19 +768,17 @@ impl NetDevice for I40eNic {
             // Link RX queue 0 to vector 0 with ITR0 = 0 and arm `INTENA` (with
             // PCI INTx and MSI/MSI-X disabled) so single-packet RX writebacks
             // flush immediately.
-            self.mmio.write32(regs::PFINT_ITR0_0, 0);
-            self.mmio.write32(regs::PFINT_LNKLST0, 0);
-            self.mmio.write32(
-                regs::qint_rqctl(0),
-                regs::QINT_RQCTL_CAUSE_ENA | regs::QINT_RQCTL_NEXTQ_EOL,
-            );
-            Self::arm_rx_writeback(self.mmio);
+            self.regs().pfint_itr0_0().set(0);
+            self.regs().pfint_lnklst0().set(0);
+            self.regs()
+                .qint_rqctl_0()
+                .write(QINT_RQCTL::CAUSE_ENA::SET + QINT_RQCTL::NEXTQ_INDX::EndOfList);
+            Self::arm_rx_writeback(self.regs());
 
             // Publish RX descriptors (leave 1 slot empty so tail != head).
-            self.mmio.write32(regs::qtx_tail(0), 0);
-            self.mmio
-                .write32(regs::qrx_tail(0), (NUM_RX_DESC - 1) as u32);
-            regs::flush(self.mmio);
+            self.regs().qtx_tail_0().set(0);
+            self.regs().qrx_tail_0().set((NUM_RX_DESC - 1) as u32);
+            regs::flush(self.regs());
 
             log::info!(
                 "{} ({}): started (MAC {}, VSI seid={}, qs_handle={}, link={})",
@@ -812,10 +814,11 @@ impl NetDevice for I40eNic {
                 Ok(())
             }
             Err(e) => {
-                self.mmio.write32(regs::qint_rqctl(0), 0);
-                self.mmio
-                    .write32(regs::PFINT_LNKLST0, regs::PFINT_LNKLST_EOL);
-                self.mmio.write32(regs::PFINT_DYN_CTL0, 0);
+                self.regs().qint_rqctl_0().set(0);
+                self.regs()
+                    .pfint_lnklst0()
+                    .write(PFINT_LNKLST0::FIRSTQ_INDX::EndOfList);
+                self.regs().pfint_dyn_ctl0().set(0);
                 let rx_ok = !rx_enabled || self.set_rx_queue_enable(false).is_ok();
                 let tx_ok = !tx_enabled || self.set_tx_queue_enable(false).is_ok();
                 // A still-running queue may fetch its context until PF reset.
@@ -823,10 +826,10 @@ impl NetDevice for I40eNic {
                     && tx_ok
                     && let Some(ref mut hmc_inst) = hmc
                 {
-                    hmc_inst.clear_hardware(self.mmio);
+                    hmc_inst.clear_hardware(self.regs());
                 }
                 if let Some(ref mut aq_inst) = aq {
-                    aq_inst.shutdown(self.mmio);
+                    aq_inst.shutdown(self.regs());
                 }
                 let reset_ok = self.pf_reset().is_ok();
                 let bme_ok = pci::set_bus_master(self.pci_addr, false).is_ok();
@@ -847,16 +850,17 @@ impl NetDevice for I40eNic {
             return Ok(());
         };
 
-        self.mmio.write32(regs::qint_rqctl(0), 0);
-        self.mmio
-            .write32(regs::PFINT_LNKLST0, regs::PFINT_LNKLST_EOL);
-        self.mmio.write32(regs::PFINT_DYN_CTL0, 0);
+        self.regs().qint_rqctl_0().set(0);
+        self.regs()
+            .pfint_lnklst0()
+            .write(PFINT_LNKLST0::FIRSTQ_INDX::EndOfList);
+        self.regs().pfint_dyn_ctl0().set(0);
         let rx_ok = self.set_rx_queue_enable(false).is_ok();
         let tx_ok = self.set_tx_queue_enable(false).is_ok();
         if rx_ok && tx_ok {
-            st.hmc.clear_hardware(self.mmio);
+            st.hmc.clear_hardware(self.regs());
         }
-        st.aq.borrow_mut().shutdown(self.mmio);
+        st.aq.borrow_mut().shutdown(self.regs());
         let reset_ok = self.pf_reset().is_ok();
         let bme_ok = pci::set_bus_master(self.pci_addr, false).is_ok();
 
@@ -893,8 +897,9 @@ impl NetDevice for I40eNic {
             return Err(NetError::Unsupported);
         }
         self.filters = filters;
+        let regs = self.regs();
         if let Some(st) = self.active.as_mut() {
-            Self::apply_filters_inner(self.mmio, &mut st.aq.borrow_mut(), st.vsi_seid, filters)?;
+            Self::apply_filters_inner(regs, &mut st.aq.borrow_mut(), st.vsi_seid, filters)?;
         }
         Ok(())
     }
@@ -903,6 +908,7 @@ impl NetDevice for I40eNic {
         if frame.len() < ETHERNET_HEADER_LEN || frame.len() > ETHERNET_MAX_FRAME_LEN {
             return Err(NetError::InvalidParameter);
         }
+        let regs = self.regs();
         let Some(st) = self.active.as_mut() else {
             return Err(NetError::NotStarted);
         };
@@ -948,17 +954,17 @@ impl NetDevice for I40eNic {
 
         st.tx_tail = (idx + 1) % NUM_TX_DESC;
         st.tx_in_flight += 1;
-        self.mmio.write32(regs::qtx_tail(0), st.tx_tail as u32);
+        regs.qtx_tail_0().set(st.tx_tail as u32);
         Ok(())
     }
 
     fn receive(&mut self, buf: &mut [MaybeUninit<u8>]) -> Result<usize, NetError> {
-        let mmio = self.mmio;
+        let regs = self.regs();
         let Some(st) = self.active.as_mut() else {
             return Err(NetError::NotStarted);
         };
 
-        match Self::peek_deliverable_rx(mmio, st) {
+        match Self::peek_deliverable_rx(regs, st) {
             None => Err(NetError::NotReady),
             Some((idx, len)) => {
                 if buf.len() < len {
@@ -971,7 +977,7 @@ impl NetDevice for I40eNic {
                         ptr::copy_nonoverlapping(src, buf.as_mut_ptr().cast::<u8>(), len);
                     }
                     st.rx_cur = (idx + 1) % NUM_RX_DESC;
-                    Self::repost_rx_slot(mmio, st, idx);
+                    Self::repost_rx_slot(regs, st, idx);
                     Ok(len)
                 }
             }
@@ -979,11 +985,11 @@ impl NetDevice for I40eNic {
     }
 
     fn has_rx_packet(&mut self) -> bool {
-        let mmio = self.mmio;
+        let regs = self.regs();
         let Some(st) = self.active.as_mut() else {
             return false;
         };
-        Self::peek_deliverable_rx(mmio, st).is_some()
+        Self::peek_deliverable_rx(regs, st).is_some()
     }
 }
 

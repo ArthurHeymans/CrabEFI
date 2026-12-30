@@ -1,11 +1,14 @@
 use core::ptr;
 
+use tock_registers::{Read, Write};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U16};
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDomain, DmaMask};
-use crate::drivers::mmio::MmioRegion;
-use crate::drivers::net::i40e::regs;
+use crate::drivers::net::i40e::regs::{
+    AQLEN, flush,
+    i40e::{self, Interface as _},
+};
 use crate::drivers::net::{MacAddress, NetError};
 use crate::time;
 
@@ -110,7 +113,7 @@ pub struct AdminQueue {
 }
 
 impl AdminQueue {
-    pub fn init(mmio: MmioRegion, dma: DmaDomain) -> Result<Self, NetError> {
+    pub fn init(regs: i40e::Real, dma: DmaDomain) -> Result<Self, NetError> {
         let asq_ring =
             DmaBuffer::allocate_in_domain(AQ_RING_LEN * AQ_DESC_SIZE, DmaMask::bits64(), dma)?;
         let cmd_buf = DmaBuffer::allocate_in_domain(AQ_BUF_SIZE, DmaMask::bits64(), dma)?;
@@ -123,27 +126,28 @@ impl AdminQueue {
         }
 
         // Disable ARQ cleanly; we do not post async receive buffers.
-        mmio.write32(regs::PF_ARQLEN, 0);
-        mmio.write32(regs::PF_ARQH, 0);
-        mmio.write32(regs::PF_ARQT, 0);
-        mmio.write32(regs::PF_ARQBAL, 0);
-        mmio.write32(regs::PF_ARQBAH, 0);
+        regs.pf_arqlen().set(0);
+        regs.pf_arqh().set(0);
+        regs.pf_arqt().set(0);
+        regs.pf_arqbal().set(0);
+        regs.pf_arqbah().set(0);
 
         // Configure ATQ: program base registers BEFORE enabling.
-        mmio.write32(regs::PF_ATQLEN, 0);
-        mmio.write32(regs::PF_ATQH, 0);
-        mmio.write32(regs::PF_ATQT, 0);
-        mmio.write32(regs::PF_ATQBAL, asq_pa as u32);
-        mmio.write32(regs::PF_ATQBAH, (asq_pa >> 32) as u32);
-        if mmio.read32(regs::PF_ATQBAL) != (asq_pa as u32) {
-            mmio.write32(regs::PF_ATQBAL, 0);
-            mmio.write32(regs::PF_ATQBAH, 0);
-            regs::flush(mmio);
+        regs.pf_atqlen().set(0);
+        regs.pf_atqh().set(0);
+        regs.pf_atqt().set(0);
+        regs.pf_atqbal().set(asq_pa as u32);
+        regs.pf_atqbah().set((asq_pa >> 32) as u32);
+        if regs.pf_atqbal().get() != (asq_pa as u32) {
+            regs.pf_atqbal().set(0);
+            regs.pf_atqbah().set(0);
+            flush(regs);
             return Err(NetError::DeviceError);
         }
         barrier::mmio_write();
-        mmio.write32(regs::PF_ATQLEN, (AQ_RING_LEN as u32) | regs::ATQLEN_ENABLE);
-        regs::flush(mmio);
+        regs.pf_atqlen()
+            .write(AQLEN::LEN.val(AQ_RING_LEN as u32) + AQLEN::ENABLE::SET);
+        flush(regs);
 
         Ok(Self {
             asq_ring,
@@ -189,7 +193,7 @@ impl AdminQueue {
 
     fn send_command(
         &mut self,
-        mmio: MmioRegion,
+        regs: i40e::Real,
         opcode: u16,
         extra_flags: u16,
         params: [u8; 16],
@@ -234,14 +238,18 @@ impl AdminQueue {
         barrier::mmio_write();
 
         self.asq_tail = (idx + 1) % AQ_RING_LEN;
-        mmio.write32(regs::PF_ATQT, self.asq_tail as u32);
+        regs.pf_atqt().set(self.asq_tail as u32);
 
         let timeout = time::Timeout::from_ms(250);
         let mut completed = None;
         while !timeout.is_expired() {
-            let atqlen = mmio.read32(regs::PF_ATQLEN);
-            if (atqlen & regs::AQLEN_ERR_MASK) != 0 {
-                log::warn!("i40e: ATQ error status ATQLEN={atqlen:#x} on opcode {opcode:#x}");
+            let atqlen = regs.pf_atqlen().extract();
+            let errors = AQLEN::VF_ERROR::SET + AQLEN::OVERFLOW::SET + AQLEN::CRITICAL_ERROR::SET;
+            if atqlen.any_matching_bits_set(errors) {
+                log::warn!(
+                    "i40e: ATQ error status ATQLEN={:#x} on opcode {opcode:#x}",
+                    atqlen.get()
+                );
                 self.faulted = true;
                 return Err(NetError::DeviceError);
             }
@@ -274,20 +282,20 @@ impl AdminQueue {
         Ok(wb)
     }
 
-    pub fn clear_pxe_mode(&mut self, mmio: MmioRegion) {
+    pub fn clear_pxe_mode(&mut self, regs: i40e::Real) {
         let mut params = [0u8; 16];
         params[0] = 0x2; // rx_cnt = 2 (matches Linux i40e_aq_clear_pxe_mode)
-        let _ = self.send_command(mmio, OPC_CLEAR_PXE_MODE, 0, params, None, false);
+        let _ = self.send_command(regs, OPC_CLEAR_PXE_MODE, 0, params, None, false);
     }
 
-    pub fn get_default_vsi_seid(&mut self, mmio: MmioRegion) -> Result<u16, NetError> {
+    pub fn get_default_vsi_seid(&mut self, regs: i40e::Real) -> Result<u16, NetError> {
         if self.faulted {
             return Err(NetError::DeviceError);
         }
         const RESP_LEN: usize = 512;
         self.zero_cmd_buf(RESP_LEN);
         let _ = self.send_command(
-            mmio,
+            regs,
             OPC_GET_SWITCH_CONFIG,
             0,
             [0u8; 16],
@@ -309,7 +317,7 @@ impl AdminQueue {
         Err(NetError::DeviceError)
     }
 
-    pub fn configure_vsi_queue0(&mut self, mmio: MmioRegion, seid: u16) -> Result<u16, NetError> {
+    pub fn configure_vsi_queue0(&mut self, regs: i40e::Real, seid: u16) -> Result<u16, NetError> {
         if self.faulted {
             return Err(NetError::DeviceError);
         }
@@ -319,7 +327,7 @@ impl AdminQueue {
         params[0..2].copy_from_slice(&seid.to_le_bytes());
 
         let _ = self.send_command(
-            mmio,
+            regs,
             OPC_GET_VSI_PARAMS,
             0,
             params,
@@ -342,7 +350,7 @@ impl AdminQueue {
 
         self.write_cmd_buf(&props);
         self.send_command(
-            mmio,
+            regs,
             OPC_UPDATE_VSI_PARAMS,
             0,
             params,
@@ -353,7 +361,7 @@ impl AdminQueue {
         // previous handle or silently truncate it to the 10-bit HMC field.
         self.zero_cmd_buf(VSI_DATA_LEN);
         self.send_command(
-            mmio,
+            regs,
             OPC_GET_VSI_PARAMS,
             0,
             params,
@@ -371,7 +379,7 @@ impl AdminQueue {
 
     pub fn add_macvlan(
         &mut self,
-        mmio: MmioRegion,
+        regs: i40e::Real,
         seid: u16,
         mac: MacAddress,
     ) -> Result<(), NetError> {
@@ -389,7 +397,7 @@ impl AdminQueue {
         elem[12] = 0xFF; // I40E_AQC_MM_ERR_NO_RES sentinel
         self.write_cmd_buf(&elem);
 
-        self.send_command(mmio, OPC_ADD_MACVLAN, 0, params, Some(16), true)?;
+        self.send_command(regs, OPC_ADD_MACVLAN, 0, params, Some(16), true)?;
         // AQ completion does not guarantee that each filter was installed.
         self.read_cmd_buf(&mut elem);
         if elem[12] == 0xff {
@@ -400,7 +408,7 @@ impl AdminQueue {
 
     pub fn set_vsi_promiscuous(
         &mut self,
-        mmio: MmioRegion,
+        regs: i40e::Real,
         seid: u16,
         unicast: bool,
         multicast: bool,
@@ -421,36 +429,36 @@ impl AdminQueue {
         params[0..2].copy_from_slice(&flags.to_le_bytes());
         params[2..4].copy_from_slice(&valid.to_le_bytes());
         params[4..6].copy_from_slice(&seid.to_le_bytes());
-        let _ = self.send_command(mmio, OPC_SET_VSI_PROMISCUOUS, 0, params, None, false)?;
+        let _ = self.send_command(regs, OPC_SET_VSI_PROMISCUOUS, 0, params, None, false)?;
         Ok(())
     }
 
-    pub fn get_link_status(&mut self, mmio: MmioRegion) -> Result<LinkStatus, NetError> {
+    pub fn get_link_status(&mut self, regs: i40e::Real) -> Result<LinkStatus, NetError> {
         let mut params = [0u8; 16];
         // LSE disable (0x2) — we poll rather than using link-status interrupts.
         params[0..2].copy_from_slice(&0x0002u16.to_le_bytes());
-        let wb = self.send_command(mmio, OPC_GET_LINK_STATUS, 0, params, None, false)?;
+        let wb = self.send_command(regs, OPC_GET_LINK_STATUS, 0, params, None, false)?;
         Ok(LinkStatus {
             up: (wb.params[4] & AQ_LINK_UP) != 0,
         })
     }
 
-    pub fn shutdown(&mut self, mmio: MmioRegion) {
+    pub fn shutdown(&mut self, regs: i40e::Real) {
         let mut params = [0u8; 16];
         params[0..4].copy_from_slice(&1u32.to_le_bytes()); // I40E_AQ_DRIVER_UNLOADING
-        let _ = self.send_command(mmio, OPC_QUEUE_SHUTDOWN, 0, params, None, false);
+        let _ = self.send_command(regs, OPC_QUEUE_SHUTDOWN, 0, params, None, false);
 
-        mmio.write32(regs::PF_ATQLEN, 0);
-        mmio.write32(regs::PF_ATQBAL, 0);
-        mmio.write32(regs::PF_ATQBAH, 0);
-        mmio.write32(regs::PF_ATQH, 0);
-        mmio.write32(regs::PF_ATQT, 0);
+        regs.pf_atqlen().set(0);
+        regs.pf_atqbal().set(0);
+        regs.pf_atqbah().set(0);
+        regs.pf_atqh().set(0);
+        regs.pf_atqt().set(0);
 
-        mmio.write32(regs::PF_ARQLEN, 0);
-        mmio.write32(regs::PF_ARQBAL, 0);
-        mmio.write32(regs::PF_ARQBAH, 0);
-        mmio.write32(regs::PF_ARQH, 0);
-        mmio.write32(regs::PF_ARQT, 0);
-        regs::flush(mmio);
+        regs.pf_arqlen().set(0);
+        regs.pf_arqbal().set(0);
+        regs.pf_arqbah().set(0);
+        regs.pf_arqh().set(0);
+        regs.pf_arqt().set(0);
+        flush(regs);
     }
 }

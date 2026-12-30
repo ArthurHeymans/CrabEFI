@@ -1,6 +1,11 @@
 use super::controller::{SetupPacket, UsbController, UsbDevice, UsbError, UsbSpeed};
 use super::port::{Control, PortController, RootCommand, RootKind, RootStatus};
-use super::uhci_regs::{PORTSC, USBCMD, USBSTS, UhciRegs};
+use super::uhci_regs::{
+    PORTSC, USBCMD, USBSTS,
+    uhci::{self, Interface as _},
+    uhci_portsc,
+};
+use crate::arch::x86::port_regs::PortIo;
 use crate::arch::{flush_cache_range, invalidate_cache_range};
 use crate::barrier;
 use crate::dma::DmaCell;
@@ -8,7 +13,7 @@ use crate::drivers::pci::{self, PciAddress, PciDevice};
 use crate::exec;
 use crate::time::{Timeout, wait_for};
 use core::ptr;
-use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
+use tock_registers::{Read, RegisterArray, Write};
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Default)]
@@ -302,8 +307,15 @@ impl UhciController {
     }
 
     #[inline]
-    fn regs(&self) -> UhciRegs {
-        UhciRegs::new(self.io_base)
+    fn regs(&self) -> uhci::Real {
+        // SAFETY: the I/O BAR of a UHCI controller is its register block.
+        unsafe { uhci::Real::new(PortIo::new(self.io_base)) }
+    }
+
+    #[inline]
+    fn portsc(&self, port: u8) -> uhci_portsc::Real {
+        let port = self.regs().portsc().get(port.into());
+        port.expect("UHCI has two ports")
     }
 
     // Stop/start take at most 100 ms each, and reset recovery 160 ms.
@@ -973,7 +985,7 @@ impl PortController for UhciController {
     }
 
     fn root_status(&self, port: u8) -> RootStatus {
-        let status = self.regs().portsc(port).extract();
+        let status = self.portsc(port).extract();
         RootStatus {
             connected: status.is_set(PORTSC::CCS),
             changed: status.is_set(PORTSC::CSC),
@@ -984,7 +996,7 @@ impl PortController for UhciController {
     }
 
     fn root_command(&mut self, port: u8, command: RootCommand) {
-        let reg = self.regs().portsc(port);
+        let reg = self.portsc(port);
         reg.set(root_port_write(reg.get(), command));
     }
 }

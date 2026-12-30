@@ -2,16 +2,16 @@ pub mod blk;
 mod queue;
 
 use core::mem::ManuallyDrop;
-use core::ptr::NonNull;
 
-use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
-use tock_registers::registers::{ReadOnly, ReadWrite};
-use tock_registers::{register_bitfields, register_structs};
+use tock_registers::{Read, Span, Write, register_bitfields, register_map};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-use crate::drivers::mmio::MmioRegion;
+use crate::drivers::mmio::{Mmio, MmioRegion};
 use crate::drivers::pci::{self, BarType, PciDevice};
 use crate::{barrier, exec, time};
+
+use common_cfg::Interface as _;
+use split_address::Interface as _;
 
 /// PCI vendor ID of every virtio device.
 pub const VENDOR_ID: u16 = 0x1af4;
@@ -40,7 +40,7 @@ impl CfgType {
     /// Size and alignment the structure needs (sections 4.1.4.3 to 4.1.4.6).
     fn layout(self) -> (usize, u64) {
         match self {
-            Self::Common => (size_of::<CommonCfg>(), 4),
+            Self::Common => (common_cfg::Real::<Mmio>::SIZE, 4),
             Self::Notify => (2, 2),
             Self::Device => (0, 4),
         }
@@ -80,27 +80,33 @@ register_bitfields! [
     ]
 ];
 
-register_structs! {
+register_map! {
+    #![bus(Mmio)]
     /// `struct virtio_pci_common_cfg` as of Virtio 1.0 (section 4.1.4.3).
     /// 64-bit queue addresses are written as low then high halves.
-    CommonCfg {
-        (0x00 => device_feature_select: ReadWrite<u32>),
-        (0x04 => device_feature: ReadOnly<u32>),
-        (0x08 => driver_feature_select: ReadWrite<u32>),
-        (0x0c => driver_feature: ReadWrite<u32>),
-        (0x10 => _config_msix_vector: ReadWrite<u16>),
-        (0x12 => num_queues: ReadOnly<u16>),
-        (0x14 => device_status: ReadWrite<u8, STATUS::Register>),
-        (0x15 => config_generation: ReadOnly<u8>),
-        (0x16 => queue_select: ReadWrite<u16>),
-        (0x18 => queue_size: ReadWrite<u16>),
-        (0x1a => _queue_msix_vector: ReadWrite<u16>),
-        (0x1c => queue_enable: ReadWrite<u16>),
-        (0x1e => queue_notify_off: ReadOnly<u16>),
-        (0x20 => queue_desc: [ReadWrite<u32>; 2]),
-        (0x28 => queue_driver: [ReadWrite<u32>; 2]),
-        (0x30 => queue_device: [ReadWrite<u32>; 2]),
-        (0x38 => @END),
+    common_cfg {
+        0x00 => device_feature_select: u32 { Read, Write },
+        0x04 => device_feature: u32 { Read },
+        0x08 => driver_feature_select: u32 { Read, Write },
+        0x0c => driver_feature: u32 { Read, Write },
+        0x10 => _config_msix_vector: u16 { Read, Write },
+        0x12 => num_queues: u16 { Read },
+        0x14 => device_status: STATUS::Register { Read, Write },
+        0x15 => config_generation: u8 { Read },
+        0x16 => queue_select: u16 { Read, Write },
+        0x18 => queue_size: u16 { Read, Write },
+        0x1a => _queue_msix_vector: u16 { Read, Write },
+        0x1c => queue_enable: u16 { Read, Write },
+        0x1e => queue_notify_off: u16 { Read },
+        0x20 => queue_desc: split_address,
+        0x28 => queue_driver: split_address,
+        0x30 => queue_device: split_address,
+    },
+
+    /// 64-bit address in two 32-bit registers.
+    split_address {
+        0x0 => low: u32 { Write },
+        0x4 => high: u32 { Write },
     }
 }
 
@@ -246,7 +252,7 @@ struct Notifier {
 }
 
 struct Transport {
-    common: NonNull<CommonCfg>,
+    common: common_cfg::Real,
     notify: MmioRegion,
     notify_multiplier: u32,
     device: DeviceConfig,
@@ -265,8 +271,9 @@ impl Transport {
             .device
             .ok_or(VirtioError::MissingCapability(CfgType::Device))?;
         Ok(Self {
-            // `map_structure` checked size and alignment for `CommonCfg`.
-            common: NonNull::new(common.base() as *mut CommonCfg).expect("MMIO base is nonzero"),
+            // SAFETY: a mapped common configuration structure of this device,
+            // whose size and alignment `map_structure` checked.
+            common: unsafe { common.registers(0) },
             notify,
             notify_multiplier,
             device: DeviceConfig {
@@ -276,17 +283,10 @@ impl Transport {
         })
     }
 
-    fn common(&self) -> &CommonCfg {
-        // SAFETY: points to a mapped, aligned `CommonCfg` in a device BAR
-        // (checked in `map_structure`) for the firmware's lifetime.
-        unsafe { self.common.as_ref() }
-    }
-
     fn reset_started(&self) -> impl Fn() -> bool {
-        self.common().device_status.set(0);
-        let common = self.common;
-        // SAFETY: as in `common()`.
-        move || unsafe { common.as_ref() }.device_status.get() == 0
+        let status = self.common.device_status();
+        status.set(0);
+        move || status.get() == 0
     }
 
     async fn reset(&self) -> Result<(), VirtioError> {
@@ -308,31 +308,31 @@ impl Transport {
     }
 
     fn fail(&self) {
-        self.common().device_status.modify(STATUS::FAILED::SET);
+        self.common.device_status().modify(STATUS::FAILED::SET);
     }
 
     fn device_features(&self) -> u64 {
-        let common = self.common();
-        common.device_feature_select.set(0);
-        let low = common.device_feature.get();
-        common.device_feature_select.set(1);
-        let high = common.device_feature.get();
+        let common = self.common;
+        common.device_feature_select().set(0);
+        let low = common.device_feature().get();
+        common.device_feature_select().set(1);
+        let high = common.device_feature().get();
         u64::from(low) | (u64::from(high) << 32)
     }
 
     fn set_driver_features(&self, features: u64) {
-        let common = self.common();
-        common.driver_feature_select.set(0);
-        common.driver_feature.set(features as u32);
-        common.driver_feature_select.set(1);
-        common.driver_feature.set((features >> 32) as u32);
+        let common = self.common;
+        common.driver_feature_select().set(0);
+        common.driver_feature().set(features as u32);
+        common.driver_feature_select().set(1);
+        common.driver_feature().set((features >> 32) as u32);
     }
 
     /// Steps 2 to 6 of section 3.1.1 on a freshly reset device: accept the
     /// offered subset of `wanted` device-specific features. No DMA memory is
     /// involved yet, so a failure only marks the device failed.
     fn negotiate(self, wanted: u64) -> Result<Negotiated, VirtioError> {
-        let status = &self.common().device_status;
+        let status = self.common.device_status();
         status.write(STATUS::ACKNOWLEDGE::SET);
         status.write(STATUS::ACKNOWLEDGE::SET + STATUS::DRIVER::SET);
         let offered = self.device_features();
@@ -368,8 +368,8 @@ impl Transport {
     }
 
     fn needs_reset(&self) -> bool {
-        self.common()
-            .device_status
+        self.common
+            .device_status()
             .is_set(STATUS::DEVICE_NEEDS_RESET)
     }
 }
@@ -404,11 +404,11 @@ impl Negotiated {
         &self,
         read: impl Fn(&DeviceConfig) -> Result<T, VirtioError>,
     ) -> Result<T, VirtioError> {
-        let common = self.transport.common();
+        let common = self.transport.common;
         for _ in 0..CONFIG_READ_ATTEMPTS {
-            let before = common.config_generation.get();
+            let before = common.config_generation().get();
             let value = read(&self.transport.device)?;
-            if common.config_generation.get() == before {
+            if common.config_generation().get() == before {
                 return Ok(value);
             }
         }
@@ -417,12 +417,12 @@ impl Negotiated {
 
     /// Largest size the device allows for queue `index`, or 0 if it has none.
     fn queue_max_size(&self, index: u16) -> u16 {
-        let common = self.transport.common();
-        if index >= common.num_queues.get() {
+        let common = self.transport.common;
+        if index >= common.num_queues().get() {
             return 0;
         }
-        common.queue_select.set(index);
-        common.queue_size.get()
+        common.queue_select().set(index);
+        common.queue_size().get()
     }
 }
 
@@ -454,26 +454,26 @@ impl<M> Attached<M> {
         queue: impl FnOnce(&M) -> &queue::SplitQueue,
     ) -> Result<Notifier, VirtioError> {
         let transport = self.transport();
-        let common = transport.common();
-        common.queue_select.set(index);
+        let common = transport.common;
+        common.queue_select().set(index);
         let offset =
-            u64::from(common.queue_notify_off.get()) * u64::from(transport.notify_multiplier);
+            u64::from(common.queue_notify_off().get()) * u64::from(transport.notify_multiplier);
         let doorbell = transport
             .notify
             .try_subregion(offset, 2)
             .map_err(|_| VirtioError::BadNotifyOffset)?;
         let queue = queue(&self.memory);
-        let write = |register: &[ReadWrite<u32>; 2], address: u64| {
-            register[0].set(address as u32);
-            register[1].set((address >> 32) as u32);
+        let write = |register: split_address::Real, address: u64| {
+            register.low().set(address as u32);
+            register.high().set((address >> 32) as u32);
         };
-        common.queue_size.set(queue.size());
-        write(&common.queue_desc, queue.descriptor_address());
-        write(&common.queue_driver, queue.driver_address());
-        write(&common.queue_device, queue.device_address());
+        common.queue_size().set(queue.size());
+        write(common.queue_desc(), queue.descriptor_address());
+        write(common.queue_driver(), queue.driver_address());
+        write(common.queue_device(), queue.device_address());
         // The zeroed rings must reach memory before the device may read them.
         barrier::mmio_write();
-        common.queue_enable.set(1);
+        common.queue_enable().set(1);
         Ok(Notifier {
             doorbell,
             queue: index,
@@ -482,7 +482,7 @@ impl<M> Attached<M> {
 
     /// Finish initialization (section 3.1.1 step 8).
     fn driver_ok(&self) -> Result<(), VirtioError> {
-        let status = &self.transport().common().device_status;
+        let status = self.transport().common.device_status();
         status.modify(STATUS::DRIVER_OK::SET);
         let reported = status.extract();
         if !reported.is_set(STATUS::DRIVER_OK)
@@ -515,7 +515,7 @@ impl<M> Drop for Attached<M> {
     }
 }
 
-// SAFETY: the MMIO pointer stays valid for the firmware's lifetime and is
+// SAFETY: the registers stay valid for the firmware's lifetime and are
 // only used through `&self`/`&mut self` of its single owner.
 unsafe impl Send for Transport {}
 

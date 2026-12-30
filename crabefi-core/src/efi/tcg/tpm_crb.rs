@@ -10,32 +10,51 @@
 
 use super::tpm_tis::TpmTransport;
 use super::types::TcgError;
-use crate::drivers::mmio::MmioRegion;
+use crate::drivers::mmio::{Mmio, MmioRegion};
 use crate::platform::CrbStart;
+use crb::Interface as _;
+use tock_registers::fields::FieldValue;
+use tock_registers::{DataType, Read, Span, Write, register_bitfields, register_map};
 
-const LOC_STATE: u64 = 0x00;
-const LOC_CTRL: u64 = 0x08;
-const LOC_STATE_ASSIGNED: u32 = 1 << 1;
-const LOC_STATE_ACTIVE_MASK: u32 = 0x7 << 2;
-const LOC_STATE_REG_VALID: u32 = 1 << 7;
-const LOC_CTRL_REQUEST_ACCESS: u32 = 1;
+register_map! {
+    #![bus(Mmio)]
+    /// The locality 0 registers, whose control area starts at 0x40.
+    crb {
+        0x00 => loc_state: LOC_STATE::Register { Read },
+        0x04 => _,
+        0x08 => loc_ctrl: LOC_CTRL::Register { Write },
+        0x0c => _,
+        0x40 => ctrl_req: CTRL_REQ::Register { Read, Write },
+        0x44 => ctrl_sts: CTRL_STS::Register { Read },
+        0x48 => ctrl_cancel: CTRL_CANCEL::Register { Write },
+        0x4c => ctrl_start: CTRL_START::Register { Read, Write },
+        0x50 => _,
+        0x58 => ctrl_cmd_size: u32 { Read },
+        0x5c => ctrl_cmd_laddr: u32 { Read },
+        0x60 => ctrl_cmd_haddr: u32 { Read },
+        0x64 => ctrl_rsp_size: u32 { Read, Write },
+        0x68 => ctrl_rsp_laddr: u32 { Read },
+        0x6c => ctrl_rsp_haddr: u32 { Read },
+    }
+}
 
 const CONTROL_AREA: u64 = 0x40;
-const CTRL_REQ: u64 = 0x40;
-const CTRL_STS: u64 = 0x44;
-const CTRL_CANCEL: u64 = 0x48;
-const CTRL_START: u64 = 0x4c;
-const CTRL_CMD_SIZE: u64 = 0x58;
-const CTRL_CMD_LADDR: u64 = 0x5c;
-const CTRL_CMD_HADDR: u64 = 0x60;
-const CTRL_RSP_SIZE: u64 = 0x64;
-const CTRL_RSP_ADDR: u64 = 0x68;
-const REGISTERS_SIZE: usize = CTRL_RSP_ADDR as usize + 8;
-const CTRL_REQ_CMD_READY: u32 = 1 << 0;
-const CTRL_REQ_GO_IDLE: u32 = 1 << 1;
-const CTRL_STS_ERROR: u32 = 1 << 0;
-const CTRL_START_INVOKE: u32 = 1;
-const CTRL_CANCEL_INVOKE: u32 = 1;
+
+register_bitfields![u32,
+    LOC_STATE [
+        ASSIGNED OFFSET(1) NUMBITS(1) [],
+        ACTIVE_LOCALITY OFFSET(2) NUMBITS(3) [],
+        REG_VALID OFFSET(7) NUMBITS(1) []
+    ],
+    LOC_CTRL [REQUEST_ACCESS OFFSET(0) NUMBITS(1) []],
+    CTRL_REQ [
+        CMD_READY OFFSET(0) NUMBITS(1) [],
+        GO_IDLE OFFSET(1) NUMBITS(1) []
+    ],
+    CTRL_STS [ERROR OFFSET(0) NUMBITS(1) []],
+    CTRL_CANCEL [INVOKE OFFSET(0) NUMBITS(1) []],
+    CTRL_START [INVOKE OFFSET(0) NUMBITS(1) []]
+];
 
 const HEADER_SIZE: usize = 10;
 
@@ -44,57 +63,51 @@ const TIMEOUT_B_US: u64 = 2_000_000;
 const TIMEOUT_C_US: u64 = 750_000;
 const TIMEOUT_MAX_US: u64 = 90_000_000;
 
-struct CrbRegisters(MmioRegion);
-
-impl CrbRegisters {
-    fn read(&self, offset: u64) -> u32 {
-        self.0.read32(offset)
-    }
-
-    fn write(&self, offset: u64, value: u32) {
-        self.0.write32(offset, value);
-    }
-
-    fn wait(&self, offset: u64, timeout_us: u64, done: impl Fn(u32) -> bool) -> Result<(), u32> {
-        let start_us = crate::logger::get_us_since_boot();
-        loop {
-            let value = self.read(offset);
-            if done(value) {
-                return Ok(());
-            }
-            if crate::logger::get_us_since_boot().saturating_sub(start_us) >= timeout_us {
-                return Err(value);
-            }
-            core::hint::spin_loop();
-        }
-    }
-
-    fn request_locality(&self) -> Result<(), TcgError> {
-        const GRANTED: u32 = LOC_STATE_REG_VALID | LOC_STATE_ASSIGNED;
-        let granted = |state: u32| state & (GRANTED | LOC_STATE_ACTIVE_MASK) == GRANTED;
-        if granted(self.read(LOC_STATE)) {
+/// Poll until `register` has the fields of `expected`, or return its last value.
+fn wait<R>(
+    register: impl Read<DataType = R>,
+    timeout_us: u64,
+    expected: FieldValue<u32, R::LongName>,
+) -> Result<(), u32>
+where
+    R: DataType<Value = u32, LongName: Copy>,
+{
+    let start_us = crate::logger::get_us_since_boot();
+    loop {
+        let value = register.extract();
+        if value.matches_all(expected) {
             return Ok(());
         }
-        self.write(LOC_CTRL, LOC_CTRL_REQUEST_ACCESS);
-        self.wait(LOC_STATE, TIMEOUT_A_US, granted)
-            .map_err(|state| {
-                log::error!("TPM CRB: locality 0 not granted (LOC_STATE={:#x})", state);
-                TcgError::InternalError
-            })
-    }
-
-    fn command_ready(&self) -> Result<(), TcgError> {
-        self.write(CTRL_REQ, CTRL_REQ_CMD_READY);
-        self.wait(CTRL_REQ, TIMEOUT_C_US, |req| req & CTRL_REQ_CMD_READY == 0)
-            .map_err(|req| {
-                log::error!("TPM CRB: not ready for a command (CTRL_REQ={:#x})", req);
-                TcgError::InternalError
-            })
+        if crate::logger::get_us_since_boot().saturating_sub(start_us) >= timeout_us {
+            return Err(value.get());
+        }
+        core::hint::spin_loop();
     }
 }
 
+fn request_locality(regs: crb::Real) -> Result<(), TcgError> {
+    let granted =
+        LOC_STATE::REG_VALID::SET + LOC_STATE::ASSIGNED::SET + LOC_STATE::ACTIVE_LOCALITY.val(0);
+    if regs.loc_state().matches_all(granted) {
+        return Ok(());
+    }
+    regs.loc_ctrl().write(LOC_CTRL::REQUEST_ACCESS::SET);
+    wait(regs.loc_state(), TIMEOUT_A_US, granted).map_err(|state| {
+        log::error!("TPM CRB: locality 0 not granted (LOC_STATE={:#x})", state);
+        TcgError::InternalError
+    })
+}
+
+fn command_ready(regs: crb::Real) -> Result<(), TcgError> {
+    regs.ctrl_req().write(CTRL_REQ::CMD_READY::SET);
+    wait(regs.ctrl_req(), TIMEOUT_C_US, CTRL_REQ::CMD_READY::CLEAR).map_err(|req| {
+        log::error!("TPM CRB: not ready for a command (CTRL_REQ={:#x})", req);
+        TcgError::InternalError
+    })
+}
+
 pub struct CrbMmio {
-    regs: CrbRegisters,
+    regs: MmioRegion,
     start: CrbStart,
     command: MmioRegion,
     command_size: u32,
@@ -121,22 +134,24 @@ impl CrbMmio {
             return Err(TcgError::InternalError);
         }
         // SAFETY: the caller guarantees the register page is mapped.
-        let regs = unsafe { MmioRegion::try_new(base, REGISTERS_SIZE) }.map_err(|e| {
-            log::info!("No usable TPM CRB at {:#x}: {}", control_area, e);
-            TcgError::InternalError
-        })?;
-        let regs = CrbRegisters(regs);
+        let region =
+            unsafe { MmioRegion::try_new(base, crb::Real::<Mmio>::SIZE) }.map_err(|e| {
+                log::info!("No usable TPM CRB at {:#x}: {}", control_area, e);
+                TcgError::InternalError
+            })?;
+        // SAFETY: the caller guarantees a CRB control area.
+        let regs: crb::Real = unsafe { region.registers(0) };
         if start == CrbStart::Crb {
-            regs.request_locality()?;
-            regs.command_ready()?;
+            request_locality(regs)?;
+            command_ready(regs)?;
         }
 
         let command_addr =
-            u64::from(regs.read(CTRL_CMD_LADDR)) | (u64::from(regs.read(CTRL_CMD_HADDR)) << 32);
-        let command_size = regs.read(CTRL_CMD_SIZE);
+            u64::from(regs.ctrl_cmd_laddr().get()) | (u64::from(regs.ctrl_cmd_haddr().get()) << 32);
+        let command_size = regs.ctrl_cmd_size().get();
         let response_addr =
-            u64::from(regs.read(CTRL_RSP_ADDR)) | (u64::from(regs.read(CTRL_RSP_ADDR + 4)) << 32);
-        let mut response_size = regs.read(CTRL_RSP_SIZE);
+            u64::from(regs.ctrl_rsp_laddr().get()) | (u64::from(regs.ctrl_rsp_haddr().get()) << 32);
+        let mut response_size = regs.ctrl_rsp_size().get();
 
         let buffer = |address: u64, size: u32| {
             if (size as usize) < HEADER_SIZE {
@@ -182,7 +197,7 @@ impl CrbMmio {
             response_size
         );
         Ok(Self {
-            regs,
+            regs: region,
             start,
             command,
             command_size,
@@ -192,20 +207,26 @@ impl CrbMmio {
         })
     }
 
+    fn regs(&self) -> crb::Real {
+        // SAFETY: as in `open`.
+        unsafe { self.regs.registers(0) }
+    }
+
     fn execute(&mut self, cmd: &[u8]) -> Result<(), TcgError> {
+        let regs = self.regs();
         if self.start == CrbStart::Crb {
-            self.regs.command_ready()?;
+            command_ready(regs)?;
         }
-        if self.regs.read(CTRL_START) & CTRL_START_INVOKE != 0 {
+        if regs.ctrl_start().is_set(CTRL_START::INVOKE) {
             log::error!("TPM CRB: previous command still running");
             return Err(TcgError::InternalError);
         }
         self.command.write_bytes(0, cmd);
         if self.start == CrbStart::Acpi {
-            self.regs.write(CTRL_RSP_SIZE, self.response_size);
+            regs.ctrl_rsp_size().set(self.response_size);
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        self.regs.write(CTRL_START, CTRL_START_INVOKE);
+        regs.ctrl_start().write(CTRL_START::INVOKE::SET);
 
         // TIMEOUT_MAX, before the log-only fallback.
         let timeout_us = if self.start == CrbStart::Acpi && !self.answered {
@@ -213,19 +234,19 @@ impl CrbMmio {
         } else {
             TIMEOUT_MAX_US
         };
-        let done = |start: u32| start & CTRL_START_INVOKE == 0;
-        if self.regs.wait(CTRL_START, timeout_us, done).is_err() {
+        let done = CTRL_START::INVOKE::CLEAR;
+        if wait(regs.ctrl_start(), timeout_us, done).is_err() {
             log::error!("TPM CRB: command {:02x?} timed out", &cmd[6..10]);
             if self.start == CrbStart::Crb {
-                self.regs.write(CTRL_CANCEL, CTRL_CANCEL_INVOKE);
-                let _ = self.regs.wait(CTRL_START, TIMEOUT_B_US, done);
-                self.regs.write(CTRL_CANCEL, 0);
+                regs.ctrl_cancel().write(CTRL_CANCEL::INVOKE::SET);
+                let _ = wait(regs.ctrl_start(), TIMEOUT_B_US, done);
+                regs.ctrl_cancel().set(0);
             }
             return Err(TcgError::InternalError);
         }
-        let status = self.regs.read(CTRL_STS);
-        if status & CTRL_STS_ERROR != 0 {
-            log::error!("TPM CRB: TPM in error state (CTRL_STS={:#x})", status);
+        let status = regs.ctrl_sts().extract();
+        if status.is_set(CTRL_STS::ERROR) {
+            log::error!("TPM CRB: TPM in error state (CTRL_STS={:#x})", status.get());
             return Err(TcgError::InternalError);
         }
         self.answered = true;
@@ -269,8 +290,8 @@ impl TpmTransport for CrbMmio {
             .execute(cmd)
             .and_then(|()| self.read_response(response));
         match self.start {
-            CrbStart::Crb => self.regs.write(CTRL_REQ, CTRL_REQ_GO_IDLE),
-            CrbStart::Acpi => self.regs.write(CTRL_RSP_SIZE, self.response_size),
+            CrbStart::Crb => self.regs().ctrl_req().write(CTRL_REQ::GO_IDLE::SET),
+            CrbStart::Acpi => self.regs().ctrl_rsp_size().set(self.response_size),
         }
         log::debug!(
             "TPM CRB: command {:02x?} took {} us",

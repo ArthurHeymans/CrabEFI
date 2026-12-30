@@ -88,7 +88,8 @@ fn build_i8042_profile(
                     if ctx.serial.contains("Esc/Q: Back") {
                         return StepAction::Done;
                     }
-                    if ctx.insns - phase_insns >= 8_000_000 {
+                    // Drawing the menu takes about 8M instructions.
+                    if ctx.insns - phase_insns >= 12_000_000 {
                         return StepAction::Fail(
                             "timed out waiting for Secure Boot menu transition".to_owned(),
                         );

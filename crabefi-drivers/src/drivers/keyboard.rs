@@ -1,8 +1,6 @@
 use spin::Mutex;
-use tock_registers::interfaces::{Readable, Writeable};
 
-use super::i8042::{Config, ConfigByte, Controller, Status, StatusByte, ports};
-use crate::arch::x86::port_regs::{PortAliased8, PortReadWrite8};
+use super::i8042::{Config, ConfigByte, Controller, Status, StatusByte};
 use crate::time::Timeout;
 
 /// Controller commands (written to port 0x64)
@@ -29,39 +27,9 @@ mod response {
     pub const SELF_TEST_PASS: u8 = 0xAA;
 }
 
-struct PS2Ports {
-    /// Data port (0x60) - read/write keyboard data
-    data: PortReadWrite8<()>,
-    /// Status register (read) / Command register (write) at port 0x64
-    status_cmd: PortAliased8<Status::Register, ()>,
-}
+struct PS2Ports;
 
-impl PS2Ports {
-    const fn new() -> Self {
-        Self {
-            data: PortReadWrite8::new(ports::DATA),
-            status_cmd: PortAliased8::new(ports::STATUS_CMD),
-        }
-    }
-}
-
-impl Controller for PS2Ports {
-    fn status(&self) -> StatusByte {
-        self.status_cmd.extract()
-    }
-
-    fn read_data(&self) -> u8 {
-        self.data.get()
-    }
-
-    fn write_data(&self, byte: u8) {
-        self.data.set(byte);
-    }
-
-    fn write_command(&self, byte: u8) {
-        self.status_cmd.set(byte);
-    }
-}
+impl Controller for PS2Ports {}
 
 /// Maximum time (ms) to wait for the keyboard BAT (Basic Assurance Test)
 /// response after sending the RESET command.
@@ -113,7 +81,7 @@ impl KeyboardState {
             },
             extended: false,
             pause_skip: 0,
-            ports: PS2Ports::new(),
+            ports: PS2Ports,
         }
     }
 
@@ -154,7 +122,7 @@ pub fn init() {
     log::debug!("Initializing PS/2 keyboard controller");
 
     // 0xFF means no hardware
-    if kb.ports.status_cmd.get() == 0xFF {
+    if kb.ports.status().get() == 0xFF {
         log::warn!("No PS/2 keyboard controller found");
         kb.init_state = InitState::Failed;
         return;
@@ -181,7 +149,7 @@ pub fn init() {
         return;
     }
 
-    let result = kb.ports.data.get();
+    let result = kb.ports.read_data();
     if result != 0x55 {
         log::warn!("PS/2 controller self-test failed: {:#x}", result);
         kb.init_state = InitState::Failed;
@@ -210,7 +178,7 @@ pub fn init() {
         return;
     }
 
-    let result = kb.ports.data.get();
+    let result = kb.ports.read_data();
     if result != 0x00 {
         log::warn!("PS/2 keyboard port test failed: {:#x}", result);
         kb.init_state = InitState::Failed;
@@ -229,7 +197,7 @@ pub fn init() {
         return;
     }
 
-    let mut config = ConfigByte::new(kb.ports.data.get());
+    let mut config = ConfigByte::new(kb.ports.read_data());
 
     // Poll translated set 2, enabling only the keyboard. AUX must stay
     // inhibited until RESET/BAT and the keyboard command exchange complete.
@@ -253,14 +221,14 @@ pub fn init() {
         return;
     }
 
-    kb.ports.data.set(config.get());
+    kb.ports.write_data(config.get());
 
     if !kb.wait_input_ready() {
         log::warn!("PS/2 keyboard not ready for RESET command");
         kb.init_state = InitState::Failed;
         return;
     }
-    kb.ports.data.set(kb_cmd::RESET);
+    kb.ports.write_data(kb_cmd::RESET);
 
     let deadline = Timeout::from_ms(BAT_SPINUP_TIMEOUT_MS);
     kb.init_state = InitState::WaitingForBat {
@@ -333,7 +301,7 @@ fn poll_bat_completion(kb: &mut KeyboardState) {
             // A mouse/touchpad byte arrived while we were waiting for BAT.
             // Route it to the AUX FIFO so the mouse driver can process it;
             // do NOT treat it as a keyboard BAT response.
-            let byte = kb.ports.data.get();
+            let byte = kb.ports.read_data();
             #[cfg(feature = "ui")]
             crate::drivers::mouse::push_aux_byte(byte);
             #[cfg(not(feature = "ui"))]
@@ -346,7 +314,7 @@ fn poll_bat_completion(kb: &mut KeyboardState) {
             return;
         }
 
-        let byte = kb.ports.data.get();
+        let byte = kb.ports.read_data();
         match classify_bat_response(status, byte, resends, deadline.is_expired()) {
             BatDecision::KeepWaiting => {
                 if byte != response::ACK {
@@ -362,7 +330,7 @@ fn poll_bat_completion(kb: &mut KeyboardState) {
                         deadline: raw_deadline,
                         resends: next_resends,
                     };
-                    kb.ports.data.set(kb_cmd::RESET);
+                    kb.ports.write_data(kb_cmd::RESET);
                     log::debug!(
                         "PS/2 keyboard BAT: RESEND ({}/{}), retrying RESET",
                         next_resends,
@@ -457,7 +425,7 @@ pub fn cleanup() {
         return;
     }
 
-    kb.ports.data.set(config.get());
+    kb.ports.write_data(config.get());
     let _ = kb.wait_input_ready();
 
     log::debug!("PS/2 keyboard controller ready for OS (IRQ1 enabled)");
@@ -482,7 +450,7 @@ fn read_config_byte_stable(kb: &KeyboardState) -> Option<u8> {
                 return None;
             }
             let status = kb.ports.status();
-            let byte = kb.ports.data.get();
+            let byte = kb.ports.read_data();
             if !status.is_set(Status::AUX_DATA) {
                 reply = Some(byte);
                 break;
@@ -555,7 +523,7 @@ fn try_read_key() -> Option<(u16, u16)> {
     }
 
     if status.is_set(Status::AUX_DATA) {
-        let byte = kb.ports.data.get();
+        let byte = kb.ports.read_data();
         #[cfg(feature = "ui")]
         crate::drivers::mouse::push_aux_byte(byte);
         #[cfg(not(feature = "ui"))]
@@ -563,7 +531,7 @@ fn try_read_key() -> Option<(u16, u16)> {
         return None;
     }
 
-    let scancode = kb.ports.data.get();
+    let scancode = kb.ports.read_data();
 
     process_scancode(&mut kb, scancode)
 }

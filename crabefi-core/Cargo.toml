@@ -100,7 +100,7 @@ object = { workspace = true }
 bitflags = "2"
 embassy-futures = "0.1"
 spin = "0.12"
-tock-registers = "0.10"
+tock-registers = { workspace = true }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 rflasher-core = { optional = true, git = "https://github.com/ArthurHeymans/rflasher.git", rev = "a37c758fd373b4c23d631c20b78a64c1210205c3", default-features = false }
 rflasher-internal = { optional = true, git = "https://github.com/ArthurHeymans/rflasher.git", rev = "a37c758fd373b4c23d631c20b78a64c1210205c3", default-features = false }

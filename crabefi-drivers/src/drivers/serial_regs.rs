@@ -1,17 +1,7 @@
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod uart16550 {
-    use tock_registers::register_bitfields;
+    use tock_registers::{Read, Write, register_bitfields, register_map};
 
-    use crate::arch::x86::port_regs::{PortAliased8, PortReadOnly8, PortReadWrite8};
-
-    const DATA_OFFSET: u16 = 0; // THR (write) / RBR (read), DLL when DLAB=1
-    const IER_OFFSET: u16 = 1; // Interrupt Enable, DLM when DLAB=1
-    const IIR_FCR_OFFSET: u16 = 2; // IIR (read) / FCR (write)
-    const LCR_OFFSET: u16 = 3; // Line Control Register
-    const MCR_OFFSET: u16 = 4; // Modem Control Register
-    const LSR_OFFSET: u16 = 5; // Line Status Register
-    const MSR_OFFSET: u16 = 6; // Modem Status Register
-    const SCRATCH_OFFSET: u16 = 7; // Scratch Register
+    use crate::drivers::serial::Uart16550Bus;
 
     register_bitfields![u8,
         /// Interrupt Enable Register (offset 1)
@@ -139,69 +129,37 @@ pub mod uart16550 {
         ],
     ];
 
-    pub struct Uart16550Regs {
-        base: u16,
-    }
+    register_map! {
+        #![bus(Uart16550Bus)]
+        /// Offsets count registers; the bus knows their spacing.
+        pub(crate) registers {
+            /// THR (write) / RBR (read), or DLL when DLAB=1
+            0 => data: u8 { Read, Write },
+            1 => ier: IER::Register { Read, Write },
+            /// High byte of the divisor when DLAB=1
+            #[aliased]
+            1 => dlm: u8 { Read, Write },
+            2 => iir: IIR::Register { Read },
+            #[aliased]
+            2 => fcr: FCR::Register { Write },
+            3 => lcr: LCR::Register { Read, Write },
+            4 => mcr: MCR::Register { Read, Write },
+            5 => lsr: LSR::Register { Read },
+            6 => msr: MSR::Register { Read },
+            7 => scratch: u8 { Read, Write },
+        },
 
-    impl Uart16550Regs {
-        pub const fn new(base: u16) -> Self {
-            Self { base }
-        }
-
-        /// THR (write) / RBR (read), or DLL when DLAB=1.
-        #[inline]
-        pub fn data(&self) -> PortReadWrite8<()> {
-            PortReadWrite8::new(self.base + DATA_OFFSET)
-        }
-
-        /// IER, or DLM when DLAB=1.
-        #[inline]
-        pub fn dlm(&self) -> PortReadWrite8<()> {
-            PortReadWrite8::new(self.base + IER_OFFSET)
-        }
-
-        #[inline]
-        pub fn ier(&self) -> PortReadWrite8<IER::Register> {
-            PortReadWrite8::new(self.base + IER_OFFSET)
-        }
-
-        /// IIR (read) / FCR (write)
-        #[inline]
-        pub fn iir_fcr(&self) -> PortAliased8<IIR::Register, FCR::Register> {
-            PortAliased8::new(self.base + IIR_FCR_OFFSET)
-        }
-
-        #[inline]
-        pub fn lcr(&self) -> PortReadWrite8<LCR::Register> {
-            PortReadWrite8::new(self.base + LCR_OFFSET)
-        }
-
-        #[inline]
-        pub fn mcr(&self) -> PortReadWrite8<MCR::Register> {
-            PortReadWrite8::new(self.base + MCR_OFFSET)
-        }
-
-        #[inline]
-        pub fn lsr(&self) -> PortReadOnly8<LSR::Register> {
-            PortReadOnly8::new(self.base + LSR_OFFSET)
-        }
-
-        #[inline]
-        pub fn msr(&self) -> PortReadOnly8<MSR::Register> {
-            PortReadOnly8::new(self.base + MSR_OFFSET)
-        }
-
-        #[inline]
-        pub fn scratch(&self) -> PortReadWrite8<()> {
-            PortReadWrite8::new(self.base + SCRATCH_OFFSET)
-        }
+        /// UART Status Register of the DesignWare 8250. Reading it acknowledges
+        /// Busy Detect.
+        pub(crate) dw_usr: u8 { Read },
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 pub mod pl011 {
-    use tock_registers::register_bitfields;
-    use tock_registers::registers::{ReadOnly, ReadWrite, WriteOnly};
+    use tock_registers::{Read, Write, register_bitfields, register_map};
+
+    use crate::drivers::mmio::Mmio;
 
     register_bitfields![u32,
         /// Flag Register (UARTFR, offset 0x18)
@@ -278,43 +236,38 @@ pub mod pl011 {
         ],
     ];
 
-    /// PL011 UART MMIO register layout (PL011 TRM)
-    #[repr(C)]
-    pub struct Pl011Registers {
-        /// Data Register (0x00)
-        pub dr: ReadWrite<u32>,
-        /// Receive Status / Error Clear (0x04)
-        pub rsr_ecr: ReadWrite<u32>,
-        /// Reserved (0x08–0x14)
-        _reserved0: [u32; 4],
-        /// Flag Register (0x18)
-        pub fr: ReadOnly<u32, FR::Register>,
-        /// Reserved (0x1C)
-        _reserved1: u32,
-        /// IrDA Low-Power Counter (0x20)
-        pub ilpr: ReadWrite<u32>,
-        /// Integer Baud Rate Divisor (0x24)
-        pub ibrd: ReadWrite<u32>,
-        /// Fractional Baud Rate Divisor (0x28)
-        pub fbrd: ReadWrite<u32>,
-        /// Line Control Register (0x2C)
-        pub lcr_h: ReadWrite<u32, LCR_H::Register>,
-        /// Control Register (0x30)
-        pub cr: ReadWrite<u32, CR::Register>,
-        /// Interrupt FIFO Level Select (0x34)
-        pub ifls: ReadWrite<u32>,
-        /// Interrupt Mask Set/Clear (0x38)
-        pub imsc: ReadWrite<u32>,
-        /// Raw Interrupt Status (0x3C)
-        pub ris: ReadOnly<u32>,
-        /// Masked Interrupt Status (0x40)
-        pub mis: ReadOnly<u32>,
-        /// Interrupt Clear Register (0x44)
-        pub icr: WriteOnly<u32>,
+    register_map! {
+        #![bus(Mmio)]
+        /// PL011 UART MMIO register layout (PL011 TRM)
+        pub registers {
+            /// Data Register
+            0x00 => dr: u32 { Read, Write },
+            /// Receive Status / Error Clear
+            0x04 => rsr_ecr: u32 { Read, Write },
+            0x08 => _,
+            /// Flag Register
+            0x18 => fr: FR::Register { Read },
+            0x1c => _,
+            /// IrDA Low-Power Counter
+            0x20 => ilpr: u32 { Read, Write },
+            /// Integer Baud Rate Divisor
+            0x24 => ibrd: u32 { Read, Write },
+            /// Fractional Baud Rate Divisor
+            0x28 => fbrd: u32 { Read, Write },
+            /// Line Control Register
+            0x2c => lcr_h: LCR_H::Register { Read, Write },
+            /// Control Register
+            0x30 => cr: CR::Register { Read, Write },
+            /// Interrupt FIFO Level Select
+            0x34 => ifls: u32 { Read, Write },
+            /// Interrupt Mask Set/Clear
+            0x38 => imsc: u32 { Read, Write },
+            /// Raw Interrupt Status
+            0x3c => ris: u32 { Read },
+            /// Masked Interrupt Status
+            0x40 => mis: u32 { Read },
+            /// Interrupt Clear Register
+            0x44 => icr: u32 { Write },
+        }
     }
-
-    // Safety: Pl011Registers is only accessed through a static reference obtained
-    // from a fixed MMIO address. The hardware registers are inherently shared and
-    // volatile access is handled by tock-registers internally.
-    unsafe impl Sync for Pl011Registers {}
 }
