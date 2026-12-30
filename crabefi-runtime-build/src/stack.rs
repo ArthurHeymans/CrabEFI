@@ -32,8 +32,9 @@ struct Node {
 
 const PRIVATE_STACK_HEADROOM: u64 = 16 * 1024;
 
-const FIRMWARE_CALLS: [&str; 2] = [
+const FIRMWARE_CALLS: [&str; 3] = [
     "crabefi_runtime_image::arch::aarch64::reset",
+    "crabefi_runtime_image::arch::aarch64::secure_monitor_call",
     "crabefi_runtime_image::arch::riscv64::reset",
 ];
 

@@ -1,6 +1,6 @@
 use super::super::capsule::{CAPSULE_UPDATE_GUID, CAPSULE_UPDATE_NAME};
 use super::{
-    DeferredSink, VariableContext, VariableRequest, apply_variable, check_runtime_access,
+    DeferredSink, Keeper, VariableContext, VariableRequest, apply_variable, check_runtime_access,
     timestamp_is_after,
 };
 use crate::{
@@ -69,7 +69,12 @@ pub fn prepare_retained_staging(lease: &mut state::Lease) -> Result<(), efi::Sta
     }
     let data = region.prepare_retained()?.to_le_bytes();
     let guid = *CAPSULE_UPDATE_GUID.as_bytes();
-    let (store, transaction) = (&mut variables.store, &mut variables.transaction);
+    let state::RuntimeStore {
+        store,
+        transaction,
+        keeper,
+        ..
+    } = variables;
     if store
         .find(&guid, CAPSULE_UPDATE_NAME, false)
         .and_then(|slot| store.data(slot))
@@ -78,7 +83,7 @@ pub fn prepare_retained_staging(lease: &mut state::Lease) -> Result<(), efi::Sta
         return Ok(());
     }
     apply_variable(
-        VariableContext::boot(store, transaction, bridge),
+        VariableContext::boot(store, transaction, bridge, keeper),
         VariableRequest {
             guid,
             name: CAPSULE_UPDATE_NAME,
@@ -97,9 +102,22 @@ pub fn replay_deferred(lease: &mut state::Lease) -> Result<usize, efi::Status> {
     if bridge == 0 {
         return Err(efi::Status::WRITE_PROTECTED);
     }
-    let (store, transaction) = (&mut variables.store, &mut variables.transaction);
+    let state::RuntimeStore {
+        store,
+        transaction,
+        keeper,
+        ..
+    } = variables;
     region.replay(|record, authenticated, deletion| {
-        replay_record(store, transaction, bridge, record, authenticated, deletion)
+        replay_record(
+            store,
+            transaction,
+            bridge,
+            keeper,
+            record,
+            authenticated,
+            deletion,
+        )
     })
 }
 
@@ -107,6 +125,7 @@ pub(super) fn replay_record(
     store: &mut VariableStore,
     transaction: &mut VariableTransaction,
     bridge: u64,
+    keeper: &mut Keeper,
     record: &deferred::VariableRecord<'_>,
     authenticated: bool,
     deletion: bool,
@@ -167,7 +186,10 @@ pub(super) fn replay_record(
     if !authenticated && !deletion && record.data.is_empty() {
         return Ok(());
     }
-    let result = apply_variable(VariableContext::boot(store, transaction, bridge), request);
+    let result = apply_variable(
+        VariableContext::boot(store, transaction, bridge, keeper),
+        request,
+    );
     replay_apply_result(result, authenticated, deletion)
 }
 

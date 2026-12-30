@@ -1,4 +1,5 @@
-//! The variables in flash, for whoever owns them.
+//! The variables in flash, for whoever owns them: the runtime image with the
+//! platform's flash, or payload MM.
 
 use crabefi_efi_types::varstore::log::{self, Media, NewRecord, Overflow, VariableLog};
 use crabefi_runtime_abi::{
@@ -31,6 +32,10 @@ impl<M: Media> FlashStore<M> {
         let mut log = VariableLog::open(media, size, erase_block).map_err(status)?;
         log.check().map_err(status)?;
         Ok(Self(log))
+    }
+
+    pub fn media(&mut self) -> &mut M {
+        self.0.media()
     }
 
     pub fn load(

@@ -5,7 +5,6 @@ mod time;
 mod variables;
 
 pub use address::{convert_pointer, set_virtual_address_map};
-#[cfg(feature = "mm")]
 pub use capsule::is_capsule_staging_variable;
 pub use capsule::{query_capsule_capabilities, update_capsule};
 pub use reset::reset_system;
@@ -18,6 +17,7 @@ pub use time::{
 #[cfg(feature = "mm")]
 pub use variables::auth_timestamp_floor;
 pub use variables::{
-    get_next_variable_name, get_variable, prepare_retained_staging, query_variable_info,
-    replay_deferred, set_variable,
+    Keeper, flash_ranges, get_next_variable_name, get_variable, open_store,
+    prepare_retained_staging, query_variable_info, replay_deferred, set_variable,
+    write_firmware_variable,
 };

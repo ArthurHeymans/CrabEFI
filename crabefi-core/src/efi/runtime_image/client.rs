@@ -136,9 +136,39 @@ unsafe impl Send for RuntimeImageClient {}
 unsafe impl Sync for RuntimeImageClient {}
 
 impl RuntimeImageClient {
-    pub fn import_variable(&self, variable: Variable<'_>) -> Result<(), Status> {
+    /// Let the image keep the variables in the flash its platform linked into
+    /// it. `NOT_FOUND` if it has none.
+    pub fn open_store(&self) -> Result<(), Status> {
+        status_result((self.exports.open_store)())
+    }
+
+    /// Durably write and publish a variable that belongs to the firmware, in the
+    /// flash of the image.
+    pub fn write_firmware_variable(&self, variable: Variable<'_>) -> Result<(), Status> {
         let record = variable.record()?;
         // SAFETY: the record and the buffers it names are live for this call.
+        status_result(unsafe { (self.exports.write_firmware_variable)(&record) })
+    }
+
+    /// The timestamp that a newer authenticated write of `variable` has to
+    /// exceed, `None` if it never had one. Attributes and data are ignored.
+    pub fn variable_timestamp(
+        &self,
+        variable: Variable<'_>,
+    ) -> Result<Option<VariableTimestamp>, Status> {
+        let record = variable.record()?;
+        let mut timestamp = VariableTimestamp::default();
+        // SAFETY: as in `write_firmware_variable`; `timestamp` is live, too.
+        match status_result(unsafe { (self.exports.variable_timestamp)(&record, &mut timestamp) }) {
+            Ok(()) => Ok(Some(timestamp)),
+            Err(Status::NOT_FOUND) => Ok(None),
+            Err(status) => Err(status),
+        }
+    }
+
+    pub fn import_variable(&self, variable: Variable<'_>) -> Result<(), Status> {
+        let record = variable.record()?;
+        // SAFETY: as in `write_firmware_variable`.
         status_result(unsafe { (self.exports.import_variable)(&record) })
     }
 

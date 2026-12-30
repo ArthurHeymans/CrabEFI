@@ -7,6 +7,14 @@ macro_rules! runtime_exports {
             import_relocation: runtime_image_import_relocation
                 => unsafe extern "C" fn(*const $crate::RelocationImport) -> usize;
             activate: runtime_image_activate => extern "C" fn(u64) -> usize;
+            open_store: runtime_image_open_store => extern "C" fn() -> usize;
+            write_firmware_variable: runtime_image_write_firmware_variable
+                => unsafe extern "C" fn(*const $crate::VariableImport) -> usize;
+            variable_timestamp: runtime_image_variable_timestamp
+                => unsafe extern "C" fn(
+                    *const $crate::VariableImport,
+                    *mut $crate::VariableTimestamp,
+                ) -> usize;
             import_variable: runtime_image_import_variable
                 => unsafe extern "C" fn(*const $crate::VariableImport) -> usize;
             prepare_retained_staging: runtime_image_prepare_retained_staging

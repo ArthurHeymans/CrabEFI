@@ -1,6 +1,4 @@
-#[cfg(feature = "secure-boot")]
 use crabefi_efi_types::authentication::EfiTime;
-#[cfg(feature = "secure-boot")]
 use crabefi_runtime_abi::VariableTimestamp;
 pub use r_efi::efi::*;
 
@@ -25,7 +23,6 @@ pub fn status(result: Result<(), Status>) -> Status {
     }
 }
 
-#[cfg(feature = "secure-boot")]
 pub fn efi_time_from_timestamp(value: VariableTimestamp) -> EfiTime {
     EfiTime {
         year: value.year,
@@ -42,7 +39,6 @@ pub fn efi_time_from_timestamp(value: VariableTimestamp) -> EfiTime {
     }
 }
 
-#[cfg(feature = "secure-boot")]
 pub fn timestamp_from_efi_time(value: EfiTime) -> VariableTimestamp {
     VariableTimestamp {
         year: value.year,

@@ -9,12 +9,11 @@
 use crabefi_efi_types::varstore::log::Overflow;
 #[cfg(feature = "secure-boot")]
 use crabefi_runtime_abi::VariableTimestamp;
-use r_efi::efi::Guid;
-#[cfg(target_arch = "x86_64")]
-use r_efi::efi::Status;
+use r_efi::efi::{Guid, Status};
 
 use super::{VarStoreError, persistence};
 use crate::cell::LocalCell;
+use crate::efi::runtime_image::{self, client::Variable};
 
 pub(crate) trait VariableOwner: Sync {
     /// Durably write and publish a variable of the firmware, which SetVariable
@@ -50,7 +49,6 @@ pub(crate) fn owner() -> &'static dyn VariableOwner {
     OWNER.get()
 }
 
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn set_owner(owner: &'static dyn VariableOwner) {
     OWNER.set(owner);
 }
@@ -85,7 +83,56 @@ impl VariableOwner for BootFirmware {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+/// The runtime image, with the flash its platform linked into it.
+pub(crate) struct RuntimeImage;
+
+impl VariableOwner for RuntimeImage {
+    fn write_firmware_variable(
+        &self,
+        guid: &Guid,
+        name: &[u16],
+        attributes: u32,
+        data: &[u8],
+        _overflow: Overflow,
+    ) -> Result<(), VarStoreError> {
+        if data.len() > crabefi_runtime_abi::MAX_VARIABLE_DATA_SIZE {
+            return Err(VarStoreError::DataTooLarge);
+        }
+        runtime_image::installed()
+            .ok_or(VarStoreError::NotInitialized)?
+            .write_firmware_variable(Variable {
+                guid,
+                name,
+                attributes,
+                data,
+                timestamp: None,
+            })
+            .map_err(write_error)
+    }
+
+    #[cfg(feature = "secure-boot")]
+    fn timestamp(
+        &self,
+        guid: &Guid,
+        name: &[u16],
+    ) -> Result<Option<VariableTimestamp>, VarStoreError> {
+        runtime_image::installed()
+            .ok_or(VarStoreError::NotInitialized)?
+            .variable_timestamp(Variable {
+                guid,
+                name,
+                attributes: 0,
+                data: &[],
+                timestamp: None,
+            })
+            .map_err(|_| VarStoreError::StorageFailure)
+    }
+
+    fn serves_os(&self) -> bool {
+        true
+    }
+}
+
 fn write_error(status: Status) -> VarStoreError {
     match status {
         Status::OUT_OF_RESOURCES => VarStoreError::StoreFull,

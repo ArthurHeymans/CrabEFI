@@ -85,7 +85,7 @@ fn handoff_validates_architecture_mechanism_pairs() {
     x86.time.mechanism = time_mechanism::X86_CMOS;
     x86.reset.io_or_mmio_base = 0xcf9;
     assert_eq!(x86.validate(), Ok(()));
-    for version in [0, 1, 3] {
+    for version in [0, ABI_VERSION - 1, ABI_VERSION + 1] {
         let mut incompatible = valid_handoff(architecture::X86_64);
         incompatible.abi_version = version;
         assert_eq!(incompatible.validate(), Err(HandoffError::Version));

@@ -13,6 +13,7 @@ use crate::{
     deferred::{DeferredRegion, DeferredTransaction},
     efi,
     relocation::{Absolute64, SectionKind, SectionRecord},
+    services::Keeper,
     store::{VariableStore, VariableTransaction},
     tables::ImageTables,
 };
@@ -348,6 +349,7 @@ pub struct RuntimeStore {
     pub store: VariableStore,
     pub transaction: VariableTransaction,
     pub deferred_transaction: DeferredTransaction,
+    pub keeper: Keeper,
 }
 
 impl RuntimeStore {
@@ -356,6 +358,7 @@ impl RuntimeStore {
             store: VariableStore::new(),
             transaction: VariableTransaction::new(),
             deferred_transaction: DeferredTransaction::new(),
+            keeper: Keeper::Firmware,
         }
     }
 }
@@ -478,6 +481,17 @@ pub fn begin_virtual_transition() -> Result<*mut RuntimeState, efi::Status> {
         return Err(efi::Status::UNSUPPORTED);
     }
     Ok(RUNTIME_STATE.get())
+}
+
+/// The variable store during a virtual transition.
+///
+/// # Safety
+///
+/// The caller holds the lock [`begin_virtual_transition`] took, and no other
+/// reference to the store.
+pub unsafe fn transition_store<'a>() -> &'a mut RuntimeStore {
+    // SAFETY: the lock serializes every access.
+    unsafe { &mut *RUNTIME_VARIABLE_STORE.get() }
 }
 
 pub fn abort_virtual_transition() {

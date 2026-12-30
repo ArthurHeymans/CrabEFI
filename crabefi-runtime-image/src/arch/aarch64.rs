@@ -52,3 +52,32 @@ pub fn reset(config: Option<ResetConfig>, reset_type: efi::ResetType) -> ! {
         unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
     }
 }
+
+/// Call the secure monitor (SMC calling convention, 64 bit) and return x0.
+///
+/// The stack audit takes such a call only from here: the monitor has a stack of
+/// its own.
+///
+/// # Safety
+///
+/// The caller answers for what `function` does, also to memory `arguments`
+/// point to. The monitor takes physical addresses.
+#[inline(never)]
+pub unsafe fn secure_monitor_call(function: u32, arguments: [u64; 3]) -> u64 {
+    let [x1, x2, x3] = arguments;
+    let result;
+    // SAFETY: forwarded from the caller. The convention preserves the
+    // registers that the C ABI does.
+    unsafe {
+        core::arch::asm!(
+            "smc #0",
+            inlateout("x0") u64::from(function) => result,
+            in("x1") x1,
+            in("x2") x2,
+            in("x3") x3,
+            clobber_abi("C"),
+            options(nostack)
+        );
+    }
+    result
+}

@@ -84,6 +84,7 @@ impl Fixture {
                 phase,
                 bridge,
                 target: Target::new(
+                    &mut Keeper::Firmware,
                     phase,
                     bridge,
                     Some(DeferredSink {
@@ -637,6 +638,7 @@ fn replay_into(
                 &mut target.store,
                 &mut target.transaction,
                 successful_bridge as *const () as u64,
+                &mut Keeper::Firmware,
                 record,
                 authenticated,
                 deletion,
@@ -832,7 +834,7 @@ fn write_protection_wins_over_a_missing_backend() {
             VariableContext {
                 phase: Phase::SealedPhysical,
                 target: Target::Nothing,
-                ..VariableContext::boot(&mut store, &mut transaction, 0)
+                ..VariableContext::boot(&mut store, &mut transaction, 0, &mut Keeper::Firmware)
             },
             VariableRequest {
                 guid: TEST_GUID,
@@ -1432,4 +1434,39 @@ fn fixture_timestamp(year: u16) -> VariableTimestamp {
         second: 6,
         ..VariableTimestamp::default()
     }
+}
+
+/// With platform flash that failed to open, a journal from an earlier boot must
+/// not take writes: nobody replays it while the flash is broken.
+#[test]
+fn failed_flash_does_not_fall_back_to_the_journal() {
+    let mut fixture = Fixture::retained();
+    let journal = fixture.buffer.clone();
+    for phase in [Phase::BootActive, Phase::SealedPhysical, Phase::Virtual] {
+        let status = efi::status(apply_variable(
+            VariableContext {
+                store: &mut fixture.store,
+                transaction: &mut fixture.transaction,
+                phase,
+                bridge: successful_bridge as *const () as u64,
+                target: Target::new(
+                    &mut Keeper::Nobody,
+                    phase,
+                    successful_bridge as *const () as u64,
+                    Some(DeferredSink {
+                        transaction: &mut fixture.deferred_transaction,
+                        region: DeferredRegion::new(&mut fixture.buffer),
+                    }),
+                ),
+            },
+            VariableRequest {
+                guid: TEST_GUID,
+                name: &[b'N' as u16],
+                attributes: RAW_ATTRIBUTES,
+                data: &[1],
+            },
+        ));
+        assert_eq!(status, efi::Status::UNSUPPORTED, "{phase:?}");
+    }
+    assert!(fixture.buffer == journal);
 }
