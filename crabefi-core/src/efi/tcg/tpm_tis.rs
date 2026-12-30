@@ -21,8 +21,10 @@ use super::types::{
     SHA1_DIGEST_SIZE, TPM_ALG_SHA1, TPM_ALG_SHA256, TPM_ALG_SHA384, TPM_ALG_SHA512, TaggedDigest,
     TcgError, digest_size_for_algorithm,
 };
-use crate::drivers::mmio::MmioRegion;
+use crate::drivers::mmio::{Mmio, MmioRegion};
 use crate::platform::{Tpm2Device, TpmDigest, TpmError, TpmPcrBanks};
+use tis::Interface as _;
+use tock_registers::{Read, Span, Write, register_bitfields, register_map};
 use zerocopy::{
     FromBytes, Immutable, KnownLayout, Unaligned,
     big_endian::{U16, U32},
@@ -30,26 +32,48 @@ use zerocopy::{
 
 pub const TIS_BASE_ADDRESS: u64 = 0xFED4_0000;
 
-const TIS_LOCALITY_SIZE: usize = 0x1000;
+register_map! {
+    #![bus(Mmio)]
+    /// One locality page.
+    tis {
+        0x000 => access: ACCESS::Register { Read, Write },
+        0x001 => _,
+        /// Byte 0 of the 32-bit TPM_STS.
+        0x018 => sts: STS::Register { Read, Write },
+        0x019 => burst_count_low: u8 { Read },
+        0x01a => burst_count_high: u8 { Read },
+        /// Byte 3 of TPM_STS.
+        0x01b => sts_ext: STS_EXT::Register { Write },
+        0x01c => _,
+        0x024 => data_fifo: u8 { Read, Write },
+        0x025 => _,
+        0xf00 => did_vid: DID_VID::Register { Read },
+        0xf04 => _: 0xfc,
+    }
+}
 
-const TPM_ACCESS: u64 = 0x000;
-const TPM_STS: u64 = 0x018;
-/// TIS register: Data FIFO (read/write command and response bytes).
-const TPM_DATA_FIFO: u64 = 0x024;
-/// TIS register: Device ID / Vendor ID.
-const TPM_DID_VID: u64 = 0xF00;
+register_bitfields![u8,
+    ACCESS [
+        REQUEST_USE OFFSET(1) NUMBITS(1) [],
+        ACTIVE_LOCALITY OFFSET(5) NUMBITS(1) [],
+        VALID OFFSET(7) NUMBITS(1) []
+    ],
+    STS [
+        EXPECT OFFSET(3) NUMBITS(1) [],
+        DATA_AVAIL OFFSET(4) NUMBITS(1) [],
+        GO OFFSET(5) NUMBITS(1) [],
+        COMMAND_READY OFFSET(6) NUMBITS(1) [],
+        VALID OFFSET(7) NUMBITS(1) []
+    ],
+    STS_EXT [CANCEL OFFSET(0) NUMBITS(1) []]
+];
 
-const ACCESS_VALID: u8 = 1 << 7;
-const ACCESS_ACTIVE_LOCALITY: u8 = 1 << 5;
-const ACCESS_REQUEST_USE: u8 = 1 << 1;
-
-const STS_VALID: u8 = 1 << 7;
-const STS_COMMAND_READY: u8 = 1 << 6;
-const STS_DATA_AVAIL: u8 = 1 << 4;
-const STS_EXPECT: u8 = 1 << 3;
-const STS_GO: u8 = 1 << 5;
-const STS_CANCEL_OFFSET: u64 = TPM_STS + 3;
-const STS_CANCEL: u8 = 1;
+register_bitfields![u32,
+    DID_VID [
+        VID OFFSET(0) NUMBITS(16) [],
+        DID OFFSET(16) NUMBITS(16) []
+    ]
+];
 
 const TPM_RC_SUCCESS: u32 = 0x000;
 const TPM2_RC_TESTING: u32 = 0x90A;
@@ -164,16 +188,17 @@ impl TisMmio {
             return Err(TcgError::InternalError);
         }
         // SAFETY: the caller guarantees `base` is a TIS locality page.
-        let regs = unsafe { MmioRegion::try_new(base, TIS_LOCALITY_SIZE) }.map_err(|e| {
+        let regs = unsafe { MmioRegion::try_new(base, tis::Real::<Mmio>::SIZE) }.map_err(|e| {
             log::error!("TPM TIS base {:#x} unusable: {}", base, e);
             TcgError::InternalError
         })?;
-        let did_vid = regs.read32(TPM_DID_VID);
-        if did_vid == 0xFFFF_FFFF || did_vid == 0 {
+        let tpm = Self { regs };
+        let did_vid = tpm.regs().did_vid().extract();
+        if did_vid.get() == 0xFFFF_FFFF || did_vid.get() == 0 {
             log::info!(
                 "No TPM device detected at {:#x} (DID_VID={:#x})",
                 base,
-                did_vid
+                did_vid.get()
             );
             return Err(TcgError::InternalError);
         }
@@ -181,36 +206,37 @@ impl TisMmio {
         log::info!(
             "TPM TIS detected at {:#x}: VID={:#06x}, DID={:#06x}",
             base,
-            did_vid & 0xFFFF,
-            (did_vid >> 16) & 0xFFFF,
+            did_vid.read(DID_VID::VID),
+            did_vid.read(DID_VID::DID),
         );
 
-        let tpm = Self { regs };
         tpm.request_locality()?;
         Ok(tpm)
     }
 
+    fn regs(&self) -> tis::Real {
+        // SAFETY: `open` got a TIS locality page.
+        unsafe { self.regs.registers(0) }
+    }
+
     fn burst_count(&self) -> usize {
-        let lo = self.regs.read8(TPM_STS + 1) as u16;
-        let hi = self.regs.read8(TPM_STS + 2) as u16;
-        ((hi << 8) | lo) as usize
+        let low = self.regs().burst_count_low().get();
+        let high = self.regs().burst_count_high().get();
+        u16::from_le_bytes([low, high]).into()
     }
 
     fn request_locality(&self) -> Result<(), TcgError> {
-        let access = self.regs.read8(TPM_ACCESS);
-        if access & (ACCESS_VALID | ACCESS_ACTIVE_LOCALITY) == ACCESS_VALID | ACCESS_ACTIVE_LOCALITY
-        {
+        let access = self.regs().access();
+        let granted = ACCESS::VALID::SET + ACCESS::ACTIVE_LOCALITY::SET;
+        if access.matches_all(granted) {
             return Ok(());
         }
 
-        self.regs.write8(TPM_ACCESS, ACCESS_REQUEST_USE);
+        access.write(ACCESS::REQUEST_USE::SET);
 
         let start_us = crate::logger::get_us_since_boot();
         while !tpm_wait_expired(start_us, TPM_TIMEOUT_A_US) {
-            let access = self.regs.read8(TPM_ACCESS);
-            if access & (ACCESS_VALID | ACCESS_ACTIVE_LOCALITY)
-                == ACCESS_VALID | ACCESS_ACTIVE_LOCALITY
-            {
+            if access.matches_all(granted) {
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -221,12 +247,11 @@ impl TisMmio {
     }
 
     fn wait_command_ready(&self) -> Result<(), TcgError> {
-        self.regs.write8(TPM_STS, STS_COMMAND_READY);
+        self.regs().sts().write(STS::COMMAND_READY::SET);
 
         let start_us = crate::logger::get_us_since_boot();
         while !tpm_wait_expired(start_us, TPM_TIMEOUT_B_US) {
-            let sts = self.regs.read8(TPM_STS);
-            if sts & STS_COMMAND_READY != 0 {
+            if self.regs().sts().is_set(STS::COMMAND_READY) {
                 return Ok(());
             }
             core::hint::spin_loop();
@@ -246,9 +271,9 @@ impl TisMmio {
             core::hint::spin_loop();
         }
 
-        let sts = self.regs.read8(TPM_STS);
+        let sts = self.regs().sts().get();
         let burst = self.burst_count();
-        let access = self.regs.read8(TPM_ACCESS);
+        let access = self.regs().access().get();
         log::error!(
             "TPM TIS: timeout waiting for burst count (access={:#x}, sts={:#x}, burst={})",
             access,
@@ -261,14 +286,14 @@ impl TisMmio {
     fn wait_command_accepted(&self) -> Result<(), TcgError> {
         let start_us = crate::logger::get_us_since_boot();
         while !tpm_wait_expired(start_us, TPM_TIMEOUT_C_US) {
-            let sts = self.regs.read8(TPM_STS);
-            if sts & STS_VALID != 0 && sts & STS_EXPECT == 0 {
+            let accepted = STS::VALID::SET + STS::EXPECT::CLEAR;
+            if self.regs().sts().matches_all(accepted) {
                 return Ok(());
             }
             core::hint::spin_loop();
         }
 
-        let sts = self.regs.read8(TPM_STS);
+        let sts = self.regs().sts().get();
         log::error!(
             "TPM TIS: timeout waiting for command acceptance (sts={:#x})",
             sts
@@ -277,7 +302,7 @@ impl TisMmio {
     }
 
     fn finish_command(&self) {
-        self.regs.write8(TPM_STS, STS_COMMAND_READY);
+        self.regs().sts().write(STS::COMMAND_READY::SET);
     }
 
     pub fn send_command(&mut self, cmd: &[u8], response: &mut [u8]) -> Result<usize, TcgError> {
@@ -295,7 +320,7 @@ impl TisMmio {
             while written < cmd.len() {
                 let burst = self.wait_burst_count()?.min(cmd.len() - written);
                 for &byte in &cmd[written..written + burst] {
-                    self.regs.write8(TPM_DATA_FIFO, byte);
+                    self.regs().data_fifo().set(byte);
                 }
                 written += burst;
             }
@@ -308,17 +333,17 @@ impl TisMmio {
             return Err(e);
         }
 
-        self.regs.write8(TPM_STS, STS_GO);
+        self.regs().sts().write(STS::GO::SET);
 
         let mut data_available = false;
         let start_us = crate::logger::get_us_since_boot();
         while !tpm_wait_expired(start_us, TPM_TIMEOUT_MAX_US) {
-            let sts = self.regs.read8(TPM_STS);
-            if sts & (STS_VALID | STS_DATA_AVAIL) == (STS_VALID | STS_DATA_AVAIL) {
+            let sts = self.regs().sts().extract();
+            if sts.matches_all(STS::VALID::SET + STS::DATA_AVAIL::SET) {
                 data_available = true;
                 break;
             }
-            if sts & STS_COMMAND_READY != 0 {
+            if sts.is_set(STS::COMMAND_READY) {
                 log::error!("TPM TIS: command completed with no data");
                 self.finish_command();
                 return Err(TcgError::InternalError);
@@ -327,12 +352,12 @@ impl TisMmio {
         }
         if !data_available {
             log::warn!("TPM TIS: command timed out; requesting cancellation");
-            self.regs.write8(STS_CANCEL_OFFSET, STS_CANCEL);
+            self.regs().sts_ext().write(STS_EXT::CANCEL::SET);
 
             let cancel_start_us = crate::logger::get_us_since_boot();
             while !tpm_wait_expired(cancel_start_us, TPM_TIMEOUT_B_US) {
-                let sts = self.regs.read8(TPM_STS);
-                if sts & (STS_VALID | STS_DATA_AVAIL) == (STS_VALID | STS_DATA_AVAIL) {
+                let sts = self.regs().sts();
+                if sts.matches_all(STS::VALID::SET + STS::DATA_AVAIL::SET) {
                     data_available = true;
                     break;
                 }
@@ -356,7 +381,7 @@ impl TisMmio {
                 }
             };
             for _ in 0..burst {
-                response[offset] = self.regs.read8(TPM_DATA_FIFO);
+                response[offset] = self.regs().data_fifo().get();
                 offset += 1;
             }
         }
@@ -381,7 +406,7 @@ impl TisMmio {
                 }
             };
             for _ in 0..burst {
-                response[offset] = self.regs.read8(TPM_DATA_FIFO);
+                response[offset] = self.regs().data_fifo().get();
                 offset += 1;
             }
         }
