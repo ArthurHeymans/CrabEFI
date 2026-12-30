@@ -364,7 +364,7 @@ fn recorded_timestamp(
 
 #[cfg(feature = "secure-boot")]
 fn timestamp_is_after(timestamp: VariableTimestamp, other: VariableTimestamp) -> bool {
-    auth::efi_time_from_timestamp(timestamp).is_after(&auth::efi_time_from_timestamp(other))
+    efi::efi_time_from_timestamp(timestamp).is_after(&efi::efi_time_from_timestamp(other))
 }
 
 #[cfg(not(feature = "secure-boot"))]
@@ -459,7 +459,7 @@ fn verify<'a>(
     )?;
     Ok(Verified {
         payload: verified.payload,
-        timestamp: Some(auth::timestamp_from_efi_time(verified.timestamp)),
+        timestamp: Some(efi::timestamp_from_efi_time(verified.timestamp)),
         secure_variable: verified.secure_variable,
         private_signer: verified.private_signer,
     })

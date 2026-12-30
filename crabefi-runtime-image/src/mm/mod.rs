@@ -7,9 +7,7 @@ use core::ops::Range;
 use core::ptr::{addr_of, addr_of_mut, read_unaligned, write_unaligned};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crabefi_efi_types::varstore::log::Record;
 use crabefi_runtime_abi::{BridgeRequest, MAX_VARIABLE_NAME_LEN, bridge_operation};
-use zerocopy::IntoBytes;
 
 use crate::efi;
 use crate::mm_protocol::{
@@ -207,16 +205,12 @@ fn init(context: *const CallContext) -> Result<(), ()> {
         lease.advance(Phase::Loaded);
         lease.advance(Phase::Importing);
     }
-    // SAFETY: single-threaded SMM init; NAME/DATA are MM-private scratch.
-    let (name_buf, data_buf) = unsafe { (&mut *addr_of_mut!(NAME), &mut *addr_of_mut!(DATA)) };
-    let mut next = store.next_live(None).map_err(drop)?;
-    while let Some(record) = next {
-        import(store, &record, name_buf, data_buf)?;
-        next = store.next_live(Some(&record)).map_err(drop)?;
-    }
     {
         let mut lease = state::lease_in(&[Phase::Importing]).map_err(drop)?;
-        lease.parts_mut().1.store.refresh_policy();
+        let (_, variables) = lease.parts_mut();
+        store
+            .load(&mut variables.store, &mut variables.transaction)
+            .map_err(drop)?;
         lease.advance(Phase::BootActive);
     }
 
@@ -239,46 +233,6 @@ fn init(context: *const CallContext) -> Result<(), ()> {
     Ok(())
 }
 
-fn import(
-    store: &mut Store,
-    record: &Record,
-    name_buf: &mut [u16],
-    data_buf: &mut [u8],
-) -> Result<(), ()> {
-    let name = name_buf
-        .get_mut(..record.name_size as usize / 2)
-        .filter(|name| size_of_val(*name) == record.name_size as usize)
-        .ok_or(())?;
-    let data = data_buf.get_mut(..record.data_size as usize).ok_or(())?;
-    store
-        .read(record.name_offset(), name.as_mut_bytes())
-        .map_err(drop)?;
-    if !data.is_empty() {
-        store.read(record.data_offset(), data).map_err(drop)?;
-    }
-    let length = name
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(name.len());
-    let name = name
-        .get(..length)
-        .filter(|_| (1..=MAX_VARIABLE_NAME_LEN).contains(&length))
-        .ok_or(())?;
-    let mut lease = state::lease_in(&[Phase::Importing]).map_err(drop)?;
-    let (_, variables) = lease.parts_mut();
-    variables
-        .store
-        .import(
-            &mut variables.transaction,
-            record.guid,
-            name,
-            efi::VariableAttributes::from_bits_retain(record.attributes),
-            data,
-            Some(crate::auth::timestamp_from_efi_time(record.timestamp)),
-        )
-        .map_err(drop)
-}
-
 unsafe extern "C" fn bridge(request: *const BridgeRequest) -> usize {
     // SAFETY: the image passes a request whose buffers live in SMRAM.
     let request = unsafe { &*request };
@@ -294,16 +248,8 @@ fn persist(request: &BridgeRequest) -> Result<(), efi::Status> {
     if name_len == 0 || name_len > MAX_VARIABLE_NAME_LEN || request.name_address == 0 {
         return Err(efi::Status::INVALID_PARAMETER);
     }
-    let mut terminated = [0u16; MAX_VARIABLE_NAME_LEN + 1];
     // SAFETY: image-owned SMRAM buffers of the given lengths.
-    let source =
-        unsafe { core::slice::from_raw_parts(request.name_address as *const u16, name_len) };
-    for (unit, &source) in terminated.iter_mut().zip(source) {
-        *unit = source;
-    }
-    let name = terminated
-        .get(..=name_len)
-        .ok_or(efi::Status::INVALID_PARAMETER)?;
+    let name = unsafe { core::slice::from_raw_parts(request.name_address as *const u16, name_len) };
     let data_len = request.data_len as usize;
     let data = if data_len == 0 {
         &[][..]
@@ -314,42 +260,24 @@ fn persist(request: &BridgeRequest) -> Result<(), efi::Status> {
     let timestamp = (request.timestamp_valid != 0).then_some(request.timestamp);
     // SAFETY: single-threaded SMM.
     let store = unsafe { (*addr_of_mut!(STORE)).as_mut() }.ok_or(efi::Status::NOT_READY)?;
-    let result = match request.operation {
-        bridge_operation::PERSIST_WRITE => store::write(
-            store,
-            &request.guid,
-            name,
-            request.attributes,
-            data,
-            timestamp,
-        ),
-        bridge_operation::PERSIST_DELETE if timestamp.is_some() => store::write(
-            store,
-            &request.guid,
-            name,
-            request.attributes,
-            &[],
-            timestamp,
-        ),
-        bridge_operation::PERSIST_DELETE => store.retire(&request.guid, name),
+    match request.operation {
+        bridge_operation::PERSIST_WRITE => {
+            store.write(&request.guid, name, request.attributes, data, timestamp)
+        }
+        bridge_operation::PERSIST_DELETE => {
+            store.delete(&request.guid, name, request.attributes, timestamp)
+        }
         bridge_operation::AUTHORIZE_SETUP_PK_DELETE
         | bridge_operation::AUTHORIZE_SETUP_SECURE_BOOT_ENABLE => {
-            return if firmware_phase()
-                && SETUP_AUTHORIZATION.load(Ordering::Acquire) == request.operation
+            if firmware_phase() && SETUP_AUTHORIZATION.load(Ordering::Acquire) == request.operation
             {
                 Ok(())
             } else {
                 Err(efi::Status::ACCESS_DENIED)
-            };
+            }
         }
-        _ => return Err(efi::Status::UNSUPPORTED),
-    };
-    result.map_err(|error| match error {
-        store::Error::Full => efi::Status::OUT_OF_RESOURCES,
-        store::Error::Invalid => efi::Status::INVALID_PARAMETER,
-        store::Error::Media(_) => efi::Status::DEVICE_ERROR,
-        store::Error::Corrupt | store::Error::Unauthenticated => efi::Status::VOLUME_CORRUPTED,
-    })
+        _ => Err(efi::Status::UNSUPPORTED),
+    }
 }
 
 extern "sysv64" fn mm_runtime(_argument: *mut u8) {
@@ -472,56 +400,33 @@ fn firmware_flash(
     }
 }
 
-fn firmware_owned(guid: &[u8; 16], name: &[u16]) -> bool {
-    crabefi_runtime_abi::capsule::is_esrt_last_attempt_variable(guid, name)
-        || crabefi_runtime_abi::event_log::is_event_log_variable(guid, name)
-        || services::is_capsule_staging_variable(guid, name)
-}
-
 fn set_firmware_variable(request: &Request, name: &[u16], data: &[u8]) -> efi::Status {
     let length = name
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(name.len());
-    let (Some(unterminated), Some(terminated)) = (name.get(..length), name.get(..=length)) else {
+    let Some(name) = name
+        .get(..length)
+        .filter(|name| (1..=MAX_VARIABLE_NAME_LEN).contains(&name.len()))
+    else {
         return efi::Status::INVALID_PARAMETER;
     };
-    if length == 0 || length > MAX_VARIABLE_NAME_LEN {
-        return efi::Status::INVALID_PARAMETER;
-    }
-    let guid = request.guid;
-    if !firmware_owned(&guid, unterminated)
-        || request.attributes
-            & (efi::VARIABLE_TIME_BASED_AUTHENTICATED_WRITE_ACCESS | efi::VARIABLE_APPEND_WRITE)
-            != 0
-    {
-        return efi::Status::ACCESS_DENIED;
-    }
     // SAFETY: single-threaded SMM.
     let Some(store) = (unsafe { (*addr_of_mut!(STORE)).as_mut() }) else {
         return efi::Status::NOT_READY;
     };
-    if let Err(error) = store::write(store, &guid, terminated, request.attributes, data, None) {
-        return match error {
-            store::Error::Full => efi::Status::OUT_OF_RESOURCES,
-            _ => efi::Status::DEVICE_ERROR,
-        };
-    }
     let Ok(mut lease) = state::lease_in(&[Phase::BootActive]) else {
         return efi::Status::DEVICE_ERROR;
     };
     let (_, variables) = lease.parts_mut();
-    match variables.store.import(
+    efi::status(store.write_firmware_variable(
+        &mut variables.store,
         &mut variables.transaction,
-        guid,
-        unterminated,
-        efi::VariableAttributes::from_bits_retain(request.attributes),
+        &request.guid,
+        name,
+        request.attributes,
         data,
-        None,
-    ) {
-        Ok(()) => efi::Status::SUCCESS,
-        Err(status) => status,
-    }
+    ))
 }
 
 fn dispatch(config: &InitConfig, request: &mut Request) -> efi::Status {

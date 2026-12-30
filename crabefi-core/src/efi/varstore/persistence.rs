@@ -5,12 +5,12 @@ use core::ops::DerefMut;
 
 use crabefi_efi_types::varstore;
 use crabefi_efi_types::varstore::log::{self as varlog, Media, NewRecord, Overflow, VariableLog};
-use crabefi_runtime_abi::VariableTimestamp;
+use crabefi_runtime_abi::{TerminatedName, VariableTimestamp};
 
 use crate::cell::Local;
 #[cfg(feature = "spi-flash")]
 use crate::drivers::spi;
-use crate::efi::utils::{TerminatedName, ucs2_len};
+use crate::efi::utils::ucs2_len;
 #[cfg(feature = "spi-flash")]
 use crate::platform::{
     FirmwareStorage, FirmwareStorageLocation, FirmwareStorageRegion, VariableStoreLocator,
