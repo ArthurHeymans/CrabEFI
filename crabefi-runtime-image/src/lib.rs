@@ -1,5 +1,4 @@
 #![cfg_attr(all(not(test), target_os = "none"), no_std)]
-#![cfg_attr(all(not(test), target_os = "none"), no_main)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod arch;
@@ -64,14 +63,10 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
 }
 
 #[cfg(all(not(test), target_os = "none"))]
-#[unsafe(no_mangle)]
 #[inline(never)]
 fn crabefi_runtime_panic_is_possible() {
     core::hint::black_box(());
 }
-
-#[cfg(all(not(test), not(target_os = "none")))]
-fn main() {}
 
 fn export_status(result: Result<(), efi::Status>) -> usize {
     efi::status(result).as_usize()

@@ -34,10 +34,15 @@ allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 fn_params_excessive_bools = "deny"
 
+[lib]
+name = "crabefi_runtime_image"
+path = "src/lib.rs"
+bench = false
+
 [[bin]]
 name = "crabefi-runtime-image"
-path = "src/main.rs"
-test = true
+path = "src/bin/crabefi-runtime-image.rs"
+test = false
 bench = false
 
 [profile.dev]

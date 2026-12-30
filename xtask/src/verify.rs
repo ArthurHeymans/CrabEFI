@@ -405,7 +405,7 @@ fn run_miri(root: &Path) -> Result<()> {
     let toolchain = format!("+{}", pinned_toolchain()?);
     let excluded_runs: &[(&str, &[&str])] = &[
         ("crabefi-runtime-abi/Cargo.toml", &["--lib"]),
-        ("crabefi-runtime-image/Cargo.toml", &["--bins"]),
+        ("crabefi-runtime-image/Cargo.toml", &["--lib"]),
     ];
     for (manifest, extra) in excluded_runs {
         let manifest_path = root.join(manifest);
