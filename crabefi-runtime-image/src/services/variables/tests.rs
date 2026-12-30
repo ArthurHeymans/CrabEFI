@@ -83,10 +83,14 @@ impl Fixture {
                 transaction: &mut self.transaction,
                 phase,
                 bridge,
-                deferred: Some(DeferredSink {
-                    transaction: &mut self.deferred_transaction,
-                    region: DeferredRegion::new(&mut self.buffer),
-                }),
+                target: Target::new(
+                    phase,
+                    bridge,
+                    Some(DeferredSink {
+                        transaction: &mut self.deferred_transaction,
+                        region: DeferredRegion::new(&mut self.buffer),
+                    }),
+                ),
             },
             VariableRequest {
                 guid,
@@ -827,6 +831,7 @@ fn write_protection_wins_over_a_missing_backend() {
         let status = efi::status(apply_variable(
             VariableContext {
                 phase: Phase::SealedPhysical,
+                target: Target::Nothing,
                 ..VariableContext::boot(&mut store, &mut transaction, 0)
             },
             VariableRequest {

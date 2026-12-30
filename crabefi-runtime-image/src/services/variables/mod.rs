@@ -1,14 +1,13 @@
 mod bridge;
 mod io;
 mod journal;
+mod target;
 
 pub use io::{get_next_variable_name, get_variable, query_variable_info, set_variable};
 pub use journal::{prepare_retained_staging, replay_deferred};
 
-use bridge::{
-    persist_through_bridge, setup_pk_delete_authorized, setup_secure_boot_enable_authorized,
-};
-use journal::queue_deferred;
+use bridge::{setup_pk_delete_authorized, setup_secure_boot_enable_authorized};
+use target::{Target, Timestamps};
 
 use crabefi_efi_types::{
     authentication::validate_signature_database,
@@ -104,22 +103,25 @@ struct VariableContext<'a> {
     store: &'a mut VariableStore,
     transaction: &'a mut VariableTransaction,
     phase: Phase,
+    /// Asks the boot firmware whether it opened a setup action.
     bridge: u64,
-    deferred: Option<DeferredSink<'a>>,
+    target: Target<'a>,
 }
 
 impl<'a> VariableContext<'a> {
+    /// Context of a write by the firmware itself.
     fn boot(
         store: &'a mut VariableStore,
         transaction: &'a mut VariableTransaction,
         bridge: u64,
     ) -> Self {
+        let phase = Phase::BootActive;
         Self {
             store,
             transaction,
-            phase: Phase::BootActive,
+            phase,
             bridge,
-            deferred: None,
+            target: Target::new(phase, bridge, None),
         }
     }
 }
@@ -141,7 +143,7 @@ fn apply_variable(
         transaction,
         phase,
         bridge,
-        mut deferred,
+        mut target,
     } = context;
     validate_set_arguments(request.attributes, request.data.len())?;
     let request = if request.attributes.is_empty() {
@@ -155,12 +157,8 @@ fn apply_variable(
     if phase.runtime() {
         check_runtime_target(store, &request)?;
     }
-    if !phase.boot_services() && request.nonvolatile(store) {
-        deferred
-            .as_ref()
-            .ok_or(efi::Status::UNSUPPORTED)?
-            .region
-            .validate_profile()?;
+    if request.nonvolatile(store) {
+        target.check()?;
     }
     let (secure_variable, verified) = if setup_pk_delete_authorized(store, &request, phase, bridge)
     {
@@ -189,8 +187,6 @@ fn apply_variable(
         check_runtime_access(store, &request, verified.payload.is_empty())?;
     }
     #[cfg(feature = "secure-boot")]
-    let persist = phase.boot_services().then_some(bridge);
-    #[cfg(feature = "secure-boot")]
     let unbind = match verified.private_signer {
         Some(signer) => match store
             .find(&request.guid, request.name, false)
@@ -204,7 +200,7 @@ fn apply_variable(
                 bind_signer(
                     store,
                     transaction,
-                    persist,
+                    &mut target,
                     nonvolatile,
                     &request,
                     Some(&signer),
@@ -262,12 +258,11 @@ fn apply_variable(
             .attributes
             .contains(VariableAttributes::NON_VOLATILE)
         {
-            if phase.boot_services() {
-                persist_through_bridge(bridge, &request, &prepared, staged, recorded)?;
-            } else {
-                let sink = deferred.as_mut().ok_or(efi::Status::DEVICE_ERROR)?;
-                queue_deferred(sink, &request, &prepared, staged, verified.timestamp)?;
-            }
+            let timestamps = Timestamps {
+                sent: verified.timestamp,
+                recorded,
+            };
+            target.persist(&request, &prepared, staged, timestamps)?;
         }
 
         store.commit(transaction, prepared, request.name)?;
@@ -281,16 +276,18 @@ fn apply_variable(
     if let Some((nonvolatile, created)) = unbind
         && (created != result.is_ok())
     {
-        let _ = bind_signer(store, transaction, persist, nonvolatile, &request, None);
+        let _ = bind_signer(store, transaction, &mut target, nonvolatile, &request, None);
     }
     result
 }
 
+/// The signer database is written like any variable, but never journalled:
+/// replaying the variable's envelope rebuilds it.
 #[cfg(feature = "secure-boot")]
 fn bind_signer(
     store: &mut VariableStore,
     transaction: &mut VariableTransaction,
-    persist: Option<u64>,
+    target: &mut Target<'_>,
     nonvolatile: bool,
     owner: &VariableRequest<'_>,
     signer: Option<&[u8; auth::cert_db::DIGEST_SIZE]>,
@@ -304,7 +301,7 @@ fn bind_signer(
     let length = auth::cert_db::stage(transaction, current, &owner.guid, owner.name, signer)?;
     let mut prepared = store.prepare(auth::cert_db::GUID, name, attributes, length)?;
     store.accept_staged(&mut prepared, length)?;
-    if let (true, Some(bridge)) = (nonvolatile, persist) {
+    if nonvolatile && target.stores_derived() {
         let request = VariableRequest {
             guid: auth::cert_db::GUID,
             name,
@@ -312,7 +309,7 @@ fn bind_signer(
             data: &[],
         };
         let staged = transaction.data(length).ok_or(efi::Status::DEVICE_ERROR)?;
-        persist_through_bridge(bridge, &request, &prepared, staged, None)?;
+        target.persist(&request, &prepared, staged, Timestamps::default())?;
     }
     store.commit(transaction, prepared, name)
 }

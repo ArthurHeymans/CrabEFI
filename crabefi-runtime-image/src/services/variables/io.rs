@@ -1,5 +1,5 @@
 use super::{
-    DeferredSink, VariableContext, VariableRequest, apply_variable, validate_set_arguments,
+    DeferredSink, Target, VariableContext, VariableRequest, apply_variable, validate_set_arguments,
 };
 use crate::{
     efi::{self, VariableAttributes},
@@ -267,7 +267,7 @@ fn write_variable(
             transaction: &mut variables.transaction,
             phase,
             bridge,
-            deferred,
+            target: Target::new(phase, bridge, deferred),
         },
         VariableRequest {
             guid,
