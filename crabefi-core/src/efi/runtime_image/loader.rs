@@ -47,6 +47,17 @@ pub fn load(
     validate_capabilities(image.header().feature_bits)?;
     validate_layout(&image, platform.external_ranges.len())?;
     reserve_deferred_buffer(platform)?;
+    platform.external_ranges.iter().try_for_each(|range| {
+        // The attributes the memory map will have. SetVirtualAddressMap fails if
+        // it finds less than the range asks for.
+        const PROVIDED: u64 = crabefi_memmap::attributes::EFI_MEMORY_UC
+            | crabefi_memmap::attributes::EFI_MEMORY_RUNTIME;
+        if range.attributes & !PROVIDED != 0 {
+            return Err(LoadError::InvalidLayout);
+        }
+        allocator::add_runtime_mmio(range.physical_base, range.byte_len)
+            .map_err(LoadError::Allocation)
+    })?;
     let header = image.header();
     let image_pages = u64::from(header.image_size).div_ceil(PAGE_SIZE);
     let code = image.section(0).map_err(LoadError::InvalidFormat)?;
