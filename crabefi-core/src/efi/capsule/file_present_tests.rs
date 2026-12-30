@@ -1,7 +1,7 @@
 use core::cell::Cell;
 use std::io::Write;
 use std::process::{Command, Stdio};
-use std::{format, vec};
+use std::{boxed::Box, format, vec};
 
 use zerocopy::{IntoBytes, little_endian::U32};
 
@@ -15,6 +15,8 @@ use crate::efi::capsule::disk::{
     MAX_READS,
 };
 use crate::efi::capsule::process_pending_capsules;
+use crate::efi::runtime_image::client::variables::HostStore;
+use crate::firmware_phase::{FirmwareLock, offers_capsules};
 use crate::fs::fat::FatFilesystem;
 use crate::platform::{CapsuleDelivery, CapsuleFileTrigger};
 use crate::platform::{FirmwareInfo, FirmwareSlots, FmapRegion, StorageError};
@@ -31,6 +33,7 @@ const FILE: &str = "EFI\\UpdateCapsule\\fw.cap";
 
 std::thread_local! {
     static WRITES_LEFT: Cell<usize> = const { Cell::new(usize::MAX) };
+    static LOCKS: Cell<usize> = const { Cell::new(0) };
 }
 
 fn powered() -> bool {
@@ -285,7 +288,7 @@ fn a_name_cannot_lead_out_of_the_capsule_directory() {
 }
 
 struct Flash {
-    info: FirmwareInfo,
+    info: Option<FirmwareInfo>,
     has_slots: bool,
     inactive: Vec<u8>,
     activations: usize,
@@ -294,12 +297,12 @@ struct Flash {
 impl Flash {
     fn new(has_slots: bool) -> Self {
         Self {
-            info: FirmwareInfo {
+            info: Some(FirmwareInfo {
                 guid: RELEASE_GUID,
                 version: 5,
                 lowest_supported_version: 5,
                 fw_size: SLOT_SIZE as u32,
-            },
+            }),
             has_slots,
             inactive: vec![0xff; SLOT_SIZE],
             activations: 0,
@@ -326,10 +329,11 @@ fn region(name: &str, offset: usize) -> FmapRegion {
 
 impl CapsuleBackend for Flash {
     fn lock_firmware(&mut self) -> Result<(), StorageError> {
+        LOCKS.set(LOCKS.get() + 1);
         Ok(())
     }
     fn firmware_info(&self) -> Option<&FirmwareInfo> {
-        Some(&self.info)
+        self.info.as_ref()
     }
     fn capsule_trust_store(&self) -> &[&[u8]] {
         &[SIGNER]
@@ -387,6 +391,36 @@ fn nothing_installs_from_a_medium_that_drops_writes() {
     let mut flash = Flash::new(true);
     flash.boot(&mut disks);
     assert_eq!(flash.inactive, [0xff; SLOT_SIZE]);
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "runs mkfs.fat")]
+fn a_backend_without_firmware_information_only_locks() {
+    for takes_capsules in [true, false] {
+        let mut disks = [disk(1)];
+        disks[0].put(FILE, RELEASE_6);
+        let mut flash = Flash::new(false);
+        flash.info = flash.info.filter(|_| takes_capsules);
+        assert_eq!(offers_capsules(Some(&flash)), takes_capsules);
+
+        let variables = HostStore::new();
+        assert!(disk::request_file_capsule_delivery());
+        let applied = with_disks(&mut disks, ExternalBoot::Allow, || {
+            let trigger = CapsuleFileTrigger::OsIndications;
+            process_pending_capsules(&mut flash, CapsuleDelivery::DiskOnly, trigger)
+        });
+        assert_eq!(applied, usize::from(takes_capsules));
+        assert_eq!(flash.inactive != [0xff; SLOT_SIZE], takes_capsules);
+        // Without: still requested, and no result.
+        let requested = disk::is_file_capsule_delivery_requested();
+        assert_eq!(requested, !takes_capsules);
+        assert_eq!(variables.len() > 1, takes_capsules);
+
+        let locks = LOCKS.get();
+        FirmwareLock::take(Some(Box::leak(Box::new(flash))));
+        assert_eq!(LOCKS.get(), locks + 1);
+    }
+    assert!(!offers_capsules(None));
 }
 
 #[test]

@@ -261,11 +261,49 @@ pub fn get_runtime_services() -> *mut efi::RuntimeServices {
 pub mod variables {
     use super::*;
 
+    #[cfg(all(test, feature = "capsule-update"))]
+    type HostVariables = std::collections::BTreeMap<([u8; 16], Vec<u16>), (u32, Vec<u8>)>;
+    #[cfg(all(test, feature = "capsule-update"))]
+    std::thread_local! {
+        static HOST_STORE: core::cell::RefCell<Option<HostVariables>> =
+            const { core::cell::RefCell::new(None) };
+    }
+
+    /// Stands in for the image's variables on this thread until it is dropped.
+    #[cfg(all(test, feature = "capsule-update"))]
+    pub(crate) struct HostStore(());
+
+    #[cfg(all(test, feature = "capsule-update"))]
+    impl HostStore {
+        pub(crate) fn new() -> Self {
+            HOST_STORE.set(Some(HostVariables::new()));
+            Self(())
+        }
+
+        pub(crate) fn len(&self) -> usize {
+            HOST_STORE.with_borrow(|store| store.as_ref().map_or(0, HostVariables::len))
+        }
+    }
+
+    #[cfg(all(test, feature = "capsule-update"))]
+    impl Drop for HostStore {
+        fn drop(&mut self) {
+            HOST_STORE.set(None);
+        }
+    }
+
     pub fn get(guid: &Guid, name: &[u16]) -> Option<(u32, Vec<u8>)> {
         try_get(guid, name).ok().flatten()
     }
 
     pub fn try_get(guid: &Guid, name: &[u16]) -> Result<Option<(u32, Vec<u8>)>, Status> {
+        #[cfg(all(test, feature = "capsule-update"))]
+        if let Some(found) = HOST_STORE.with_borrow(|store| {
+            let key = (*guid.as_bytes(), nul_terminated(name)?);
+            Some(store.as_ref()?.get(&key).cloned())
+        }) {
+            return Ok(found);
+        }
         let client = client().ok_or(Status::NOT_READY)?;
         let runtime = client.runtime_services();
         let mut name = nul_terminated(name).ok_or(Status::INVALID_PARAMETER)?;
@@ -312,6 +350,19 @@ pub mod variables {
     }
 
     pub fn set(guid: &Guid, name: &[u16], attributes: u32, data: &[u8]) -> Status {
+        #[cfg(all(test, feature = "capsule-update"))]
+        if let Some(status) = HOST_STORE.with_borrow_mut(|store| {
+            let key = (*guid.as_bytes(), nul_terminated(name)?);
+            let store = store.as_mut()?;
+            if data.is_empty() {
+                store.remove(&key);
+            } else {
+                store.insert(key, (attributes, data.to_vec()));
+            }
+            Some(Status::SUCCESS)
+        }) {
+            return status;
+        }
         let Some(client) = client() else {
             return Status::NOT_READY;
         };

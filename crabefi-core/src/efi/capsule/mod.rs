@@ -44,6 +44,9 @@ pub fn process_pending_capsules(
     delivery: CapsuleDelivery<'_>,
     trigger: CapsuleFileTrigger,
 ) -> usize {
+    if backend.firmware_info().is_none() {
+        return 0;
+    }
     let mut applied_count = 0;
     let platform_capsules = match delivery {
         CapsuleDelivery::RuntimeAndDisk(regions) => regions,

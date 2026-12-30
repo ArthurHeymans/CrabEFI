@@ -240,6 +240,8 @@ pub struct FirmwareSlots {
 pub trait CapsuleBackend {
     fn lock_firmware(&mut self) -> Result<(), StorageError>;
 
+    /// `None` if the platform takes no capsules. CrabEFI then offers none and
+    /// leaves requests alone, but still calls [`Self::lock_firmware`].
     fn firmware_info(&self) -> Option<&FirmwareInfo>;
 
     fn capsule_trust_store(&self) -> &[&[u8]] {
