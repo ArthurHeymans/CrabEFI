@@ -4,9 +4,12 @@ use core::ptr;
 
 use crate::barrier;
 use crate::dma::{DmaBuffer, DmaDomain, DmaMask};
-use crate::drivers::mmio::MmioRegion;
 use crate::drivers::net::NetError;
-use crate::drivers::net::i40e::regs;
+use crate::drivers::net::i40e::regs::{
+    GLHMC_OBJSZ, PFHMC_SDCMD, PFHMC_SDDATALOW, flush,
+    i40e::{self, Interface as _},
+};
+use tock_registers::{Read, RegisterArray, Write};
 
 const HMC_PAGE_SIZE: usize = 4096;
 const HMC_L2OBJ_ALIGN: usize = 512;
@@ -91,9 +94,9 @@ pub struct LanHmc {
 }
 
 impl LanHmc {
-    pub fn init(mmio: MmioRegion, dma: DmaDomain, pf_id: u8) -> Result<Self, NetError> {
-        let tx_exp = mmio.read32(regs::GLHMC_LANTXOBJSZ) & 0xF;
-        let rx_exp = mmio.read32(regs::GLHMC_LANRXOBJSZ) & 0xF;
+    pub fn init(regs: i40e::Real, dma: DmaDomain, pf_id: u8) -> Result<Self, NetError> {
+        let tx_exp = regs.glhmc_lantxobjsz().read(GLHMC_OBJSZ::EXPONENT);
+        let rx_exp = regs.glhmc_lanrxobjsz().read(GLHMC_OBJSZ::EXPONENT);
         let tx_obj_sz = 1usize.checked_shl(tx_exp).ok_or(NetError::DeviceError)?;
         let rx_obj_sz = 1usize.checked_shl(rx_exp).ok_or(NetError::DeviceError)?;
         if tx_obj_sz < 128 || rx_obj_sz < 32 {
@@ -117,34 +120,46 @@ impl LanHmc {
             return Err(NetError::DeviceError);
         }
 
+        // Bases (in 512-byte units) and counts of this function's objects. Look
+        // them up before the device can use the buffers.
+        let pf = usize::from(pf_id);
+        let object_space = (|| {
+            Some([
+                (regs.glhmc_lantxbase().get(pf)?, 0),
+                (regs.glhmc_lantxcnt().get(pf)?, 1),
+                (
+                    regs.glhmc_lanrxbase().get(pf)?,
+                    (rx_base / HMC_L2OBJ_ALIGN) as u32,
+                ),
+                (regs.glhmc_lanrxcnt().get(pf)?, 1),
+                (regs.glhmc_fcoeddpbase().get(pf)?, 0),
+                (regs.glhmc_fcoeddpcnt().get(pf)?, 0),
+                (regs.glhmc_fcoefbase().get(pf)?, 0),
+                (regs.glhmc_fcoefcnt().get(pf)?, 0),
+            ])
+        })()
+        .ok_or(NetError::DeviceError)?;
+
         // PD entry 0: 4 KiB-aligned backing page physical address | valid bit 0.
         let pd0 = backing_phys | 1;
         pd_table.cells::<u64>()[0].set(pd0.to_le());
         barrier::mmio_write();
 
         // Program SD 0 in paged mode (PMSDTYPE = 0, PMSDVALID = 1, PMSDBPCOUNT = 512).
-        let sd_high = (pd_phys >> 32) as u32;
-        let sd_low = (pd_phys as u32)
-            | (HMC_MAX_BP_COUNT << regs::PFHMC_SDDATALOW_BPCOUNT_SHIFT)
-            | regs::PFHMC_SDDATALOW_VALID;
-        mmio.write32(regs::PFHMC_SDDATAHIGH, sd_high);
-        mmio.write32(regs::PFHMC_SDDATALOW, sd_low);
-        mmio.write32(regs::PFHMC_SDCMD, regs::PFHMC_SDCMD_PMSDWR); // sd_index = 0
-        mmio.write32(regs::PFHMC_PDINV, 0); // sd_idx = 0, pd_idx = 0
-
-        // Program FPM object bases (in 512-byte units) and counts for this PF.
-        mmio.write32(regs::glhmc_lantxbase(pf_id), 0);
-        mmio.write32(regs::glhmc_lantxcnt(pf_id), 1);
-        mmio.write32(
-            regs::glhmc_lanrxbase(pf_id),
-            (rx_base / HMC_L2OBJ_ALIGN) as u32,
+        regs.pfhmc_sddatahigh().set((pd_phys >> 32) as u32);
+        regs.pfhmc_sddatalow().write(
+            PFHMC_SDDATALOW::ADDRESS.val(pd_phys as u32 >> 12)
+                + PFHMC_SDDATALOW::BPCOUNT.val(HMC_MAX_BP_COUNT)
+                + PFHMC_SDDATALOW::TYPE::Paged
+                + PFHMC_SDDATALOW::VALID::SET,
         );
-        mmio.write32(regs::glhmc_lanrxcnt(pf_id), 1);
-        mmio.write32(regs::glhmc_fcoeddpbase(pf_id), 0);
-        mmio.write32(regs::glhmc_fcoeddpcnt(pf_id), 0);
-        mmio.write32(regs::glhmc_fcoefbase(pf_id), 0);
-        mmio.write32(regs::glhmc_fcoefcnt(pf_id), 0);
-        regs::flush(mmio);
+        regs.pfhmc_sdcmd().write(PFHMC_SDCMD::PMSDWR::SET);
+        regs.pfhmc_pdinv().set(0); // sd_idx = 0, pd_idx = 0
+
+        for (register, value) in object_space {
+            register.set(value);
+        }
+        flush(regs);
 
         Ok(Self {
             pd_table,
@@ -158,7 +173,7 @@ impl LanHmc {
 
     pub fn write_tx_context(
         &mut self,
-        mmio: MmioRegion,
+        regs: i40e::Real,
         ctx: &TxQueueContext,
     ) -> Result<(), NetError> {
         if !ctx.ring_phys.is_multiple_of(128) {
@@ -174,14 +189,14 @@ impl LanHmc {
             ptr::copy_nonoverlapping(staged.as_ptr(), dst, len);
         }
         barrier::mmio_write();
-        mmio.write32(regs::PFHMC_PDINV, 0);
-        regs::flush(mmio);
+        regs.pfhmc_pdinv().set(0);
+        flush(regs);
         Ok(())
     }
 
     pub fn write_rx_context(
         &mut self,
-        mmio: MmioRegion,
+        regs: i40e::Real,
         ctx: &RxQueueContext,
     ) -> Result<(), NetError> {
         if !ctx.ring_phys.is_multiple_of(128) || !ctx.buf_size.is_multiple_of(128) {
@@ -197,23 +212,26 @@ impl LanHmc {
             ptr::copy_nonoverlapping(staged.as_ptr(), dst, len);
         }
         barrier::mmio_write();
-        mmio.write32(regs::PFHMC_PDINV, 0);
-        regs::flush(mmio);
+        regs.pfhmc_pdinv().set(0);
+        flush(regs);
         Ok(())
     }
 
-    pub fn clear_hardware(&mut self, mmio: MmioRegion) {
+    pub fn clear_hardware(&mut self, regs: i40e::Real) {
         self.pd_table.cells::<u64>()[0].set(0);
         barrier::mmio_write();
-        mmio.write32(regs::PFHMC_PDINV, 0);
-        mmio.write32(regs::PFHMC_SDDATAHIGH, 0);
-        mmio.write32(
-            regs::PFHMC_SDDATALOW,
-            HMC_MAX_BP_COUNT << regs::PFHMC_SDDATALOW_BPCOUNT_SHIFT,
-        );
-        mmio.write32(regs::PFHMC_SDCMD, regs::PFHMC_SDCMD_PMSDWR);
-        mmio.write32(regs::glhmc_lantxcnt(self.pf_id), 0);
-        mmio.write32(regs::glhmc_lanrxcnt(self.pf_id), 0);
-        regs::flush(mmio);
+        regs.pfhmc_pdinv().set(0);
+        regs.pfhmc_sddatahigh().set(0);
+        regs.pfhmc_sddatalow()
+            .write(PFHMC_SDDATALOW::BPCOUNT.val(HMC_MAX_BP_COUNT));
+        regs.pfhmc_sdcmd().write(PFHMC_SDCMD::PMSDWR::SET);
+        let pf = usize::from(self.pf_id);
+        for count in [regs.glhmc_lantxcnt().get(pf), regs.glhmc_lanrxcnt().get(pf)]
+            .into_iter()
+            .flatten()
+        {
+            count.set(0);
+        }
+        flush(regs);
     }
 }
