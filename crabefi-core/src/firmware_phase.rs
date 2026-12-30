@@ -128,7 +128,13 @@ impl Variables {
         } else {
             Journal::Unavailable
         };
-        let advertised = advertise(&runtime, store, journal, delivery, backend.is_some());
+        let advertised = advertise(
+            &runtime,
+            store,
+            journal,
+            delivery,
+            offers_capsules(backend.as_deref()),
+        );
 
         if store != StoreAccess::Volatile {
             logger::apply_persisted_level();
@@ -196,14 +202,19 @@ fn replay_journal(runtime: &RuntimeImageClient, delivery: CapsuleDelivery<'_>) -
     }
 }
 
+/// A backend without firmware information only locks the flash.
+pub(crate) fn offers_capsules(backend: Option<&dyn CapsuleBackend>) -> bool {
+    cfg!(feature = "capsule-update")
+        && backend.is_some_and(|backend| backend.firmware_info().is_some())
+}
+
 fn advertise(
     runtime: &RuntimeImageClient,
     store: StoreAccess,
     journal: Journal,
     delivery: CapsuleDelivery<'static>,
-    has_backend: bool,
+    backend_available: bool,
 ) -> Option<CapsuleDelivery<'static>> {
-    let backend_available = cfg!(feature = "capsule-update") && has_backend;
     match delivery {
         CapsuleDelivery::DiskOnly => {
             if store == StoreAccess::Writable {
@@ -278,6 +289,9 @@ fn apply_capsules(
     efi::capsule::latch_update_boot(file_trigger);
     if efi::capsule::trial::check(backend) {
         crate::reset_system();
+    }
+    if !offers_capsules(Some(backend)) {
+        return;
     }
     if !boot_manager::usb_ready() && efi::capsule::disk::is_file_capsule_delivery_requested() {
         boot_manager::ensure_usb("capsule-on-disk request pending");
