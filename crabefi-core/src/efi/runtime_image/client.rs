@@ -4,7 +4,7 @@ use core::ptr::NonNull;
 
 use crabefi_runtime_abi::{
     ConfigurationRegistration, ConsoleRegistration, EsrtRegistration, ExportOffsets,
-    MemoryDescriptor, RelocationImport, RuntimeHandoff, VariableImport,
+    MemoryDescriptor, RelocationImport, RuntimeHandoff, VariableImport, VariableTimestamp,
 };
 use r_efi::efi::{self, Guid, Status};
 
@@ -93,6 +93,37 @@ impl LoadedRuntimeImage {
 }
 
 #[derive(Clone, Copy)]
+pub struct Variable<'a> {
+    pub guid: &'a Guid,
+    /// Ends at its first NUL, if it has one.
+    pub name: &'a [u16],
+    pub attributes: u32,
+    pub data: &'a [u8],
+    pub timestamp: Option<VariableTimestamp>,
+}
+
+impl Variable<'_> {
+    /// The record that crosses the image boundary, valid as long as the buffers.
+    fn record(&self) -> Result<VariableImport, Status> {
+        let end = crate::efi::utils::ucs2_len(self.name);
+        let name = &self.name[..end];
+        if name.is_empty() || name.len() > crabefi_runtime_abi::MAX_VARIABLE_NAME_LEN {
+            return Err(Status::INVALID_PARAMETER);
+        }
+        Ok(VariableImport {
+            name_address: name.as_ptr() as u64,
+            name_len: name.len() as u32,
+            attributes: self.attributes,
+            guid: *self.guid.as_bytes(),
+            data_address: self.data.as_ptr() as u64,
+            data_len: u32::try_from(self.data.len()).map_err(|_| Status::OUT_OF_RESOURCES)?,
+            timestamp_valid: u32::from(self.timestamp.is_some()),
+            timestamp: self.timestamp.unwrap_or_default(),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct RuntimeImageClient {
     exports: RuntimeExports,
     runtime_services: NonNull<efi::RuntimeServices>,
@@ -105,9 +136,10 @@ unsafe impl Send for RuntimeImageClient {}
 unsafe impl Sync for RuntimeImageClient {}
 
 impl RuntimeImageClient {
-    pub fn import_variable(&self, import: &VariableImport) -> Result<(), Status> {
+    pub fn import_variable(&self, variable: Variable<'_>) -> Result<(), Status> {
+        let record = variable.record()?;
         // SAFETY: the record and the buffers it names are live for this call.
-        status_result(unsafe { (self.exports.import_variable)(import) })
+        status_result(unsafe { (self.exports.import_variable)(&record) })
     }
 
     pub fn prepare_retained_staging(&self) -> Result<(), Status> {

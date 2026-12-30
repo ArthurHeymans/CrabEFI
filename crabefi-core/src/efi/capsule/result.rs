@@ -112,7 +112,7 @@ pub fn record_capsule_result(index: usize, result: &CapsuleResult) {
 
     if result.updates_esrt {
         let attempt = encode_last_attempt(result);
-        if let Err(error) = crate::efi::varstore::persistence::persist_firmware_variable(
+        if let Err(error) = crate::efi::varstore::owner::owner().write_firmware_variable(
             &EFI_CAPSULE_REPORT_GUID,
             ESRT_LAST_ATTEMPT_VARIABLE_NAME,
             attributes,
@@ -127,7 +127,7 @@ pub fn record_capsule_result(index: usize, result: &CapsuleResult) {
 #[cfg(feature = "capsule-update")]
 pub(crate) fn record_last_attempt(version: u32, status: CapsuleResultStatus) {
     let attempt = encode_last_attempt(&CapsuleResult::failure(status, version));
-    if let Err(error) = crate::efi::varstore::persistence::persist_firmware_variable(
+    if let Err(error) = crate::efi::varstore::owner::owner().write_firmware_variable(
         &EFI_CAPSULE_REPORT_GUID,
         ESRT_LAST_ATTEMPT_VARIABLE_NAME,
         0x07,

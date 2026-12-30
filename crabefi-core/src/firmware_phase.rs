@@ -1,4 +1,5 @@
 use crate::efi::runtime_image::client::RuntimeImageClient;
+use crate::efi::varstore::owner::owner;
 use crate::platform::{
     CapsuleBackend, CapsuleDelivery, CapsuleFileTrigger, RuntimePlatformConfig, VariableStorage,
 };
@@ -30,6 +31,23 @@ const fn supports_capsule_delivery(
     backend_available: bool,
 ) -> bool {
     writable_persistence && retained_staging_ready && backend_available
+}
+
+/// Find out who owns the variables, and have them imported.
+fn open_store(
+    runtime_config: RuntimePlatformConfig<'static>,
+    variable_storage: VariableStorage<'static>,
+) -> StoreAccess {
+    #[cfg(target_arch = "x86_64")]
+    if runtime_config.mm_proxy.enabled != 0 {
+        log::info!("Variables are served by payload MM");
+        efi::payload_mm::configure(runtime_config.mm_proxy);
+        efi::varstore::owner::set_owner(&efi::varstore::owner::PayloadMm);
+        return StoreAccess::Writable;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = runtime_config;
+    open_variable_store(variable_storage)
 }
 
 fn open_variable_store(variable_storage: VariableStorage<'static>) -> StoreAccess {
@@ -66,7 +84,6 @@ struct Context {
     runtime: RuntimeImageClient,
     store: StoreAccess,
     journal: Journal,
-    mm_variables: bool,
     #[cfg(feature = "capsule-update")]
     delivery: CapsuleDelivery<'static>,
     advertised: Option<CapsuleDelivery<'static>>,
@@ -85,15 +102,7 @@ impl Variables {
         delivery: CapsuleDelivery<'static>,
     ) -> Self {
         let runtime = crate::installed_runtime();
-        let mm_variables = runtime_config.mm_proxy.enabled != 0;
-        let store = if mm_variables {
-            log::info!("Variables are served by payload MM");
-            #[cfg(target_arch = "x86_64")]
-            efi::payload_mm::configure(runtime_config.mm_proxy);
-            StoreAccess::Writable
-        } else {
-            open_variable_store(variable_storage)
-        };
+        let store = open_store(runtime_config, variable_storage);
         let journal = if store == StoreAccess::Writable && runtime_config.deferred_buffer.size != 0
         {
             replay_journal(&runtime, delivery)
@@ -113,7 +122,6 @@ impl Variables {
                 runtime,
                 store,
                 journal,
-                mm_variables,
                 #[cfg(feature = "capsule-update")]
                 delivery,
                 advertised,
@@ -327,7 +335,8 @@ fn take_firmware_ui_request(context: &Context) -> bool {
     let firmware_ui_supported =
         os_indications::firmware_ui_supported(os_indications::FirmwareUiAvailability {
             writable_persistence: context.store == StoreAccess::Writable,
-            runtime_persistence_ready: context.journal == Journal::Ready || context.mm_variables,
+            runtime_persistence_ready: context.journal == Journal::Ready
+                || context.store == StoreAccess::Writable && owner().serves_os(),
             framebuffer: handoff::framebuffer().is_some(),
             keyboard: drivers::keyboard_common::is_available()
                 || drivers::keyboard_common::is_pending()
