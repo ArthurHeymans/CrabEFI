@@ -1,8 +1,7 @@
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 pub mod uart16550 {
     use tock_registers::{Read, Write, register_bitfields, register_map};
 
-    use crate::arch::x86::port_regs::PortIo;
+    use crate::drivers::serial::Uart16550Bus;
 
     register_bitfields![u8,
         /// Interrupt Enable Register (offset 1)
@@ -131,12 +130,13 @@ pub mod uart16550 {
     ];
 
     register_map! {
-        #![bus(PortIo)]
-        pub registers {
+        #![bus(Uart16550Bus)]
+        /// Offsets count registers; the bus knows their spacing.
+        pub(crate) registers {
             /// THR (write) / RBR (read), or DLL when DLAB=1
             0 => data: u8 { Read, Write },
             1 => ier: IER::Register { Read, Write },
-            /// IER when DLAB=1
+            /// High byte of the divisor when DLAB=1
             #[aliased]
             1 => dlm: u8 { Read, Write },
             2 => iir: IIR::Register { Read },
@@ -147,7 +147,11 @@ pub mod uart16550 {
             5 => lsr: LSR::Register { Read },
             6 => msr: MSR::Register { Read },
             7 => scratch: u8 { Read, Write },
-        }
+        },
+
+        /// UART Status Register of the DesignWare 8250. Reading it acknowledges
+        /// Busy Detect.
+        pub(crate) dw_usr: u8 { Read },
     }
 }
 
