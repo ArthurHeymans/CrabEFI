@@ -211,13 +211,17 @@ tock_registers::register_bitfields![u32,
     ]
 ];
 
-fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBar {
+/// The BAR at `bar_index`. `None` if the device does not answer: all ones is
+/// the value of neither a BAR nor the upper half of one.
+fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> Option<PciBar> {
     let bar_offset = (0x10 + bar_index * 4) as u16;
     let original = access.read32(addr, bar_offset);
 
-    // Empty BAR (0), or an absent/non-decoding device (reads as all ones)
-    if original == 0 || original == u32::MAX {
-        return PciBar::default();
+    if original == u32::MAX {
+        return None;
+    }
+    if original == 0 {
+        return Some(PciBar::default());
     }
 
     // Check if it's I/O or memory.  Do not size BARs here by writing
@@ -227,17 +231,17 @@ fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBa
     // base address, so keep enumeration read-only.
     let bar = tock_registers::LocalRegisterCopy::new(original);
     if bar.is_set(BAR::IO_SPACE) {
-        return PciBar {
+        return Some(PciBar {
             bar_type: BarType::Io,
             address: (original & 0xFFFFFFFC) as u64,
             size: 0,
             prefetchable: false,
-        };
+        });
     }
 
     let prefetchable = bar.is_set(BAR::PREFETCHABLE);
 
-    match bar.read_as_enum(BAR::MEMORY_TYPE) {
+    Some(match bar.read_as_enum(BAR::MEMORY_TYPE) {
         Some(BAR::MEMORY_TYPE::Value::Width32) => PciBar {
             bar_type: BarType::Memory32,
             address: (original & 0xFFFFFFF0) as u64,
@@ -248,15 +252,11 @@ fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBa
             // 64-bit memory consumes two BAR slots (indices 0..=4 only).
             // BAR5 (offset 0x24) is followed by CardBus CIS (0x28), not a BAR.
             if !access_rules::valid_bar64_index(bar_index) {
-                return PciBar::default();
+                return Some(PciBar::default());
             }
             let bar_offset_hi = bar_offset + 4;
             let original_hi = access.read32(addr, bar_offset_hi);
-            let Some(address) =
-                access_rules::decode_bar64_address(bar_index, original, original_hi)
-            else {
-                return PciBar::default();
-            };
+            let address = access_rules::decode_bar64_address(bar_index, original, original_hi)?;
 
             PciBar {
                 bar_type: BarType::Memory64,
@@ -266,7 +266,7 @@ fn probe_bar(access: &AnyPciAccess, addr: PciAddress, bar_index: usize) -> PciBa
             }
         }
         _ => PciBar::default(),
-    }
+    })
 }
 
 const CRS_TIMEOUT_MS: u64 = 1_000;
@@ -334,7 +334,11 @@ fn scan_device(
         HeaderType::Endpoint => {
             let mut bar_index = 0;
             while bar_index < 6 {
-                let bar = probe_bar(access, addr, bar_index);
+                let Some(bar) = probe_bar(access, addr, bar_index) else {
+                    log::warn!("PCI {}: stopped answering, its BARs are not used", addr);
+                    dev.bars = Default::default();
+                    break;
+                };
                 dev.bars[bar_index] = bar;
 
                 if bar.bar_type == BarType::Memory64 {
@@ -1171,11 +1175,10 @@ mod tests {
     }
 
     #[test]
-    fn probe_bar_treats_all_ones_as_empty() {
+    fn probe_bar_has_no_bar_of_a_device_that_does_not_answer() {
         // `Unavailable` reads all ones, like an absent device.
         let bar = probe_bar(&AnyPciAccess::Unavailable, PciAddress::new(0, 0, 0, 0), 0);
-        assert_eq!(bar.bar_type, BarType::default());
-        assert_eq!(bar.address, 0);
+        assert!(bar.is_none());
     }
 
     #[test]

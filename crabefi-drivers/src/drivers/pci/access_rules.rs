@@ -30,15 +30,13 @@ pub const fn valid_bar64_index(bar_index: usize) -> bool {
     bar_index < 5
 }
 
+/// The address in the halves of a 64-bit BAR. `None` if `hi` is all ones: no
+/// address is that high, the device stopped answering after `lo` was read.
 pub const fn decode_bar64_address(bar_index: usize, lo: u32, hi: u32) -> Option<u64> {
-    if !valid_bar64_index(bar_index) {
+    if !valid_bar64_index(bar_index) || hi == u32::MAX {
         return None;
     }
-    let lo_addr = lo & 0xffff_fff0;
-    if hi == u32::MAX && lo_addr == 0xffff_fff0 {
-        return None;
-    }
-    Some(((hi as u64) << 32) | (lo_addr as u64))
+    Some(((hi as u64) << 32) | (lo & 0xffff_fff0) as u64)
 }
 
 #[expect(
@@ -90,6 +88,8 @@ mod tests {
         );
         assert_eq!(decode_bar64_address(5, 0xd000_0004, 0x0000_0001), None);
         assert_eq!(decode_bar64_address(0, 0xffff_fff4, 0xffff_ffff), None);
+        // An NVMe drive with a bad link went away between the two reads.
+        assert_eq!(decode_bar64_address(0, 0xf000_0004, 0xffff_ffff), None);
         assert_eq!(
             decode_bar64_address(0, 0xffff_fff4, 0x0000_0000),
             Some(0xffff_fff0)
